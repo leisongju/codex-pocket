@@ -39,12 +39,51 @@ protocol DictationEngine: AnyObject {
     func cancel()
 }
 
+// The audio tap runs off the main thread. Switch recognition requests between
+// buffers while leaving the microphone and audio session running.
+private final class SpeechFeed: @unchecked Sendable {
+    private let lock = NSLock()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    func switchTo(_ next: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        let old = request
+        request = next
+        lock.unlock()
+        old?.endAudio()
+    }
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        request?.append(buffer)
+    }
+}
+
+struct DictationSegment {
+    private var committed = ""
+    private var partial = ""
+    private var end: TimeInterval = 0
+    var text: String { VoiceDraft.append(partial, to: committed) }
+    mutating func update(_ value: String, start: TimeInterval, end newEnd: TimeInterval) {
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        // Apple can start a new transcription after a pause within the same task.
+        if end > 0, start >= end, !value.hasPrefix(partial) {
+            committed = text
+        }
+        partial = value
+        end = newEnd
+    }
+}
+
 @MainActor
 final class AppleDictationEngine: DictationEngine {
     private let audio = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
+    private let feed = SpeechFeed()
+    private var tasks: [Int: SFSpeechRecognitionTask] = [:]
+    private var segments: [DictationSegment] = []
+    private var rotation: Task<Void, Never>?
+    private var finishing = false
+    private var lastRecovery: Date?
     private var tapInstalled = false
     private var sessionActive = false
     private var generation = UUID()
@@ -60,21 +99,13 @@ final class AppleDictationEngine: DictationEngine {
         }
         guard generation == token else { throw CancellationError() }
         guard speechStatus == .authorized else { throw DictationError.speechDenied }
-        let microphone = await withCheckedContinuation { continuation in
-            // Deployment target includes iOS 17. The completion API also works on this baseline.
-            AVAudioSession.sharedInstance().requestRecordPermission { continuation.resume(returning: $0) }
-        }
+        let microphone = await AVAudioApplication.requestRecordPermission()
         guard generation == token else { throw CancellationError() }
         guard microphone else { throw DictationError.microphoneDenied }
         guard let recognizer = SFSpeechRecognizer(locale: locale) else { throw DictationError.unavailable }
         let onDevice = recognizer.supportsOnDeviceRecognition
         guard recognizer.isAvailable || onDevice else { throw DictationError.unavailable }
         self.recognizer = recognizer
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.taskHint = .dictation
-        request.requiresOnDeviceRecognition = onDevice
-        self.request = request
         self.onCompletion = completion
         do {
             let session = AVAudioSession.sharedInstance()
@@ -84,8 +115,9 @@ final class AppleDictationEngine: DictationEngine {
             let input = audio.inputNode
             let format = input.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else { throw DictationError.noInput }
+            let feed = self.feed
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-                request.append(buffer)
+                feed.append(buffer)
                 var sum: Float = 0
                 if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
                     for index in 0..<Int(buffer.frameLength) { sum += samples[index] * samples[index] }
@@ -97,17 +129,7 @@ final class AppleDictationEngine: DictationEngine {
                 }
             }
             tapInstalled = true
-            task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                // Take a value snapshot before leaving the recognition callback queue.
-                let text = result?.bestTranscription.formattedString
-                let final = result?.isFinal == true
-                Task { @MainActor [weak self] in
-                    guard self?.generation == token else { return }
-                    if let text { update(text) }
-                    if final { completion(nil) }
-                    else if let error { completion(error) }
-                }
-            }
+            beginSegment(recognizer, token: token, update: update)
             observeInterruptions(token: token)
             audio.prepare()
             try audio.start()
@@ -116,6 +138,60 @@ final class AppleDictationEngine: DictationEngine {
             cancel()
             throw error
         }
+    }
+    private func beginSegment(_ recognizer: SFSpeechRecognizer, token: UUID, update: @escaping (String) -> Void) {
+        let index = segments.count
+        segments.append(DictationSegment())
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        request.contextualStrings = ["Codex", "SSH", "prompt", "JSON", "Markdown"]
+        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        tasks[index] = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            let transcription = result?.bestTranscription
+            let value = transcription?.formattedString
+            let start = transcription?.segments.first?.timestamp ?? 0
+            let end = transcription?.segments.last.map { $0.timestamp + $0.duration } ?? 0
+            let final = result?.isFinal == true
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.tasks[index] != nil else { return }
+                if let value, !value.isEmpty {
+                    self.segments[index].update(value, start: start, end: end)
+                    update(self.segments.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n"))
+                }
+                guard final || error != nil else { return }
+                self.tasks.removeValue(forKey: index)
+                if self.finishing {
+                    if self.tasks.isEmpty { self.onCompletion?(error) }
+                } else if index == self.segments.count - 1 {
+                    if final && !self.segments[index].text.isEmpty {
+                        self.beginSegment(recognizer, token: token, update: update)
+                    } else if let failure = error as NSError?,
+                              self.canRetryRecognition(failure), recognizer.isAvailable || request.requiresOnDeviceRecognition {
+                        self.lastRecovery = Date()
+                        self.beginSegment(recognizer, token: token, update: update)
+                    } else { self.onCompletion?(error) }
+                }
+            }
+        }
+        feed.switchTo(request)
+        rotation?.cancel()
+        rotation = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(50)) } catch { return }
+            guard let self, self.generation == token, !self.finishing else { return }
+            // An ended task usually delivers its final result almost immediately.
+            // Retain at most one draining task even if the recognizer stalls.
+            for old in self.tasks.keys.filter({ $0 < index }) {
+                self.tasks.removeValue(forKey: old)?.cancel()
+            }
+            self.beginSegment(recognizer, token: token, update: update)
+        }
+    }
+    private func canRetryRecognition(_ error: NSError) -> Bool {
+        guard lastRecovery.map({ Date().timeIntervalSince($0) >= 12 }) ?? true else { return false }
+        return error.domain == NSURLErrorDomain ||
+            (error.domain == "kAFAssistantErrorDomain" && [1101, 1107, 1110].contains(error.code))
     }
     private func observeInterruptions(token: UUID) {
         observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
@@ -146,14 +222,22 @@ final class AppleDictationEngine: DictationEngine {
         }
     }
     func finish() {
+        finishing = true
+        rotation?.cancel()
         stopAudio()
-        request?.endAudio()
+        feed.switchTo(nil)
     }
     func cancel() {
         generation = UUID()
         stopAudio()
-        task?.cancel(); task = nil
-        request = nil; recognizer = nil; onCompletion = nil
+        rotation?.cancel(); rotation = nil
+        feed.switchTo(nil)
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        segments.removeAll()
+        finishing = false
+        lastRecovery = nil
+        recognizer = nil; onCompletion = nil
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
     }
@@ -207,7 +291,9 @@ final class VoiceInputModel: ObservableObject {
             let local = try await engine.start(locale: Locale(identifier: language), update: { [weak self] partial in
                 guard let self, self.generation == token else { return }
                 // Each partial replaces this segment, rather than appending it repeatedly.
-                self.transcript = VoiceDraft.append(partial, to: prefix)
+                if !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.transcript = VoiceDraft.append(partial, to: prefix)
+                }
             }, meter: { [weak self] level in
                 guard let self, self.generation == token else { return }
                 self.levels.removeFirst(); self.levels.append(level)
@@ -224,7 +310,6 @@ final class VoiceInputModel: ObservableObject {
                     do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
                     guard let self, self.generation == token, self.phase == .recording else { break }
                     self.seconds = Date().timeIntervalSince(started)
-                    if self.seconds >= 55 { self.stop(); break }
                 }
             }
         } catch {
@@ -329,7 +414,7 @@ struct VoiceInputSheet: View {
                                 .frame(maxWidth: .infinity)
                         }.buttonStyle(.bordered).controlSize(.large)
                     }
-                    Text("每段最多 55 秒，可继续录音追加。转写不会自动发送，确认后会加入当前输入框。")
+                    Text("可以连续录音。转写不会自动发送，确认后会加入当前输入框。")
                         .font(.caption).foregroundStyle(.secondary)
                     Text(voice.busy && voice.phase != .authorizing ? (voice.onDevice ? "正在使用设备端语音识别。" : "正在使用 Apple 联网语音识别。") : "使用 iOS 语音识别，设备支持时优先本地处理；否则可能需要 Apple 的网络服务。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -348,7 +433,7 @@ struct VoiceInputSheet: View {
                 }
             }
         }
-        .interactiveDismissDisabled(voice.busy)
+        .interactiveDismissDisabled(voice.busy || voice.canUseText)
         .task {
             if !VoiceInputModel.languages.contains(where: { $0.id == voice.language }), let first = VoiceInputModel.languages.first {
                 voice.language = first.id
@@ -356,7 +441,7 @@ struct VoiceInputSheet: View {
             await voice.start()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background || (phase == .inactive && voice.phase == .recording) { voice.pauseForBackground() }
+            if phase == .background { voice.pauseForBackground() }
         }
         .onDisappear { voice.cancel() }
     }

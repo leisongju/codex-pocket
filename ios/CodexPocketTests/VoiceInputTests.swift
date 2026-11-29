@@ -44,6 +44,26 @@ final class VoiceInputTests: XCTestCase {
         XCTAssertTrue(voice.canUseText)
         voice.cancel()
     }
+    func testEmptyPartialFollowedByInterruptionRetainsLastWords() async {
+        let engine = FakeDictationEngine()
+        let voice = VoiceInputModel(engine: engine)
+        await voice.start()
+        engine.update?("第一段转写")
+        engine.update?("")
+        engine.completion?(DictationError.interrupted)
+        XCTAssertEqual(voice.transcript, "第一段转写")
+        XCTAssertTrue(voice.canUseText)
+    }
+
+    func testChangingPartialAfterPauseRetainsPreviousUtterance() {
+        var segment = DictationSegment()
+        segment.update("检查数字", start: 0.2, end: 1)
+        segment.update("检查数据", start: 0.2, end: 1.2)
+        segment.update("然后", start: 3, end: 3.4)
+        segment.update("然后画图", start: 3, end: 4)
+        XCTAssertEqual(segment.text, "检查数据\n然后画图")
+    }
+
     func testCancelIgnoresLateRecognitionCallback() async {
         let engine = FakeDictationEngine()
         let voice = VoiceInputModel(engine: engine)

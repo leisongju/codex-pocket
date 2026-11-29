@@ -34,9 +34,10 @@ for name, url, requirement in packages:
 obj('app', 'isa = PBXFileReference; explicitFileType = wrapper.application; path = CodexPocket.app; sourceTree = BUILT_PRODUCTS_DIR;')
 obj('sources', 'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ' + refs(['build:' + n for n in sources]) + '; runOnlyForDeploymentPostprocessing = 0;')
 obj('frameworks', 'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ' + refs(['link:' + p[0] for p in packages]) + '; runOnlyForDeploymentPostprocessing = 0;')
-resourceNames = sorted(p.name for p in (root / 'CodexPocket/Resources').glob('*') if p.is_file())
+resourceNames = sorted(p.name for p in (root / 'CodexPocket/Resources').glob('*') if p.is_file() or p.is_dir())
 for name in resourceNames:
-    obj('resource:' + name, f'isa = PBXFileReference; lastKnownFileType = image.png; path = Resources/{name}; sourceTree = "<group>";')
+    kind = 'folder.assetcatalog' if name.endswith('.xcassets') else 'folder' if (root / 'CodexPocket/Resources' / name).is_dir() else 'text.xml' if name.endswith('.xcprivacy') else 'image.png'
+    obj('resource:' + name, f'isa = PBXFileReference; lastKnownFileType = {kind}; path = Resources/{name}; sourceTree = "<group>";')
     obj('resourceBuild:' + name, f'isa = PBXBuildFile; fileRef = {ident("resource:" + name)};')
 obj('resources', 'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ' + refs(['resourceBuild:' + n for n in resourceNames]) + '; runOnlyForDeploymentPostprocessing = 0;')
 obj('sourceGroup', 'isa = PBXGroup; children = ' + refs(['file:' + n for n in sources] + ['resource:' + n for n in resourceNames]) + '; path = CodexPocket; sourceTree = "<group>";')
@@ -47,12 +48,13 @@ for config in ('Debug', 'Release'):
     obj('project:' + config, '''isa = XCBuildConfiguration; buildSettings = {
         SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0;
         CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; ENABLE_TESTABILITY = YES;
+        ONLY_ACTIVE_ARCH = ''' + ('YES' if debug else 'NO') + ''';
         SWIFT_OPTIMIZATION_LEVEL = "''' + ('-Onone' if debug else '-O') + '''";
         DEBUG_INFORMATION_FORMAT = ''' + ('dwarf' if debug else '"dwarf-with-dsym"') + ''';
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "''' + ('DEBUG $(inherited)' if debug else '$(inherited)') + '''";
     }; name = ''' + config + ';')
     obj('target:' + config, '''isa = XCBuildConfiguration; buildSettings = {
-        PRODUCT_BUNDLE_IDENTIFIER = dev.codexpocket.app;
+        PRODUCT_BUNDLE_IDENTIFIER = dev.codexpocket.app; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
         PRODUCT_NAME = "$(TARGET_NAME)";
         CODE_SIGN_STYLE = Automatic;
         GENERATE_INFOPLIST_FILE = NO;
@@ -62,6 +64,7 @@ for config in ('Debug', 'Release'):
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
         TARGETED_DEVICE_FAMILY = "1,2";
         SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+        SUPPORTS_MACCATALYST = NO; SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO; SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
         MARKETING_VERSION = 0.3.0; CURRENT_PROJECT_VERSION = 1;
     }; name = ''' + config + ';')
 for scope in ('project', 'target'):

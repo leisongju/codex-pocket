@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+python3 "$(dirname "$0")/package-server.py" --check
 cd -- "$(dirname -- "$0")/.."
 python3 -m unittest discover -s tests -v
 if [[ -z "${POCKET_SIMULATOR_ID:-}" ]]; then
@@ -16,4 +17,4 @@ xcodebuild -project ios/CodexPocket.xcodeproj -scheme CodexPocket \
   -destination "platform=iOS Simulator,id=$POCKET_SIMULATOR_ID" \
   -derivedDataPath /tmp/CodexPocketBuild \
   -resultBundlePath "/tmp/CodexPocket-$(date +%Y%m%d%H%M%S).xcresult" \
-  CODE_SIGNING_ALLOWED=NO test
+  CODE_SIGN_IDENTITY=- test

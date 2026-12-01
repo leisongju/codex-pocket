@@ -125,6 +125,7 @@ async function main() {
   const home = path.join(directory, 'home')
   const ssh = path.join(home, '.ssh')
   const attachment = path.join(directory, 'outside report.md')
+  const dataFile = path.join(directory, 'outside report.json')
   let app
   let browser
   try {
@@ -133,6 +134,7 @@ async function main() {
       writeFile(path.join(npmDirectory, 'codex.cmd'), '@echo This shim must not be executed\r\n@exit /b 1\r\n'),
       writeFile(path.join(codexBin, 'codex.js'), fakeCodex),
       writeFile(attachment, '# Windows cached Markdown\n'),
+      writeFile(dataFile, '{"platform":"win32"}\n'),
       writeFile(path.join(ssh, 'config'), 'Include config.d/*.conf\n'),
       writeFile(path.join(ssh, 'config.d', 'host.conf'), 'Host wgc\n  HostName windows-smoke.invalid\n  User fixture\n'),
     ])
@@ -152,6 +154,7 @@ async function main() {
     await until(() => browser.evaluate('document.querySelector(".app-shell")?.dataset.platform === "win32"'),
       'Windows shell and renderer did not start.')
     assert.equal(await browser.evaluate('window.pocket.getWindowContext().then(value => value.platform)'), 'win32')
+    assert.equal(await browser.evaluate('window.pocket.getWindowContext().then(value => value.appVersion)'), require('../package.json').version)
     assert.equal(await browser.evaluate(`window.pocket.updateAppearance({ theme: 'light', color: '#46345e' }).then(value => value.color)`), '#46345e')
     assert.equal(await browser.evaluate('window.pocket.status({}).then(value => value.version)'), 'codex-cli 0.172.0-pocket-smoke')
     assert.equal(await browser.evaluate("window.pocket.listSshHosts().then(hosts => hosts.find(host => host.alias === 'wgc')?.hostname)"), 'windows-smoke.invalid')
@@ -174,6 +177,9 @@ async function main() {
     assert.match(await browser.evaluate(`window.pocket.prepareArtifact({
       path: ${JSON.stringify(attachment)}, cwd: ${JSON.stringify(project)}, cacheHost: 'local', id: ${JSON.stringify(task.sessionId)}
     }).then(value => value.text)`), /Windows cached Markdown/)
+    assert.deepEqual(await browser.evaluate(`window.pocket.prepareArtifact({
+      path: ${JSON.stringify(dataFile)}, cwd: ${JSON.stringify(project)}, cacheHost: 'local', id: ${JSON.stringify(task.sessionId)}
+    }).then(({ mime, text }) => ({ mime, text }))`), { mime: 'text/plain', text: '{"platform":"win32"}\n' })
 
     const typeW = async () => {
       const key = { key: 'w', code: 'KeyW', modifiers: 2, windowsVirtualKeyCode: 87, nativeVirtualKeyCode: 87 }

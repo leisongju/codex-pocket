@@ -112,3 +112,38 @@ test('attachment prefetch and open share transferred bytes across restart', asyn
   assert.equal((await reopened.stats(scope)).files.count, 0);
   reopened.shutdown();
 });
+
+test('JSON outside the chat directory is prefetched and opened as plain text from cache', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-json-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const args = { cacheHost: 'fixture:remote', id: 'thread', host: 'fixture',
+    cwd: '/remote/project', path: '../reports/step-100000.JSON' };
+  const bytes = Buffer.from('{"metric": 0.9, "label": "<script>raw</script>"}\n');
+  let transfers = 0;
+  let online = true;
+  const transport = require('../runtime/codex-transport.cjs');
+  context.mock.method(transport, 'remoteFileInfo', async (options) => {
+    assert.equal(options.referencedArtifact, true);
+    assert.equal(options.absolute, '/remote/project/../reports/step-100000.JSON');
+    if (!online) throw new Error('SSH is offline');
+    return { path: options.absolute, size: bytes.length, modifiedAt: 10, fileIdentity: 'json' };
+  });
+  context.mock.method(transport, 'streamRemoteFile', (_options, offset) => {
+    transfers++;
+    const stream = Readable.from([bytes.subarray(offset)]);
+    return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+  });
+  const { createCodexRuntime } = require('../runtime/codex.cjs');
+  const codex = createCodexRuntime();
+  const store = createArtifactStore({
+    root: path.join(directory, 'cache'), staging: path.join(directory, 'partial'), codex,
+  });
+  context.after(() => { store.shutdown(); codex.shutdown(); });
+  assert.deepEqual(await store.prefetch([args]), { ready: 1, failed: 0 });
+  online = false;
+  const preview = await store.prepare(args);
+  assert.equal(preview.mime, 'text/plain');
+  assert.equal(preview.text, bytes.toString());
+  assert.equal(preview.url, undefined);
+  assert.equal(transfers, 1);
+});

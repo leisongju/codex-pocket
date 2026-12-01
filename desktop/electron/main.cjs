@@ -86,7 +86,7 @@ function secureHandle(channel, handler) {
 function windowContext(record) {
   const { theme, fontSize, color, name, projectName } = windowSettings.read()
   return {
-    id: record.window.id, primary: record.primary, theme, fontSize, platform: process.platform,
+    id: record.window.id, primary: record.primary, theme, fontSize, platform: process.platform, appVersion: app.getVersion(),
     color: record.primary ? color : record.color,
     name: record.primary ? name : record.name,
     projectName: record.primary ? projectName : record.projectName,
@@ -267,10 +267,6 @@ async function workspacePath({ path: input, cwd }) {
   return { target, size: meta.size }
 }
 
-const textTypes = new Set(['.md', '.markdown', '.txt', '.log', '.csv', '.tsv', '.json', '.jsonl', '.py',
-  '.js', '.jsx', '.ts', '.tsx', '.css', '.html', '.xml', '.svg', '.yml', '.yaml', '.toml', '.ini',
-  '.sh', '.swift', '.m', '.mm', '.rs', '.go', '.java', '.c', '.cpp', '.h', '.sql'])
-
 async function previewFile(args) {
   if (typeof args?.path !== 'string') throw new Error('文件来源不可用。')
   let target
@@ -289,7 +285,7 @@ async function previewFile(args) {
   }
   const name = path.basename(target)
   const ext = path.extname(target).toLowerCase()
-  if (!ext || textTypes.has(ext)) {
+  if (!ext) {
     return {
       name,
       path: target,
@@ -350,18 +346,32 @@ function artifactArgs({ path: source, cwd, host, cacheHost, id } = {}) {
   return { path: source, cwd, host: host || undefined, cacheHost: scope.host, id }
 }
 
+function launchExternalApp(executable, filename) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, [filename], { stdio: 'ignore', detached: true })
+    child.once('error', reject)
+    child.once('spawn', () => { child.unref(); resolve() })
+  })
+}
+
 async function openArtifactExternally(options) {
   const record = await artifacts.acquire(artifactArgs(options))
+  if (record.mime === 'text/plain') {
+    if (onWindows) {
+      await launchExternalApp(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'notepad.exe'), record.filename)
+    } else if (process.platform === 'darwin') {
+      await execFileAsync('/usr/bin/open', ['-b', 'com.apple.TextEdit', record.filename], { timeout: 10_000 })
+    } else {
+      throw new Error('当前系统没有配置文本编辑器。可在附件菜单保存副本。')
+    }
+    return true
+  }
   if (record.mime === 'text/html' && (onWindows || process.platform === 'darwin')) {
     try {
       const browser = await app.getApplicationInfoForProtocol('https://example.invalid/')
       if (!path.isAbsolute(browser.path)) throw new Error('未配置默认浏览器。')
       if (onWindows) {
-        await new Promise((resolve, reject) => {
-          const child = spawn(browser.path, [record.filename], { stdio: 'ignore', detached: true })
-          child.once('error', reject)
-          child.once('spawn', () => { child.unref(); resolve() })
-        })
+        await launchExternalApp(browser.path, record.filename)
       } else {
         await execFileAsync('/usr/bin/open', ['-a', browser.path, record.filename], { timeout: 10_000 })
       }

@@ -7,21 +7,12 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { fileURLToPath } = require('node:url');
 const { createDownloads } = require('./downloads.cjs');
+const { artifactType } = require('../runtime/artifact-types.cjs');
 
 const artifactScheme = 'pocket-artifact';
 const maxTextPreview = 8 * 1024 * 1024;
-const artifactTypes = new Map([
-  ['.md', 'text/markdown'], ['.markdown', 'text/markdown'],
-  ['.html', 'text/html'], ['.htm', 'text/html'],
-  ['.pdf', 'application/pdf'],
-  ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
-  ['.gif', 'image/gif'], ['.webp', 'image/webp'], ['.bmp', 'image/bmp'],
-]);
 
 const digest = (value) => createHash('sha256').update(value).digest('hex');
-function artifactType(reference) {
-  return typeof reference === 'string' ? artifactTypes.get(path.posix.extname(reference).toLowerCase()) : undefined;
-}
 
 function resolveReference(input, cwd, host, platform = process.platform) {
   if (typeof input !== 'string' || !input || input.includes('\0') || Buffer.byteLength(input) > 4096) {

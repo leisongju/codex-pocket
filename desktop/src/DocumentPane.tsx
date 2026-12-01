@@ -79,13 +79,14 @@ export function DocumentPane({ source, onClose, onOpenArtifact }: DocProps) {
   }
 
   const title = preview?.name || artifactName(source)
-  const Icon = source.kind === 'html' ? FileCode2 : FileText
+  const Icon = source.kind === 'html' || source.kind === 'text' ? FileCode2 : FileText
+  const externalLabel = source.kind === 'text' ? '用文本编辑器打开' : source.kind === 'html' ? '用浏览器打开' : '用外部应用打开'
   return <section className="artifact-document" aria-label="文档预览">
     <header className="artifact-header">
       <Icon size={17} />
       <h2 title={source.path}>{title}</h2>
       <button className="button secondary compact artifact-external" disabled={opening} onClick={() => void openExternally()}>
-        <ArrowUpRight size={14} />{source.kind === 'html' ? '用浏览器打开' : '用外部应用打开'}
+        <ArrowUpRight size={14} />{externalLabel}
       </button>
       <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>
     </header>
@@ -99,7 +100,8 @@ export function DocumentPane({ source, onClose, onOpenArtifact }: DocProps) {
         <LoaderCircle size={19} className="artifact-spinner" />正在读取附件…
       </div> : source.kind === 'markdown' ? <article className="artifact-markdown session-message-body">
         <Markdown text={preview.text || ''} openFile={openReference} />
-      </article> : source.kind === 'html' ? <iframe sandbox="" srcDoc={html} title={title} /> :
+      </article> : source.kind === 'text' ? <pre className="artifact-text"><code>{preview.text || ''}</code></pre> :
+        source.kind === 'html' ? <iframe sandbox="" srcDoc={html} title={title} /> :
         preview.url || preview.dataUrl ? <iframe src={preview.url || preview.dataUrl} title={title} /> : null}
     </div>
   </section>

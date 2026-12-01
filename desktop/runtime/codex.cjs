@@ -12,6 +12,7 @@ const { describeThread, describeItem, describeTurnTimes, normalizeInputs } = req
 const { lookupRolloutProfile, normalizeContextUsage, normalizeThreadSettings, settingsPatch } =
   require('./codex-thread-profile.cjs');
 const { queueRecovery } = require('./codex-queue-recovery.cjs');
+const { artifactType } = require('./artifact-types.cjs');
 
 const requestMethods = new Set([
   'item/commandExecution/requestApproval',
@@ -975,7 +976,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     if (typeof source !== 'string' || !source || source.includes('\0') || Buffer.byteLength(source) > 4096) {
       throw new Error('Invalid remote file path.');
     }
-    if (referencedArtifact && !/\.(?:md|markdown|html?|pdf|png|gif|jpe?g|webp|bmp)$/i.test(source)) {
+    if (referencedArtifact && !artifactType(source)) {
       throw new Error('This file format is not available for attachment preview.');
     }
     const allowOutside = referencedArtifact === true || referencedFile === true;

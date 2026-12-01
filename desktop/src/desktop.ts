@@ -139,7 +139,7 @@ interface HostArgs { host?: string | null }
 interface ThreadArgs extends HostArgs { id: string }
 interface FileArgs extends HostArgs { path: string; cwd: string }
 
-export type ArtifactKind = 'markdown' | 'html' | 'pdf' | 'image'
+export type ArtifactKind = 'markdown' | 'html' | 'pdf' | 'image' | 'text'
 
 export interface ArtifactSource extends FileArgs {
   kind: ArtifactKind
@@ -186,6 +186,7 @@ export interface WindowContext {
   id: number
   primary: boolean
   platform?: string
+  appVersion?: string
   theme: ThemeChoice
   fontSize: number
   color: string | null

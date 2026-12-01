@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
-import { artifactExtension, artifactFileName, isAbsoluteArtifactPath, isInlineArtifactReference, localReferencePath } from './artifactPaths'
+import { artifactFileName, artifactKind, isAbsoluteArtifactPath, isInlineArtifactReference, localReferencePath } from './artifactPaths'
 import { pocket } from './desktop'
-import type { ArtifactKind, ArtifactSource } from './desktop'
+import type { ArtifactSource } from './desktop'
 
 interface ArtifactMessage {
   role: string
@@ -43,11 +43,8 @@ export function createArtifactSource(reference: string, scope: ArtifactScope): A
   if (inlineImage.test(trimmed)) return { ...scope, path: trimmed, kind: 'image' }
   const file = localReferencePath(trimmed, scope.cwd, scope.host)
   if (!file || (!isAbsoluteArtifactPath(file, scope.host) && !scope.cwd)) return
-  const suffix = artifactExtension.exec(file)?.[1]?.toLowerCase()
-  if (!suffix) return
-  const kind: ArtifactKind = suffix === 'md' || suffix === 'markdown' ? 'markdown'
-    : suffix === 'html' || suffix === 'htm' ? 'html'
-      : suffix === 'pdf' ? 'pdf' : 'image'
+  const kind = artifactKind(file)
+  if (!kind) return
   return { ...scope, path: file, kind }
 }
 

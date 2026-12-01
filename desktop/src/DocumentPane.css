@@ -65,11 +65,22 @@
   padding: 20px 22px 27px;
 }
 
+.artifact-text {
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+  padding: 20px 22px 27px;
+  color: var(--text);
+  font: calc(13px * var(--font-scale, 1))/1.65 ui-monospace, SFMono-Regular, Consolas, monospace;
+  tab-size: 4;
+  user-select: text;
+}
+
 .artifact-message { min-height: 100px; }
 .artifact-message h3 { font-size: calc(14px * var(--font-scale, 1)); }
 .artifact-spinner { animation: spin 1.2s linear infinite; }
 
 @media (max-width: 940px) {
   .artifact-external { max-width: 135px; min-height: 30px; gap: 5px; }
-  .artifact-markdown { padding: 16px; }
+  .artifact-markdown, .artifact-text { padding: 16px; }
 }

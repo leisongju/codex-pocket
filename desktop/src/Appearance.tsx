@@ -18,7 +18,7 @@ const colors = [
 
 export function Appearance({ context, update }: { context: WindowContext; update: (patch: AppearancePatch) => void }) {
   return <div className="page-scroll settings-page">
-    <div className="standard-hero"><div><h1>外观设置</h1></div></div>
+    <div className="standard-hero"><div><h1>外观设置</h1>{context.appVersion && <p>Codex Pocket {context.appVersion}</p>}</div></div>
     <div className="settings-section">
       <form className="setting-row" key={context.name || 'automatic-name'} onSubmit={(event) => {
         event.preventDefault()

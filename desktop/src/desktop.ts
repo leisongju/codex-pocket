@@ -147,6 +147,12 @@ export interface ArtifactSource extends FileArgs {
   id?: string
 }
 
+export interface ImageWindowRequest {
+  galleryId: string
+  requestId: string
+  index: number
+}
+
 export interface ArtifactPreview extends FilePreview {
   size?: number
   truncated?: boolean
@@ -330,6 +336,10 @@ export interface PocketAPI {
   getWindowContext(): Promise<WindowContext>
   newWindow(launch?: WindowLaunch): Promise<WindowContext>
   closeWindow(): Promise<void>
+  openImageWindow(args: { galleryId: string; count: number; index: number; source: ArtifactSource }): Promise<void>
+  provideImageWindowSource(args: Omit<ImageWindowRequest, 'index'> & { source?: ArtifactSource }): Promise<void>
+  onImageWindowRequest(listener: (request: ImageWindowRequest) => void): () => void
+  onImageWindowReleased(listener: (galleryId: string) => void): () => void
   updateAppearance(patch: AppearancePatch): Promise<WindowContext>
   rememberWindowProject(project: string): Promise<WindowContext>
   onWindowChanged(listener: (context: WindowContext) => void): () => void

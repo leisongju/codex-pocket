@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src pocket-artifact: data:; base-uri 'none'; form-action 'none'">
+    <title>图片预览</title>
+    <link rel="stylesheet" href="./image-viewer.css">
+    <script src="./image-viewer.js" defer></script>
+  </head>
+  <body>
+    <main class="viewer-stage" aria-label="图片" aria-busy="true">
+      <img id="viewer-image" class="viewer-image" alt="" decoding="async" draggable="false" hidden>
+      <p id="viewer-status" class="viewer-status" role="status" data-mode="stage">正在加载图片…</p>
+    </main>
+    <footer class="viewer-toolbar">
+      <nav id="viewer-gallery" class="viewer-gallery" aria-label="图片切换" hidden>
+        <button id="viewer-previous" class="viewer-arrow" type="button" aria-label="上一张图片" title="上一张图片 ←">‹</button>
+        <output id="viewer-index" class="viewer-index" aria-label="当前图片位置"></output>
+        <button id="viewer-next" class="viewer-arrow" type="button" aria-label="下一张图片" title="下一张图片 →">›</button>
+      </nav>
+      <div class="viewer-actions">
+        <button id="viewer-original" class="viewer-pin" type="button" title="查看原图" aria-pressed="false" hidden>原图</button>
+        <button id="viewer-pin" class="viewer-pin" type="button" aria-label="锁定图片窗口" aria-pressed="false" disabled>锁定</button>
+      </div>
+    </footer>
+  </body>
+</html>

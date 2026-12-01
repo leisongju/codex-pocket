@@ -462,7 +462,7 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
         void pocket.openLink(href).catch(() => {})
       } : undefined}>{children}</a>,
     img: ({ alt, src }) => src && /^https:\/\//i.test(src)
-      ? <img src={src} alt={alt || ''} loading="lazy" referrerPolicy="no-referrer" />
+      ? <img src={src} alt={alt || ''} loading="lazy" decoding="async" referrerPolicy="no-referrer" />
       : src && localPath(src) && canOpenFile
         ? <button type="button" className="session-inline-link" onClick={() => openReference.current?.(src)}><ImagePlus size={13} /> {alt || shortPath(src)}</button>
         : null,
@@ -502,11 +502,11 @@ function MessageImages({ images, openFile }: { images?: Image[]; openFile: (sour
     if (image.kind === 'url' && /^https:\/\//i.test(image.source)) {
       return <a href={image.source} key={index} aria-label={accessibleName} target="_blank" rel="noreferrer" onClick={event => {
         event.preventDefault(); void pocket.openLink(image.source).catch(() => {})
-      }}><img src={image.source} alt="会话图片" loading="lazy" referrerPolicy="no-referrer" /></a>
+      }}><img src={image.source} alt="会话图片" loading="lazy" decoding="async" referrerPolicy="no-referrer" /></a>
     }
     if (image.kind === 'url' && /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(image.source)) {
       return <button type="button" className="session-picture-button" key={index} aria-label={accessibleName}
-        onClick={() => openFile(image.source)}><img src={image.source} alt="会话图片" loading="lazy" /></button>
+        onClick={() => openFile(image.source)}><img src={image.source} alt="会话图片" loading="lazy" decoding="async" /></button>
     }
     return <button type="button" className="session-quiet" key={index} onClick={() => openFile(image.source)}>
       <ImagePlus size={14} /> {shortPath(image.source)}

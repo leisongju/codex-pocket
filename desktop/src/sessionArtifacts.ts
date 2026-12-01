@@ -31,6 +31,7 @@ const inlineImage = /^data:image\/(?:png|jpeg|webp|gif|bmp);base64,/i
 const historyScans = new Map<string, { users: number; stopped: boolean }>()
 
 export function artifactKey({ path, cwd, host, cacheHost, id }: ArtifactSource) {
+  if (inlineImage.test(path)) return path
   return JSON.stringify([host || '', cacheHost, id || '', isAbsoluteArtifactPath(path, host) ? '' : cwd, path])
 }
 

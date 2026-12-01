@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, shell, Tray } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, screen, shell, Tray } = require('electron')
 const { execFile, spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const fs = require('node:fs/promises')
@@ -16,6 +16,8 @@ const { createLocalTeam } = require('./local-team.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
+const { createImageWindows } = require('./image-windows.cjs')
+const { createImagePreview } = require('./image-preview.cjs')
 const { createDemoRuntime, demoHost } = require('../runtime/demo.cjs')
 const { createCodexRuntime } = require('../runtime/codex.cjs')
 const { listSshHosts } = require('../runtime/ssh-config.cjs')
@@ -41,6 +43,7 @@ let workspace
 let cache
 let downloads
 let artifacts
+let imageWindows
 let team
 let work
 let workDispatcher
@@ -95,12 +98,15 @@ function windowContext(record) {
 }
 
 function appearanceBackground(theme) {
-  const dark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
-  return dark ? '#0e0e10' : '#f7f7f8'
+  return effectiveTheme(theme) === 'dark' ? '#0e0e10' : '#f7f7f8'
+}
+
+function effectiveTheme(theme) {
+  return theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors) ? 'dark' : 'light'
 }
 
 function windowsOverlay(theme, tint) {
-  const isDark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
+  const isDark = effectiveTheme(theme) === 'dark'
   const chrome = isDark ? '#0e0e10' : '#f1f1f4'
   let color = chrome
   if (tint) {
@@ -127,6 +133,7 @@ function updateWindowSettings(input, record) {
   if (!record.primary && color !== undefined) record.color = color
   if (!record.primary && name !== undefined) record.name = name
   const after = windowContext(record)
+  if (before.theme !== after.theme) imageWindows?.updateTheme()
   if (before.theme !== after.theme || before.fontSize !== after.fontSize) {
     for (const recipient of windows.values()) {
       refreshWindowTheme(recipient)
@@ -214,6 +221,7 @@ function createWindow(launch) {
   window.on('focus', () => { lastFocusedId = id })
   window.on('closed', () => {
     if (voiceOwnerId === id) voice.cancel()
+    imageWindows?.closeOwner(record)
     windows.delete(id)
     if (lastFocusedId === id) lastFocusedId = undefined
   })
@@ -247,6 +255,7 @@ function installTray() {
 
 function performWindowAction(action, target) {
   if (quitting) return
+  if (action === 'close-tab' && imageWindows?.closeFocused(target || BrowserWindow.getFocusedWindow())) return
   const record = windows.get(target?.id) || activeWindow()
   if (record) send(record, 'window:action', action)
   else if (action === 'new-window' && workspace) createWindow()
@@ -424,6 +433,8 @@ function registerHandlers() {
     'window:remember-project': rememberWindowProject,
     'window:new': (options) => windowContext(createWindow(normalizeLaunch(options))),
     'window:close': (_options, record) => { record.window.close() },
+    'image-window:open': imageWindows.open,
+    'image-window:source': imageWindows.provideSource,
     'workspace:load': workspace.load,
     'team:load': team.load,
     'team:save': team.save,
@@ -563,7 +574,9 @@ function installMenu() {
       menuAction('新建窗口', 'CommandOrControl+N', 'new-window'),
       menuAction('关闭标签页', 'CommandOrControl+W', 'close-tab'),
       { label: '关闭窗口', accelerator: process.platform === 'darwin' ? 'Command+Shift+W' : 'Alt+F4',
-        click: () => activeWindow()?.window.close() },
+        click: (_item, window) => {
+          if (!imageWindows?.closeFocused(window || BrowserWindow.getFocusedWindow())) activeWindow()?.window.close()
+        } },
     ] },
     { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' },
       { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
@@ -646,7 +659,15 @@ if (!app.requestSingleInstanceLock()) {
       root: path.join(app.getPath('userData'), 'artifact-cache'),
       staging: path.join(app.getPath('userData'), 'artifact-staging'),
     })
-    protocol.handle(artifactScheme, artifacts.serve)
+    const preview = createImagePreview({ artifacts, nativeImage })
+    imageWindows = createImageWindows({
+      BrowserWindow, ipcMain, screen,
+      getTheme: () => effectiveTheme(windowSettings.read().theme),
+      sendOwner: send,
+      preview: { prepare: (source, size) => preview.prepare(artifactArgs(source), size) },
+      icon: onWindows ? windowsIcon : undefined,
+    })
+    protocol.handle(artifactScheme, (request) => imageWindows.isInlineRequest(request) ? imageWindows.serveInline(request) : artifacts.serve(request))
     registerHandlers()
     installMenu()
     installTray()
@@ -654,6 +675,7 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.on('updated', () => {
       if (windowSettings.read().theme !== 'system') return
       for (const record of windows.values()) refreshWindowTheme(record)
+      imageWindows.updateTheme()
     })
   }).catch((error) => {
     dialog.showErrorBox('Codex Pocket 无法启动', error.message)

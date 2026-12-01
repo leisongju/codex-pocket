@@ -91,7 +91,6 @@ export default function App() {
   const [sidebarHidden, setSidebarHidden] = useState<boolean>()
   const editor = useEditorWorkspace<WorkspaceTab>(starterChat)
   const [catalogTarget, setCatalogTarget] = useState<HTMLElement | null>(null)
-  const { openImage, imageWindows } = useImageWindows()
   const workflowSidebar = useResizableSidebar({ initial: 218, label: '调整工作流侧栏宽度', storageKey: 'pocket.workflow.sidebarWidth' })
   const chatSidebar = useResizableSidebar({ initial: 228, label: '调整会话侧栏宽度', storageKey: 'pocket.chat.sidebarWidth' })
   const [flowId, setFlowId] = useState<string>('')
@@ -108,6 +107,7 @@ export default function App() {
   const [connecting, setConnecting] = useState<string>()
   const [nativeRequests, setNativeRequests] = useState<CodexEvent[]>([])
   const notify = useCallback((message: string) => setHint(message), [])
+  const openImage = useImageWindows(notify)
   const closeModal = useCallback(() => { setModal(null); setSearch('') }, [])
 
   const refreshSsh = useCallback(async () => {
@@ -410,20 +410,7 @@ export default function App() {
         existing ? { groupId: existing.id } : { groupId, split: 'right' })
       return
     }
-    const items = gallery.filter((item) => item.kind === 'image')
-    const key = artifactKey(source)
-    const index = items.findIndex((item) => artifactKey(item) === key)
-    if (index === -1) items.push(source)
-    openImage(items.map((item) => {
-      const title = artifactName(item)
-      if (item.path.startsWith('data:image/')) return { src: item.path, title }
-      return { title, load: async () => {
-        const preview = await pocket.prepareArtifact(item)
-        const url = preview.url || preview.dataUrl
-        if (!url) throw new Error('没有可显示的图片内容。')
-        return url
-      } }
-    }), index === -1 ? items.length - 1 : index)
+    openImage(source, gallery)
   }
 
   const visibleChats = editor.groups.flatMap((group) => group.tabs
@@ -609,7 +596,6 @@ export default function App() {
         ])}
       </div>
     </Dialog>}
-    {imageWindows}
     {hint && <div className="toast" role="status"><Activity size={16} />{hint}<button className="icon-button" aria-label="关闭通知" onClick={() => setHint('')}><X size={15} /></button></div>}
   </div>
 }

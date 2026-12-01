@@ -11,6 +11,8 @@ const { artifactType } = require('../runtime/artifact-types.cjs');
 
 const artifactScheme = 'pocket-artifact';
 const maxTextPreview = 8 * 1024 * 1024;
+const maxThumbnailBytes = 4 * 1024 * 1024;
+const thumbnailCacheBytes = 16 * 1024 * 1024;
 
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 
@@ -115,8 +117,11 @@ function createArtifactStore({ root, staging, codex }) {
   const pending = new Map();
   const tokens = new Map();
   const fileTokens = new Map();
+  const thumbnails = new Map();
+  const rendering = new Map();
   const scheduled = new Set();
   const clearing = new Set();
+  let thumbnailBytes = 0;
   let prefetchChain = Promise.resolve();
   let closed = false;
 
@@ -191,6 +196,42 @@ function createArtifactStore({ root, staging, codex }) {
     return artifactScheme + '://cache/' + token + '/' + encodeURIComponent(record.name);
   }
 
+  function removeThumbnail(key) {
+    const thumbnail = thumbnails.get(key);
+    if (!thumbnail) return;
+    thumbnailBytes -= thumbnail.data.length;
+    thumbnails.delete(key);
+  }
+
+  async function imageUrl(record, variant, create) {
+    if (closed || [...clearing].some((scope) => scopeIncludes(scope, record))) {
+      throw new Error('附件缓存不可用。');
+    }
+    const original = cacheUrl(record);
+    if (!variant) return original;
+    const token = fileTokens.get(record.filename);
+    const key = token + ':' + variant;
+    const url = original + '?preview=' + encodeURIComponent(variant);
+    const cached = thumbnails.get(key);
+    if (cached) {
+      thumbnails.delete(key);
+      thumbnails.set(key, cached);
+      return url;
+    }
+    const existing = rendering.get(key);
+    if (existing) return existing;
+    const task = Promise.resolve().then(create).then((thumbnail) => {
+      if (!Buffer.isBuffer(thumbnail?.data) || !thumbnail.data.length || thumbnail.data.length > maxThumbnailBytes ||
+          !['image/png', 'image/jpeg'].includes(thumbnail.mime) || closed || !tokens.has(token)) return original;
+      thumbnails.set(key, thumbnail);
+      thumbnailBytes += thumbnail.data.length;
+      while (thumbnailBytes > thumbnailCacheBytes) removeThumbnail(thumbnails.keys().next().value);
+      return url;
+    }, () => original).finally(() => rendering.delete(key));
+    rendering.set(key, task);
+    return task;
+  }
+
   async function prepare(args) {
     const record = await acquire(args);
     const result = { name: record.name, path: record.source, mime: record.mime, size: record.size };
@@ -246,24 +287,29 @@ function createArtifactStore({ root, staging, codex }) {
 
   async function serve(request) {
     const url = new URL(request.url);
-    const record = url.hostname === 'cache' ? tokens.get(url.pathname.split('/')[1]) : undefined;
+    const token = url.hostname === 'cache' ? url.pathname.split('/')[1] : undefined;
+    const record = tokens.get(token);
     if (!record) return new Response(null, { status: 404 });
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 });
     const info = await regularFile(record.filename).catch(() => null);
     if (!info) return new Response(null, { status: 404 });
-    const range = rangeFor(request.headers.get('range'), info.size);
-    if (range === false) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + info.size } });
+    const variant = url.searchParams.get('preview');
+    const thumbnail = variant ? thumbnails.get(token + ':' + variant) : undefined;
+    const size = thumbnail?.data.length ?? info.size;
+    const range = rangeFor(request.headers.get('range'), size);
+    if (range === false) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + size } });
     const headers = {
-      'Accept-Ranges': 'bytes', 'Content-Type': record.mime, 'X-Content-Type-Options': 'nosniff',
+      'Accept-Ranges': 'bytes', 'Content-Type': thumbnail?.mime ?? record.mime, 'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': "inline; filename*=UTF-8''" + encodeURIComponent(record.name),
-      'Content-Length': String(range ? range.end - range.start + 1 : info.size),
+      'Content-Length': String(range ? range.end - range.start + 1 : size),
       'Cache-Control': 'no-store',
     };
-    if (range) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + info.size;
-    const body = request.method === 'HEAD' || !info.size ? null : Readable.toWeb(createReadStream(record.filename, {
-      flags: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-      ...(range || {}),
-    }));
+    if (range) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + size;
+    let body = null;
+    if (request.method !== 'HEAD' && size) {
+      body = thumbnail ? (range ? thumbnail.data.subarray(range.start, range.end + 1) : thumbnail.data) :
+        Readable.toWeb(createReadStream(record.filename, { flags: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0), ...(range || {}) }));
+    }
     return new Response(body, { status: range ? 206 : 200, headers });
   }
 
@@ -292,6 +338,9 @@ function createArtifactStore({ root, staging, codex }) {
         if (!scopeIncludes(scope, record)) continue;
         tokens.delete(token);
         fileTokens.delete(record.filename);
+        for (const key of thumbnails.keys()) {
+          if (key.startsWith(token + ':')) removeThumbnail(key);
+        }
       }
       for (const [directory, record] of downloaders) {
         if (scopeIncludes(scope, record)) downloaders.delete(directory);
@@ -305,11 +354,13 @@ function createArtifactStore({ root, staging, codex }) {
 
   function shutdown() {
     closed = true;
+    thumbnails.clear();
+    thumbnailBytes = 0;
     for (const transfer of pending.values()) transfer.cancelled = true;
     for (const { engine } of downloaders.values()) engine.shutdown();
   }
 
-  return { acquire, clear, prefetch, prepare, serve, shutdown, stats };
+  return { acquire, clear, imageUrl, prefetch, prepare, serve, shutdown, stats };
 }
 
 module.exports = { artifactCacheName, artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference };

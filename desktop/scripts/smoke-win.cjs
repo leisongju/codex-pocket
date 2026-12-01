@@ -128,6 +128,7 @@ async function main() {
   const dataFile = path.join(directory, 'outside report.json')
   let app
   let browser
+  let picture
   try {
     await Promise.all([mkdir(codexBin, { recursive: true }), mkdir(project), mkdir(path.join(ssh, 'config.d'), { recursive: true })])
     await Promise.all([
@@ -181,6 +182,26 @@ async function main() {
       path: ${JSON.stringify(dataFile)}, cwd: ${JSON.stringify(project)}, cacheHost: 'local', id: ${JSON.stringify(task.sessionId)}
     }).then(({ mime, text }) => ({ mime, text }))`), { mime: 'text/plain', text: '{"platform":"win32"}\n' })
 
+    const png = await readFile(path.join(__dirname, '../electron/windows-icon.png'))
+    const image = { path: 'data:image/png;base64,' + png.toString('base64'), cwd: project, cacheHost: 'local', kind: 'image' }
+    await browser.evaluate(`(() => {
+      const source = ${JSON.stringify(image)}
+      window.pocket.onImageWindowRequest(({ galleryId, requestId }) =>
+        window.pocket.provideImageWindowSource({ galleryId, requestId, source }))
+      return window.pocket.openImageWindow({ galleryId: 'windows-smoke', index: 0, count: 2, source })
+    })()`)
+    const picturePage = await until(async () => (await pages()).find((page) => page.url?.endsWith('/image-viewer.html')),
+      'A separate native image window did not open.')
+    picture = await connect(picturePage.webSocketDebuggerUrl)
+    await until(() => picture.evaluate('document.querySelector("img")?.naturalWidth === 256'), 'The image window did not decode the PNG.')
+    await picture.evaluate('window.imageViewer.togglePin()')
+    await picture.evaluate('window.imageViewer.navigate(1)')
+    await until(() => picture.evaluate('window.imageViewer.getState().then(state => state.pinned && state.index === 1 && !state.loading)'),
+      'Pinning or image navigation failed.')
+    await picture.evaluate('window.imageViewer.close()').catch(() => {})
+    await until(async () => !(await pages()).some((page) => page.url?.endsWith('/image-viewer.html')), 'The image window did not close.')
+    await browser.request('Page.bringToFront')
+
     const typeW = async () => {
       const key = { key: 'w', code: 'KeyW', modifiers: 2, windowsVirtualKeyCode: 87, nativeVirtualKeyCode: 87 }
       await browser.request('Input.dispatchKeyEvent', { ...key, type: 'rawKeyDown' })
@@ -194,8 +215,9 @@ async function main() {
     await until(async () => !(await pages()).some((page) => page.type === 'page'),
       'Ctrl+W did not close the empty Windows window.')
     assert.equal(app.exitCode, null, 'Window close should leave scheduling available in the Windows tray.')
-    console.log('Windows package, npm Codex discovery, native task and context IPC, local file cache, and Ctrl+W passed.')
+    console.log('Windows package, npm Codex discovery, native task and context IPC, local file cache, detached image window, and Ctrl+W passed.')
   } finally {
+    picture?.close()
     browser?.close()
     if (app?.pid && app.exitCode === null) {
       try { execFileSync('taskkill.exe', ['/PID', String(app.pid), '/T', '/F'], { stdio: 'ignore' }) } catch {}

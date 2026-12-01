@@ -1,0 +1,204 @@
+const assert = require('node:assert/strict')
+const { execFileSync, spawn } = require('node:child_process')
+const { mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const path = require('node:path')
+const { setTimeout: delay } = require('node:timers/promises')
+const WebSocket = require('ws')
+
+const fakeCodex = String.raw`
+const { createInterface } = require('node:readline')
+
+if (process.argv.includes('--version')) {
+  console.log('codex-cli 0.172.0-pocket-smoke')
+  process.exit(0)
+}
+if (process.argv.includes('proxy')) process.exit(1)
+
+const thread = {
+  id: 'a1111111-1111-4111-8111-111111111111',
+  cwd: process.env.POCKET_TEST_PROJECT,
+  name: 'Windows smoke fixture',
+  createdAt: 1750000000, updatedAt: 1750000000,
+  status: { type: 'idle' },
+  canAcceptDirectInput: true,
+  model: 'test-model', reasoningEffort: 'low',
+}
+const turn = { id: 'fixture-turn', status: 'inProgress', items: [] }
+const write = (value) => console.log(JSON.stringify(value))
+const input = createInterface({ input: process.stdin })
+input.on('line', (line) => {
+  const { id, method, params } = JSON.parse(line)
+  if (id === undefined) return
+  const respond = (result) => write({ id, result })
+  switch (method) {
+    case 'initialize': respond({ userAgent: 'fixture/1', codexHome: process.env.POCKET_TEST_PROJECT }); break
+    case 'thread/list':
+    case 'thread/items/list':
+    case 'thread/turns/list':
+    case 'model/list': respond({ data: [], nextCursor: null }); break
+    case 'thread/start':
+      if (params.cwd !== thread.cwd) {
+        write({ id, error: { code: -32602, message: 'Fixture received the wrong Windows working directory.' } })
+        return
+      }
+      respond({ thread, model: thread.model, reasoningEffort: 'low', serviceTier: 'default' })
+      break
+    case 'thread/read': respond({ thread }); break
+    case 'turn/start':
+      respond({ turn })
+      write({ method: 'turn/started', params: { threadId: thread.id, turn: { ...turn, startedAt: 1750000000 } } })
+      write({ method: 'thread/tokenUsage/updated', params: {
+        threadId: thread.id, turnId: turn.id,
+        tokenUsage: { last: { totalTokens: 1200 }, modelContextWindow: 4000 }
+      } })
+      setTimeout(() => write({ method: 'turn/completed', params: {
+        threadId: thread.id, turn: { ...turn, status: 'completed', completedAt: 1750000001 }
+      } }), 60)
+      break
+    default: write({ id, error: { code: -32601, message: 'Method not found' } })
+  }
+})
+`
+
+async function until(operation, label, timeout = 25_000) {
+  const expires = Date.now() + timeout
+  let failure
+  while (Date.now() < expires) {
+    try {
+      const result = await operation()
+      if (result) return result
+    } catch (error) { failure = error }
+    await delay(130)
+  }
+  throw new Error(label + (failure ? '\n' + failure.message : ''))
+}
+
+async function connect(url) {
+  const socket = new WebSocket(url)
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true })
+    socket.addEventListener('error', reject, { once: true })
+  })
+  let nextId = 0
+  const waiting = new Map()
+  socket.addEventListener('message', ({ data }) => {
+    const response = JSON.parse(data)
+    const handler = waiting.get(response.id)
+    if (handler) handler(response)
+  })
+  socket.addEventListener('close', () => {
+    for (const handle of waiting.values()) handle({ error: { message: 'DevTools connection closed.' } })
+  })
+  function request(method, params = {}) {
+    const id = ++nextId
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        waiting.delete(id)
+        reject(new Error('DevTools timed out at ' + method))
+      }, 9000)
+      waiting.set(id, (response) => {
+        clearTimeout(timeout)
+        waiting.delete(id)
+        if (response.error) reject(new Error(response.error.message))
+        else resolve(response.result)
+      })
+      socket.send(JSON.stringify({ id, method, params }))
+    })
+  }
+  async function evaluate(expression) {
+    const result = await request('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text)
+    return result.result.value
+  }
+  return { request, evaluate, close: () => socket.close() }
+}
+
+async function main() {
+  if (process.platform !== 'win32') throw new Error('This smoke test requires native Windows.')
+  const executable = path.resolve(process.argv[2])
+  const directory = await mkdtemp(path.join(tmpdir(), 'Codex Pocket smoke '))
+  const userData = path.join(directory, 'app-data')
+  const npmDirectory = path.join(directory, 'npm')
+  const codexBin = path.join(npmDirectory, 'node_modules', '@openai', 'codex', 'bin')
+  const project = path.join(directory, 'project')
+  const home = path.join(directory, 'home')
+  const ssh = path.join(home, '.ssh')
+  const attachment = path.join(directory, 'outside report.md')
+  let app
+  let browser
+  try {
+    await Promise.all([mkdir(codexBin, { recursive: true }), mkdir(project), mkdir(path.join(ssh, 'config.d'), { recursive: true })])
+    await Promise.all([
+      writeFile(path.join(npmDirectory, 'codex.cmd'), '@echo This shim must not be executed\r\n@exit /b 1\r\n'),
+      writeFile(path.join(codexBin, 'codex.js'), fakeCodex),
+      writeFile(attachment, '# Windows cached Markdown\n'),
+      writeFile(path.join(ssh, 'config'), 'Include config.d/*.conf\n'),
+      writeFile(path.join(ssh, 'config.d', 'host.conf'), 'Host wgc\n  HostName windows-smoke.invalid\n  User fixture\n'),
+    ])
+    app = spawn(executable, ['--remote-debugging-port=0', '--disable-gpu'], {
+      env: { ...process.env, USERPROFILE: home, CODEX_POCKET_DESKTOP_DATA: userData, POCKET_TEST_PROJECT: project,
+        PATH: npmDirectory + path.delimiter + process.env.PATH },
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    const port = await until(async () => {
+      if (app.exitCode !== null) throw new Error('Pocket exited with ' + app.exitCode)
+      return Number((await readFile(path.join(userData, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/, 1)[0])
+    }, 'Packaged app did not expose its Windows smoke session.')
+    const pages = async () => (await fetch('http://127.0.0.1:' + port + '/json/list')).json()
+    const tab = await until(async () => (await pages()).find((page) => page.type === 'page'), 'Packaged app has no desktop window.')
+    browser = await connect(tab.webSocketDebuggerUrl)
+    await until(() => browser.evaluate('document.querySelector(".app-shell")?.dataset.platform === "win32"'),
+      'Windows shell and renderer did not start.')
+    assert.equal(await browser.evaluate('window.pocket.getWindowContext().then(value => value.platform)'), 'win32')
+    assert.equal(await browser.evaluate(`window.pocket.updateAppearance({ theme: 'light', color: '#46345e' }).then(value => value.color)`), '#46345e')
+    assert.equal(await browser.evaluate('window.pocket.status({}).then(value => value.version)'), 'codex-cli 0.172.0-pocket-smoke')
+    assert.equal(await browser.evaluate("window.pocket.listSshHosts().then(hosts => hosts.find(host => host.alias === 'wgc')?.hostname)"), 'windows-smoke.invalid')
+
+    const id = await browser.evaluate(`(async () => {
+      window.smokeEvents = []
+      window.pocket.onCodexEvent(event => window.smokeEvents.push(event))
+      const item = await window.pocket.enqueueWorkItem({
+        title: 'Windows execution fixture', workspaceId: 'personal',
+        hostId: 'local', directory: ${JSON.stringify(project)}
+      })
+      return item.id
+    })()`)
+    const task = await until(() => browser.evaluate(`window.pocket.loadWork().then(({ items }) =>
+      items.find(item => item.id === ${JSON.stringify(id)} && item.status === 'done'))`), 'Windows Task did not reach completion.')
+    assert.equal(task.sessionId, 'a1111111-1111-4111-8111-111111111111')
+    assert.deepEqual(await browser.evaluate('window.smokeEvents.find(event => event.contextUsage)?.contextUsage'),
+      { used: 1200, capacity: 4000 })
+
+    assert.match(await browser.evaluate(`window.pocket.prepareArtifact({
+      path: ${JSON.stringify(attachment)}, cwd: ${JSON.stringify(project)}, cacheHost: 'local', id: ${JSON.stringify(task.sessionId)}
+    }).then(value => value.text)`), /Windows cached Markdown/)
+
+    const typeW = async () => {
+      const key = { key: 'w', code: 'KeyW', modifiers: 2, windowsVirtualKeyCode: 87, nativeVirtualKeyCode: 87 }
+      await browser.request('Input.dispatchKeyEvent', { ...key, type: 'rawKeyDown' })
+      await browser.request('Input.dispatchKeyEvent', { ...key, type: 'keyUp' }).catch(() => {})
+    }
+    assert.equal(await browser.evaluate('document.querySelectorAll(".editor-tab-strip [role=tab]").length'), 1)
+    await typeW()
+    await until(() => browser.evaluate('document.querySelectorAll(".editor-tab-strip [role=tab]").length === 0'),
+      'Ctrl+W did not first close the active editor tab.')
+    await typeW().catch(() => {})
+    await until(async () => !(await pages()).some((page) => page.type === 'page'),
+      'Ctrl+W did not close the empty Windows window.')
+    assert.equal(app.exitCode, null, 'Window close should leave scheduling available in the Windows tray.')
+    console.log('Windows package, npm Codex discovery, native task and context IPC, local file cache, and Ctrl+W passed.')
+  } finally {
+    browser?.close()
+    if (app?.pid && app.exitCode === null) {
+      try { execFileSync('taskkill.exe', ['/PID', String(app.pid), '/T', '/F'], { stdio: 'ignore' }) } catch {}
+    }
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

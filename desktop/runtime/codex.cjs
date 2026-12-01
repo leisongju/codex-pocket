@@ -1,0 +1,1075 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const { stat } = require('node:fs/promises');
+const { homedir } = require('node:os');
+const path = require('node:path');
+const {
+  CodexConnection, commandFor, normalizeHost, versionFor, runCodexCommand,
+  readRemoteFile, remoteFileInfo, streamRemoteFile,
+} = require('./codex-transport.cjs');
+const { describeThread, describeItem, describeTurnTimes, normalizeInputs } = require('./codex-presentation.cjs');
+const { lookupRolloutProfile, normalizeContextUsage, normalizeThreadSettings, settingsPatch } =
+  require('./codex-thread-profile.cjs');
+const { queueRecovery } = require('./codex-queue-recovery.cjs');
+
+const requestMethods = new Set([
+  'item/commandExecution/requestApproval',
+  'item/fileChange/requestApproval',
+  'item/tool/requestUserInput',
+  'item/permissions/requestApproval',
+  'mcpServer/elicitation/request',
+  'applyPatchApproval',
+  'execCommandApproval',
+]);
+
+function missingMethod(error) {
+  return error.code === -32601 || /method not found|unknown method/i.test(error.message);
+}
+
+function pageSize(value, fallback, max) {
+  return Number.isInteger(value) && value > 0 ? Math.min(value, max) : fallback;
+}
+
+function verifyPage(result, method) {
+  if (!Array.isArray(result?.data)) throw new Error('Codex returned an invalid ' + method + ' page.');
+  return result;
+}
+
+function directoryPath(cwd, host) {
+  if (!cwd) return host ? undefined : homedir();
+  if (typeof cwd !== 'string' || cwd.includes('\0') || !(host ? path.posix : path).isAbsolute(cwd)) {
+    throw new Error('Choose an absolute workspace folder on the selected machine.');
+  }
+  return cwd;
+}
+
+function requireThreadId(id) {
+  if (typeof id !== 'string' || !/^[\w:-]{1,128}$/.test(id)) throw new Error('Invalid Codex session ID.');
+  return id;
+}
+
+function requireSubmissionId(id) {
+  if (typeof id !== 'string' || !id || id.length > 200 || /[\x00-\x1f]/.test(id)) {
+    throw new Error('Invalid queued message ID.');
+  }
+  return id;
+}
+
+function queueCard(entry, uncertain = false) {
+  const input = Array.isArray(entry.input) ? entry.input.filter(Boolean) : [];
+  return {
+    id: uncertain ? 'held:' + entry.id : entry.id,
+    text: input.filter((part) => part.type === 'text').map((part) => part.text).join('\n'),
+    attachmentCount: input.filter((part) => part.type !== 'text').length,
+    ...(uncertain ? { uncertain: true } : {}),
+  };
+}
+
+function goalObjective(value) {
+  const objective = typeof value === 'string' ? value.trim() : '';
+  if (!objective || Buffer.byteLength(objective) > 16_000) throw new Error('Enter a goal under 16 KB.');
+  return objective;
+}
+
+function threadAccess(host, connection, id) {
+  if (connection.mode === 'shared') return 'shared';
+  if (!host) return undefined;
+  return connection.ownedThreads?.has(id) ? 'owned' : 'queueOnly';
+}
+
+function requireControl(host, connection, id) {
+  if (threadAccess(host, connection, id) === 'queueOnly') {
+    throw new Error('共享 Codex 服务未连接。此会话可以查看和排队文字消息，在共享服务恢复后可继续直接操作。');
+  }
+}
+
+function threadProfile(connection, id) {
+  const profiles = connection.threadProfiles ??= new Map();
+  if (!profiles.has(id)) profiles.set(id, {});
+  return profiles.get(id);
+}
+
+function rememberSettings(connection, id, value) {
+  const profile = threadProfile(connection, id);
+  profile.settings = { ...profile.settings, ...normalizeThreadSettings(value) };
+  return profile.settings;
+}
+
+function describeConnectionThread(thread, host, connection) {
+  const profile = threadProfile(connection, thread.id);
+  const metadata = normalizeThreadSettings(thread);
+  if (metadata.effort === null) delete metadata.effort;
+  const settings = { ...profile.history?.settings, ...metadata, ...profile.settings };
+  return {
+    ...describeThread(thread, host),
+    access: threadAccess(host, connection, thread.id),
+    model: settings.model ?? null, effort: settings.effort ?? null, tier: settings.tier ?? null,
+    contextUsage: profile.contextUsage ?? profile.history?.contextUsage ?? null,
+    activeTurnId: profile.activeTurnId ?? null,
+  };
+}
+
+function absentDaemon(message) {
+  return /(?:failed to connect to(?: socket at)?|unable to connect to)[^\n]*\n[\s\S]*(?:No such file or directory|Connection refused)/i.test(message) ||
+    /(?:unrecognized|unknown|invalid) subcommand[^\n]*(?:proxy|daemon)/i.test(message);
+}
+
+async function confirmDaemonUnavailable(target, proxyError) {
+  if (absentDaemon(proxyError)) return;
+  let status;
+  try {
+    const output = await runCodexCommand(target, ['app-server', 'daemon', 'version']);
+    status = JSON.parse(output).status;
+  } catch (error) {
+    const details = error.stderr?.trim() || proxyError || error.message;
+    if (absentDaemon(details)) return;
+    throw new Error(details);
+  }
+  if (['stopped', 'notRunning', 'not_running', 'unavailable'].includes(status)) return;
+  if (status === 'running') throw new Error('共享 Codex 服务正在运行，但无法连接代理。请检查远端 Codex 版本后重新连接。');
+  throw new Error(proxyError || '无法确认共享 Codex 服务的状态。');
+}
+
+function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connect = null } = {}) {
+  const connections = new Map();
+  const launches = new Map();
+  const versions = new Map();
+  const runs = new Map();
+  const settled = new Map();
+  const pendingRequests = new Map();
+  const pendingPromotions = new Set();
+  let shuttingDown = false;
+
+  function publish(event, run) {
+    try {
+      onEvent(event);
+    } catch (error) {
+      console.error('Codex event delivery failed:', error.message);
+    }
+    try {
+      run?.onEvent?.(event);
+    } catch (error) {
+      console.error('Codex run event delivery failed:', error.message);
+    }
+  }
+
+  function emit(run, event) {
+    publish({ runId: run.id, host: run.host, sessionId: run.sessionId, ...event }, run);
+  }
+
+  function finish(run, status, error = null) {
+    if (!runs.delete(run.id)) return;
+    for (const [id, request] of pendingRequests) {
+      if (request.runId !== run.id) continue;
+      pendingRequests.delete(id);
+      emit(run, { type: 'requestResolved', id });
+    }
+    const result = {
+      id: run.id,
+      runId: run.id,
+      sessionId: run.sessionId,
+      host: run.host,
+      cwd: run.cwd,
+      status,
+      error: error?.message ?? error ?? null,
+      output: run.finalOutput || run.lastOutput || '',
+      itemId: run.finalItemId || run.lastItemId || null,
+      turnId: run.turnId,
+      ...run.turnTimes,
+      startedAt: run.startedAt,
+      completedAt: new Date().toISOString(),
+    };
+    settled.set(run.id, result);
+    if (settled.size > 200) settled.delete(settled.keys().next().value);
+    run.resolve(result);
+    emit(run, { type: 'status', ...result });
+  }
+
+  function disconnect(host, connection, error) {
+    if (connections.get(host) === connection) connections.delete(host);
+    for (const run of runs.values()) {
+      if (run.connection === connection) finish(run, 'failed', error);
+    }
+    for (const [id, request] of pendingRequests) {
+      if (request.connection !== connection) continue;
+      pendingRequests.delete(id);
+      publish({ type: 'requestResolved', id, runId: request.runId, sessionId: request.threadId, host });
+    }
+  }
+
+  function findRun(host, threadId) {
+    if (!threadId) return null;
+    for (const run of runs.values()) {
+      if (run.host === host && run.sessionId === threadId) return run;
+    }
+    return null;
+  }
+
+  function forwardRequest(host, value, connection, run) {
+    if (!requestMethods.has(value.method)) {
+      connection.send({ id: value.id, error: { code: -32601, message: 'This Codex client does not implement ' + value.method + '.' } });
+      return;
+    }
+    const id = randomUUID();
+    const request = {
+      connection, rpcId: value.id, runId: run?.id ?? null, threadId: value.params?.threadId ?? run?.sessionId ?? null, host,
+    };
+    pendingRequests.set(id, request);
+    publish({
+      type: 'request', id, requestId: id, runId: request.runId, sessionId: request.threadId,
+      host, method: value.method, params: value.params,
+    }, run);
+  }
+
+  function notify(host, value, connection) {
+    const { method } = value;
+    const params = value.params ?? {};
+    const threadId = params.threadId || params.thread?.id;
+    const run = findRun(host, threadId);
+    if (value.id != null) {
+      forwardRequest(host, value, connection, run);
+      return;
+    }
+    if (method === 'serverRequest/resolved') {
+      const match = [...pendingRequests].find(([, req]) => req.connection === connection && req.rpcId === params.requestId);
+      if (match) {
+        const [id, request] = match;
+        pendingRequests.delete(id);
+        publish({ type: 'requestResolved', id, runId: request.runId, sessionId: request.threadId, host }, run);
+      }
+      return;
+    }
+    if (threadId) {
+      const profile = threadProfile(connection, threadId);
+      if (method === 'thread/tokenUsage/updated') {
+        const contextUsage = normalizeContextUsage(params.tokenUsage);
+        if (contextUsage) {
+          profile.contextUsage = contextUsage;
+          publish({ type: 'sessionChanged', method, runId: run?.id ?? null, sessionId: threadId, host, contextUsage }, run);
+        }
+        return;
+      }
+      if (method === 'thread/settings/updated') {
+        const settings = rememberSettings(connection, threadId, params.threadSettings);
+        publish({ type: 'sessionChanged', method, runId: run?.id ?? null, sessionId: threadId, host, settings }, run);
+        return;
+      }
+      if (method === 'turn/started') profile.activeTurnId = params.turn?.id ?? null;
+      else if (method === 'turn/completed' && params.turn?.id === profile.activeTurnId) profile.activeTurnId = null;
+      else if (method === 'thread/status/changed' && params.status?.type !== 'active') profile.activeTurnId = null;
+    }
+    if (method === 'thread/status/changed' || method === 'thread/name/updated' || method === 'thread/goal/updated' ||
+        method === 'thread/goal/cleared' || method === 'thread/queue/changed' || method === 'thread/compacted') {
+      publish({ type: 'sessionChanged', method, runId: run?.id ?? null, sessionId: threadId, host, params }, run);
+      return;
+    }
+    if (!run || !run.starting && !run.turnId) return;
+    const turnId = params.turnId || params.turn?.id;
+    if (run.turnId && turnId && run.turnId !== turnId) return;
+    switch (method) {
+      case 'turn/started':
+        run.turnId ||= turnId;
+        run.turnTimes = describeTurnTimes(params.turn);
+        break;
+      case 'item/agentMessage/delta': {
+        const delta = params.delta ?? '';
+        const text = (run.messages.get(params.itemId) || '') + delta;
+        run.messages.set(params.itemId, text);
+        run.lastOutput = text;
+        run.lastItemId = params.itemId;
+        emit(run, { type: 'message', itemId: params.itemId, text, delta, final: false, turnId, ...run.turnTimes });
+        break;
+      }
+      case 'item/started':
+      case 'item/completed': {
+        const item = describeItem(params.item, { ...params, ...run.turnTimes });
+        if (!item) break;
+        const final = method === 'item/completed';
+        if (item.role === 'assistant') {
+          const text = item.text || run.messages.get(item.id) || '';
+          if (final && text) {
+            run.lastOutput = text;
+            run.lastItemId = item.id;
+            if (item.phase === 'final_answer' || item.phase === 'finalAnswer') {
+              run.finalOutput = text;
+              run.finalItemId = item.id;
+            }
+          }
+          emit(run, { type: 'message', itemId: item.id, text, delta: '', final, phase: item.phase, turnId: item.turnId,
+            startedAt: item.startedAt, completedAt: item.completedAt, ...run.turnTimes });
+        } else if (item.role === 'user') {
+          emit(run, { type: 'userMessage', item, turnId });
+        } else if (item.role === 'activity') {
+          emit(run, { type: 'activity', item, final });
+        }
+        break;
+      }
+      case 'turn/completed': {
+        run.turnTimes = describeTurnTimes(params.turn);
+        for (const raw of params.turn?.items ?? []) {
+          if (raw.type !== 'agentMessage' || !raw.text) continue;
+          run.lastOutput = raw.text;
+          run.lastItemId = raw.id;
+          if (raw.phase === 'final_answer' || raw.phase === 'finalAnswer') {
+            run.finalOutput = raw.text;
+            run.finalItemId = raw.id;
+          }
+        }
+        const status = params.turn?.status;
+        if (status === 'interrupted') finish(run, 'canceled');
+        else if (status === 'completed') finish(run, 'succeeded');
+        else finish(run, 'failed', params.turn?.error?.message || 'The Codex turn did not complete.');
+        break;
+      }
+      case 'error':
+        if (!params.willRetry) {
+          emit(run, { type: 'activity', final: true, item: {
+            id: 'error-' + (turnId || run.id), role: 'activity', kind: 'error',
+            label: 'Codex error', text: params.error?.message || 'The Codex turn reported an error.', turnId, ...run.turnTimes,
+          } });
+        }
+        break;
+    }
+  }
+
+  async function openConnection(host) {
+    const target = await commandFor(host, await getConfig());
+    let connection;
+    try {
+      connection = new CodexConnection(target, 'shared', (value, origin) => notify(host, value, origin),
+        (origin, error) => disconnect(host, origin, error));
+      await connection.initialize();
+      return Object.assign(connection, { target });
+    } catch (error) {
+      const details = connection?.stderr.trim() || error.message;
+      connection?.close(error);
+      if (shuttingDown) throw error;
+      if (host) await confirmDaemonUnavailable(target, details);
+    }
+    connection = new CodexConnection(target, 'isolated', (value, origin) => notify(host, value, origin),
+      (origin, error) => disconnect(host, origin, error));
+    try {
+      await connection.initialize();
+      return Object.assign(connection, { target });
+    } catch (error) {
+      connection.close(error);
+      throw new Error(connection.stderr.trim() || error.message);
+    }
+  }
+
+  async function acquire(host) {
+    if (shuttingDown) throw new Error('Codex Pocket is closing.');
+    const existing = connections.get(host);
+    if (existing && !existing.closed) return existing;
+    if (!launches.has(host)) {
+      const launch = (connect ? connect(host, (value, origin) => notify(host, value, origin)) : openConnection(host))
+        .then((connection) => {
+          if (shuttingDown) {
+            connection.close();
+            throw new Error('Codex Pocket is closing.');
+          }
+          connections.set(host, connection);
+          return connection;
+        })
+        .finally(() => launches.delete(host));
+      launches.set(host, launch);
+    }
+    return launches.get(host);
+  }
+
+  async function status({ host: rawHost } = {}) {
+    let host;
+    try {
+      host = normalizeHost(rawHost);
+      const connection = await acquire(host);
+      const location = connection.target?.binary || 'codex';
+      const known = versions.get(host);
+      const version = known?.connection === connection ? known.version :
+        connection.target ? await versionFor(connection.target).catch(() => connection.info?.userAgent ?? null) : null;
+      versions.set(host, { connection, version });
+      return { available: true, host, version, path: location, mode: connection.mode };
+    } catch (error) {
+      return { available: false, host, version: null, path: null, mode: null, error: error.message };
+    }
+  }
+
+  async function listSkills({ host: rawHost, cwd } = {}) {
+    const host = normalizeHost(rawHost);
+    const directory = directoryPath(cwd, host);
+    const connection = await acquire(host);
+    const response = verifyPage(await connection.request('skills/list', {
+      cwds: directory ? [directory] : [],
+    }), 'skills/list');
+    const skills = response.data.flatMap((entry) => entry.skills ?? []);
+    return [...new Map(skills.map(({ name, description, path, scope, enabled }) =>
+      [path, { name, description, path, scope, enabled }])).values()];
+  }
+
+  async function listThreads({ host: rawHost, limit = 50, query, cwd, cursor } = {}) {
+    const host = normalizeHost(rawHost);
+    const connection = await acquire(host);
+    const result = verifyPage(await connection.request('thread/list', {
+      limit: pageSize(limit, 50, 200),
+      sortKey: 'updated_at',
+      sourceKinds: [],
+      ...(typeof query === 'string' && query.trim() ? { searchTerm: query.trim() } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(cursor ? { cursor } : {}),
+    }), 'thread/list');
+    return { threads: result.data.map((thread) => describeConnectionThread(thread, host, connection)), nextCursor: result.nextCursor ?? null };
+  }
+
+  async function addTurnTimes(connection, threadId, messages) {
+    const needsTurnTime = messages.some((item) => item.turnId && (
+      item.role === 'user' && !item.startedAt && !item.completedAt ||
+      item.role === 'assistant' && !item.completedAt && !item.startedAt
+    ));
+    if (!needsTurnTime) return messages;
+    try {
+      const { data } = await connection.request('thread/turns/list', {
+        threadId, limit: 100, sortDirection: 'desc', itemsView: 'notLoaded',
+      });
+      const timing = new Map(data.map((turn) => [turn.id, describeTurnTimes(turn)]));
+      return messages.map((item) => ({ ...item, ...timing.get(item.turnId) }));
+    } catch {
+      return messages;
+    }
+  }
+
+  function fillRolloutTimes(connection, threadId, messages) {
+    const timing = threadProfile(connection, threadId).history?.turnTimes;
+    if (!timing?.size) return messages;
+    return messages.map((item) => {
+      const times = timing.get(item.turnId);
+      if (!times) return item;
+      return { ...item, turnStartedAt: item.turnStartedAt ?? times.turnStartedAt,
+        turnCompletedAt: item.turnCompletedAt ?? times.turnCompletedAt };
+    });
+  }
+
+  async function readThread({ id, host: rawHost, cursor, limit = 120 } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const connection = await acquire(host);
+    const size = pageSize(limit, 120, 300);
+    let metadata;
+    const readMetadata = () => metadata ??= connection.request('thread/read', {
+      threadId, includeTurns: false,
+    }).then((result) => result.thread);
+    if (!String(cursor ?? '').startsWith('legacy:')) {
+      try {
+        const [thread, result] = await Promise.all([
+          readMetadata(),
+          connection.request('thread/items/list', { threadId, limit: size, sortDirection: 'desc', ...(cursor ? { cursor } : {}) }),
+        ]);
+        const { data, nextCursor } = verifyPage(result, 'thread/items/list');
+        const messages = [...data].reverse().map((entry) => describeItem(entry.item, entry)).filter(Boolean);
+        const [threadSnapshot, timed] = await Promise.all([
+          describeLoadedHistory(thread, host, connection, cursor),
+          addTurnTimes(connection, threadId, messages),
+        ]);
+        return {
+          thread: threadSnapshot,
+          messages: fillRolloutTimes(connection, threadId, timed),
+          nextCursor: nextCursor ?? null,
+        };
+      } catch (error) {
+        if (!missingMethod(error) && !/paginated history|legacy history/i.test(error.message)) throw error;
+      }
+    }
+    let thread;
+    try {
+      ({ thread } = await connection.request('thread/read', { threadId, includeTurns: true }));
+    } catch (error) {
+      if (!missingMethod(error) || cursor) throw error;
+      thread = await readMetadata();
+      // A new live thread can exist before Codex writes its first history item.
+      if (thread.preview || thread.createdAt !== thread.updatedAt || thread.status?.type !== 'idle') throw error;
+    }
+    const messages = (thread.turns ?? []).flatMap((turn) => {
+      const timing = { turnId: turn.id, ...describeTurnTimes(turn) };
+      const items = (turn.items ?? []).map((item) => describeItem(item, timing)).filter(Boolean);
+      if (turn.status === 'failed' && typeof turn.error?.message === 'string') {
+        items.push({ id: 'error-' + turn.id, role: 'activity', kind: 'error', text: turn.error.message, ...timing });
+      }
+      return items;
+    });
+    const offset = Number(String(cursor ?? '').replace(/^legacy:/, '')) || 0;
+    const end = Math.max(0, messages.length - offset);
+    const start = Math.max(0, end - size);
+    const threadSnapshot = await describeLoadedHistory(thread, host, connection, cursor);
+    return {
+      thread: threadSnapshot,
+      messages: fillRolloutTimes(connection, threadId, messages.slice(start, end)),
+      nextCursor: start > 0 ? 'legacy:' + (offset + size) : null,
+    };
+  }
+
+  async function describeLoadedHistory(thread, host, connection, cursor) {
+    if (!cursor && thread.path) {
+      const profile = threadProfile(connection, thread.id);
+      const signature = thread.path + ':' + thread.updatedAt + ':' + (thread.status?.type || thread.status);
+      const active = (thread.status?.type || thread.status) === 'active';
+      const expired = Date.now() - (profile.historyReadAt || 0) > (active ? 8000 : 60_000);
+      const needsHistory = !profile.historyReadAt || (active
+        ? !profile.contextUsage && expired
+        : profile.historySignature !== signature);
+      if (needsHistory && !profile.historyRead) {
+        profile.historyRead = Promise.resolve().then(async () => {
+          const history = await lookupRolloutProfile({
+            thread, host, codexHome: connection.info?.codexHome, config: await getConfig(),
+          });
+          if (history) profile.history = history;
+          profile.historySignature = signature;
+          profile.historyReadAt = Date.now();
+        }).catch(() => {}).finally(() => { profile.historyRead = null; });
+      }
+      if (profile.historyRead) await profile.historyRead;
+    }
+    return describeConnectionThread(thread, host, connection);
+  }
+
+  async function listModels({ host: rawHost } = {}) {
+    const host = normalizeHost(rawHost);
+    const connection = await acquire(host);
+    const models = [];
+    const cursors = new Set();
+    let cursor;
+    do {
+      const result = verifyPage(await connection.request('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) }), 'model/list');
+      models.push(...result.data.filter((model) => !model.hidden && typeof model.model === 'string'));
+      cursor = result.nextCursor;
+      if (cursors.has(cursor) || cursors.size >= 30) throw new Error('Codex returned an invalid model catalog cursor.');
+      cursors.add(cursor);
+    } while (cursor);
+    return models;
+  }
+
+  async function beginRun(run, input, options) {
+    if (run.cancelRequested) return finish(run, 'canceled');
+    const connection = await acquire(run.host);
+    if (!runs.has(run.id)) return;
+    run.connection = connection;
+    if (!run.host && run.cwd && !(await stat(run.cwd)).isDirectory()) {
+      throw new Error('The selected workspace path is not a folder.');
+    }
+    if (run.cancelRequested) return finish(run, 'canceled');
+
+    let thread;
+    if (run.sessionId) {
+      requireControl(run.host, connection, run.sessionId);
+      const params = { threadId: run.sessionId };
+      ({ thread } = await connection.request('thread/read', { ...params, includeTurns: false }));
+      const metadata = describeThread(thread, run.host);
+      if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
+      if (metadata.status === 'active') throw new Error('This Codex session is already running.');
+      if (run.cancelRequested) return finish(run, 'canceled');
+      thread = await resumeThread(connection, run.sessionId);
+      if (describeThread(thread, run.host).status === 'active') throw new Error('This Codex session is already running.');
+    } else {
+      thread = await startThread(connection, run.cwd, options);
+    }
+    run.sessionId = thread.id;
+    run.cwd = thread.cwd || run.cwd;
+    emit(run, { type: 'thread', thread: describeConnectionThread(thread, run.host, connection) });
+    if (run.cancelRequested) return finish(run, 'canceled');
+
+    run.starting = true;
+    const patch = settingsPatch(options);
+    const formerSettings = threadProfile(connection, run.sessionId).settings;
+    const { turn } = await connection.request('turn/start', {
+      threadId: run.sessionId,
+      clientUserMessageId: run.id,
+      input,
+      ...patch,
+    });
+    if (Object.keys(patch).length && threadProfile(connection, run.sessionId).settings === formerSettings) {
+      publishSettings(connection, run.host, run.sessionId, patch);
+    }
+    run.starting = false;
+    run.turnId = turn.id;
+    if (runs.has(run.id) && run.cancelRequested) await interrupt(run);
+  }
+
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, host: rawHost, images = [] } = {}, handler) {
+    if (shuttingDown) throw new Error('Codex Pocket is closing.');
+    const host = normalizeHost(rawHost);
+    const input = normalizeInputs(prompt, images);
+    const existingId = sessionId ? requireThreadId(sessionId) : null;
+    if (findRun(host, existingId)) throw new Error('This Codex session is already running.');
+    const directory = existingId && !cwd ? undefined : directoryPath(cwd, host);
+    const id = randomUUID();
+    let resolve;
+    const completion = new Promise((done) => { resolve = done; });
+    const run = {
+      id, host, cwd: directory, sessionId: existingId, onEvent: handler, resolve, completion,
+      startedAt: new Date().toISOString(), turnId: null, starting: false, cancelRequested: false, messages: new Map(),
+    };
+    runs.set(id, run);
+    queueMicrotask(() => {
+      emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
+      beginRun(run, input, { model, effort, tier }).catch((error) =>
+        finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed', error));
+    });
+    return { id, completion };
+  }
+
+  async function interrupt(run) {
+    if (!run.turnId || !run.connection || run.interruptSent) return true;
+    run.interruptSent = true;
+    try {
+      await run.connection.request('turn/interrupt', { threadId: run.sessionId, turnId: run.turnId });
+      return true;
+    } catch (error) {
+      if (!runs.has(run.id)) return true;
+      run.cancelRequested = false;
+      run.interruptSent = false;
+      throw error;
+    }
+  }
+
+  async function cancelRun(id) {
+    const run = runs.get(id);
+    if (!run) return false;
+    run.cancelRequested = true;
+    return interrupt(run);
+  }
+
+  function activeRuns() {
+    return [...runs.values()].map((run) => ({
+      id: run.id, runId: run.id, sessionId: run.sessionId, host: run.host,
+      cwd: run.cwd, startedAt: run.startedAt, status: 'running',
+    }));
+  }
+
+  function waitRun(id) {
+    if (runs.has(id)) return runs.get(id).completion;
+    return Promise.resolve(settled.get(id) ?? null);
+  }
+
+  async function threadRequest(method, { id, host: rawHost } = {}, extras, mutation = false) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const connection = await acquire(host);
+    if (mutation) requireControl(host, connection, threadId);
+    return connection.request(method, { threadId, ...extras });
+  }
+
+  async function resumeThread(connection, threadId) {
+    const response = await connection.request('thread/resume', { threadId, excludeTurns: true });
+    rememberSettings(connection, threadId, response);
+    return response.thread;
+  }
+
+  async function startThread(connection, cwd, options = {}) {
+    const { effort, ...patch } = settingsPatch(options);
+    const response = await connection.request('thread/start', {
+      ...(cwd ? { cwd } : {}),
+      ...patch,
+      ...(effort ? { config: { model_reasoning_effort: effort } } : {}),
+    });
+    const { thread } = response;
+    (connection.ownedThreads ??= new Set()).add(thread.id);
+    rememberSettings(connection, thread.id, response);
+    return thread;
+  }
+
+  async function startGoal({ cwd, host: rawHost, objective: rawObjective, model, effort, tier } = {}) {
+    const objective = goalObjective(rawObjective);
+    const host = normalizeHost(rawHost);
+    const directory = directoryPath(cwd, host);
+    if (!host && directory && !(await stat(directory)).isDirectory()) {
+      throw new Error('The selected workspace path is not a folder.');
+    }
+    const connection = await acquire(host);
+    const thread = await startThread(connection, directory, { model, effort, tier });
+    const metadata = describeConnectionThread(thread, host, connection);
+    try {
+      const result = await connection.request('thread/goal/set', {
+        threadId: thread.id, objective, status: 'active', origin: 'user',
+      });
+      return { thread: metadata, goal: result.goal ?? null };
+    } catch (error) {
+      return { thread: metadata, goal: null, error: error.message };
+    }
+  }
+
+  async function loadedThreadRequest(method, { id, host: rawHost } = {}, extras, idleOnly = false) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const connection = await acquire(host);
+    requireControl(host, connection, threadId);
+    const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+    let metadata = describeThread(thread, host);
+    if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
+    if (idleOnly && metadata.status === 'active') throw new Error('Wait until the current Codex turn finishes.');
+    if (metadata.status === 'notLoaded') {
+      metadata = describeThread(await resumeThread(connection, threadId), host);
+      if (idleOnly && metadata.status === 'active') throw new Error('Wait until the current Codex turn finishes.');
+    }
+    return connection.request(method, { threadId, ...extras });
+  }
+
+  function publishSettings(connection, host, threadId, value) {
+    const settings = rememberSettings(connection, threadId, value);
+    publish({
+      type: 'sessionChanged', method: 'thread/settings/updated', sessionId: threadId, host, settings,
+    }, findRun(host, threadId));
+  }
+
+  async function applyThreadSettings(connection, host, threadId, patch) {
+    const profile = threadProfile(connection, threadId);
+    const former = profile.settings;
+    const result = await connection.request('thread/settings/update', { threadId, ...patch });
+    if (typeof result !== 'object' || !result || result.success === false || result.applied === false || result.error ||
+        (result.status && !['applied', 'updated', 'success'].includes(result.status))) {
+      throw new Error('Codex did not confirm the session settings change.');
+    }
+    if (profile.settings === former) publishSettings(connection, host, threadId, patch);
+  }
+
+  async function updateThreadSettings({ id, host: rawHost, ...options } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const patch = settingsPatch(options);
+    const connection = await acquire(host);
+    requireControl(host, connection, threadId);
+    let { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+    if (Object.keys(patch).length) {
+      let metadata = describeThread(thread, host);
+      if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
+      if (metadata.status === 'notLoaded') {
+        thread = await resumeThread(connection, threadId);
+        metadata = describeThread(thread, host);
+      }
+      if (metadata.status === 'active' || findRun(host, threadId)) {
+        throw new Error('Wait until the current Codex turn finishes.');
+      }
+      await applyThreadSettings(connection, host, threadId, patch);
+    }
+    const { model, effort, tier } = describeConnectionThread(thread, host, connection);
+    return { model, effort, tier };
+  }
+
+  async function activeTurn(connection, threadId) {
+    const result = await connection.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
+    const activeTurnId = result.data?.find((turn) => turn.status === 'inProgress')?.id ?? null;
+    threadProfile(connection, threadId).activeTurnId = activeTurnId;
+    return activeTurnId;
+  }
+
+  async function enqueueTurn({ id, host: rawHost, prompt, images = [], mode = 'queue', ...options } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const input = normalizeInputs(prompt, images);
+    const patch = settingsPatch(options);
+    const hasSettings = Object.keys(patch).length > 0;
+    const connection = await acquire(host);
+    if (threadAccess(host, connection, threadId) === 'queueOnly') {
+      if (mode !== 'queue' || images.length || hasSettings) {
+        throw new Error('共享 Codex 服务未连接时，该会话仅支持排队发送文字。');
+      }
+      if (Buffer.byteLength(prompt) > 32_000) throw new Error('排队的文字消息不能超过 32 KB。');
+      // Without --resume, the CLI leaves the active owner of this thread in control.
+      await runCodexCommand(connection.target, ['queue', '--thread', threadId, '--message=' + prompt], 30_000);
+      return { status: 'queued' };
+    }
+    const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+    const metadata = describeThread(thread, host);
+    if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
+    const clientUserMessageId = randomUUID();
+    if (mode === 'steer') {
+      if (hasSettings) throw new Error('Steering uses the active Codex turn settings.');
+      const expectedTurnId = await activeTurn(connection, threadId);
+      if (!expectedTurnId) throw new Error('The Codex turn has already finished.');
+      const result = await connection.request('turn/steer', { threadId, expectedTurnId, input, clientUserMessageId });
+      return { status: 'steered', turnId: result.turnId };
+    }
+    if (mode !== 'queue') throw new Error('Unknown Codex send mode.');
+    const currentStatus = metadata.status === 'notLoaded'
+      ? describeThread(await resumeThread(connection, threadId), host).status
+      : metadata.status;
+    if (hasSettings) {
+      if (currentStatus === 'active' || findRun(host, threadId)) throw new Error('A busy Codex session uses its existing settings for queued messages.');
+      await applyThreadSettings(connection, host, threadId, patch);
+    }
+    const queued = await connection.request('thread/queue/add', { threadId, input, clientUserMessageId });
+    const queuedSubmissionId = queued.queuedSubmission?.id;
+    if (!queuedSubmissionId) throw new Error('Codex did not confirm that the message was queued.');
+    if (currentStatus === 'active') return { id: queuedSubmissionId, status: 'queued' };
+    try {
+      const started = await connection.request('thread/queue/start', { threadId, queuedSubmissionId });
+      return { id: queuedSubmissionId, status: 'started', turnId: started.turn?.id };
+    } catch {
+      // The queue already owns this submission. A concurrent turn can consume it before start arrives.
+      return { id: queuedSubmissionId, status: 'queued' };
+    }
+  }
+
+  async function recoveryFor(host, threadId) {
+    return queueRecovery((await getConfig())?.queueRecoveryDirectory, host, threadId);
+  }
+
+  async function queuePage(connection, threadId, limit, cursor) {
+    return verifyPage(await connection.request('thread/queue/list', {
+      threadId, limit, ...(cursor ? { cursor } : {}),
+    }), 'thread/queue/list');
+  }
+
+  async function findQueued(connection, threadId, submissionId) {
+    const cursors = new Set();
+    let cursor;
+    do {
+      const result = await queuePage(connection, threadId, 100, cursor);
+      const queued = result.data.find((item) => item.id === submissionId);
+      if (queued) return queued;
+      cursor = result.nextCursor;
+      if (cursors.has(cursor)) throw new Error('Codex returned a repeated queue cursor.');
+      cursors.add(cursor);
+    } while (cursor);
+    return null;
+  }
+
+  async function heldCards(connection, host, threadId, native) {
+    const recovery = await recoveryFor(host, threadId);
+    const entries = (await recovery?.list() ?? []).filter((entry) => !native.data.some(({ id }) => id === entry.id));
+    if (!entries.length) return [];
+    let accepted = new Set();
+    try {
+      const result = await connection.request('thread/items/list', { threadId, limit: 100, sortDirection: 'desc' });
+      accepted = new Set((result.data ?? []).map(({ item }) => item?.type === 'userMessage' ? item.clientId : null));
+    } catch {
+      // Keep unconfirmed input visible when history is temporarily unavailable.
+    }
+    const held = [];
+    for (const entry of entries) {
+      if (accepted.has(entry.clientUserMessageId)) {
+        await recovery.remove(entry.id).catch(() => {});
+      } else if (!native.nextCursor || !await findQueued(connection, threadId, entry.id)) {
+        held.push(queueCard(entry, true));
+      }
+    }
+    return held;
+  }
+
+  async function listQueue({ id, host: rawHost, limit, cursor } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const connection = await acquire(host);
+    const result = await queuePage(connection, threadId, pageSize(limit, 30, 100), cursor);
+    return {
+      items: [...result.data.map((item) => queueCard(item)), ...(!cursor ? await heldCards(connection, host, threadId, result) : [])],
+      nextCursor: result.nextCursor ?? null,
+    };
+  }
+
+  async function promoteQueued({ id, host: rawHost, queuedSubmissionId, expectedTurnId } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const submissionId = requireSubmissionId(queuedSubmissionId);
+    if (submissionId.startsWith('held:')) throw new Error('请先核对待确认消息，避免重复发送。');
+    const lock = JSON.stringify([host, threadId, submissionId]);
+    if (pendingPromotions.has(lock)) throw new Error('正在处理这条排队消息。');
+    pendingPromotions.add(lock);
+    try {
+      const connection = await acquire(host);
+      requireControl(host, connection, threadId);
+      const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+      let metadata = describeThread(thread, host);
+      if (metadata.canAcceptDirectInput === false) throw new Error('此会话暂不支持管理排队消息。');
+      const entry = await findQueued(connection, threadId, submissionId);
+      if (!entry) throw new Error('这条消息已离开队列，未重复发送。');
+      const params = { threadId, queuedSubmissionId: submissionId };
+
+      if (metadata.status === 'notLoaded') metadata = describeThread(await resumeThread(connection, threadId), host);
+      if (metadata.status !== 'active' && !expectedTurnId) {
+        const result = await connection.request('thread/queue/start', params);
+        return { status: 'started', turnId: result.turn?.id };
+      }
+      const current = await activeTurn(connection, threadId);
+      if (!current || (expectedTurnId && expectedTurnId !== current)) {
+        throw new Error('当前任务已变化，消息仍在队列中。');
+      }
+      if (!Array.isArray(entry.input) || typeof entry.clientUserMessageId !== 'string' || !entry.clientUserMessageId) {
+        throw new Error('Codex 未返回完整的排队消息。');
+      }
+      const recovery = await recoveryFor(host, threadId);
+      if (!recovery) throw new Error('无法创建原消息备份，消息仍在队列中。');
+      await recovery.retain(entry);
+      let removed;
+      try {
+        removed = await connection.request('thread/queue/delete', params);
+      } catch {
+        return { status: 'uncertain', note: '撤回结果待确认。原消息已保留，请刷新后核对。' };
+      }
+      if (removed?.deleted === false) {
+        await recovery.remove(entry.id);
+        throw new Error('这条消息已离开队列，未重复引导。');
+      }
+      if (removed?.deleted !== true) {
+        return { status: 'uncertain', note: '撤回结果待确认。原消息已保留，请刷新后核对。' };
+      }
+      try {
+        const result = await connection.request('turn/steer', {
+          threadId, expectedTurnId: current, input: entry.input, clientUserMessageId: entry.clientUserMessageId,
+        });
+        if (result?.turnId !== current) {
+          return { status: 'uncertain', note: '引导结果待确认。原消息已保留，请核对聊天记录，避免重复发送。' };
+        }
+        await recovery.remove(entry.id).catch(() => {});
+        return { status: 'steered', turnId: result.turnId };
+      } catch {
+        return { status: 'uncertain', note: '引导结果待确认。原消息已保留，请核对聊天记录，避免重复发送。' };
+      }
+    } finally {
+      pendingPromotions.delete(lock);
+      publish({ type: 'sessionChanged', method: 'thread/queue/changed', sessionId: threadId, host });
+    }
+  }
+
+  async function deleteQueued({ id, host: rawHost, queuedSubmissionId } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const submissionId = requireSubmissionId(queuedSubmissionId);
+    const recovery = await recoveryFor(host, threadId);
+    if (submissionId.startsWith('held:')) {
+      await recovery?.remove(requireSubmissionId(submissionId.slice(5)));
+      return { deleted: true };
+    }
+    if (pendingPromotions.has(JSON.stringify([host, threadId, submissionId]))) throw new Error('正在处理这条排队消息。');
+    const result = await threadRequest('thread/queue/delete', { id, host }, { queuedSubmissionId: submissionId }, true);
+    if (!result.deleted) throw new Error('这条消息已离开队列，无法撤回。');
+    await recovery?.remove(submissionId);
+    return result;
+  }
+
+  async function cancelThread({ id, host: rawHost } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const run = findRun(host, threadId);
+    if (run) return cancelRun(run.id);
+    const connection = await acquire(host);
+    requireControl(host, connection, threadId);
+    const turnId = await activeTurn(connection, threadId);
+    if (!turnId) return false;
+    await connection.request('turn/interrupt', { threadId, turnId });
+    return true;
+  }
+
+  function respondToRequest({ host: rawHost, id, response } = {}) {
+    const host = normalizeHost(rawHost);
+    const request = pendingRequests.get(id);
+    if (!request || request.host !== host) throw new Error('This Codex request is no longer pending.');
+    if (response == null || typeof response !== 'object') throw new Error('A Codex response is required.');
+    request.connection.send({ id: request.rpcId, result: response });
+    pendingRequests.delete(id);
+    const run = findRun(host, request.threadId);
+    publish({ type: 'requestResolved', id, runId: request.runId, sessionId: request.threadId, host }, run);
+    return true;
+  }
+
+  async function remoteFileLocation({ host: rawHost, path: source, cwd, referencedArtifact = false, referencedFile = false } = {}) {
+    const host = normalizeHost(rawHost);
+    if (!host) throw new Error('A remote host is required.');
+    if (typeof source !== 'string' || !source || source.includes('\0') || Buffer.byteLength(source) > 4096) {
+      throw new Error('Invalid remote file path.');
+    }
+    if (referencedArtifact && !/\.(?:md|markdown|html?|pdf|png|gif|jpe?g|webp|bmp)$/i.test(source)) {
+      throw new Error('This file format is not available for attachment preview.');
+    }
+    const allowOutside = referencedArtifact === true || referencedFile === true;
+    const absoluteSource = path.posix.isAbsolute(source);
+    const root = cwd && (!allowOutside || !absoluteSource) ? directoryPath(cwd, host) : undefined;
+    if (!root && (!allowOutside || !absoluteSource)) {
+      throw new Error('Relative files require a workspace folder.');
+    }
+    const absolute = allowOutside
+      ? absoluteSource ? source : root + (root.endsWith('/') ? '' : '/') + source
+      : path.posix.resolve(root, source);
+    const relative = root ? path.posix.relative(root, absolute) : '';
+    if (!allowOutside && (relative === '..' || relative.startsWith('../')) &&
+        !/\.(?:png|gif|jpe?g|webp|bmp)$/i.test(absolute)) {
+      throw new Error('The file is outside the selected workspace.');
+    }
+    return {
+      host, cwd: root, absolute, referencedArtifact: allowOutside, config: await getConfig(),
+      codexHome: connections.get(host)?.info?.codexHome,
+    };
+  }
+
+  async function readFile(options) {
+    const location = await remoteFileLocation(options);
+    return { path: location.absolute, contents: await readRemoteFile(location) };
+  }
+
+  async function fileInfo(options) {
+    return remoteFileInfo(await remoteFileLocation(options));
+  }
+
+  async function streamFile(options = {}) {
+    const { offset = 0 } = options;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset === Number.MAX_SAFE_INTEGER) {
+      throw new Error('Invalid remote file offset.');
+    }
+    return streamRemoteFile(await remoteFileLocation(options), offset);
+  }
+
+  function shutdown() {
+    shuttingDown = true;
+    for (const run of runs.values()) {
+      finish(run, 'failed', run.connection?.mode === 'shared' && run.turnId ?
+        'Disconnected from the shared Codex session.' : 'Codex Pocket closed before the turn completed.');
+    }
+    for (const connection of connections.values()) connection.close();
+    connections.clear();
+    versions.clear();
+  }
+
+  return {
+    status,
+    listThreads,
+    listSkills,
+    readThread,
+    listModels,
+    startRun,
+    updateThreadSettings,
+    cancelRun,
+    enqueueTurn,
+    promoteQueued,
+    listQueue,
+    cancelThread,
+    deleteQueued,
+    activeRuns,
+    waitRun,
+    respondToRequest,
+    readFile,
+    fileInfo,
+    streamFile,
+    renameThread: (args) => {
+      const name = (args?.name ?? args?.title)?.trim();
+      if (!name) throw new Error('Enter a session name.');
+      return threadRequest('thread/name/set', args, { name }, true);
+    },
+    archiveThread: (args) => threadRequest('thread/archive', args, null, true),
+    getGoal: async (args) => (await threadRequest('thread/goal/get', args)).goal ?? null,
+    startGoal,
+    setGoal: async (args) => {
+      const objective = args?.objective != null ? goalObjective(args.objective) : undefined;
+      if (args?.status && !['active', 'paused', 'complete'].includes(args.status)) {
+        throw new Error('Unknown goal status.');
+      }
+      const result = await loadedThreadRequest('thread/goal/set', args, {
+        origin: 'user',
+        ...(objective ? { objective } : {}),
+        ...(args?.status ? { status: args.status } : {}),
+      });
+      return result.goal ?? null;
+    },
+    clearGoal: (args) => loadedThreadRequest('thread/goal/clear', args, { origin: 'user' }),
+    compact: (args) => loadedThreadRequest('thread/compact/start', args, null, true),
+    shutdown,
+  };
+}
+
+module.exports = { createCodexRuntime };

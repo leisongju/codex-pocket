@@ -1,0 +1,152 @@
+'use strict';
+
+const path = require('node:path');
+
+function describeThread(thread, host) {
+  const rawStatus = thread.status;
+  return {
+    id: thread.id,
+    host,
+    title: thread.name || thread.preview || 'Untitled session',
+    cwd: thread.cwd || '',
+    createdAt: thread.createdAt ?? 0,
+    updatedAt: thread.updatedAt ?? thread.createdAt ?? 0,
+    status: typeof rawStatus === 'string' ? rawStatus : rawStatus?.type || 'notLoaded',
+    activeFlags: rawStatus?.activeFlags ?? [],
+    model: thread.model ?? null,
+    effort: thread.reasoningEffort ?? null,
+    canAcceptDirectInput: thread.canAcceptDirectInput ?? null,
+    parentThreadId: thread.parentThreadId ?? null,
+  };
+}
+
+function imageReference(source) {
+  if (typeof source !== 'string' || !source || source.length > 12 * 1024 * 1024) return null;
+  if (/^https:\/\//i.test(source) || /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(source)) {
+    return { source, kind: 'url' };
+  }
+  if (source.includes('://')) return null;
+  return { source, kind: 'local' };
+}
+
+function imageResult(item) {
+  if (item.savedPath) return item.savedPath;
+  if (typeof item.result === 'string' && item.result.startsWith('data:image/')) return item.result;
+  if (typeof item.result === 'string' && item.result.length > 64 && /^[a-zA-Z0-9+/]+={0,2}$/.test(item.result)) {
+    const mime = item.result.startsWith('/9j/') ? 'image/jpeg' : 'image/png';
+    return 'data:' + mime + ';base64,' + item.result;
+  }
+  return null;
+}
+
+function trimText(value) {
+  return typeof value === 'string' ? value.slice(0, 16000) : '';
+}
+
+function nativeTime(value, factor = 1) {
+  return Number.isFinite(value) && value > 0 ? value * factor : null;
+}
+
+function describeTurnTimes(turn) {
+  return {
+    turnStartedAt: nativeTime(turn?.startedAt, 1000),
+    turnCompletedAt: nativeTime(turn?.completedAt, 1000),
+  };
+}
+
+function activityText(item) {
+  switch (item.type) {
+    case 'commandExecution':
+      return { label: 'Command', text: trimText(item.command), detail: trimText(item.aggregatedOutput) };
+    case 'fileChange':
+      return {
+        label: 'File changes',
+        text: (item.changes || []).map((change) => change.path).filter(Boolean).join('\n'),
+      };
+    case 'reasoning':
+      return { label: 'Reasoning', text: (item.summary || []).map(trimText).join('\n') };
+    case 'mcpToolCall':
+      return { label: 'Tool', text: [item.server, item.tool].filter(Boolean).join(' · ') };
+    case 'dynamicToolCall':
+      return { label: 'Tool', text: item.tool || '' };
+    case 'collabAgentToolCall':
+      return { label: 'Codex agent', text: [item.tool, item.status].filter(Boolean).join(' · ') };
+    case 'subAgentActivity':
+      return { label: 'Codex agent', text: [item.agentPath, item.kind?.type].filter(Boolean).join(' · ') };
+    case 'webSearch':
+      return { label: 'Web search', text: item.query || '' };
+    case 'plan':
+      return { label: 'Plan', text: trimText(item.text) };
+    case 'contextCompaction':
+      return { label: 'Context compacted', text: '' };
+    case 'imageView':
+      return { label: 'Image', text: '' };
+    case 'imageGeneration':
+      return { label: 'Image generation', text: trimText(item.revisedPrompt) };
+    default:
+      return null;
+  }
+}
+
+function describeItem(item, envelope = {}) {
+  if (!item || typeof item.id !== 'string' || typeof item.type !== 'string') return null;
+  const base = {
+    id: item.id,
+    kind: item.type,
+    turnId: envelope.turnId ?? null,
+    startedAt: nativeTime(envelope.startedAtMs) ?? nativeTime(item.startedAtMs),
+    completedAt: nativeTime(envelope.completedAtMs) ?? nativeTime(item.completedAtMs),
+    turnStartedAt: envelope.turnStartedAt ?? null,
+    turnCompletedAt: envelope.turnCompletedAt ?? null,
+    images: [],
+  };
+  if (item.type === 'userMessage') {
+    const parts = item.content ?? [];
+    return {
+      ...base,
+      role: 'user',
+      clientId: item.clientId ?? null,
+      text: parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n'),
+      images: parts.filter((part) => part.type === 'image' || part.type === 'localImage')
+        .map((part) => imageReference(part.path || part.url)).filter(Boolean),
+    };
+  }
+  if (item.type === 'agentMessage') {
+    return { ...base, role: 'assistant', text: item.text || '', phase: item.phase ?? null };
+  }
+  const activity = activityText(item);
+  if (!activity) return null;
+  const image = imageReference(item.type === 'imageGeneration' ? imageResult(item) : item.type === 'imageView' ? item.path : null);
+  return {
+    ...base,
+    ...activity,
+    role: 'activity',
+    status: item.status ?? null,
+    exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null,
+    failed: item.status === 'failed' || item.status === 'declined' || item.result?.isError === true || item.success === false,
+    images: image ? [image] : [],
+  };
+}
+
+function normalizeInputs(prompt, images) {
+  const input = [];
+  if (typeof prompt === 'string' && prompt.trim()) {
+    input.push({ type: 'text', text: prompt, text_elements: [] });
+  }
+  if (!Array.isArray(images) || images.length > 6) throw new Error('Attach up to six images per message.');
+  for (const image of images) {
+    if (typeof image !== 'string') throw new Error('Invalid image attachment.');
+    if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-zA-Z0-9+/]+=*$/i.test(image)) {
+      if (Buffer.byteLength(image) > 12 * 1024 * 1024) throw new Error('Each image attachment must be smaller than 8 MB.');
+      input.push({ type: 'image', url: image });
+    } else if (path.isAbsolute(image) && !image.includes('\0')) {
+      input.push({ type: 'localImage', path: image });
+    } else {
+      throw new Error('Image attachments must use an absolute path or image data.');
+    }
+  }
+  if (!input.length) throw new Error('Enter a message or attach an image.');
+  return input;
+}
+
+module.exports = { describeThread, describeItem, describeTurnTimes, normalizeInputs };

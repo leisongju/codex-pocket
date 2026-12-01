@@ -1,0 +1,415 @@
+const { createHash, randomUUID } = require('node:crypto')
+const fs = require('node:fs')
+const path = require('node:path')
+const { createMarkdownWorkflowStore } = require('./markdown-store.cjs')
+const { runWorkflow, validateWorkflow } = require('../dist/workflow-engine.cjs')
+
+function sampleWorkflow(directory) {
+  return {
+    id: 'delivery-check',
+    name: '交付检查',
+    description: '先摸清项目，再并行检查实现和测试，最后汇总交付结论。',
+    hostId: 'local',
+    directory,
+    concurrency: 2,
+    createdAt: Date.now(),
+    tasks: [
+      { id: 'scan', title: '了解项目', prompt: '只读检查当前目录。阅读 README 和目录结构，简述项目用途、关键入口及建议的检查范围。不要修改文件。', dependencies: [], position: { x: 34, y: 178 }, status: 'ready' },
+      { id: 'review', title: '检查实现', prompt: '只读检查当前项目的主要实现，找出最值得关注的问题，记录文件位置和判断依据。可以使用 Codex 原生子智能体。不要修改文件。', dependencies: ['scan'], position: { x: 302, y: 76 }, status: 'backlog' },
+      { id: 'tests', title: '核对测试', prompt: '只读了解当前项目的测试与构建入口，指出已覆盖场景和明显遗漏。不要修改文件或安装依赖。', dependencies: ['scan'], position: { x: 302, y: 280 }, status: 'backlog' },
+      { id: 'report', title: '汇总交付结论', prompt: '从当前项目的 README、主要入口和测试配置独立整理一份简明交付清单，列出最重要的验证项与验证命令。不要修改文件。', dependencies: ['review', 'tests'], position: { x: 570, y: 178 }, status: 'backlog' },
+    ],
+  }
+}
+
+function interrupt(tasks) {
+  return tasks.map((task) => ['running', 'queued'].includes(task.status)
+    ? { ...task, status: 'cancelled', error: '上次运行随应用退出而中断。' }
+    : task)
+}
+
+const statuses = {
+  ready: '待执行', backlog: '等待依赖', queued: '排队中', running: '运行中',
+  completed: '已完成', blocked: '已阻塞', failed: '失败', cancelled: '已取消',
+}
+
+function signature(workflow, task, hosts) {
+  const host = hosts.find(({ id }) => id === workflow.hostId)
+  return createHash('sha256').update(JSON.stringify([
+    workflow.hostId, host?.alias, workflow.directory || host?.cwd, task.prompt, [...task.dependencies].sort(),
+  ])).digest('hex')
+}
+
+function executionState(workflows, hosts) {
+  return Object.fromEntries(workflows.map((workflow) => [
+    workflow.id,
+    Object.fromEntries(workflow.tasks.map((task) => [
+      task.id, {
+        signature: signature(workflow, task, hosts), status: task.status, attempts: task.attempts,
+        runId: task.runId, sessionId: task.sessionId, error: task.error,
+      },
+    ])),
+  ]))
+}
+
+function overlayExecution(workflow, hosts, state = {}) {
+  const invalid = new Set(workflow.tasks.filter((task) => state[task.id]?.signature !== signature(workflow, task, hosts)).map(({ id }) => id))
+  let count
+  do {
+    count = invalid.size
+    for (const task of workflow.tasks) {
+      if (task.dependencies.some((dependency) => invalid.has(dependency))) invalid.add(task.id)
+    }
+  } while (count !== invalid.size)
+  return {
+    ...workflow,
+    tasks: workflow.tasks.map((task) => {
+      if (invalid.has(task.id) || !state[task.id]) return task
+      const { signature: _signature, ...execution } = state[task.id]
+      return { ...task, ...execution }
+    }),
+  }
+}
+
+function progressMarkdown(workflow, run) {
+  const titles = new Map(workflow.tasks.map((task) => [task.id, task.title]))
+  const completed = workflow.tasks.filter((task) => task.status === 'completed').length
+  const lines = ['# ' + workflow.name + ' · 进度', '', workflow.description || '', '',
+    `完成 ${completed} / ${workflow.tasks.length} 个任务`, '',
+    '[工作流定义](../' + workflow.id + '.md)', '', '## 任务', '']
+  for (const task of workflow.tasks) {
+    lines.push(`- [${task.status === 'completed' ? 'x' : ' '}] **${task.title}** · ${statuses[task.status] || task.status}`)
+    if (task.dependencies.length) lines.push('  - 前置任务：' + task.dependencies.map((id) => titles.get(id) || id).join('、'))
+    if (task.error) lines.push('  - 说明：' + task.error.trim().split(/\r?\n/).join(' '))
+  }
+  const recent = run?.tasks.filter((task) => run.activity[task.id]?.some((entry) => entry.type === 'message')) || []
+  if (recent.length) {
+    lines.push('', '## 最近执行结果', '')
+    for (const task of recent) {
+      const outcome = run.activity[task.id].filter((entry) => entry.type === 'message').at(-1).text
+      lines.push('### ' + task.title, '', outcome, '')
+    }
+  }
+  return lines.join('\n') + '\n'
+}
+
+function atomicWrite(filename, contents) {
+  const temporary = filename + '.tmp'
+  fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
+  fs.writeFileSync(temporary, contents, { mode: 0o600 })
+  fs.renameSync(temporary, filename)
+}
+
+function createWorkspace({ directory, filename, codex, events, contextFor = () => '' }) {
+  const active = new Map()
+  const completions = new Map()
+  let timer
+  let changeTimer
+  const markdown = createMarkdownWorkflowStore(path.join(path.dirname(filename), 'workflows'))
+  let workspace
+  let stored
+  try {
+    stored = JSON.parse(fs.readFileSync(filename, 'utf8'))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  let loaded = markdown.load()
+  if (!loaded.hasFiles && (!stored || stored.workflows?.length)) {
+    for (const workflow of stored?.workflows || [sampleWorkflow(directory)]) markdown.save(workflow)
+    loaded = markdown.load()
+  }
+  const hosts = stored?.hosts || [{ id: 'local', name: '本机', alias: '', cwd: directory }]
+  const savedExecution = stored?.workflowState || executionState(stored?.workflows || [], hosts)
+  workspace = {
+    hosts,
+    workflows: loaded.workflows.map((workflow) => overlayExecution(workflow, hosts, savedExecution[workflow.id])),
+    runs: stored?.runs || [],
+    markdownErrors: loaded.errors,
+  }
+  for (const run of workspace.runs.filter(({ status }) => status === 'running')) {
+    run.status = 'interrupted'
+    run.finishedAt = Date.now()
+    run.tasks = interrupt(run.tasks)
+    const workflow = workspace.workflows.find(({ id }) => id === run.workflowId)
+    if (workflow) workflow.tasks = interrupt(workflow.tasks)
+  }
+  persist()
+
+  function progressPath(id) {
+    return path.join(markdown.directory, '进度', path.basename(markdown.filePath(id)))
+  }
+
+  function writeProgress() {
+    for (const workflow of workspace.workflows) {
+      const result = progressMarkdown(workflow, workspace.runs.find((entry) => entry.workflowId === workflow.id))
+      const destination = progressPath(workflow.id)
+      try {
+        if (!fs.existsSync(destination) || fs.readFileSync(destination, 'utf8') !== result) {
+          atomicWrite(destination, result)
+        }
+      } catch (error) {
+        console.warn('Could not save Markdown progress:', error.message)
+      }
+    }
+  }
+
+  function persist() {
+    clearTimeout(timer)
+    timer = undefined
+    atomicWrite(filename, JSON.stringify({
+      hosts: workspace.hosts,
+      runs: workspace.runs,
+      workflowState: executionState(workspace.workflows, workspace.hosts),
+    }, null, 2))
+    writeProgress()
+  }
+
+  function publish() {
+    persist()
+    events(workspace)
+  }
+
+  function reload() {
+    const definition = markdown.load()
+    const before = JSON.stringify([workspace.workflows, workspace.markdownErrors])
+    const previous = workspace.workflows
+    const state = executionState(previous, workspace.hosts)
+    const edited = definition.workflows.map((workflow) => active.has(workflow.id)
+      ? previous.find((entry) => entry.id === workflow.id)
+      : overlayExecution(workflow, workspace.hosts, state[workflow.id]))
+    for (const workflow of previous) {
+      if (active.has(workflow.id) && !edited.some((entry) => entry.id === workflow.id)) edited.push(workflow)
+    }
+    workspace.workflows = edited
+    workspace.markdownErrors = definition.errors
+    if (JSON.stringify([edited, definition.errors]) !== before) publish()
+  }
+
+  const watcher = fs.watch(markdown.directory, (_event, name) => {
+    if (typeof name !== 'string' || !name.endsWith('.md')) return
+    clearTimeout(changeTimer)
+    changeTimer = setTimeout(() => {
+      try { reload() } catch (error) { console.warn('Could not reload Markdown:', error.message) }
+    }, 160)
+  })
+  watcher.unref()
+
+  function flushSoon() {
+    if (timer) return
+    timer = setTimeout(publish, 300)
+  }
+
+  function saveWorkflow(workflow) {
+    if (!workflow || typeof workflow.id !== 'string' || !workflow.name?.trim() || !Array.isArray(workflow.tasks)) {
+      throw new Error('请填写有效的工作流名称。')
+    }
+    if (active.has(workflow.id)) throw new Error('运行结束后可以编辑工作流。')
+    if (!workspace.hosts.some(({ id }) => id === workflow.hostId)) throw new Error('请选择一个执行环境。')
+    if (!Number.isInteger(workflow.concurrency) || workflow.concurrency < 1 || workflow.concurrency > 8) {
+      throw new Error('并行数应在 1 到 8 之间。')
+    }
+    const [issue] = validateWorkflow(workflow.tasks)
+    if (issue) throw new Error(issue.message)
+    workflow = { ...workflow, createdAt: Number.isFinite(workflow.createdAt) ? workflow.createdAt : Date.now() }
+    markdown.save(workflow)
+    const index = workspace.workflows.findIndex(({ id }) => id === workflow.id)
+    if (index < 0) workspace.workflows.push(workflow)
+    else workspace.workflows[index] = workflow
+    publish()
+    return workspace
+  }
+
+  function removeWorkflow(id) {
+    if (active.has(id)) throw new Error('请先停止此工作流。')
+    markdown.remove(id)
+    fs.rmSync(progressPath(id), { force: true })
+    workspace.workflows = workspace.workflows.filter((workflow) => workflow.id !== id)
+    publish()
+    return workspace
+  }
+
+  function saveHost(host) {
+    if (!host || typeof host.id !== 'string' || !host.name?.trim() || typeof host.cwd !== 'string') {
+      throw new Error('请填写环境名称与目录。')
+    }
+    host = { ...host, name: host.name.trim(), alias: host.alias.trim(), cwd: host.cwd.trim() }
+    if (host.id !== 'local' && !/^[A-Za-z0-9][A-Za-z0-9._@:-]*$/.test(host.alias)) {
+      throw new Error('请输入有效的 OpenSSH 主机名或别名。')
+    }
+    if (host.id === 'local') host.alias = ''
+    if (host.alias === 'pocket-demo') throw new Error('请选择其他 SSH 主机别名。')
+    const index = workspace.hosts.findIndex(({ id }) => id === host.id)
+    const former = workspace.hosts[index]
+    const changed = former && (former.alias !== host.alias || former.cwd !== host.cwd)
+    if (changed && workspace.workflows.some((workflow) => workflow.hostId === host.id && active.has(workflow.id))) {
+      throw new Error('此环境有工作流正在运行，请在运行结束后修改。')
+    }
+    const execution = changed ? executionState(workspace.workflows, workspace.hosts) : {}
+    if (index < 0) workspace.hosts.push(host)
+    else workspace.hosts[index] = host
+    if (changed) {
+      workspace.workflows = workspace.workflows.map((workflow) => {
+        if (workflow.hostId !== host.id) return workflow
+        const definition = workflow.tasks.map((task) => ({
+          ...task, status: task.dependencies.length ? 'backlog' : 'ready',
+          attempts: undefined, runId: undefined, sessionId: undefined, error: undefined,
+        }))
+        return overlayExecution({ ...workflow, tasks: definition }, workspace.hosts, execution[workflow.id])
+      })
+    }
+    publish()
+    return workspace
+  }
+
+  function removeHost(id) {
+    if (id === 'local') throw new Error('本机环境为内置环境。')
+    if (workspace.workflows.some((workflow) => workflow.hostId === id)) {
+      throw new Error('请先为使用此环境的工作流切换执行环境。')
+    }
+    workspace.hosts = workspace.hosts.filter((host) => host.id !== id)
+    publish()
+    return workspace
+  }
+
+  function start({ id, taskId, repeat = false, automationId }) {
+    reload()
+    const workflow = workspace.workflows.find((item) => item.id === id)
+    if (!workflow) throw new Error('找不到工作流。')
+    if (active.has(id)) throw new Error('此工作流正在运行。')
+    const host = workspace.hosts.find((item) => item.id === workflow.hostId)
+    if (!host) throw new Error('找不到执行环境。')
+    const cwd = workflow.directory?.trim() || host.cwd?.trim()
+    if (!cwd) throw new Error('请先设置执行目录。')
+    const [issue] = validateWorkflow(workflow.tasks)
+    if (issue) throw new Error(issue.message)
+    if (repeat) {
+      workflow.tasks = workflow.tasks.map((task) => taskId && task.id !== taskId ? task : {
+        ...task, status: task.dependencies.length ? 'backlog' : 'ready',
+        runId: undefined, sessionId: undefined, error: undefined,
+      })
+    }
+    const pending = taskId ? workflow.tasks.filter((task) => task.id === taskId) : workflow.tasks
+    if (!pending.some((task) => task.status !== 'completed')) throw new Error('没有待运行的任务。')
+
+    const run = {
+      id: randomUUID(),
+      workflowId: id,
+      workspaceId: workflow.workspaceId || 'personal',
+      automationId,
+      title: workflow.name,
+      hostId: host.id,
+      hostAlias: host.alias || undefined,
+      directory: cwd,
+      startedAt: Date.now(),
+      status: 'running',
+      tasks: workflow.tasks,
+      activity: {},
+    }
+    const controller = new AbortController()
+    active.set(id, controller)
+    workspace.runs.unshift(run)
+    workspace.runs = workspace.runs.filter((entry, index) => index < 60 || entry.status === 'running')
+    publish()
+
+    function onUpdate(tasks) {
+      workflow.tasks = tasks
+      run.tasks = tasks
+      publish()
+    }
+
+    const context = contextFor(workflow.workspaceId || 'personal')
+    async function execute(task, signal, report) {
+      const instance = codex.startRun({
+        cwd,
+        host: host.alias || undefined,
+        prompt: [context && '工作区背景：\n' + context, task.prompt].filter(Boolean).join('\n\n'),
+        sessionId: task.sessionId,
+      }, (event) => {
+        if (event.sessionId && event.sessionId !== task.sessionId && event.type === 'thread') {
+          report({ runId: event.runId, sessionId: event.sessionId })
+        }
+        let detail
+        if (event.type === 'message' && event.final) detail = event.text || event.output
+        if (event.type === 'activity' && event.final) {
+          const item = event.item || {}
+          detail = [item.label, item.text || item.detail || item.kind].filter(Boolean).join(' · ')
+        }
+        if (event.type === 'request') detail = 'Codex 等待确认，请在会话中处理。'
+        if (event.type === 'status' && event.error) detail = event.error
+        if (!detail) return
+        const activity = run.activity[task.id] ??= []
+        activity.push({ type: event.type, time: Date.now(), text: String(detail).slice(0, 10000) })
+        if (activity.length > 45) activity.shift()
+        flushSoon()
+      })
+      report({ runId: instance.id })
+      const cancel = () => void Promise.resolve(codex.cancelRun(instance.id)).catch(() => {})
+      signal.addEventListener('abort', cancel, { once: true })
+      if (signal.aborted) cancel()
+      try {
+        const result = await instance.completion
+        if (result.sessionId) report({ sessionId: result.sessionId })
+        if (result.status !== 'succeeded') throw new Error(result.error || 'Codex 会话未完成。')
+        return { runId: instance.id, sessionId: result.sessionId }
+      } finally {
+        signal.removeEventListener('abort', cancel)
+      }
+    }
+
+    const completion = runWorkflow(workflow.tasks, { execute, onUpdate, signal: controller.signal, taskId, concurrency: workflow.concurrency })
+      .then((tasks) => {
+        const targets = taskId ? tasks.filter((task) => task.id === taskId) : tasks
+        run.status = controller.signal.aborted ? 'canceled'
+          : targets.every((task) => task.status === 'completed') ? 'succeeded' : 'failed'
+      })
+      .catch((error) => {
+        run.status = 'failed'
+        run.error = error.message
+      })
+      .finally(() => {
+        run.finishedAt = Date.now()
+        active.delete(id)
+        completions.delete(run.id)
+        reload()
+        publish()
+      }).then(() => run)
+    completions.set(run.id, completion)
+    return { id: run.id }
+  }
+
+  return {
+    load: () => workspace,
+    waitRun: (id) => completions.get(id) || Promise.resolve(workspace.runs.find((entry) => entry.id === id)),
+    markdownPath: (id) => progressPath(id),
+    markdownExport(id) {
+      const workflow = workspace.workflows.find((item) => item.id === id)
+      if (!workflow) throw new Error('找不到工作流。')
+      const current = workspace.runs.find((item) => item.workflowId === id)
+      const progress = progressMarkdown(workflow, current).replace(/\[工作流定义\]\(\.\.\/[^\n]+\)\n\n/, '')
+      const taskBriefs = workflow.tasks.map((task) => '### ' + task.title + '\n\n' + task.prompt).join('\n\n')
+      return {
+        name: workflow.name,
+        text: progress + (taskBriefs ? '\n## 任务指令\n\n' + taskBriefs + '\n' : ''),
+      }
+    },
+    saveWorkflow,
+    removeWorkflow,
+    saveHost,
+    removeHost,
+    start,
+    stop(id) {
+      const controller = active.get(id)
+      if (controller) controller.abort()
+      return Boolean(controller)
+    },
+    running: () => active.size > 0,
+    shutdown() {
+      watcher.close()
+      clearTimeout(changeTimer)
+      for (const controller of active.values()) controller.abort()
+      if (timer) persist()
+    },
+  }
+}
+
+module.exports = { createWorkspace }

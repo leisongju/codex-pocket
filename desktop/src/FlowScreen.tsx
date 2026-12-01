@@ -1,0 +1,429 @@
+import { useEffect, useMemo, useState } from 'react'
+import type { FormEvent } from 'react'
+import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, ReactFlow, useNodesState } from '@xyflow/react'
+import type { Connection, Edge, Node, NodeProps } from '@xyflow/react'
+import '@xyflow/react/dist/style.css'
+import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Circle, CircleCheck,
+  CircleDashed, CircleX, Clock3, Download, FileText, Folder, GitBranch, History,
+  ListChecks, LoaderCircle, LockKeyhole, Network, Pencil, Play, Plus, Settings2, Square,
+  Terminal, Trash2, X } from 'lucide-react'
+import { basename, pocket } from './desktop'
+import type { CodexEvent, Workspace, WorkspaceWorkflow, WorkflowRun } from './desktop'
+import { connectTasks, disconnectTasks, getTaskReadiness } from './workflow'
+import type { TaskStatus, WorkflowTask } from './workflow'
+import { Dialog, errorText } from './components'
+import { RequestCard } from './Sessions'
+import './FlowScreen.css'
+
+const stateInfo = {
+  backlog: { label: '等待依赖', icon: Clock3, tone: 'waiting' },
+  ready: { label: '待执行', icon: Circle, tone: 'ready' },
+  queued: { label: '排队中', icon: CircleDashed, tone: 'waiting' },
+  running: { label: '运行中', icon: LoaderCircle, tone: 'running' },
+  blocked: { label: '已阻塞', icon: LockKeyhole, tone: 'waiting' },
+  completed: { label: '已完成', icon: CircleCheck, tone: 'success' },
+  failed: { label: '失败', icon: CircleX, tone: 'error' },
+  cancelled: { label: '已取消', icon: CircleX, tone: 'waiting' },
+} as const
+
+const recordStatus = {
+  running: '运行中', succeeded: '已完成', failed: '失败', canceled: '已取消', interrupted: '已中断',
+} as const
+
+const edgeColors = {
+  dark: { selected: '#b7a8f5', completed: '#789f8f', idle: '#616169' },
+  light: { selected: '#6552a8', completed: '#4d806b', idle: '#85848e' },
+} as const
+
+const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+function visualStatus(task: WorkflowTask, tasks: readonly WorkflowTask[]): TaskStatus {
+  if (task.status !== 'backlog' && task.status !== 'ready') return task.status
+  return getTaskReadiness(task, tasks).ready ? 'ready' : 'backlog'
+}
+
+function Status({ state }: { state: TaskStatus }) {
+  const { label, icon: Icon, tone } = stateInfo[state]
+  return <span className={'task-status ' + tone}><Icon size={12} />{label}</span>
+}
+
+type FlowNode = Node<{ task: WorkflowTask; status: TaskStatus }, 'pocket-task'>
+
+function FlowNodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
+  const { task, status } = data
+  return <div className={'flow-node' + (selected ? ' selected' : '')}>
+    <Handle type="target" position={Position.Left} isConnectable={isConnectable} aria-label="上游连接点" />
+    <div className="node-title"><Terminal size={14} /><h3 title={task.title}>{task.title}</h3></div>
+    <div className="node-bottom">
+      <Status state={status} />
+      {task.dependencies.length > 0 && <span className="node-dependencies" title={task.dependencies.length + ' 个前置任务'}><GitBranch size={12} />{task.dependencies.length}</span>}
+    </div>
+    <Handle type="source" position={Position.Right} isConnectable={isConnectable} aria-label="下游连接点" />
+  </div>
+}
+
+const nodeTypes = { 'pocket-task': FlowNodeCard }
+
+function position(task: WorkflowTask, index: number) {
+  return task.position ?? { x: 34 + (index % 3) * 266, y: 70 + Math.floor(index / 3) * 176 }
+}
+
+interface FlowProps {
+  flow: WorkspaceWorkflow
+  workspace: Workspace
+  initialTask?: string
+  theme?: 'light' | 'dark'
+  notify: (message: string) => void
+  onOpenThread: (id: string, hostId: string, directory: string) => void
+  nativeRequests: CodexEvent[]
+  onRemove: () => void
+}
+
+export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notify, onOpenThread, nativeRequests, onRemove }: FlowProps) {
+  const [tab, setTab] = useState<'canvas' | 'tasks' | 'runs'>('canvas')
+  const [taskId, setTaskId] = useState(initialTask || flow.tasks[0]?.id)
+  const [selectedRunId, setSelectedRunId] = useState<string>()
+  const [dialog, setDialog] = useState<'task' | 'settings' | 'delete-task' | 'delete-workflow' | 'reset' | null>(null)
+  const [draft, setDraft] = useState<WorkflowTask>()
+  const [busy, setBusy] = useState(false)
+  const runs = workspace.runs.filter((run) => run.workflowId === flow.id)
+  const running = runs.find((run) => run.status === 'running')
+  const selectedRun = runs.find((run) => run.id === selectedRunId) ?? runs[0]
+  const host = workspace.hosts.find((item) => item.id === flow.hostId) ?? workspace.hosts[0]
+  const task = flow.tasks.find((item) => item.id === taskId) ?? flow.tasks[0]
+  const activeRequest = nativeRequests.find((event) => event.runId && event.runId === task?.runId)
+  const canEdit = !running && !busy
+  const isComplete = flow.tasks.length > 0 && flow.tasks.every((item) => item.status === 'completed')
+
+  useEffect(() => { if (initialTask) { setTaskId(initialTask); setTab('canvas') } }, [initialTask])
+
+  const nodesForFlow = useMemo(() => flow.tasks.map((item, index): FlowNode => ({
+    id: item.id,
+    type: 'pocket-task',
+    position: position(item, index),
+    data: { task: item, status: visualStatus(item, flow.tasks) },
+    selected: item.id === task?.id,
+  })), [flow.tasks, task?.id])
+  const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>(nodesForFlow)
+  useEffect(() => setNodes(nodesForFlow), [nodesForFlow, setNodes])
+
+  const edges = useMemo(() => flow.tasks.flatMap((target) => target.dependencies.map((source): Edge => {
+    const upstream = flow.tasks.find((node) => node.id === source)
+    const highlighted = task?.id === source || task?.id === target.id
+    const palette = edgeColors[theme]
+    const color = highlighted ? palette.selected : upstream?.status === 'completed' ? palette.completed : palette.idle
+    return {
+      id: source + '→' + target.id,
+      source,
+      target: target.id,
+      type: 'smoothstep',
+      animated: upstream?.status === 'running',
+      style: { stroke: color, strokeWidth: highlighted ? 1.55 : 1.25 },
+      markerEnd: { type: MarkerType.ArrowClosed, color, width: 12, height: 12 },
+    }
+  })), [flow.tasks, task?.id, theme])
+
+  async function update(next: WorkspaceWorkflow) {
+    setBusy(true)
+    try { await pocket.saveWorkflow(next); return true }
+    catch (error) { notify(errorText(error)); return false }
+    finally { setBusy(false) }
+  }
+
+  function addTask() {
+    setDraft({ id: crypto.randomUUID(), title: '', prompt: '', dependencies: [], status: 'ready' })
+    setDialog('task')
+  }
+
+  async function saveTask(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!draft || !draft.title.trim() || !draft.prompt.trim()) return
+    const prior = flow.tasks.find(({ id }) => id === draft.id)
+    const changed = prior && prior.prompt !== draft.prompt
+    const edited = { ...draft, title: draft.title.trim(), prompt: draft.prompt.trim() }
+    const tasks = prior ? flow.tasks.map((item) => item.id === draft.id ? edited : item) : [...flow.tasks, edited]
+    if (await update({ ...flow, tasks: changed ? resetDownstream(tasks, draft.id) : tasks })) {
+      setTaskId(draft.id)
+      setDialog(null)
+    }
+  }
+
+  function addDependency(source: string, target: string) {
+    if (!canEdit) return
+    if (flow.tasks.find(({ id }) => id === target)?.dependencies.includes(source)) return
+    try {
+      const next = connectTasks(flow.tasks, source, target)
+      void update({ ...flow, tasks: resetDownstream(next, target) })
+    } catch (error) { notify(errorText(error)) }
+  }
+
+  function onConnect(connection: Connection) {
+    addDependency(connection.source, connection.target)
+  }
+
+  async function start(target?: string) {
+    setBusy(true)
+    try {
+      const run = await pocket.runWorkflow({ id: flow.id, taskId: target })
+      setSelectedRunId(run.id)
+    } catch (error) { notify(errorText(error)) }
+    finally { setBusy(false) }
+  }
+
+  function reset() {
+    void update({ ...flow, tasks: flow.tasks.map(resetTask) }).then((success) => { if (success) setDialog(null) })
+  }
+
+  async function saveSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const fields = new FormData(event.currentTarget)
+    const nextHost = String(fields.get('host'))
+    const directory = String(fields.get('directory')).trim() || (workspace.hosts.find(({ id }) => id === nextHost)?.cwd ?? '')
+    const next = {
+      ...flow,
+      name: String(fields.get('name')).trim(),
+      description: String(fields.get('description')).trim(),
+      hostId: nextHost,
+      directory,
+      concurrency: Number(fields.get('concurrency')),
+      tasks: nextHost !== flow.hostId || directory !== flow.directory ? flow.tasks.map(resetTask) : flow.tasks,
+    }
+    if (await update(next)) setDialog(null)
+  }
+
+  const closeDialog = () => setDialog(null)
+  const statusComplete = flow.tasks.filter((item) => item.status === 'completed').length
+  const failed = flow.tasks.filter((item) => item.status === 'failed' || item.status === 'blocked').length
+  const taskDirectory = flow.directory || host.cwd
+
+  return <div className="flow-page">
+    <header className="workflow-header">
+      <div className="workflow-heading">
+        <div className="workflow-title">
+          <h1 title={flow.name}>{flow.name}</h1>
+          {flow.description && <p title={flow.description}>{flow.description}</p>}
+        </div>
+        <div className="workflow-actions">
+          <button className="icon-button" onClick={() => void pocket.exportWorkflowMarkdown(flow.id).catch((error) => notify(errorText(error)))} title="导出进度 Markdown" aria-label="导出进度 Markdown"><Download size={16} /></button>
+          <button className="icon-button" onClick={() => setDialog('settings')} disabled={!canEdit} title="工作流设置" aria-label="工作流设置"><Settings2 size={16} /></button>
+          {running ? <button className="button danger" onClick={() => void pocket.stopWorkflow(flow.id).catch((error) => notify(errorText(error)))}><Square size={14} />停止</button>
+            : isComplete ? <button className="button secondary" onClick={() => setDialog('reset')}><History size={15} />重置任务</button>
+              : <button className="button primary" disabled={!flow.tasks.length || busy} onClick={() => void start()}><Play size={15} fill="currentColor" />运行工作流</button>}
+        </div>
+      </div>
+      <div className="workflow-meta">
+        <span className="workflow-host" title={host.name}><Terminal size={13} /><span>{host.name}</span></span>
+        <span className="workflow-directory" title={taskDirectory}><Folder size={13} /><span>{basename(taskDirectory) || '未指定目录'}</span></span>
+        <span><GitBranch size={13} />并行上限 {flow.concurrency}</span>
+        <span className="workflow-progress">
+          <span className="workflow-progress-track" aria-hidden="true"><span style={{ width: (flow.tasks.length ? statusComplete / flow.tasks.length * 100 : 0) + '%' }} /></span>
+          {statusComplete} / {flow.tasks.length} 完成
+        </span>
+      </div>
+    </header>
+
+    <div className="flow-frame">
+      <div className="flow-toolbar">
+        <div className="flow-tabs" role="tablist" aria-label="工作流视图">
+          <button className={tab === 'canvas' ? 'active' : ''} role="tab" aria-selected={tab === 'canvas'} onClick={() => setTab('canvas')}><Network size={15} />画布</button>
+          <button className={tab === 'tasks' ? 'active' : ''} role="tab" aria-selected={tab === 'tasks'} onClick={() => setTab('tasks')}><ListChecks size={15} />任务</button>
+          <button className={tab === 'runs' ? 'active' : ''} role="tab" aria-selected={tab === 'runs'} onClick={() => setTab('runs')}><History size={15} />运行记录</button>
+        </div>
+        <div className="flow-toolbar-actions">
+          {failed > 0 && <span className="flow-error-count" title={failed + ' 个任务需要处理'}>{failed} 个任务需要处理</span>}
+          <button className="button secondary compact" disabled={!canEdit} onClick={addTask}><Plus size={15} />添加任务</button>
+        </div>
+      </div>
+      {tab === 'canvas' && <div className="flow-workbench">
+        <div className="flow-canvas">
+          {flow.tasks.length ? <ReactFlow<FlowNode>
+            nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
+            onNodeClick={(_event, node) => setTaskId(node.id)}
+            onNodeDragStop={(_event, node) => { void update({ ...flow, tasks: flow.tasks.map((item) => item.id === node.id ? { ...item, position: node.position } : item) }) }}
+            onConnect={onConnect} minZoom={0.25} maxZoom={1.65} fitView fitViewOptions={{ padding: 0.2, maxZoom: 1.12 }}
+            connectionLineStyle={{ stroke: 'var(--teal)', strokeWidth: 1.55 }}
+            nodesDraggable={canEdit} nodesConnectable={canEdit} deleteKeyCode={null} proOptions={{ hideAttribution: true }} forceColorMode={theme}
+          >
+            <Background variant={BackgroundVariant.Dots} color="var(--flow-grid)" gap={22} size={1} />
+            <Controls showInteractive={false} position="bottom-left" orientation="horizontal" aria-label="画布缩放" />
+          </ReactFlow> : <div className="center-state canvas-empty"><Network size={22} /><h2>暂无任务</h2><p>添加任务后，可拖动连接点安排执行顺序。</p><button className="button secondary" onClick={addTask}><Plus size={15} />添加任务</button></div>}
+        </div>
+        {task && <TaskInspector key={task.id} task={task} flow={flow} run={selectedRun} canEdit={canEdit}
+          request={activeRequest} notify={notify} onSelect={setTaskId}
+          onEdit={() => { setDraft(task); setDialog('task') }}
+          onDelete={() => setDialog('delete-task')} onStart={() => void start(task.id)}
+          onOpenThread={() => { if (task.sessionId) onOpenThread(task.sessionId, flow.hostId, taskDirectory) }}
+          onConnect={(source) => addDependency(source, task.id)}
+          onDisconnect={(source) => { void update({ ...flow, tasks: resetDownstream(disconnectTasks(flow.tasks, source, task.id), task.id) }) }} />}
+      </div>}
+      {tab === 'tasks' && <div className="flow-table-contain"><TasksTable tasks={flow.tasks.map((item) => ({ task: item, flow }))} onOpen={(_flowId, selected) => { setTaskId(selected); setTab('canvas') }} /></div>}
+      {tab === 'runs' && <RunHistory runs={runs} selected={selectedRun} directory={taskDirectory} onSelect={setSelectedRunId} onOpenThread={onOpenThread} />}
+    </div>
+
+    {dialog === 'task' && draft && <Dialog title={flow.tasks.some(({ id }) => id === draft.id) ? '编辑任务' : '添加 Codex 任务'} onClose={closeDialog}>
+      <form className="form-stack" onSubmit={saveTask}>
+        <label>任务名称<input autoFocus required maxLength={80} value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} placeholder="例：核对评估脚本" /></label>
+        <label>Codex 指令<textarea rows={6} required value={draft.prompt} onChange={(event) => setDraft({ ...draft, prompt: event.target.value })} placeholder="描述目标、需要检查的文件和验收条件…" /></label>
+        <div className="form-actions"><button className="button secondary" type="button" onClick={closeDialog}>取消</button><button disabled={busy} className="button primary" type="submit">保存任务</button></div>
+      </form>
+    </Dialog>}
+    {dialog === 'settings' && <Dialog title="工作流设置" onClose={closeDialog}>
+      <WorkflowSettings flow={flow} workspace={workspace} notify={notify} onSave={saveSettings} busy={busy} onRemove={() => setDialog('delete-workflow')} />
+    </Dialog>}
+    {dialog === 'delete-task' && task && <Dialog title="移除此任务？" onClose={closeDialog}>
+      <div className="form-stack"><p>将移除「{task.title}」和关联依赖，既有执行记录仍可查看。</p><div className="form-actions">
+        <button className="button secondary" onClick={closeDialog}>取消</button>
+        <button className="button danger" onClick={() => {
+          const next = resetDownstream(flow.tasks, task.id).filter(({ id }) => id !== task.id)
+            .map((item) => ({ ...item, dependencies: item.dependencies.filter((id) => id !== task.id) }))
+          void update({ ...flow, tasks: next }).then((success) => { if (success) setDialog(null) })
+        }}>移除任务</button>
+      </div></div>
+    </Dialog>}
+    {dialog === 'delete-workflow' && <Dialog title="移除此工作流？" onClose={closeDialog}>
+      <div className="form-stack"><p>将移除「{flow.name}」及其中的任务。</p><div className="form-actions">
+        <button className="button secondary" onClick={closeDialog}>取消</button>
+        <button className="button danger" onClick={() => void pocket.removeWorkflow(flow.id).then(() => { setDialog(null); onRemove() }).catch((error) => notify(errorText(error)))}>移除工作流</button>
+      </div></div>
+    </Dialog>}
+    {dialog === 'reset' && <Dialog title="重置任务状态？" onClose={closeDialog}>
+      <div className="form-stack"><p>下一次运行会为每个任务创建新会话。你仍可查看以前的运行记录。</p><div className="form-actions">
+        <button className="button secondary" onClick={closeDialog}>取消</button><button disabled={busy} className="button primary" onClick={reset}>重置状态</button>
+      </div></div>
+    </Dialog>}
+  </div>
+}
+
+function resetTask(task: WorkflowTask): WorkflowTask {
+  return { ...task, status: task.dependencies.length ? 'backlog' : 'ready', error: undefined, runId: undefined, sessionId: undefined, attempts: undefined }
+}
+
+function resetDownstream(tasks: WorkflowTask[], id: string) {
+  const reset = new Set([id])
+  let previousSize = 0
+  while (previousSize !== reset.size) {
+    previousSize = reset.size
+    for (const task of tasks) if (task.dependencies.some((source) => reset.has(source))) reset.add(task.id)
+  }
+  return tasks.map((task) => reset.has(task.id) ? resetTask(task) : task)
+}
+
+function WorkflowSettings({ flow, workspace, busy, onSave, onRemove, notify }: {
+  flow: WorkspaceWorkflow; workspace: Workspace; busy: boolean; onSave: (event: FormEvent<HTMLFormElement>) => void; onRemove: () => void; notify: (message: string) => void
+}) {
+  const [hostId, setHostId] = useState(flow.hostId)
+  const [directory, setDirectory] = useState(flow.directory)
+  const host = workspace.hosts.find(({ id }) => id === hostId)
+  return <form className="form-stack" onSubmit={onSave}>
+    <label>名称<input name="name" defaultValue={flow.name} autoFocus required maxLength={100} /></label>
+    <label>说明<textarea name="description" defaultValue={flow.description} rows={2} maxLength={400} /></label>
+    <label>执行环境<select name="host" value={hostId} onChange={(event) => { setHostId(event.target.value); setDirectory(workspace.hosts.find(({ id }) => id === event.target.value)?.cwd ?? '') }}>{workspace.hosts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+    <label>项目目录<div className="input-row"><input name="directory" value={directory} onChange={(event) => setDirectory(event.target.value)} placeholder={host?.cwd} />
+      {!host?.alias && <button className="button secondary" type="button" onClick={() => void pocket.chooseDirectory().then((value) => { if (value) setDirectory(value) }).catch((error) => notify(errorText(error)))}><Folder size={15} />选择</button>}</div></label>
+    <label>最大并行数<input name="concurrency" type="number" min={1} max={8} defaultValue={flow.concurrency} required /></label>
+    <button className="button secondary" onClick={() => void pocket.showWorkflowMarkdown(flow.id).catch((error) => notify(errorText(error)))} type="button"><FileText size={14} />在 Finder 中显示 Markdown</button>
+    <div className="form-actions"><button className="button danger text-button push-left" onClick={onRemove} type="button"><Trash2 size={14} />移除工作流</button><button className="button primary" disabled={busy} type="submit">保存设置</button></div>
+  </form>
+}
+
+function TaskInspector({ task, flow, run, canEdit, request, notify, onSelect, onEdit, onDelete, onStart, onOpenThread, onConnect, onDisconnect }: {
+  task: WorkflowTask; flow: WorkspaceWorkflow; run?: WorkflowRun; canEdit: boolean; request?: CodexEvent; notify: (message: string) => void;
+  onSelect: (id: string) => void; onEdit: () => void; onDelete: () => void; onStart: () => void; onOpenThread: () => void;
+  onConnect: (id: string) => void; onDisconnect: (id: string) => void
+}) {
+  const [adding, setAdding] = useState(false)
+  const [addingId, setAddingId] = useState('')
+  const activity = run?.activity[task.id] ?? []
+  const ready = visualStatus(task, flow.tasks)
+  const choices = flow.tasks.filter((item) => item.id !== task.id && !task.dependencies.includes(item.id))
+  return <aside className="task-inspector" aria-label="任务详情">
+    <header className="inspector-heading">
+      <div><h2>{task.title}</h2><Status state={ready} /></div>
+      <button className="icon-button" title="编辑任务" aria-label="编辑任务" disabled={!canEdit} onClick={onEdit}><Pencil size={14} /></button>
+    </header>
+    <div className="inspector-scroll">
+      <div className="inspector-section"><h3>Codex 指令</h3><p className="task-prompt">{task.prompt}</p></div>
+      <div className="inspector-section">
+        <h3>前置任务{canEdit && choices.length > 0 && <button className="icon-button" onClick={() => setAdding(!adding)} aria-label="添加前置任务" title="添加前置任务"><Plus size={14} /></button>}</h3>
+        {task.dependencies.length === 0 && <p className="quiet">无</p>}
+        {task.dependencies.map((id) => {
+          const upstream = flow.tasks.find((item) => item.id === id)
+          return <div key={id} className="dependency-row"><button onClick={() => onSelect(id)}><GitBranch size={13} />{upstream?.title ?? '未知任务'}</button>
+            {canEdit && <button className="icon-button" onClick={() => onDisconnect(id)} aria-label={'移除依赖 ' + upstream?.title}><X size={13} /></button>}</div>
+        })}
+        {adding && <div className="input-row compact-row"><select aria-label="选择前置任务" value={addingId} onChange={(event) => setAddingId(event.target.value)}><option value="">选择任务</option>{choices.map((item) => <option value={item.id} key={item.id}>{item.title}</option>)}</select>
+          <button className="button secondary compact" disabled={!addingId} onClick={() => { onConnect(addingId); setAddingId(''); setAdding(false) }}>连接</button></div>}
+      </div>
+      {task.error && <p className="inspector-error">{task.error}</p>}
+      {request && <NativeRequest request={request} notify={notify} />}
+      {activity.length > 0 && <div className="inspector-section"><h3>最新活动</h3><div className="activity-preview">{activity.at(-1)?.text}</div></div>}
+    </div>
+    <div className="inspector-footer">
+      {task.sessionId && <button className="button secondary" onClick={onOpenThread}>打开会话<ArrowUpRight size={14} /></button>}
+      {canEdit && task.status !== 'completed' && <button className="button primary" onClick={onStart}><Play size={14} />{task.status === 'failed' || task.status === 'cancelled' ? '重试任务' : '运行任务'}</button>}
+      {canEdit && <button className="icon-button delete-icon" onClick={onDelete} title="移除任务" aria-label="移除任务"><Trash2 size={14} /></button>}
+    </div>
+  </aside>
+}
+
+function NativeRequest({ request, notify }: { request: CodexEvent; notify: (message: string) => void }) {
+  if (request.id === undefined || !request.method) return null
+  const id = request.id
+  return <RequestCard key={String(id)} request={{ id: String(id), method: request.method, params: request.params ?? {} }}
+    reply={async (response) => {
+      try { await pocket.respondToRequest({ host: request.host, id, response }) }
+      catch (error) { notify(errorText(error)); throw error }
+    }} />
+}
+
+export function TaskList({ workspace, onOpen }: { workspace: Workspace; onOpen: (flowId: string, taskId: string) => void }) {
+  const [filter, setFilter] = useState('all')
+  const entries = workspace.workflows.flatMap((flow) => flow.tasks.map((task) => ({ flow, task })))
+  const filtered = entries.filter(({ flow, task }) => filter === 'all' || visualStatus(task, flow.tasks) === filter)
+
+  return <div className="page-scroll task-page">
+    <header className="task-page-heading"><h1>全部任务</h1></header>
+    <div className="task-list-frame">
+      <div className="task-list-top"><strong>{filtered.length} 个任务</strong><label>状态<select value={filter} onChange={(event) => setFilter(event.target.value)}><option value="all">全部</option>
+        {Object.entries(stateInfo).map(([value, state]) => <option key={value} value={value}>{state.label}</option>)}</select></label></div>
+      <TasksTable tasks={filtered} onOpen={onOpen} />
+    </div>
+  </div>
+}
+
+function TasksTable({ tasks, onOpen }: { tasks: { task: WorkflowTask; flow: WorkspaceWorkflow }[]; onOpen: (flowId: string, taskId: string) => void }) {
+  if (!tasks.length) return <div className="center-state moderate"><ListChecks size={24} /><h2>暂无任务</h2></div>
+  return <div className="task-table" role="table" aria-label="任务">
+    <div className="task-table-row table-header" role="row"><span role="columnheader">任务</span><span role="columnheader">工作流</span><span role="columnheader">状态</span><span role="columnheader">前置任务</span><span /></div>
+    {tasks.map(({ task, flow }) => <button className="task-table-row" key={flow.id + task.id} onClick={() => onOpen(flow.id, task.id)}>
+      <span><Terminal size={15} /><strong title={task.title}>{task.title}</strong></span><span title={flow.name}>{flow.name}</span><span><Status state={visualStatus(task, flow.tasks)} /></span><span>{task.dependencies.length}</span><ArrowDownRight size={15} />
+    </button>)}
+  </div>
+}
+
+function RunHistory({ runs, selected, directory, onSelect, onOpenThread }: {
+  runs: WorkflowRun[]; selected?: WorkflowRun; directory: string; onSelect: (id: string) => void; onOpenThread: FlowProps['onOpenThread']
+}) {
+  if (!selected) return <div className="center-state moderate"><History size={25} /><h2>尚无运行记录</h2><p>启动工作流后，任务结果和 Codex 会话会显示在这里。</p></div>
+  return <div className="run-layout">
+    <div className="run-list" aria-label="历史运行">
+      {runs.map((run) => <button key={run.id} className={selected.id === run.id ? 'run-entry selected' : 'run-entry'} onClick={() => onSelect(run.id)}>
+        <Activity size={16} /><span><strong>{shortDate.format(run.startedAt)}</strong><small>{recordStatus[run.status]}</small></span><ArrowRight size={13} />
+      </button>)}
+    </div>
+    <div className="run-details">
+      <div className="run-heading"><strong>{selected.title}</strong><span>{recordStatus[selected.status]} · {shortDate.format(selected.startedAt)}</span></div>
+      {selected.error && <p className="inspector-error">{selected.error}</p>}
+      {selected.tasks.map((task) => <details className="run-task" key={task.id}>
+        <summary><FileText size={15} /><strong>{task.title}</strong><Status state={visualStatus(task, selected.tasks)} /></summary>
+        <div className="run-task-details">
+          {task.error && <p className="inspector-error">{task.error}</p>}
+          {task.sessionId && <button className="button secondary compact" onClick={() => onOpenThread(task.sessionId!, selected.hostId, selected.directory || directory)}><ArrowUpRight size={14} />打开 Codex 会话</button>}
+          {(selected.activity[task.id] || []).map((entry, index) => <div className="run-log" key={index}><time>{clock.format(entry.time)}</time><p>{entry.text}</p></div>)}
+          {!task.sessionId && !selected.activity[task.id]?.length && <p className="quiet">暂无活动</p>}
+        </div>
+      </details>)}
+    </div>
+  </div>
+}

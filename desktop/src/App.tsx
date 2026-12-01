@@ -1,0 +1,700 @@
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import type { CSSProperties, FormEvent } from 'react'
+import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Boxes, ChevronDown, Columns2, Layers3,
+  CircleCheck, Command, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
+  Settings2, Terminal, Users, X, Zap } from 'lucide-react'
+import { basename, pocket } from './desktop'
+import type { AppearancePatch, ArtifactSource, CodexEvent, CodexStatus, HostProfile, LocalProject, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDraft, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
+import type { TaskComposerSeed } from './TaskComposer'
+import Sessions from './Sessions'
+import { Dialog, errorText } from './components'
+import { Appearance } from './Appearance'
+import { EditorWorkspace, useEditorWorkspace } from './EditorWorkspace'
+import { DocumentPane } from './DocumentPane'
+import { useImageWindows } from './ImageWindows'
+import { useResizableSidebar } from './ResizableSidebar'
+import { artifactKey, artifactName } from './sessionArtifacts'
+
+const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
+const WorkHub = lazy(() => import('./WorkHub').then(({ WorkHub }) => ({ default: WorkHub })))
+const TaskComposer = lazy(() => import('./TaskComposer').then(({ TaskComposer }) => ({ default: TaskComposer })))
+const Automations = lazy(() => import('./Automations').then(({ Automations }) => ({ default: Automations })))
+const TeamWorkspace = lazy(() => import('./TeamWorkspace').then(({ TeamWorkspace }) => ({ default: TeamWorkspace })))
+
+type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'workspace' | 'hosts' | 'settings'
+type SessionSelection = { id: string; directory: string; title?: string }
+type ChatTab = { id: string; title: string; kind: 'chat'; threadId?: string; directory?: string; request?: string; restore?: boolean }
+type DocumentTab = { id: string; title: string; kind: 'document'; source: ArtifactSource }
+type WorkspaceTab = ChatTab | DocumentTab
+type WorkComposerRequest = { workspaceId: string; seed: TaskComposerSeed; linkDirectory: boolean; resolve: (saved: boolean) => void }
+
+const starterChat: ChatTab = { id: 'primary-chat', title: '新建会话', kind: 'chat', restore: true }
+
+function projectDirectory(directory: string) {
+  return directory.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+}
+
+function chatProject(projects: LocalProject[], workspaceId: string, hostId: string, directory: string) {
+  if (!directory) return
+  const current = projectDirectory(directory)
+  return projects.filter((project) => {
+    if (project.workspaceId !== workspaceId || project.hostId !== hostId || !project.directory) return false
+    const root = projectDirectory(project.directory)
+    return current === root || current.startsWith(root.endsWith('/') ? root : root + '/')
+  }).sort((a, b) => b.directory.length - a.directory.length)[0]
+}
+
+function newChat(selection?: SessionSelection): ChatTab {
+  return {
+    id: selection ? 'thread:' + selection.id : crypto.randomUUID(),
+    title: selection?.title || '新建会话',
+    kind: 'chat',
+    threadId: selection?.id,
+    directory: selection?.directory,
+    request: selection ? crypto.randomUUID() : undefined,
+  }
+}
+type Modal = 'new-flow' | 'search' | 'connection' | 'window-name' | null
+const demoHost: HostProfile = { id: 'demo', name: '离线演示', alias: 'pocket-demo', cwd: '/demo/codex-pocket' }
+const mainNavigation = [
+  { id: 'tasks', label: '工作', icon: ListChecks },
+  { id: 'flows', label: '工作流', icon: GitBranch },
+  { id: 'sessions', label: '会话', icon: MessageSquare },
+  { id: 'automations', label: '自动化', icon: Zap },
+  { id: 'team', label: '团队', icon: Users },
+] as const
+const navigation = [
+  ...mainNavigation,
+  { id: 'workspace', label: '工作区设置', icon: Layers3 },
+  { id: 'hosts', label: '执行环境', icon: Server },
+  { id: 'settings', label: '外观设置', icon: Settings2 },
+] as const
+
+function Logo({ size = 21 }: { size?: number }) {
+  return <span className="brand-mark"><Boxes size={size} strokeWidth={1.8} /></span>
+}
+
+export default function App() {
+  const [workspace, setWorkspace] = useState<Workspace>()
+  const [team, setTeam] = useState<TeamData>()
+  const [work, setWork] = useState<WorkData>()
+  const [workComposer, setWorkComposer] = useState<WorkComposerRequest>()
+  const workComposerRef = useRef<WorkComposerRequest | undefined>(undefined)
+  const chatDirectory = useRef(new Map<string, string>())
+  const [scopeId, setScopeId] = useState(() => window.localStorage.getItem('pocket.workspaceScope') || 'personal')
+  const [managementError, setManagementError] = useState('')
+  const [wakeWorkId, setWakeWorkId] = useState<string>()
+  const [view, setView] = useState<View>('sessions')
+  const [windowContext, setWindowContext] = useState<WindowContext>()
+  const rememberingProject = useRef(false)
+  const [systemLight, setSystemLight] = useState(() => matchMedia('(prefers-color-scheme: light)').matches)
+  const [sidebarHidden, setSidebarHidden] = useState<boolean>()
+  const editor = useEditorWorkspace<WorkspaceTab>(starterChat)
+  const [catalogTarget, setCatalogTarget] = useState<HTMLElement | null>(null)
+  const { openImage, imageWindows } = useImageWindows()
+  const workflowSidebar = useResizableSidebar({ initial: 218, label: '调整工作流侧栏宽度', storageKey: 'pocket.workflow.sidebarWidth' })
+  const chatSidebar = useResizableSidebar({ initial: 228, label: '调整会话侧栏宽度', storageKey: 'pocket.chat.sidebarWidth' })
+  const [flowId, setFlowId] = useState<string>('')
+  const [hostId, setHostId] = useState('local')
+  const [selectedTask, setSelectedTask] = useState<string>()
+  const [modal, setModal] = useState<Modal>(null)
+  const [search, setSearch] = useState('')
+  const [hint, setHint] = useState('')
+  const [fatal, setFatal] = useState('')
+  const [health, setHealth] = useState<CodexStatus>()
+  const [sshHosts, setSshHosts] = useState<SshHost[]>([])
+  const [sshLoading, setSshLoading] = useState(false)
+  const [sshError, setSshError] = useState('')
+  const [connecting, setConnecting] = useState<string>()
+  const [nativeRequests, setNativeRequests] = useState<CodexEvent[]>([])
+  const notify = useCallback((message: string) => setHint(message), [])
+  const closeModal = useCallback(() => { setModal(null); setSearch('') }, [])
+
+  const refreshSsh = useCallback(async () => {
+    setSshLoading(true)
+    setSshError('')
+    try { setSshHosts(await pocket.listSshHosts()) }
+    catch (error) { setSshError(errorText(error)) }
+    finally { setSshLoading(false) }
+  }, [])
+
+  useEffect(() => {
+    if (pocket && (view === 'hosts' || modal === 'connection')) void refreshSsh()
+  }, [modal, refreshSsh, view])
+
+  useEffect(() => {
+    if (!pocket) {
+      setFatal('请从 macOS App 打开此工作台。')
+      return
+    }
+    const unsubscribe = pocket.onWorkspace(setWorkspace)
+    const unsubscribeWindow = pocket.onWindowChanged(setWindowContext)
+    void pocket.getWindowContext().then((context) => {
+      const launch = context.launch
+      setHostId(launch?.hostId || (context.primary ? window.localStorage.getItem('pocket.host') : '') || 'local')
+      if (launch?.threadId) editor.reset(newChat({ id: launch.threadId, directory: launch.directory || '' }))
+      setWindowContext(context)
+    }).catch((error) => setFatal(errorText(error)))
+    const stopListening = pocket.onCodexEvent((event) => {
+      if (event.type === 'request') {
+        setNativeRequests((previous) => [...previous.filter((item) => item.id !== event.id || item.host !== event.host), event])
+      }
+      if (event.type === 'requestResolved') {
+        setNativeRequests((previous) => previous.filter((item) => item.id !== event.id || item.host !== event.host))
+      }
+      if (event.type === 'status' && event.status !== 'running') {
+        setNativeRequests((previous) => previous.filter((item) => item.runId !== event.runId))
+      }
+    })
+    void pocket.loadWorkspace().then(setWorkspace).catch((error) => setFatal(errorText(error)))
+    const stopTeam = pocket.onTeam(setTeam)
+    const stopWork = pocket.onWork(setWork)
+    void pocket.loadTeam().then(setTeam).catch((error) => setManagementError(errorText(error)))
+    void pocket.loadWork().then(setWork).catch((error) => setManagementError(errorText(error)))
+    return () => { unsubscribe(); unsubscribeWindow(); stopListening(); stopTeam(); stopWork() }
+  }, [])
+
+  const activeHost = hostId === demoHost.id ? demoHost : workspace?.hosts.find((item) => item.id === hostId) ?? workspace?.hosts[0]
+  useEffect(() => {
+    if (!activeHost || !windowContext) return
+    let current = true
+    setHealth(undefined)
+    if (windowContext.primary) window.localStorage.setItem('pocket.host', activeHost.id)
+    void pocket.status({ host: activeHost.alias || undefined }).then((result) => { if (current) setHealth(result) })
+      .catch(() => { if (current) setHealth({ available: false }) })
+    return () => { current = false }
+  }, [activeHost?.id, activeHost?.alias, activeHost?.name, windowContext?.primary])
+
+  const windowName = windowContext?.name || windowContext?.projectName || ''
+  useEffect(() => {
+    const name = windowName || activeHost?.name
+    document.title = name ? 'Codex Pocket — ' + name : 'Codex Pocket'
+  }, [windowName, activeHost?.name])
+
+  const effectiveTheme = windowContext?.theme === 'system' ? (systemLight ? 'light' : 'dark') : windowContext?.theme ?? 'dark'
+  useEffect(() => {
+    const preference = matchMedia('(prefers-color-scheme: light)')
+    const changed = (event: MediaQueryListEvent) => setSystemLight(event.matches)
+    preference.addEventListener('change', changed)
+    return () => preference.removeEventListener('change', changed)
+  }, [])
+  useEffect(() => {
+    const size = windowContext?.fontSize ?? 14
+    document.documentElement.dataset.theme = effectiveTheme
+    document.documentElement.style.fontSize = size + 'px'
+    document.documentElement.style.setProperty('--font-scale', String(size / 14))
+  }, [effectiveTheme, windowContext?.fontSize])
+
+  const activeChat = editor.activeTab?.kind === 'chat' ? editor.activeTab : undefined
+  const openWindow = useCallback((selection?: SessionSelection) => {
+    void pocket.newWindow({
+      hostId: activeHost?.id,
+      threadId: selection?.id ?? activeChat?.threadId,
+      directory: selection?.directory || activeChat?.directory || activeHost?.cwd,
+    }).catch((error) => notify(errorText(error)))
+  }, [activeHost?.id, activeHost?.cwd, activeChat, notify])
+
+  const splitChat = useCallback((direction: 'right' | 'bottom') => {
+    setView('sessions')
+    const selected = editor.activeTab
+    const tab = selected?.kind === 'chat'
+      ? { ...selected, id: crypto.randomUUID(), restore: false }
+      : selected
+    editor.splitActive(direction, tab)
+  }, [editor.activeTab, editor.splitActive])
+
+  const closeActiveTab = useCallback(() => {
+    const group = editor.groups.find(({ id }) => id === editor.activeGroupId && editor.activeTab)
+      ?? editor.groups.find(({ tabs }) => tabs.length > 0)
+    const tab = group?.activeTabId ?? group?.tabs[0]?.id
+    if (tab && group) editor.closeTab(tab, group.id)
+    else void pocket.closeWindow().catch((error) => notify(errorText(error)))
+  }, [editor.groups, editor.activeGroupId, editor.activeTab, editor.closeTab, notify])
+
+  useEffect(() => {
+    if (!pocket) return
+    return pocket.onWindowAction((action) => {
+      if (action === 'new-window') openWindow()
+      if (action === 'close-tab') closeActiveTab()
+      if (action === 'toggle-sidebar') setSidebarHidden((value) => !value)
+      if (action === 'toggle-split') splitChat('right')
+      if (action === 'settings') { closeModal(); setView('settings') }
+    })
+  }, [closeModal, openWindow, splitChat, closeActiveTab])
+
+  const updateAppearance = useCallback((patch: AppearancePatch) => {
+    void pocket.updateAppearance(patch).then(setWindowContext).catch((error) => notify(errorText(error)))
+  }, [notify])
+
+  const rememberProject = useCallback((selection: SessionSelection) => {
+    if (windowContext?.projectName || activeHost?.id === demoHost.id || !selection.title || rememberingProject.current) return
+    const project = [...(basename(selection.directory) || selection.title).trim()].slice(0, 80).join('')
+    if (!project) return
+    rememberingProject.current = true
+    void pocket.rememberWindowProject(project).then(setWindowContext).catch(() => {
+      rememberingProject.current = false
+    })
+  }, [windowContext?.projectName, activeHost?.id])
+
+
+  useEffect(() => {
+    const shortcuts = (event: KeyboardEvent) => {
+      if (navigator.platform.startsWith('Mac') && event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'w') {
+        event.preventDefault()
+        if (!event.repeat) closeActiveTab()
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setModal('search')
+      }
+    }
+    window.addEventListener('keydown', shortcuts)
+    return () => window.removeEventListener('keydown', shortcuts)
+  }, [closeActiveTab])
+
+  useEffect(() => {
+    if (!hint) return
+    const timer = setTimeout(() => setHint(''), 5000)
+    return () => clearTimeout(timer)
+  }, [hint])
+
+  if (!workspace || !windowContext) return <div className="initial-view"><Logo /><strong>Codex Pocket</strong><span>{fatal || '正在打开工作台…'}</span></div>
+
+  const scope = team?.workspaces.find(({ id }) => id === scopeId) ?? team?.workspaces[0]
+  const workspaceId = scope?.id ?? 'personal'
+  const scopedWorkflows = workspace.workflows.filter((item) => (item.workspaceId || 'personal') === workspaceId)
+  const scopedWorkspace = { ...workspace, workflows: scopedWorkflows,
+    runs: workspace.runs.filter((run) => scopedWorkflows.some((item) => item.id === run.workflowId)) }
+  const flow = scopedWorkflows.find((item) => item.id === flowId) ?? scopedWorkflows[0]
+  const host = activeHost ?? workspace.hosts[0]
+  const runs = workspace.runs.filter((run) => run.status === 'running')
+  const unsavedSsh = sshHosts.filter(({ alias }) => !workspace.hosts.some((item) => item.alias.toLowerCase() === alias.toLowerCase()))
+
+  function navigate(next: View) {
+    if (next === 'automations') setWakeWorkId(undefined)
+    setView(next)
+  }
+
+  function openWorkComposer(options: { text?: string; directory?: string; project?: LocalProject; status?: WorkStatus } = {}) {
+    if (workComposerRef.current) return Promise.resolve(false)
+    if (!team) {
+      notify(managementError || '工作区正在打开，请稍后再试。')
+      return Promise.resolve(false)
+    }
+    const activePane = activeChat ?? editor.groups
+      .map((group) => group.tabs.find((tab): tab is ChatTab => tab.id === group.activeTabId && tab.kind === 'chat'))
+      .find(Boolean)
+    const directory = options.directory || (activePane && chatDirectory.current.get(host.id + ':' + activePane.id)) || activePane?.directory
+    const executionHost = host.id === demoHost.id ? undefined : host.id
+    const project = options.project || (executionHost && directory ? chatProject(team.projects, workspaceId, executionHost, directory) : undefined)
+    const seed: TaskComposerSeed = {
+      text: options.text,
+      hostId: project?.hostId || executionHost,
+      directory: options.project ? options.project.directory : executionHost ? directory || project?.directory || host.cwd : undefined,
+      projectId: project?.id,
+      status: options.status,
+    }
+    return new Promise<boolean>((resolve) => {
+      const request = { workspaceId, seed, linkDirectory: !!(executionHost && directory && !project), resolve }
+      workComposerRef.current = request
+      setWorkComposer(request)
+    })
+  }
+
+  function finishWorkComposer(saved: boolean) {
+    workComposerRef.current?.resolve(saved)
+    workComposerRef.current = undefined
+    setWorkComposer(undefined)
+  }
+
+  async function submitWork(draft: WorkDraft, dispatch: boolean) {
+    const request = workComposerRef.current
+    if (!request) return
+    const followsAgent = draft.assignee?.kind === 'agent' || draft.assignee?.kind === 'squad'
+    if (dispatch && !draft.hostId && !draft.projectId && !followsAgent) throw new Error('请在高级选项中选择执行环境。')
+    const linkCurrentProject = request.linkDirectory && draft.hostId === request.seed.hostId && draft.directory === request.seed.directory
+    const submission = { ...draft, workspaceId: request.workspaceId, linkCurrentProject }
+    if (dispatch) await pocket.enqueueWorkItem(submission)
+    else await pocket.saveWorkItem(submission)
+    finishWorkComposer(true)
+    notify(dispatch ? '任务已交给 Codex。' : '任务已保存。')
+  }
+
+  function selectWorkspace(id: string) {
+    setScopeId(id)
+    setSelectedTask(undefined)
+    setWakeWorkId(undefined)
+    window.localStorage.setItem('pocket.workspaceScope', id)
+  }
+
+  async function launchAgent(agent: TeamAgent, prompt: string, squadId?: string) {
+    const run = await pocket.launchAgent({ agentId: agent.id, prompt, squadId })
+    if (run.sessionId) openThread(run.sessionId, run.hostId, run.directory)
+  }
+
+  function selectHost(id: string) {
+    if (id !== hostId) editor.reset(starterChat)
+    setHostId(id)
+    navigate('sessions')
+    closeModal()
+  }
+
+  async function connectSsh(alias: string) {
+    setConnecting(alias)
+    try {
+      const { workspace: next, host: connectedHost } = await pocket.connectSshHost(alias)
+      setWorkspace(next)
+      selectHost(connectedHost.id)
+    } catch (error) { notify(errorText(error)) }
+    finally { setConnecting(undefined) }
+  }
+
+  function openFlow(id: string, taskId?: string) {
+    setFlowId(id)
+    setSelectedTask(taskId)
+    setView('flows')
+    closeModal()
+  }
+
+  function openThread(id: string, taskHostId: string, directory: string) {
+    if (!workspace?.hosts.some((profile) => profile.id === taskHostId)) {
+      notify('此运行的执行环境已移除。')
+      return
+    }
+    if (taskHostId !== hostId) editor.reset(newChat({ id, directory }))
+    else openChat({ id, directory })
+    setHostId(taskHostId)
+    setView('sessions')
+  }
+
+  async function createFlow(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const fields = new FormData(event.currentTarget)
+    const name = String(fields.get('name') ?? '').trim()
+    if (!name) return
+    const profile = workspace?.hosts.find((item) => item.id === fields.get('host')) ?? workspace!.hosts[0]
+    const newFlow: WorkspaceWorkflow = {
+      id: crypto.randomUUID(), name, tasks: [], hostId: profile.id, directory: profile.cwd,
+      description: String(fields.get('description') ?? '').trim(), concurrency: 2, createdAt: Date.now(), workspaceId,
+    }
+    try {
+      setWorkspace(await pocket.saveWorkflow(newFlow))
+      openFlow(newFlow.id)
+    } catch (error) { notify(errorText(error)) }
+  }
+
+  function openChat(selection: SessionSelection, groupId = editor.activeGroupId) {
+    const group = editor.groups.find((item) => item.id === groupId)
+    const existing = group?.tabs.find((tab) => tab.kind === 'chat' && tab.threadId === selection.id)
+    if (group && existing) {
+      editor.activateTab(group.id, existing.id)
+      return
+    }
+    const active = group?.tabs.find((tab) => tab.id === group.activeTabId)
+    if (active?.kind === 'chat' && !active.threadId) {
+      editor.updateTab(active.id, {
+        title: selection.title || '会话',
+        threadId: selection.id,
+        directory: selection.directory,
+        request: crypto.randomUUID(),
+      }, groupId)
+      return
+    }
+    editor.openTab(newChat(selection), { groupId })
+  }
+
+  function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], groupId = editor.activeGroupId) {
+    if (source.kind !== 'image') {
+      const existing = editor.groups.find((group) => group.tabs.some((tab) => tab.kind === 'document'))
+      editor.openTab({ id: 'artifact:' + artifactKey(source), title: artifactName(source), kind: 'document', source },
+        existing ? { groupId: existing.id } : { groupId, split: 'right' })
+      return
+    }
+    const items = gallery.filter((item) => item.kind === 'image')
+    const key = artifactKey(source)
+    const index = items.findIndex((item) => artifactKey(item) === key)
+    if (index === -1) items.push(source)
+    openImage(items.map((item) => {
+      const title = artifactName(item)
+      if (item.path.startsWith('data:image/')) return { src: item.path, title }
+      return { title, load: async () => {
+        const preview = await pocket.prepareArtifact(item)
+        const url = preview.url || preview.dataUrl
+        if (!url) throw new Error('没有可显示的图片内容。')
+        return url
+      } }
+    }), index === -1 ? items.length - 1 : index)
+  }
+
+  const visibleChats = editor.groups.flatMap((group) => group.tabs
+    .filter((tab) => tab.kind === 'chat' && tab.id === group.activeTabId)
+    .map((tab) => ({ groupId: group.id, tabId: tab.id })))
+  const catalogOwner = visibleChats.find(({ groupId }) => groupId === editor.activeGroupId) ?? visibleChats[0]
+  const restoreGroupId = editor.groups.find((group) => group.tabs.some((tab) => tab.kind === 'chat' && tab.restore))?.id
+
+  function droppedChat(payload: string) {
+    try {
+      const { id, title, directory } = JSON.parse(payload)
+      return typeof id === 'string' && typeof title === 'string' && typeof directory === 'string'
+        ? newChat({ id, title, directory }) : undefined
+    } catch { return undefined }
+  }
+
+  const isWindows = windowContext.platform === 'win32'
+  return <div className="app-shell" data-platform={windowContext.platform} style={{ '--window-color': windowContext.color ?? 'var(--chrome)' } as CSSProperties}>
+    <header className="titlebar">
+      <button type="button" className="titlebar-brand" title="双击重命名窗口" aria-label={windowName ? '重命名窗口 ' + windowName : '重命名窗口'}
+        onDoubleClick={() => setModal('window-name')}
+        onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setModal('window-name') }}>
+        Codex Pocket{windowName && <span className="titlebar-project"><span aria-hidden="true">—</span> {windowName}</span>}
+      </button>
+      <div className="titlebar-tools">
+        {scope && <div className="titlebar-scope" title="切换工作区"><Layers3 size={14} aria-hidden="true" />
+          <select aria-label="切换工作区" value={scope.id} onChange={(event) => {
+            if (event.target.value === '__settings__') navigate('workspace')
+            else selectWorkspace(event.target.value)
+          }}>
+            {team?.workspaces.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            <option value="__settings__">工作区设置…</option>
+          </select>
+        </div>}
+        <button className="icon-button" onClick={() => setSidebarHidden((value) => !value)}
+          aria-label={sidebarHidden ? '展开侧栏' : '收起侧栏'} title={sidebarHidden ? '展开侧栏' : '收起侧栏'}><PanelLeft size={16} /></button>
+        <button className="icon-button" onClick={() => splitChat('right')} aria-label="向右拆分会话" title="向右拆分会话"><Columns2 size={16} /></button>
+        <button className="icon-button" onClick={() => splitChat('bottom')} aria-label="向下拆分会话" title="向下拆分会话"><Rows2 size={16} /></button>
+        <button className="icon-button" onClick={() => openWindow()} aria-label="新建窗口" title={isWindows ? '新建窗口 Ctrl+N' : '新建窗口 ⌘N'}><SquarePlus size={16} /></button>
+        <button className="titlebar-search" onClick={() => setModal('search')} aria-label="搜索工作台" title={isWindows ? '搜索工作台 Ctrl+K' : '搜索工作台 ⌘K'}><Search size={15} /><span>搜索</span><kbd>{isWindows ? 'Ctrl+' : <Command size={10} />}K</kbd></button>
+        <span className="titlebar-separator" aria-hidden="true" />
+        <button className="titlebar-runtime" onClick={() => setModal('connection')} aria-label="切换 Codex 连接" title={health?.error || health?.version || '切换连接'}>
+          <span className={health?.available ? 'live-dot' : 'live-dot offline'} />
+          <span>{host.id === demoHost.id ? host.name : host.alias ? host.name : '本机'}</span><ChevronDown size={13} />
+        </button>
+      </div>
+    </header>
+    <div className="app-body">
+      <aside className="rail" aria-label="主导航">
+        <button className="rail-home" onClick={() => navigate('sessions')} aria-label="Codex Pocket 工作台"><Logo /></button>
+        <div className="rail-group">
+          {mainNavigation.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'rail-button active' : 'rail-button'} onClick={() => navigate(id)} title={label} aria-label={label} aria-current={view === id ? 'page' : undefined}><Icon size={18} strokeWidth={1.8} /><span>{label}</span></button>)}
+        </div>
+        <div className="rail-bottom">
+          <button className={view === 'workspace' ? 'rail-button active' : 'rail-button'} onClick={() => navigate('workspace')} title="工作区设置" aria-label="工作区设置"><Layers3 size={18} strokeWidth={1.8} /></button>
+          <button className={view === 'hosts' ? 'rail-button active' : 'rail-button'} onClick={() => navigate('hosts')} title="执行环境" aria-label="执行环境"><Server size={18} strokeWidth={1.8} /></button>
+          <button className={view === 'settings' ? 'rail-button active' : 'rail-button'} onClick={() => navigate('settings')} title="外观设置" aria-label="外观设置"><Settings2 size={19} strokeWidth={1.8} /></button>
+        </div>
+      </aside>
+
+      <div className="workbench-frame" style={{ '--workspace-sidebar-width': workflowSidebar.width + 'px' } as CSSProperties}>
+        {view === 'flows' && !sidebarHidden && <><aside className="workspace-nav">
+          <div className="workspace-header"><h2>工作流</h2><button className="icon-button" aria-label="新建工作流" title="新建工作流" onClick={() => setModal('new-flow')}><Plus size={17} /></button></div>
+          <nav className="flow-navigation" aria-label="工作流列表">
+            {scopedWorkflows.map((item) => <button key={item.id} className={item.id === flow?.id ? 'nav-item active-sub' : 'nav-item'} onClick={() => openFlow(item.id)}>
+              <GitBranch size={16} strokeWidth={1.7} /><span>{item.name}</span>{runs.some((run) => run.workflowId === item.id) && <span className="live-dot" aria-label="运行中" />}
+            </button>)}
+            {!scopedWorkflows.length && <span className="nav-empty">暂无工作流</span>}
+          </nav>
+        </aside>{workflowSidebar.divider}</>}
+
+        <main className="main-pane">
+        {view === 'flows' && Boolean(workspace.markdownErrors?.length) && <div className="markdown-alert" role="status" title={workspace.markdownErrors?.map((item) => item.filename + ' · ' + item.message).join('\n')}>
+          {workspace.markdownErrors?.length} 个 Markdown 工作流文件无法读取
+        </div>}
+        <Suspense fallback={<div className="center-state"><span className="quiet">正在打开视图…</span></div>}>
+        {view === 'flows' && (flow
+          ? <FlowScreen key={flow.id} flow={flow} workspace={scopedWorkspace} initialTask={selectedTask} notify={notify} onOpenThread={openThread} nativeRequests={nativeRequests} onRemove={() => setFlowId('')} theme={effectiveTheme} />
+          : <div className="center-state"><span className="page-icon"><GitBranch size={26} /></span><h2>创建第一个工作流</h2><p>添加 Codex 任务，再用连线指定执行顺序。</p><button className="button primary" onClick={() => setModal('new-flow')}><Plus size={15} />新建工作流</button></div>)}
+        {view === 'tasks' && (scope && team && work
+          ? <WorkHub key={workspaceId} hosts={workspace.hosts} scope={scope} team={team} work={work} activeHostId={host.id} sidebarHidden={sidebarHidden} notify={notify}
+              approvalRunIds={new Set(nativeRequests.flatMap(({ runId }) => runId ? [runId] : []))}
+              onCreateTask={(status, project) => { void openWorkComposer({ status, project }) }}
+              onOpenThread={openThread} onSchedule={(id) => { setWakeWorkId(id); setView('automations') }} />
+          : <div className="center-state">{managementError || '正在读取任务…'}</div>)}
+        {view === 'automations' && (team && work
+          ? <Automations key={workspaceId} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} notify={notify}
+              tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} />
+          : <div className="center-state">{managementError || '正在读取自动化…'}</div>)}
+        {(view === 'team' || view === 'workspace') && (team
+          ? <TeamWorkspace view={view} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} onSelectWorkspace={selectWorkspace}
+              onLaunchAgent={launchAgent} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
+          : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
+        </Suspense>
+        {view === 'sessions' && <div className="chat-workspace" style={{ '--sidebar-width': chatSidebar.width + 'px' } as CSSProperties}>
+          {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
+          {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} paneId="catalog-only"
+            catalogTarget={catalogTarget} onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat())}
+            onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
+          <EditorWorkspace workspace={editor} createTab={() => newChat()} resolveDroppedTab={droppedChat}
+            renderTab={(tab, { groupId, active, groupActive }) => tab.kind === 'document'
+              ? <DocumentPane source={tab.source} onClose={() => editor.closeTab(tab.id, groupId)}
+                  onOpenArtifact={(source, gallery) => openArtifact(source, gallery, groupId)} />
+              : <Sessions host={host} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
+                  compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || host.cwd}
+                  openThreadId={tab.threadId} openRequestId={tab.request}
+                  nativeRequests={nativeRequests} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
+                  onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat())}
+                  onCreateWork={({ text, directory }) => openWorkComposer({ text, directory })}
+                  onDirectoryChange={(directory) => { chatDirectory.current.set(host.id + ':' + tab.id, directory) }}
+                  onToggleSidebar={active && groupActive ? () => setSidebarHidden((value) => !value) : undefined}
+                  onOpenArtifact={(source, gallery) => openArtifact(source, gallery, groupId)}
+                  onSelectionChange={(selection) => {
+                    if (selection && active && groupActive) rememberProject(selection)
+                    const title = selection?.title || (selection ? tab.title : '新建会话')
+                    const directory = selection?.directory || tab.directory
+                    if (selection?.id !== tab.threadId || title !== tab.title || directory !== tab.directory) {
+                      editor.updateTab(tab.id, { threadId: selection?.id, title, directory }, groupId)
+                    }
+                  }}
+                  onOpenInSplit={(id, directory) => editor.openTab(newChat({ id, directory }), { groupId, split: 'right' })}
+                  onOpenInWindow={(id, directory) => openWindow({ id, directory })} />} />
+        </div>}
+        {view === 'settings' && <Appearance context={windowContext} update={updateAppearance} />}
+        {view === 'hosts' && <Hosts hosts={workspace.hosts} activeHost={host.id} notify={notify} onSelect={selectHost}
+          onRefresh={setHealth} onDemo={() => selectHost(demoHost.id)}
+          sshHosts={sshHosts} unsavedSsh={unsavedSsh} loading={sshLoading} sshError={sshError}
+          connecting={connecting} onConnect={(alias) => void connectSsh(alias)} onReload={() => void refreshSsh()} />}
+        </main>
+      </div>
+    </div>
+
+    {workComposer && team && <Suspense fallback={null}>
+      <TaskComposer seed={workComposer.seed} workspaceId={workComposer.workspaceId} hosts={workspace.hosts} team={team}
+        onClose={() => finishWorkComposer(false)} onSubmit={submitWork} />
+    </Suspense>}
+    {modal === 'window-name' && <Dialog title="重命名窗口" onClose={closeModal}>
+      <form className="form-stack" onSubmit={(event) => {
+        event.preventDefault()
+        const name = String(new FormData(event.currentTarget).get('name') || '').trim()
+        updateAppearance({ name: name || null })
+        closeModal()
+      }}>
+        <label>窗口名称<input name="name" autoFocus maxLength={80} defaultValue={windowContext.name || ''}
+          placeholder={windowContext.projectName || '留空时使用首个项目名'} /></label>
+        <div className="form-actions">
+          {windowContext.name && <button className="button secondary push-left" type="button" onClick={() => { updateAppearance({ name: null }); closeModal() }}>恢复自动名称</button>}
+          <button className="button secondary" type="button" onClick={closeModal}>取消</button>
+          <button className="button primary" type="submit">保存</button>
+        </div>
+      </form>
+    </Dialog>}
+    {modal === 'connection' && <Dialog title="连接 Codex" onClose={closeModal}>
+      <div className="connection-list">
+        {workspace.hosts.map((item) => <button className="connection-option" key={item.id} onClick={() => selectHost(item.id)}>
+          {item.alias ? <Terminal size={16} /> : <HardDrive size={16} />}<span>{item.name}</span>
+          {host.id === item.id && <CircleCheck size={15} className="connection-selected" />}
+        </button>)}
+        {(unsavedSsh.length > 0 || sshLoading || sshError) && <div className="connection-divider">SSH 配置</div>}
+        {sshLoading && <p className="quiet">正在读取 SSH 配置…</p>}
+        {sshError && <p className="check-error">{sshError}</p>}
+        {unsavedSsh.map(({ alias }) => <button className="connection-option" key={alias} disabled={Boolean(connecting)} onClick={() => void connectSsh(alias)}>
+          <Terminal size={16} /><span>{alias}</span><small>{connecting === alias ? '正在连接…' : '连接'}</small>
+        </button>)}
+      </div>
+      <div className="connection-footer"><button className="button secondary compact" onClick={() => { closeModal(); navigate('hosts') }}><Settings2 size={14} />管理执行环境</button></div>
+    </Dialog>}
+    {modal === 'new-flow' && <Dialog title="新建工作流" onClose={closeModal}>
+      <form className="form-stack" onSubmit={createFlow}>
+        <label>名称<input name="name" placeholder="例：实验结果复核" required autoFocus maxLength={100} /></label>
+        <label>说明<textarea name="description" placeholder="这个工作流需要完成什么？" rows={3} maxLength={400} /></label>
+        <label>执行环境<select name="host" defaultValue={host.id}>{workspace.hosts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <div className="form-actions"><button type="button" className="button secondary" onClick={closeModal}>取消</button><button className="button primary" type="submit"><Plus size={15} />创建</button></div>
+      </form>
+    </Dialog>}
+    {modal === 'search' && <Dialog title="搜索工作台" onClose={closeModal}>
+      <div className="search-input"><Search size={16} /><input aria-label="搜索任务和工作流" autoFocus placeholder="搜索任务和工作流…" value={search} onChange={(event) => setSearch(event.target.value)} /></div>
+      <div className="search-results">
+        {navigation.filter(({ label }) => !search || label.includes(search)).map(({ id, label, icon: Icon }) => <button key={id} onClick={() => { navigate(id); closeModal() }}><Icon size={16} /><span>{label}</span><ArrowRight size={14} /></button>)}
+        {scopedWorkflows.flatMap((item) => [
+          ...(item.name.toLowerCase().includes(search.toLowerCase()) ? [<button key={item.id} onClick={() => openFlow(item.id)}><GitBranch size={16} /><span>{item.name}</span><ArrowRight size={14} /></button>] : []),
+          ...item.tasks.filter((task) => search && task.title.toLowerCase().includes(search.toLowerCase())).map((task) => <button key={item.id + task.id} onClick={() => openFlow(item.id, task.id)}><ListChecks size={16} /><span>{task.title}</span><small>{item.name}</small><ArrowDownRight size={14} /></button>),
+        ])}
+      </div>
+    </Dialog>}
+    {imageWindows}
+    {hint && <div className="toast" role="status"><Activity size={16} />{hint}<button className="icon-button" aria-label="关闭通知" onClick={() => setHint('')}><X size={15} /></button></div>}
+  </div>
+}
+
+function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHosts, unsavedSsh, loading, sshError, connecting, onConnect, onReload }: {
+  hosts: HostProfile[]; activeHost: string; onSelect: (id: string) => void; notify: (message: string) => void; onRefresh: (status: CodexStatus) => void; onDemo: () => void
+  sshHosts: SshHost[]; unsavedSsh: SshHost[]; loading: boolean; sshError: string; connecting?: string
+  onConnect: (alias: string) => void; onReload: () => void
+}) {
+  const [editing, setEditing] = useState<HostProfile>()
+  const [status, setStatus] = useState<Record<string, CodexStatus>>({})
+  const [checking, setChecking] = useState<string>()
+  const [removing, setRemoving] = useState<HostProfile>()
+  const close = useCallback(() => setEditing(undefined), [])
+  const closeRemove = useCallback(() => setRemoving(undefined), [])
+
+  async function check(host: HostProfile) {
+    setChecking(host.id)
+    try {
+      const result = await pocket.status({ host: host.alias || undefined })
+      setStatus((previous) => ({ ...previous, [host.id]: result }))
+      if (!host.alias) onRefresh(result)
+    } catch (error) { notify(errorText(error)) }
+    finally { setChecking(undefined) }
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!editing) return
+    try {
+      await pocket.saveHost(editing)
+      close()
+    } catch (error) { notify(errorText(error)) }
+  }
+
+  return <div className="page-scroll host-page">
+    <div className="standard-hero">
+      <div><h1>执行环境</h1><p>连接本机 Codex 或 OpenSSH 主机</p></div>
+      <div className="host-actions"><button className="button secondary" onClick={onDemo}>离线演示</button><button className="button secondary" onClick={() => setEditing({ id: crypto.randomUUID(), name: '', alias: '', cwd: '' })}><Plus size={16} />手动添加</button></div>
+    </div>
+    <div className="host-section-header"><h2>已保存</h2></div>
+    <div className="host-list">
+      {hosts.map((host) => <article className="host-card" key={host.id}>
+        <span className="host-symbol">{host.alias ? <Terminal size={18} /> : <HardDrive size={18} />}</span>
+        <div className="host-name"><strong>{host.name}</strong><span>{host.alias
+          ? sshHosts.some(({ alias }) => alias.toLowerCase() === host.alias.toLowerCase()) ? 'SSH 配置 · ' + host.alias : 'SSH · ' + host.alias
+          : 'Codex CLI'}</span></div>
+        {host.cwd && <div className="host-path" title={host.cwd}><Folder size={15} /><span>{basename(host.cwd)}</span></div>}
+        {status[host.id] && <span className={status[host.id].available ? 'check-ok' : 'check-error'} title={status[host.id].error}>{status[host.id].available ? status[host.id].version || '可连接' : status[host.id].error || '连接失败'}</span>}
+        <button className="button secondary compact" disabled={Boolean(checking)} onClick={() => void check(host)}>{checking === host.id ? '检测中…' : '检测'}</button>
+        <button className="button secondary compact" onClick={() => setEditing(host)}>编辑</button>
+        <button className="button secondary compact" disabled={activeHost === host.id} onClick={() => onSelect(host.id)}>{activeHost === host.id ? <><CircleCheck size={14} />当前连接</> : '切换'}</button>
+      </article>)}
+    </div>
+
+    <div className="host-section-header"><h2>SSH 配置</h2>
+      <button className="icon-button" onClick={onReload} disabled={loading} title="重新读取 SSH 配置" aria-label="重新读取 SSH 配置"><RefreshCw size={15} /></button>
+    </div>
+    <div className="host-list">
+      {unsavedSsh.map(({ alias }) => <article className="host-card" key={alias}>
+        <span className="host-symbol"><Terminal size={18} /></span>
+        <div className="host-name"><strong>{alias}</strong></div>
+        <button className="button secondary compact" disabled={Boolean(connecting)} onClick={() => onConnect(alias)} aria-label={'连接 ' + alias}>
+          {connecting === alias ? '正在连接…' : '连接'}
+        </button>
+      </article>)}
+      {!unsavedSsh.length && <p className={sshError ? 'check-error host-empty' : 'quiet host-empty'}>{sshError || (loading ? '正在读取 SSH 配置…' : '暂无其他主机别名')}</p>}
+    </div>
+    {editing && <Dialog title={hosts.some((host) => host.id === editing.id) ? '编辑环境' : '添加 SSH 主机'} onClose={close}>
+      <form className="form-stack" onSubmit={save}>
+        <label>显示名称<input value={editing.name} onChange={(event) => setEditing({ ...editing, name: event.target.value })} required autoFocus /></label>
+        {editing.id !== 'local' && <label>OpenSSH 主机 / 别名<input value={editing.alias} onChange={(event) => setEditing({ ...editing, alias: event.target.value })} placeholder="例：gpu-server" required /><small>使用本机 ~/.ssh/config 中的连接参数与认证。</small></label>}
+        <label>默认项目目录<div className="input-row"><input value={editing.cwd} onChange={(event) => setEditing({ ...editing, cwd: event.target.value })} placeholder={editing.alias ? '/srv/projects/experiment' : '/Users/…/project'} required />
+          {editing.id === 'local' && <button className="button secondary" type="button" onClick={() => void pocket.chooseDirectory().then((directory) => { if (directory) setEditing({ ...editing, cwd: directory }) }).catch((error) => notify(errorText(error)))}><Folder size={15} />选择</button>}</div></label>
+        <div className="form-actions">
+          {editing.id !== 'local' && hosts.some((host) => host.id === editing.id) && <button className="button danger text-button push-left" type="button" onClick={() => { setRemoving(editing); close() }}>移除配置</button>}
+          <button className="button secondary" type="button" onClick={close}>取消</button><button className="button primary" type="submit">保存</button>
+        </div>
+      </form>
+    </Dialog>}
+    {removing && <Dialog title="移除此执行环境？" onClose={closeRemove}>
+      <div className="form-stack"><p>即将移除「{removing.name}」的本地连接配置。</p><div className="form-actions">
+        <button className="button secondary" onClick={closeRemove}><ArrowLeft size={14} />返回</button>
+        <button className="button danger" onClick={() => void pocket.removeHost(removing.id).then(closeRemove).catch((error) => notify(errorText(error)))}>移除</button>
+      </div></div>
+    </Dialog>}
+  </div>
+}

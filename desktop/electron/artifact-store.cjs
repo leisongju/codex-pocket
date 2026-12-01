@@ -1,0 +1,324 @@
+'use strict';
+
+const { createHash, randomUUID } = require('node:crypto');
+const { constants, createReadStream } = require('node:fs');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const { fileURLToPath } = require('node:url');
+const { createDownloads } = require('./downloads.cjs');
+
+const artifactScheme = 'pocket-artifact';
+const maxTextPreview = 8 * 1024 * 1024;
+const artifactTypes = new Map([
+  ['.md', 'text/markdown'], ['.markdown', 'text/markdown'],
+  ['.html', 'text/html'], ['.htm', 'text/html'],
+  ['.pdf', 'application/pdf'],
+  ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'], ['.webp', 'image/webp'], ['.bmp', 'image/bmp'],
+]);
+
+const digest = (value) => createHash('sha256').update(value).digest('hex');
+function artifactType(reference) {
+  return typeof reference === 'string' ? artifactTypes.get(path.posix.extname(reference).toLowerCase()) : undefined;
+}
+
+function resolveReference(input, cwd, host, platform = process.platform) {
+  if (typeof input !== 'string' || !input || input.includes('\0') || Buffer.byteLength(input) > 4096) {
+    throw new Error('附件路径无效。');
+  }
+  const windows = !host && platform === 'win32';
+  if (windows && /^file:\/\//i.test(input)) {
+    const url = new URL(input);
+    if (url.hostname) throw new Error('附件路径无效。');
+    const source = fileURLToPath(url, { windows: true });
+    if (source.includes('\0')) throw new Error('附件路径无效。');
+    return source;
+  }
+  const paths = windows ? path.win32 : path.posix;
+  const reference = windows ? input.replaceAll('/', '\\') : input;
+  const rootRelative = windows && paths.parse(reference).root === '\\';
+  if (paths.isAbsolute(reference) && !rootRelative) return reference;
+  if (windows && /^[a-z]:/i.test(reference)) throw new Error('附件路径无效。');
+  const base = windows && typeof cwd === 'string' ? cwd.replaceAll('/', '\\') : cwd;
+  if (typeof base !== 'string' || !paths.isAbsolute(base) || base.includes('\0') || (windows && paths.parse(base).root === '\\')) {
+    throw new Error('相对附件路径缺少会话工作目录。');
+  }
+  if (rootRelative) return paths.parse(base).root + reference.slice(1);
+  return base + (base.endsWith(paths.sep) ? '' : paths.sep) + reference;
+}
+
+function artifactCacheName(name, platform = process.platform) {
+  const safe = name.replace(/[\\/\u0000-\u001f]/g, '_');
+  if (platform !== 'win32') return safe;
+  const filename = safe.replace(/[<>:"|?*]/g, '_').replace(/[. ]+$/, '');
+  const stem = filename.split('.', 1)[0].trimEnd();
+  return /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])$/i.test(stem) ? '_' + filename : filename;
+}
+
+async function regularFile(filename) {
+  try {
+    const info = await fs.lstat(filename);
+    return info.isFile() ? info : null;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+async function resolveArtifactSource(filename) {
+  const absolute = await fs.realpath(filename).catch((error) => {
+    if (error.code === 'ENOENT') throw new Error('找不到附件。请检查源文件是否仍存在。');
+    throw error;
+  });
+  if (!await regularFile(absolute)) throw new Error('附件来源必须是普通文件。');
+  return absolute;
+}
+
+function scopedPath(root, kind, { host, id } = {}) {
+  return path.join(root, kind, ...(host ? [digest(host)] : []), ...(id ? [digest(id)] : []));
+}
+
+function scopeIncludes(scope, entry) {
+  return (!scope.host || scope.host === entry.host) && (!scope.id || scope.id === entry.id);
+}
+
+async function treeStats(directory) {
+  const result = { count: 0, bytes: 0 };
+  let entries;
+  try {
+    entries = await fs.readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') return result;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (/^\.codex-pocket-[\da-f-]+\.part$/i.test(entry.name)) continue;
+    const filename = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      const nested = await treeStats(filename);
+      result.count += nested.count;
+      result.bytes += nested.bytes;
+    } else if (entry.isFile()) {
+      const info = await regularFile(filename);
+      if (info) {
+        result.count++;
+        result.bytes += info.size;
+      }
+    }
+  }
+  return result;
+}
+
+function rangeFor(header, size) {
+  if (!header) return null;
+  const values = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!values || !size || (!values[1] && !values[2])) return false;
+  const start = values[1] ? Number(values[1]) : Math.max(0, size - Number(values[2]));
+  const end = values[1] && values[2] ? Math.min(size - 1, Number(values[2])) : size - 1;
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start < size && end >= start ? { start, end } : false;
+}
+
+function createArtifactStore({ root, staging, codex }) {
+  const downloaders = new Map();
+  const pending = new Map();
+  const tokens = new Map();
+  const fileTokens = new Map();
+  const scheduled = new Set();
+  const clearing = new Set();
+  let prefetchChain = Promise.resolve();
+  let closed = false;
+
+  function downloader(record) {
+    const directory = scopedPath(staging, record.kind, record);
+    if (!downloaders.has(directory)) {
+      const engine = createDownloads({
+        codex: {
+          fileInfo: (options) => codex.fileInfo({ ...options, referencedArtifact: true }),
+          streamFile: (options) => codex.streamFile({ ...options, referencedArtifact: true }),
+        },
+        directory,
+        emit: () => {},
+      });
+      downloaders.set(directory, { engine, host: record.host, id: record.id });
+    }
+    return downloaders.get(directory).engine;
+  }
+
+  function entry({ path: input, cwd, host: sourceHost, cacheHost, id } = {}) {
+    if (!cacheHost || typeof cacheHost !== 'string' || cacheHost.length > 8192 ||
+        (id && (typeof id !== 'string' || id.length > 8192))) {
+      throw new Error('附件缺少缓存所属的会话环境。');
+    }
+    const source = resolveReference(input, cwd, sourceHost);
+    const mime = artifactType(source);
+    if (!mime) throw new Error('当前附件格式不支持本地预览。');
+    const name = (sourceHost ? path.posix : path).basename(source);
+    const localName = artifactCacheName(name);
+    const kind = mime.startsWith('image/') ? 'image' : 'file';
+    const scoped = { host: cacheHost, id: id || 'shared' };
+    const filename = path.join(scopedPath(root, kind, scoped), digest(sourceHost + '\0' + source), localName);
+    return { ...scoped, source, sourceHost, cwd, filename, name, mime, kind };
+  }
+
+  function acquire(args) {
+    if (closed) throw new Error('附件缓存已关闭。');
+    const record = entry(args);
+    if ([...clearing].some((scope) => scopeIncludes(scope, record))) throw new Error('正在清理此会话的附件缓存，请稍后再试。');
+    const existing = pending.get(record.filename);
+    if (existing) return existing.task;
+    const transfer = { ...record, transferId: randomUUID(), cancelled: false };
+    const task = (async () => {
+      const cached = await regularFile(record.filename);
+      if (transfer.cancelled) throw new Error('本次附件缓存已取消。');
+      if (cached) return { ...record, size: cached.size };
+
+      const source = record.sourceHost ? record.source : await resolveArtifactSource(record.source);
+      await fs.mkdir(path.dirname(record.filename), { recursive: true, mode: 0o700 });
+      if (transfer.cancelled) throw new Error('本次附件缓存已取消。');
+      transfer.downloader = downloader(record);
+      const saved = await transfer.downloader.start({
+        host: record.sourceHost, path: source, cwd: record.cwd, destination: record.filename,
+        transferId: transfer.transferId,
+      });
+      if (!saved || transfer.cancelled) throw new Error('本次附件缓存已取消。');
+      const info = await regularFile(record.filename);
+      if (!info) throw new Error('附件未完整保存。');
+      return { ...record, size: info.size };
+    })().finally(() => pending.delete(record.filename));
+    pending.set(record.filename, Object.assign(transfer, { task }));
+    return task;
+  }
+
+  function cacheUrl(record) {
+    let token = fileTokens.get(record.filename);
+    if (!token) {
+      token = randomUUID();
+      fileTokens.set(record.filename, token);
+      tokens.set(token, record);
+    }
+    return artifactScheme + '://cache/' + token + '/' + encodeURIComponent(record.name);
+  }
+
+  async function prepare(args) {
+    const record = await acquire(args);
+    const result = { name: record.name, path: record.source, mime: record.mime, size: record.size };
+    if (!record.mime.startsWith('text/')) return { ...result, url: cacheUrl(record) };
+    const handle = await fs.open(record.filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const buffer = Buffer.alloc(Math.min(record.size, maxTextPreview));
+      let bytesRead = 0;
+      while (bytesRead < buffer.length) {
+        const chunk = await handle.read(buffer, bytesRead, buffer.length - bytesRead);
+        if (!chunk.bytesRead) break;
+        bytesRead += chunk.bytesRead;
+      }
+      return { ...result, text: buffer.toString('utf8', 0, bytesRead), truncated: record.size > bytesRead };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  function prefetch(list) {
+    if (!Array.isArray(list)) throw new Error('附件列表无效。');
+    const requests = list.map((args) => {
+      const job = { args, host: args?.cacheHost, id: args?.id || 'shared', cancelled: false };
+      scheduled.add(job);
+      return job;
+    });
+    const task = prefetchChain.then(async () => {
+      let ready = 0;
+      let failed = 0;
+      let offset = 0;
+      const workers = Array.from({ length: Math.min(requests.length, 3) }, async () => {
+        while (offset < requests.length) {
+          const job = requests[offset++];
+          scheduled.delete(job);
+          if (job.cancelled || closed) {
+            failed++;
+            continue;
+          }
+          try {
+            await acquire(job.args);
+            ready++;
+          } catch {
+            failed++;
+          }
+        }
+      });
+      await Promise.all(workers);
+      return { ready, failed };
+    });
+    prefetchChain = task.catch(() => {});
+    return task;
+  }
+
+  async function serve(request) {
+    const url = new URL(request.url);
+    const record = url.hostname === 'cache' ? tokens.get(url.pathname.split('/')[1]) : undefined;
+    if (!record) return new Response(null, { status: 404 });
+    if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 });
+    const info = await regularFile(record.filename).catch(() => null);
+    if (!info) return new Response(null, { status: 404 });
+    const range = rangeFor(request.headers.get('range'), info.size);
+    if (range === false) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + info.size } });
+    const headers = {
+      'Accept-Ranges': 'bytes', 'Content-Type': record.mime, 'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': "inline; filename*=UTF-8''" + encodeURIComponent(record.name),
+      'Content-Length': String(range ? range.end - range.start + 1 : info.size),
+      'Cache-Control': 'no-store',
+    };
+    if (range) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + info.size;
+    const body = request.method === 'HEAD' || !info.size ? null : Readable.toWeb(createReadStream(record.filename, {
+      flags: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+      ...(range || {}),
+    }));
+    return new Response(body, { status: range ? 206 : 200, headers });
+  }
+
+  async function stats(scope = {}) {
+    const [files, images] = await Promise.all([
+      treeStats(scopedPath(root, 'file', scope)), treeStats(scopedPath(root, 'image', scope)),
+    ]);
+    return { files, images };
+  }
+
+  async function clear(scope = {}) {
+    clearing.add(scope);
+    try {
+      for (const job of scheduled) {
+        if (scopeIncludes(scope, job)) job.cancelled = true;
+      }
+      const finishing = [];
+      for (const transfer of pending.values()) {
+        if (!scopeIncludes(scope, transfer)) continue;
+        transfer.cancelled = true;
+        transfer.downloader?.cancel(transfer.transferId);
+        finishing.push(transfer.task);
+      }
+      await Promise.allSettled(finishing);
+      for (const [token, record] of tokens.entries()) {
+        if (!scopeIncludes(scope, record)) continue;
+        tokens.delete(token);
+        fileTokens.delete(record.filename);
+      }
+      for (const [directory, record] of downloaders) {
+        if (scopeIncludes(scope, record)) downloaders.delete(directory);
+      }
+      const directories = [root, staging].flatMap((base) => ['file', 'image'].map((kind) => scopedPath(base, kind, scope)));
+      await Promise.all(directories.map((directory) => fs.rm(directory, { recursive: true, force: true })));
+    } finally {
+      clearing.delete(scope);
+    }
+  }
+
+  function shutdown() {
+    closed = true;
+    for (const transfer of pending.values()) transfer.cancelled = true;
+    for (const { engine } of downloaders.values()) engine.shutdown();
+  }
+
+  return { acquire, clear, prefetch, prepare, serve, shutdown, stats };
+}
+
+module.exports = { artifactCacheName, artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference };

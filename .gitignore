@@ -17,3 +17,10 @@ __pycache__/
 *.ipa
 *.xcarchive/
 *.xcresult/
+
+# Desktop dependencies and build artifacts
+/desktop/node_modules/
+/desktop/dist/
+/desktop/release/
+/desktop/electron/icon.icns
+/desktop/electron/voice-helper

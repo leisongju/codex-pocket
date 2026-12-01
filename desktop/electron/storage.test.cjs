@@ -1,0 +1,171 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const path = require('node:path')
+const test = require('node:test')
+const { createCache } = require('./cache.cjs')
+const { createMarkdownWorkflowStore, parseWorkflow } = require('./markdown-store.cjs')
+const { createWorkspace } = require('./workspace.cjs')
+
+function workflow(directory) {
+  return {
+    id: 'project-plan',
+    name: '项目路线图',
+    description: '先验证数据，再整理说明。',
+    hostId: 'local',
+    directory,
+    concurrency: 2,
+    createdAt: 1,
+    tasks: [
+      {
+        id: 'check-data', title: '验证数据', status: 'ready', dependencies: [],
+        prompt: '检查数据。\r\n\n```json\n{"check": "data"}\n```\n',
+        position: { x: 15, y: 20 },
+      },
+      {
+        id: 'write-summary', title: '整理说明', status: 'backlog', dependencies: ['check-data'],
+        prompt: '汇总检查结论。', position: { x: 350, y: 20 },
+      },
+    ],
+  }
+}
+
+test('transcript and attachment caches reopen and clear by environment and session', async (scope) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-cache-test-'))
+  scope.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const session = { host: 'local', id: 'session-1' }
+  const other = { host: 'local', id: 'session-2' }
+  const remote = { host: 'remote', id: 'session-1' }
+  const latest = { messages: [{ role: 'assistant', text: '检查完成' }], nextCursor: 'older' }
+  const earlier = { messages: [{ role: 'user', text: '请检查' }] }
+  const document = { name: 'report.md', text: '# Report' }
+  const image = { name: 'plot.png', dataUrl: 'data:image/png;base64,eA==' }
+
+  const first = createCache(directory)
+  first.write({ ...session, value: latest })
+  first.write({ ...session, key: 'older', value: earlier })
+  first.write({ ...session, kind: 'file', key: 'report.md', value: document })
+  first.write({ ...session, kind: 'image', key: 'plot.png', value: image })
+  first.write({ ...other, value: earlier })
+  first.write({ ...remote, value: latest })
+
+  const reopened = createCache(directory)
+  assert.deepEqual(reopened.read(session), latest)
+  assert.deepEqual(reopened.read({ ...session, key: 'older' }), earlier)
+  assert.deepEqual(reopened.read({ ...session, kind: 'file', key: 'report.md' }), document)
+  assert.deepEqual(reopened.read({ ...session, kind: 'image', key: 'plot.png' }), image)
+  assert.deepEqual(reopened.stats(session).history, {
+    count: 2,
+    bytes: Buffer.byteLength(JSON.stringify(latest)) + Buffer.byteLength(JSON.stringify(earlier)),
+  })
+  assert.equal(reopened.stats({ host: 'local' }).history.count, 3)
+  assert.equal(reopened.stats().history.count, 4)
+
+  const cleared = reopened.clear(session)
+  assert.equal(cleared.history.count + cleared.files.count + cleared.images.count, 0)
+  assert.equal(reopened.read(session), null)
+  assert.deepEqual(reopened.read(other), earlier)
+  assert.deepEqual(reopened.read(remote), latest)
+  reopened.clear()
+  assert.equal(reopened.stats().history.count, 0)
+  assert.equal(reopened.read(remote), null)
+})
+
+test('Markdown definitions preserve prompt text and protect changes made in an editor', async (scope) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-markdown-test-'))
+  scope.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const store = createMarkdownWorkflowStore(directory)
+  const definition = workflow(directory)
+  definition.tasks[0] = { ...definition.tasks[0], status: 'completed', attempts: 3, sessionId: 'runtime-session' }
+  const filename = store.save(definition)
+  const original = await fs.readFile(filename, 'utf8')
+  const parsed = parseWorkflow(original)
+  assert.equal(parsed.name, definition.name)
+  assert.equal(parsed.description, definition.description)
+  assert.deepEqual(parsed.tasks.map((task) => task.prompt), definition.tasks.map((task) => task.prompt))
+  assert.deepEqual(parsed.tasks[0].position, definition.tasks[0].position)
+  assert.equal(parsed.tasks[0].status, 'ready')
+  assert.doesNotMatch(original, /runtime-session|attempts/)
+
+  const edited = original.replace('## 验证数据', '## 对照数据')
+  await fs.writeFile(filename, edited)
+  assert.throws(() => store.save(definition), /在应用外更新/)
+  assert.throws(() => store.remove(definition.id), /在应用外更新/)
+  await fs.writeFile(path.join(directory, 'invalid.md'), '# Unrecognized file')
+  const reloaded = store.load()
+  assert.equal(reloaded.workflows[0].tasks[0].title, '对照数据')
+  assert.deepEqual(reloaded.errors.map((error) => error.filename), ['invalid.md'])
+  assert.equal(await fs.readFile(filename, 'utf8'), edited)
+})
+
+test('running a Markdown workflow updates the project progress and preserves definition edits', { timeout: 5000 }, async (scope) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-progress-test-'))
+  const filename = path.join(directory, 'workspace.json')
+  const launched = []
+  const codex = {
+    startRun(options, publish) {
+      launched.push(options)
+      const id = 'execution-' + launched.length
+      const sessionId = 'session-' + launched.length
+      const output = launched.length === 1 ? '数据通过校验。' : '检查结论已整理。'
+      const completion = Promise.resolve().then(() => {
+        publish({ type: 'thread', runId: id, sessionId })
+        publish({ type: 'message', runId: id, sessionId, text: output, final: true })
+        return { status: 'succeeded', sessionId }
+      })
+      return { id, completion }
+    },
+    cancelRun() {},
+  }
+  let workspace
+  scope.after(async () => {
+    workspace?.shutdown()
+    await fs.rm(directory, { recursive: true, force: true })
+  })
+  const finished = new Promise((resolve) => {
+    workspace = createWorkspace({ directory, filename, codex, events(data) {
+      const latest = data.runs[0]
+      if (latest && latest.status !== 'running') resolve(latest)
+    } })
+  })
+
+  const definition = workflow(directory)
+  workspace.saveWorkflow(definition)
+  const markdownPath = path.join(directory, 'workflows', definition.id + '.md')
+  const originalSource = await fs.readFile(markdownPath, 'utf8')
+  const progressPath = workspace.markdownPath(definition.id)
+  assert.match(await fs.readFile(progressPath, 'utf8'), /完成 0 \/ 2 个任务/)
+
+  const { id } = workspace.start({ id: definition.id })
+  const run = await finished
+  assert.equal(run.id, id)
+  assert.equal(run.status, 'succeeded')
+  assert.deepEqual(launched.map(({ prompt }) => prompt), definition.tasks.map(({ prompt }) => prompt))
+  assert.deepEqual(run.tasks.map(({ status }) => status), ['completed', 'completed'])
+  assert.equal(await fs.readFile(markdownPath, 'utf8'), originalSource)
+
+  const progress = await fs.readFile(progressPath, 'utf8')
+  assert.match(progress, /完成 2 \/ 2 个任务/)
+  assert.match(progress, /\[工作流定义\]\(\.\.\/project-plan\.md\)/)
+  assert.match(progress, /- \[x\] \*\*验证数据\*\* · 已完成/)
+  assert.match(progress, /前置任务：验证数据/)
+  assert.match(progress, /数据通过校验。/)
+  assert.match(progress, /检查结论已整理。/)
+  assert.match(workspace.markdownExport(definition.id).text, /## 任务指令/)
+
+  const persisted = JSON.parse(await fs.readFile(filename, 'utf8'))
+  assert.equal(persisted.workflows, undefined)
+  assert.equal(persisted.workflowState[definition.id]['check-data'].sessionId, 'session-1')
+  workspace.shutdown()
+  workspace = undefined
+
+  const edited = originalSource.replace('检查数据。', '复查数据。')
+  await fs.writeFile(markdownPath, edited)
+  workspace = createWorkspace({ directory, filename, codex, events() {} })
+  const reopened = workspace.load()
+  const updated = reopened.workflows.find(({ id: workflowId }) => workflowId === definition.id)
+  assert.deepEqual(updated.tasks.map(({ status }) => status), ['ready', 'backlog'])
+  assert.deepEqual(updated.tasks.map(({ sessionId }) => sessionId), [undefined, undefined])
+  assert.equal(reopened.runs[0].id, id)
+  assert.equal(await fs.readFile(markdownPath, 'utf8'), edited)
+})

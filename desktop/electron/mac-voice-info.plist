@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>用于录制你主动发起的听写，将录音转成可编辑的聊天草稿。</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>用于在 Mac 上将录音转换为文字。录音保留在本机，文字经你确认后才会发送。</string>
+</dict>
+</plist>

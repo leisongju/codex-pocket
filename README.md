@@ -6,6 +6,10 @@
 
 本地接手开发请先阅读 [Mac 开发交接](docs/MAC_HANDOFF.md)。
 
+## macOS 和 Windows 桌面版
+
+桌面开发版支持本机和 SSH Codex 会话、本地聊天缓存、任务依赖画布和 Markdown 工作流。启动与打包方法见 [桌面版说明](desktop/README.md)。
+
 ## 功能
 
 - 按项目工作目录筛选会话，搜索、分页、切换、新建会话。

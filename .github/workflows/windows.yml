@@ -1,0 +1,46 @@
+name: Windows desktop build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - desktop/**
+      - .github/workflows/windows.yml
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run package:win
+      - name: Check the Windows speech bridge
+        run: |
+          $env:CODEX_POCKET_VOICE_PROBE = '1'
+          $speechSource = Get-Content -Raw -Encoding UTF8 electron/voice-windows.ps1
+          $speechCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($speechSource))
+          $speechResult = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Mta -EncodedCommand $speechCommand
+          if ($LASTEXITCODE -ne 0) { throw "Speech bridge failed: $speechResult" }
+          $speechResult
+      - name: Check the packaged Windows app
+        run: node scripts/smoke-win.cjs "release/Codex Pocket-win32-x64/Codex Pocket.exe"
+      - name: Zip the portable app
+        run: Compress-Archive -LiteralPath "release/Codex Pocket-win32-x64" -DestinationPath "release/Codex-Pocket-win32-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Codex-Pocket-windows-x64
+          path: desktop/release/Codex-Pocket-win32-x64.zip
+          if-no-files-found: error

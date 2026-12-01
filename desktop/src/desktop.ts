@@ -1,0 +1,396 @@
+import type { Workflow, WorkflowTask } from './workflow'
+
+export interface HostProfile {
+  id: string
+  name: string
+  alias: string
+  cwd: string
+}
+
+export interface SshHost {
+  alias: string
+  hostname?: string
+  user?: string
+  port?: number
+}
+
+export interface WorkspaceWorkflow extends Workflow {
+  hostId: string
+  workspaceId?: string
+  directory: string
+  concurrency: number
+  createdAt: number
+}
+
+export interface RunActivity {
+  type: string
+  text: string
+  time: number
+}
+
+export interface WorkflowRun {
+  id: string
+  workflowId: string
+  hostId: string
+  hostAlias?: string
+  directory?: string
+  title: string
+  startedAt: number
+  finishedAt?: number
+  status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'
+  tasks: WorkflowTask[]
+  activity: Record<string, RunActivity[]>
+  error?: string
+}
+
+export interface Workspace {
+  hosts: HostProfile[]
+  workflows: WorkspaceWorkflow[]
+  runs: WorkflowRun[]
+  markdownErrors?: { filename: string; message: string }[]
+}
+
+export interface CodexStatus {
+  available: boolean
+  version?: string
+  path?: string
+  mode?: string
+  error?: string
+}
+
+export interface CodexContextUsage { used: number; capacity: number | null }
+
+export interface CodexThreadSettings {
+  model?: string | null
+  effort?: string | null
+  tier?: string | null
+}
+
+export interface CodexThread extends CodexThreadSettings {
+  id: string
+  title: string
+  cwd: string
+  updatedAt: number
+  createdAt?: number
+  status?: string
+  host?: string
+  contextUsage?: CodexContextUsage | null
+  activeTurnId?: string | null
+}
+
+export interface CodexMessage {
+  id: string
+  role: 'user' | 'assistant' | 'activity'
+  text: string
+  images?: { source: string; kind: 'local' | 'url' }[]
+  kind?: string
+}
+
+export interface CodexModel {
+  id: string
+  model?: string
+  displayName?: string
+  description?: string
+  isDefault?: boolean
+  defaultReasoningEffort?: string
+  supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[]
+  supportedServiceTiers?: ({ id: string; displayName?: string; name?: string } | string)[]
+  serviceTiers?: ({ id: string; displayName?: string; name?: string } | string)[]
+}
+
+export interface CodexGoal {
+  objective: string
+  status: string
+  [key: string]: unknown
+}
+
+export interface CodexEvent {
+  runId?: string | null
+  type: 'thread' | 'activity' | 'message' | 'userMessage' | 'status' | 'request' | 'requestResolved' | 'sessionChanged'
+  host?: string | null
+  sessionId?: string | null
+  thread?: CodexThread
+  item?: Record<string, unknown>
+  itemId?: string
+  text?: string
+  delta?: string
+  phase?: string
+  final?: boolean
+  status?: 'running' | 'succeeded' | 'failed' | 'canceled'
+  output?: string
+  error?: string
+  id?: number | string
+  method?: string
+  params?: Record<string, unknown>
+  contextUsage?: CodexContextUsage | null
+  settings?: CodexThreadSettings
+}
+
+export interface ActiveCodexRun {
+  id: string
+  runId: string
+  sessionId?: string | null
+  host?: string | null
+  cwd?: string
+  status: 'running'
+}
+
+interface HostArgs { host?: string | null }
+interface ThreadArgs extends HostArgs { id: string }
+interface FileArgs extends HostArgs { path: string; cwd: string }
+
+export type ArtifactKind = 'markdown' | 'html' | 'pdf' | 'image'
+
+export interface ArtifactSource extends FileArgs {
+  kind: ArtifactKind
+  cacheHost: string
+  id?: string
+}
+
+export interface ArtifactPreview extends FilePreview {
+  size?: number
+  truncated?: boolean
+  url?: string
+}
+
+export interface FilePreview {
+  name: string
+  path: string
+  mime: string
+  text?: string
+  dataUrl?: string
+}
+
+export interface CacheArgs {
+  host: string
+  id: string
+  kind?: 'history' | 'catalog' | 'file' | 'image'
+  key?: string
+}
+export interface CacheStats {
+  history: { count: number; bytes: number }
+  files: { count: number; bytes: number }
+  images: { count: number; bytes: number }
+}
+
+export type ThemeChoice = 'dark' | 'light' | 'system'
+export type WindowAction = 'new-window' | 'toggle-sidebar' | 'toggle-split' | 'settings' | 'close-tab'
+
+export interface WindowLaunch {
+  hostId?: string
+  threadId?: string
+  directory?: string
+}
+
+export interface WindowContext {
+  id: number
+  primary: boolean
+  platform?: string
+  theme: ThemeChoice
+  fontSize: number
+  color: string | null
+  name: string | null
+  projectName: string | null
+  launch?: WindowLaunch
+}
+
+export type AppearancePatch = Partial<Pick<WindowContext, 'theme' | 'fontSize' | 'color' | 'name'>>
+
+export interface LocalWorkspace { id: string; name: string; slug: string; description: string; context: string; taskPrefix: string }
+export interface LocalProject { id: string; workspaceId: string; name: string; description: string; hostId: string; directory: string; color?: string }
+export interface TeamAgent { id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; ownerId?: string }
+export interface TeamSquad { id: string; workspaceId: string; name: string; description: string; leadId: string; agentIds: string[] }
+export interface TeamMember { id: string; workspaceId: string; name: string; email?: string; role: 'owner' | 'admin' | 'member' }
+export interface TeamRun {
+  id: string
+  workspaceId: string
+  agentId: string
+  hostId: string
+  sessionId?: string
+  startedAt: number
+  finishedAt?: number
+  status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'
+  error?: string
+}
+export interface TeamData {
+  workspaces: LocalWorkspace[]
+  projects: LocalProject[]
+  agents: TeamAgent[]
+  squads: TeamSquad[]
+  members: TeamMember[]
+  runs: TeamRun[]
+}
+export type TeamRecordKind = 'workspace' | 'project' | 'agent' | 'squad' | 'member'
+export type TeamRecord = LocalWorkspace | LocalProject | TeamAgent | TeamSquad | TeamMember
+export interface CodexSkill { name: string; description: string; path: string; scope?: string; enabled?: boolean }
+
+export type WorkStatus = 'queued' | 'claimed' | 'running' | 'done' | 'failed' | 'canceled'
+export type WorkPriority = 'none' | 'low' | 'normal' | 'high' | 'urgent'
+export type WorkAssignee = { kind: 'member' | 'agent' | 'squad'; id: string }
+export interface WorkItem {
+  id: string
+  workspaceId: string
+  number: number
+  title: string
+  description: string
+  status: WorkStatus
+  priority: WorkPriority
+  projectId?: string
+  hostId?: string
+  directory?: string
+  assignee?: WorkAssignee
+  subscribers: string[]
+  labels: string[]
+  createdAt: number
+  updatedAt: number
+  startedAt?: number
+  completedAt?: number
+  sessionId?: string
+  sessionHostId?: string
+  runId?: string
+  dispatchRequestedAt?: number
+  error?: string
+}
+export type WorkDraft = Pick<WorkItem, 'title' | 'workspaceId'> & Partial<Omit<WorkItem, 'title' | 'workspaceId' | 'dispatchRequestedAt'>> & {
+  linkCurrentProject?: boolean
+}
+export interface WorkData { items: WorkItem[]; errors?: { filename: string; message: string }[] }
+
+export type AutomationSchedule =
+  | { type: 'manual' | 'webhook' }
+  | { type: 'hourly'; minute: number; timezone?: string }
+  | { type: 'daily'; time: string; timezone: string }
+  | { type: 'weekly'; days: number[]; time: string; timezone: string }
+  | { type: 'once'; at: number }
+  | { type: 'workflow-completion'; workflowId: string; status?: string }
+  | { type: 'task-completion'; workflowId: string; taskId: string; status?: string }
+  | { type: 'work-item-completion'; workId: string; status?: string }
+export type AutomationAction =
+  | { type: 'codex'; hostId: string; sessionId?: string; cwd?: string; prompt: string }
+  | { type: 'workflow'; workflowId: string; taskId?: string }
+  | { type: 'work'; workId: string; prompt?: string }
+export interface AutomationDefinition {
+  id: string
+  workspaceId: string
+  name: string
+  kind: 'automation' | 'wake'
+  enabled: boolean
+  execution?: 'run' | 'task'
+  projectId?: string
+  agentId?: string
+  schedule: AutomationSchedule
+  action: AutomationAction
+  webhookToken?: string
+  webhookUrl?: string
+  nextAt?: number | null
+  nextRunAt?: number | null
+  createdAt?: number
+  updatedAt?: number
+  lastRunAt?: number
+}
+export type AutomationDraft = Omit<AutomationDefinition, 'id' | 'enabled' | 'workspaceId'> & { id?: string; enabled?: boolean; workspaceId?: string }
+export interface AutomationRun {
+  id: string
+  automationId: string
+  workspaceId?: string
+  name?: string
+  kind?: 'automation' | 'wake'
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'interrupted' | 'skipped' | 'canceled'
+  scheduledAt?: number
+  trigger?: string
+  source?: string
+  startedAt: number
+  finishedAt?: number
+  sessionId?: string
+  workId?: string
+  error?: string
+}
+export interface AutomationState { automations: AutomationDefinition[]; runs: AutomationRun[] }
+
+export interface PocketAPI {
+  loadTeam(): Promise<TeamData>
+  saveTeamRecord(args: { kind: TeamRecordKind; record: TeamRecord }): Promise<TeamData>
+  removeTeamRecord(args: { kind: TeamRecordKind; id: string }): Promise<TeamData>
+  onTeam(listener: (state: TeamData) => void): () => void
+  listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>
+  launchAgent(args: { agentId: string; prompt: string; squadId?: string }): Promise<{ hostId: string; sessionId?: string; directory: string }>
+  loadWork(): Promise<WorkData>
+  saveWorkItem(item: WorkDraft): Promise<WorkItem>
+  enqueueWorkItem(item: WorkDraft): Promise<WorkItem>
+  withdrawWorkItem(id: string): Promise<WorkItem>
+  runWorkItem(id: string): Promise<{ id: string; hostId: string; sessionId?: string; directory: string }>
+  revealWorkItem(id: string): Promise<void>
+  onWork(listener: (state: WorkData) => void): () => void
+  listAutomations(): Promise<AutomationState>
+  saveAutomation(draft: AutomationDraft): Promise<AutomationState>
+  removeAutomation(id: string): Promise<AutomationState>
+  runAutomation(id: string): Promise<{ runId: string }>
+  onAutomations(listener: (state: AutomationState) => void): () => void
+  getWindowContext(): Promise<WindowContext>
+  newWindow(launch?: WindowLaunch): Promise<WindowContext>
+  closeWindow(): Promise<void>
+  updateAppearance(patch: AppearancePatch): Promise<WindowContext>
+  rememberWindowProject(project: string): Promise<WindowContext>
+  onWindowChanged(listener: (context: WindowContext) => void): () => void
+  onWindowAction(listener: (action: WindowAction) => void): () => void
+  loadWorkspace(): Promise<Workspace>
+  saveWorkflow(workflow: WorkspaceWorkflow): Promise<Workspace>
+  removeWorkflow(id: string): Promise<Workspace>
+  saveHost(host: HostProfile): Promise<Workspace>
+  removeHost(id: string): Promise<Workspace>
+  listSshHosts(): Promise<SshHost[]>
+  connectSshHost(alias: string): Promise<{ workspace: Workspace; host: HostProfile }>
+  runWorkflow(options: { id: string; taskId?: string }): Promise<{ id: string }>
+  stopWorkflow(id: string): Promise<boolean>
+  onWorkspace(listener: (value: Workspace) => void): () => void
+  chooseDirectory(): Promise<string | null>
+  chooseImages(): Promise<string[]>
+  chooseImageAttachments(): Promise<{ name: string; source: string }[]>
+  previewFile(args: FileArgs): Promise<FilePreview>
+  prepareArtifact(args: ArtifactSource): Promise<ArtifactPreview>
+  prefetchArtifacts(args: ArtifactSource[]): Promise<{ ready: number; failed: number }>
+  openArtifactExternally(args: ArtifactSource): Promise<boolean>
+  saveFile(args: FileArgs & { transferId?: string }): Promise<boolean>
+  cancelDownload(id: string): Promise<boolean>
+  onDownload(listener: (value: { id: string; status: 'preparing' | 'downloading' | 'completed' | 'cancelled' | 'failed'; received: number; total: number; error?: string; destination?: string }) => void): () => void
+  cacheRead(args: CacheArgs): Promise<unknown>
+  cacheWrite(args: CacheArgs & { value: unknown }): Promise<boolean>
+  cacheStats(scope?: { host?: string; id?: string }): Promise<CacheStats>
+  cacheClear(scope?: { host?: string; id?: string }): Promise<CacheStats>
+  showWorkflowMarkdown(id: string): Promise<void>
+  exportWorkflowMarkdown(id: string): Promise<boolean>
+  showFile(args: FileArgs): Promise<boolean>
+  openLink(url: string): Promise<void>
+  status(args?: HostArgs): Promise<CodexStatus>
+  listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
+  readThread(args: ThreadArgs & { cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
+  listModels(args?: HostArgs): Promise<CodexModel[]>
+  startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[] }): Promise<{ id: string }>
+  cancelRun(id: string): Promise<boolean>
+  respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>
+  startGoal(args: HostArgs & { cwd: string; objective: string; model?: string; effort?: string; tier?: string }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
+  setGoal(args: ThreadArgs & { objective?: string; status?: string }): Promise<CodexGoal | null>
+  getGoal(args: ThreadArgs): Promise<CodexGoal | null>
+  clearGoal(args: ThreadArgs): Promise<unknown>
+  compact(args: ThreadArgs): Promise<unknown>
+  renameThread(args: ThreadArgs & { title: string }): Promise<unknown>
+  archiveThread(args: ThreadArgs): Promise<unknown>
+  activeRuns(): Promise<ActiveCodexRun[]>
+  updateThreadSettings(args: ThreadArgs & { model?: string; effort?: string; tier?: string }): Promise<CodexThreadSettings>
+  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; model?: string; effort?: string; tier?: string }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
+  promoteQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId?: string }): Promise<{ status: 'started' | 'steered' | 'uncertain'; turnId?: string; note?: string }>
+  listQueue(args: ThreadArgs & { limit?: number; cursor?: string }): Promise<{ items: { id: string; text: string; attachmentCount: number; uncertain?: boolean }[]; nextCursor?: string | null }>
+  cancelThread(args: ThreadArgs): Promise<boolean>
+  deleteQueued(args: ThreadArgs & { queuedSubmissionId: string }): Promise<unknown>
+  onCodexEvent(listener: (event: CodexEvent) => void): () => void
+}
+
+declare global {
+  interface Window { pocket: PocketAPI }
+}
+
+export const pocket = window.pocket
+
+export function basename(path: string): string {
+  return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
+}

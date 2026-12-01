@@ -1,0 +1,114 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const test = require('node:test');
+const { transformSync } = require('esbuild');
+const { artifactCacheName, createArtifactStore, resolveReference } = require('./artifact-store.cjs');
+
+async function rendererPaths() {
+  const source = await fs.readFile(path.join(__dirname, '../src/artifactPaths.ts'), 'utf8');
+  const { code } = transformSync(source, { loader: 'ts', format: 'esm' });
+  return import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+}
+
+test('Windows attachment links resolve drive paths, file URLs and backslash references', async () => {
+  const { artifactDirectory, artifactFileName, isAbsoluteArtifactPath, isInlineArtifactReference, localReferencePath } = await rendererPaths();
+  const cwd = String.raw`D:\workspace`;
+  const windowsCases = [
+    ['C:/quick/Readme.md', String.raw`C:\quick\Readme.md`],
+    [String.raw`C:\reports\Results.pdf`, String.raw`C:\reports\Results.pdf`],
+    ['file:///C:/reports/Activity%20log.html?preview#heading', String.raw`C:\reports\Activity log.html`],
+    ['file://localhost/E:/reports/Review%20%23draft.md', String.raw`E:\reports\Review #draft.md`],
+  ];
+  for (const [reference, correct] of windowsCases) {
+    const parsed = localReferencePath(reference, cwd);
+    assert.equal(parsed, correct);
+    assert.equal(resolveReference(parsed, cwd, undefined, 'win32'), correct);
+    assert.equal(isAbsoluteArtifactPath(parsed), true);
+    assert.equal(isInlineArtifactReference(reference), true);
+  }
+  assert.equal(resolveReference('file:///C:/reports/Readme%20A.md', '', undefined, 'win32'), String.raw`C:\reports\Readme A.md`);
+  assert.equal(localReferencePath('file://example.invalid/C:/file.md', cwd), undefined);
+  assert.equal(localReferencePath('https://example.invalid/file.md', cwd), undefined);
+  assert.equal(localReferencePath('C:relative.md', cwd), undefined);
+  assert.throws(() => resolveReference('C:relative.md', cwd, undefined, 'win32'), /路径无效/);
+  assert.throws(() => resolveReference('file:///C:/bad%00.md', cwd, undefined, 'win32'), /路径无效/);
+
+  const parent = artifactDirectory(String.raw`D:\workspace\output\report.md`);
+  assert.equal(parent, 'D:\\workspace\\output\\');
+  assert.equal(artifactDirectory(String.raw`D:\report.md`), 'D:\\');
+  assert.equal(artifactFileName(String.raw`D:\workspace\output\report.md`), 'report.md');
+  const relative = localReferencePath(String.raw`..\images\result.png`, parent);
+  assert.equal(relative, String.raw`..\images\result.png`);
+  assert.equal(resolveReference(relative, parent, undefined, 'win32'), String.raw`D:\workspace\output\..\images\result.png`);
+  assert.equal(resolveReference(String.raw`\images\result.png`, parent, undefined, 'win32'), String.raw`D:\images\result.png`);
+  assert.equal(isInlineArtifactReference(String.raw`.\result.png`), true);
+  assert.equal(isInlineArtifactReference(String.raw`images\result.png`), true);
+});
+
+test('Windows host preserves SSH POSIX paths and uses valid native cache filenames', async () => {
+  const { artifactDirectory, artifactFileName, localReferencePath } = await rendererPaths();
+  const cwd = '/home/user/project';
+  assert.equal(localReferencePath('file:///home/user/QA%20Result.md', cwd, 'wgc'), '/home/user/QA Result.md');
+  assert.equal(localReferencePath('file:///C:/literal/docs.md', cwd, 'wgc'), '/C:/literal/docs.md');
+  assert.equal(localReferencePath(String.raw`C:\not-remote\data.md`, cwd, 'wgc'), undefined);
+  const backslash = String.raw`../reports/Odd\report.pdf`;
+  const parsed = localReferencePath(backslash, cwd, 'wgc');
+  assert.equal(parsed, backslash);
+  assert.equal(resolveReference(parsed, cwd, 'wgc', 'win32'), cwd + '/' + backslash);
+  assert.equal(artifactDirectory(cwd + '/' + backslash, 'wgc'), cwd + '/../reports/');
+  assert.equal(artifactFileName(cwd + '/' + backslash, 'wgc'), String.raw`Odd\report.pdf`);
+  assert.equal(localReferencePath('/Users/local/Report.pdf', '/Users/local/Pocket'), '/Users/local/Report.pdf');
+  assert.equal(resolveReference('../readme.md', '/Users/local/Pocket', undefined, 'darwin'), '/Users/local/Pocket/../readme.md');
+  assert.equal(artifactCacheName('Q1: draft?.pdf', 'win32'), 'Q1_ draft_.pdf');
+  assert.equal(artifactCacheName('AUX.html', 'win32'), '_AUX.html');
+  assert.equal(artifactCacheName('Q1: draft?.pdf', 'darwin'), 'Q1: draft?.pdf');
+});
+
+test('attachment prefetch and open share transferred bytes across restart', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-artifact-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const args = { cacheHost: 'fixture:remote', id: 'thread', host: 'fixture', cwd: '/remote/project', path: '../report.pdf' };
+  const bytes = Buffer.from('%PDF-1.4\nTest');
+  let online = true;
+  let transfers = 0;
+  const codex = {
+    async fileInfo(options) {
+      assert.equal(options.referencedArtifact, true);
+      assert.equal(options.path, '/remote/project/../report.pdf');
+      if (!online) throw new Error('SSH is offline');
+      return { path: options.path, size: bytes.length, modifiedAt: 10, fileIdentity: 'fixture' };
+    },
+    async streamFile({ offset }) {
+      transfers++;
+      const stream = Readable.from([bytes.subarray(offset)]);
+      return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+    },
+  };
+  const options = { root: path.join(directory, 'cache'), staging: path.join(directory, 'partial'), codex };
+  const store = createArtifactStore(options);
+  const [prefetched, opened] = await Promise.all([store.prefetch([args]), store.prepare(args)]);
+  assert.deepEqual(prefetched, { ready: 1, failed: 0 });
+  assert.equal(transfers, 1);
+  const range = await store.serve(new Request(opened.url, { headers: { Range: 'bytes=0-3' } }));
+  assert.equal(range.status, 206);
+  assert.equal(await range.text(), '%PDF');
+  store.shutdown();
+
+  online = false;
+  const reopened = createArtifactStore(options);
+  const offline = await reopened.prepare(args);
+  const response = await reopened.serve(new Request(offline.url));
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+  assert.equal(transfers, 1);
+  const scope = { host: args.cacheHost, id: args.id };
+  assert.deepEqual((await reopened.stats(scope)).files, { count: 1, bytes: bytes.length });
+  await reopened.clear(scope);
+  assert.equal((await reopened.serve(new Request(offline.url))).status, 404);
+  assert.equal((await reopened.stats(scope)).files.count, 0);
+  reopened.shutdown();
+});

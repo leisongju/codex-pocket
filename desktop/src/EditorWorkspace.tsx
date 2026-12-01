@@ -1,0 +1,492 @@
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { DragEvent, KeyboardEvent, PointerEvent, ReactNode } from 'react'
+import { PanelBottomOpen, PanelRightOpen, Plus, X } from 'lucide-react'
+import './EditorWorkspace.css'
+
+export interface EditorTab { id: string; title: string }
+export type SplitDirection = 'left' | 'right' | 'top' | 'bottom'
+
+interface Group<T> {
+  kind: 'group'
+  id: string
+  tabs: T[]
+  activeTabId?: string
+}
+
+interface Split<T> {
+  kind: 'split'
+  id: string
+  axis: 'horizontal' | 'vertical'
+  ratio: number
+  first: EditorNode<T>
+  second: EditorNode<T>
+}
+
+type EditorNode<T> = Group<T> | Split<T>
+
+interface WorkspaceState<T> {
+  root: EditorNode<T>
+  activeGroupId: string
+}
+
+interface OpenOptions { groupId?: string; split?: SplitDirection }
+type TabPatch<T> = T extends EditorTab ? Partial<Omit<T, 'id'>> : never
+
+const tabDragType = 'application/x-pocket-editor-tab'
+const threadDragType = 'application/x-pocket-thread'
+
+function newGroup<T extends EditorTab>(id: string, tab?: T): Group<T> {
+  return { kind: 'group', id, tabs: tab ? [tab] : [], activeTabId: tab?.id }
+}
+
+function collectGroups<T>(node: EditorNode<T>): Group<T>[] {
+  return node.kind === 'group' ? [node] : [...collectGroups(node.first), ...collectGroups(node.second)]
+}
+
+function editNode<T>(node: EditorNode<T>, id: string, edit: (node: EditorNode<T>) => EditorNode<T>): EditorNode<T> {
+  if (node.id === id) return edit(node)
+  if (node.kind === 'group') return node
+  const first = editNode(node.first, id, edit)
+  const second = editNode(node.second, id, edit)
+  return first === node.first && second === node.second ? node : { ...node, first, second }
+}
+
+function removeGroup<T>(node: EditorNode<T>, id: string): EditorNode<T> | undefined {
+  if (node.id === id) return undefined
+  if (node.kind === 'group') return node
+  const first = removeGroup(node.first, id)
+  const second = removeGroup(node.second, id)
+  if (!first || !second) return first ?? second
+  return first === node.first && second === node.second ? node : { ...node, first, second }
+}
+
+function insertTab<T extends EditorTab>(group: Group<T>, tab: T, position = group.tabs.length): Group<T> {
+  if (group.tabs.some(({ id }) => id === tab.id)) return { ...group, activeTabId: tab.id }
+  const tabs = [...group.tabs]
+  tabs.splice(position, 0, tab)
+  return { ...group, tabs, activeTabId: tab.id }
+}
+
+function takeTab<T extends EditorTab>(group: Group<T>, tabId: string): Group<T> {
+  const index = group.tabs.findIndex((tab) => tab.id === tabId)
+  if (index < 0) return group
+  const tabs = group.tabs.filter((tab) => tab.id !== tabId)
+  const activeTabId = group.activeTabId === tabId ? tabs[Math.min(index, tabs.length - 1)]?.id : group.activeTabId
+  return { ...group, tabs, activeTabId }
+}
+
+function splitGroup<T>(group: Group<T>, added: Group<T>, direction: SplitDirection, id: string): Split<T> {
+  const before = direction === 'left' || direction === 'top'
+  return {
+    kind: 'split', id, ratio: .5,
+    axis: direction === 'left' || direction === 'right' ? 'horizontal' : 'vertical',
+    first: before ? added : group,
+    second: before ? group : added,
+  }
+}
+
+export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
+  const workspaceId = useId()
+  const initialTab = useRef(defaultTab)
+  const [state, setState] = useState<WorkspaceState<T>>(() => {
+    const root = newGroup(crypto.randomUUID(), defaultTab)
+    return { root, activeGroupId: root.id }
+  })
+  const groups = useMemo(() => collectGroups(state.root), [state.root])
+  const activeGroup = groups.find((group) => group.id === state.activeGroupId)
+  const activeTab = activeGroup?.tabs.find((tab) => tab.id === activeGroup.activeTabId)
+
+  const openTab = useCallback((tab: T, { groupId, split }: OpenOptions = {}) => {
+    const groupKey = crypto.randomUUID()
+    const splitKey = crypto.randomUUID()
+    setState((current) => {
+      const target = collectGroups(current.root).find((group) => group.id === (groupId ?? current.activeGroupId))
+      if (!target) return current
+      if (!split) {
+        return { root: editNode(current.root, target.id, () => insertTab(target, tab)), activeGroupId: target.id }
+      }
+      const added = newGroup(groupKey, tab)
+      return { root: editNode(current.root, target.id, () => splitGroup(target, added, split, splitKey)), activeGroupId: added.id }
+    })
+  }, [])
+
+  const activateTab = useCallback((groupId: string, tabId?: string) => {
+    setState((current) => {
+      const target = collectGroups(current.root).find((group) => group.id === groupId)
+      if (!target || (tabId && !target.tabs.some((tab) => tab.id === tabId))) return current
+      if (current.activeGroupId === groupId && (!tabId || target.activeTabId === tabId)) return current
+      const root = tabId ? editNode(current.root, groupId, () => ({ ...target, activeTabId: tabId })) : current.root
+      return { root, activeGroupId: groupId }
+    })
+  }, [])
+
+  const closeTab = useCallback((tabId: string, groupId?: string) => {
+    setState((current) => {
+      const target = collectGroups(current.root).find((group) => group.id === (groupId ?? current.activeGroupId))
+      if (!target) return current
+      const next = takeTab(target, tabId)
+      if (next === target) return current
+      const root = (!next.tabs.length && removeGroup(current.root, target.id))
+        || editNode(current.root, target.id, () => next)
+      const remaining = collectGroups(root)
+      const activeGroupId = remaining.some((group) => group.id === current.activeGroupId)
+        ? current.activeGroupId : remaining[0].id
+      return { root, activeGroupId }
+    })
+  }, [])
+
+  const closeGroup = useCallback((groupId: string) => {
+    setState((current) => {
+      const root = removeGroup(current.root, groupId)
+      if (!root || root === current.root) return current
+      const activeGroupId = current.activeGroupId === groupId ? collectGroups(root)[0].id : current.activeGroupId
+      return { root, activeGroupId }
+    })
+  }, [])
+
+  const updateTab = useCallback((tabId: string, patch: TabPatch<T>, groupId?: string) => {
+    setState((current) => {
+      const root = editNode(current.root, groupId ?? current.activeGroupId, (node) => {
+        if (node.kind !== 'group') return node
+        const tab = node.tabs.find((item) => item.id === tabId)
+        if (!tab || Object.entries(patch).every(([key, value]) => Object.is(tab[key as keyof T], value))) return node
+        return { ...node, tabs: node.tabs.map((item) => item.id === tabId ? { ...item, ...patch, id: tabId } : item) }
+      })
+      return root === current.root ? current : { ...current, root }
+    })
+  }, [])
+
+  const splitActive = useCallback((direction: SplitDirection, tab?: T, groupId?: string) => {
+    const groupKey = crypto.randomUUID()
+    const splitKey = crypto.randomUUID()
+    setState((current) => {
+      const target = collectGroups(current.root).find((group) => group.id === (groupId ?? current.activeGroupId))
+      if (!target) return current
+      const added = newGroup(groupKey, tab ?? target.tabs.find((item) => item.id === target.activeTabId))
+      return { root: editNode(current.root, target.id, () => splitGroup(target, added, direction, splitKey)), activeGroupId: added.id }
+    })
+  }, [])
+
+  const moveTab = useCallback((tabId: string, fromId: string, toId: string, position?: number, split?: SplitDirection) => {
+    const groupKey = crypto.randomUUID()
+    const splitKey = crypto.randomUUID()
+    setState((current) => {
+      const all = collectGroups(current.root)
+      const from = all.find((group) => group.id === fromId)
+      const to = all.find((group) => group.id === toId)
+      const tab = from?.tabs.find((item) => item.id === tabId)
+      if (!from || !to || !tab) return current
+      const reduced = takeTab(from, tabId)
+      if (fromId === toId && !split) {
+        const at = from.tabs.indexOf(tab)
+        const adjusted = position === undefined ? at : position - Number(at < position)
+        return { root: editNode(current.root, fromId, () => insertTab(reduced, tab, adjusted)), activeGroupId: toId }
+      }
+      let root = editNode(current.root, fromId, () => reduced)
+      if (split) {
+        const group = newGroup(groupKey, tab)
+        const target = fromId === toId ? reduced : to
+        root = editNode(root, toId, () => splitGroup(target, group, split, splitKey))
+      } else {
+        root = editNode(root, toId, () => insertTab(to, tab, position))
+      }
+      if (!reduced.tabs.length && fromId !== toId) root = removeGroup(root, fromId) ?? root
+      return { root, activeGroupId: split ? groupKey : toId }
+    })
+  }, [])
+
+  const resize = useCallback((id: string, ratio: number) => {
+    setState((current) => {
+      const root = editNode(current.root, id, (node) => node.kind === 'split' && node.ratio !== ratio ? { ...node, ratio } : node)
+      return root === current.root ? current : { ...current, root }
+    })
+  }, [])
+
+  const reset = useCallback((tab = initialTab.current) => {
+    const root = newGroup(crypto.randomUUID(), tab)
+    setState({ root, activeGroupId: root.id })
+  }, [])
+
+  return {
+    state, groups, workspaceId, activeGroup, activeGroupId: state.activeGroupId, activeTab,
+    openTab, closeTab, closeGroup, activateTab, updateTab, splitActive, moveTab, resize, reset,
+  }
+}
+
+interface Rectangle { left: number; top: number; width: number; height: number }
+interface GroupPlacement<T> { group: Group<T>; rectangle: Rectangle }
+interface DividerPlacement {
+  id: string
+  axis: 'horizontal' | 'vertical'
+  rectangle: Rectangle
+  available: number
+  ratio: number
+  min: number
+  max: number
+}
+
+const dividerWidth = 5
+
+function minimum<T>(node: EditorNode<T>, axis: Split<T>['axis']): number {
+  if (node.kind === 'group') return axis === 'horizontal' ? 184 : 132
+  const first = minimum(node.first, axis)
+  const second = minimum(node.second, axis)
+  return node.axis === axis ? first + second + dividerWidth : Math.max(first, second)
+}
+
+function layout<T>(root: EditorNode<T>, container: Rectangle) {
+  const groups: GroupPlacement<T>[] = []
+  const dividers: DividerPlacement[] = []
+  function walk(node: EditorNode<T>, rectangle: Rectangle) {
+    if (node.kind === 'group') {
+      groups.push({ group: node, rectangle })
+      return
+    }
+    const horizontal = node.axis === 'horizontal'
+    const breadth = horizontal ? rectangle.width : rectangle.height
+    const divider = Math.min(dividerWidth, breadth)
+    const available = Math.max(0, breadth - divider)
+    const firstMin = minimum(node.first, node.axis)
+    const secondMin = minimum(node.second, node.axis)
+    const span = Math.max(firstMin + secondMin, available)
+    const min = firstMin / span
+    const max = 1 - secondMin / span
+    const ratio = Math.max(min, Math.min(max, node.ratio))
+    const offset = Math.round(available * ratio)
+    const second = available - offset
+    const dividerRect = horizontal
+      ? { ...rectangle, left: rectangle.left + offset, width: divider }
+      : { ...rectangle, top: rectangle.top + offset, height: divider }
+    dividers.push({ id: node.id, axis: node.axis, available, rectangle: dividerRect, ratio, min, max })
+    walk(node.first, horizontal ? { ...rectangle, width: offset } : { ...rectangle, height: offset })
+    walk(node.second, horizontal
+      ? { ...rectangle, left: dividerRect.left + divider, width: second }
+      : { ...rectangle, top: dividerRect.top + divider, height: second })
+  }
+  walk(root, container)
+  return { groups, dividers }
+}
+
+export interface EditorTabContext {
+  groupId: string
+  active: boolean
+  groupActive: boolean
+}
+
+interface EditorWorkspaceProps<T extends EditorTab> {
+  workspace: ReturnType<typeof useEditorWorkspace<T>>
+  renderTab: (tab: T, context: EditorTabContext) => ReactNode
+  createTab?: (groupId: string) => T | undefined
+  resolveDroppedTab?: (serialized: string) => T | undefined
+}
+
+interface DraggedTab { workspaceId: string; groupId: string; tabId: string }
+interface DropTarget { groupId: string; zone: SplitDirection | 'center' | 'tabs'; index?: number }
+
+function dropZone(event: DragEvent): SplitDirection | 'center' {
+  const rectangle = event.currentTarget.getBoundingClientRect()
+  const x = (event.clientX - rectangle.left) / Math.max(1, rectangle.width)
+  const y = (event.clientY - rectangle.top) / Math.max(1, rectangle.height)
+  const edge = Math.min(x, y, 1 - x, 1 - y)
+  if (edge > .22) return 'center'
+  if (edge === x) return 'left'
+  if (edge === 1 - x) return 'right'
+  return edge === y ? 'top' : 'bottom'
+}
+
+function insertionIndex(event: DragEvent, count: number) {
+  if (!(event.target instanceof Element)) return count
+  const tab = event.target.closest<HTMLElement>('[data-editor-tab-index]')
+  if (!tab) return count
+  const { left, width } = tab.getBoundingClientRect()
+  return Number(tab.dataset.editorTabIndex) + Number(event.clientX >= left + width / 2)
+}
+
+export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, resolveDroppedTab }: EditorWorkspaceProps<T>) {
+  const surface = useRef<HTMLDivElement>(null)
+  const cancelResize = useRef<(() => void) | undefined>(undefined)
+  const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
+  const [dropTarget, setDropTarget] = useState<DropTarget>()
+
+  useLayoutEffect(() => {
+    const element = surface.current
+    if (!element) return
+    const update = () => setDimensions({ width: element.clientWidth, height: element.clientHeight })
+    const observer = new ResizeObserver(update)
+    observer.observe(element)
+    update()
+    return () => observer.disconnect()
+  }, [])
+  useEffect(() => () => cancelResize.current?.(), [])
+
+  const positions = useMemo(
+    () => layout(workspace.state.root, { left: 0, top: 0, ...dimensions }),
+    [workspace.state.root, dimensions],
+  )
+
+  function contentDropTarget(event: DragEvent, groupId: string): DropTarget {
+    const zone = dropZone(event)
+    const fromSidebar = event.dataTransfer.types.includes(threadDragType) &&
+      !event.dataTransfer.types.includes(tabDragType)
+    return { groupId, zone: fromSidebar && zone === 'center' ? 'right' : zone }
+  }
+
+  function hoverDrop(event: DragEvent, target: DropTarget) {
+    const localTab = event.dataTransfer.types.includes(tabDragType)
+    if (!localTab && (!resolveDroppedTab || !event.dataTransfer.types.includes(threadDragType))) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = localTab ? 'move' : 'copy'
+    setDropTarget((current) => current?.groupId === target.groupId && current.zone === target.zone &&
+      current.index === target.index ? current : target)
+  }
+
+  function drop(event: DragEvent, target: DropTarget) {
+    const payload = event.dataTransfer.getData(tabDragType)
+    const thread = event.dataTransfer.getData(threadDragType)
+    if (!payload && !thread) return
+    event.preventDefault()
+    event.stopPropagation()
+    setDropTarget(undefined)
+    const split = target.zone === 'tabs' || target.zone === 'center' ? undefined : target.zone
+    try {
+      if (payload) {
+        const source = JSON.parse(payload) as DraggedTab
+        if (source?.workspaceId === workspace.workspaceId) {
+          workspace.moveTab(source.tabId, source.groupId, target.groupId, target.index, split)
+        }
+      } else {
+        const tab = resolveDroppedTab?.(thread)
+        if (tab) workspace.openTab(tab, { groupId: target.groupId, split })
+      }
+    } catch { /* Ignore malformed drag payloads. */ }
+  }
+
+  function clearDrop(event: DragEvent) {
+    const next = event.relatedTarget
+    if (!(next instanceof Node) || !event.currentTarget.contains(next)) setDropTarget(undefined)
+  }
+
+  function sizeDivider(event: PointerEvent<HTMLDivElement>, divider: DividerPlacement) {
+    if (event.button !== 0 || !divider.available) return
+    event.preventDefault()
+    const horizontal = divider.axis === 'horizontal'
+    const begin = horizontal ? event.clientX : event.clientY
+    const pointerId = event.pointerId
+    cancelResize.current?.()
+    const move = (pointer: globalThis.PointerEvent) => {
+      if (pointer.pointerId !== pointerId) return
+      const amount = (horizontal ? pointer.clientX : pointer.clientY) - begin
+      workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, divider.ratio + amount / divider.available)))
+    }
+    const finish = (pointer: globalThis.PointerEvent) => {
+      if (pointer.pointerId === pointerId) cancelResize.current?.()
+    }
+    const cleanup = () => {
+      window.removeEventListener('pointermove', move, true)
+      window.removeEventListener('pointerup', finish, true)
+      window.removeEventListener('pointercancel', finish, true)
+      window.removeEventListener('blur', cleanup)
+      cancelResize.current = undefined
+    }
+    cancelResize.current = cleanup
+    window.addEventListener('pointermove', move, true)
+    window.addEventListener('pointerup', finish, true)
+    window.addEventListener('pointercancel', finish, true)
+    window.addEventListener('blur', cleanup)
+    event.currentTarget.setPointerCapture(pointerId)
+  }
+
+  function resizeByKey(event: KeyboardEvent<HTMLDivElement>, divider: DividerPlacement) {
+    const horizontal = divider.axis === 'horizontal'
+    const keys = horizontal ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown']
+    const at = keys.indexOf(event.key)
+    if (at < 0) return
+    event.preventDefault()
+    workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, divider.ratio + (at ? .025 : -.025))))
+  }
+
+  return (
+    <div className="editor-workspace" ref={surface} onDragLeave={clearDrop}>
+      {positions.groups.map(({ group, rectangle }) => {
+        const groupActive = group.id === workspace.activeGroupId
+        const currentDrop = dropTarget?.groupId === group.id ? dropTarget : undefined
+        const addTab = () => {
+          const created = createTab?.(group.id)
+          if (created) workspace.openTab(created, { groupId: group.id })
+        }
+        return (
+          <section
+            key={group.id}
+            className={'editor-group' + (groupActive ? ' editor-group-active' : '')}
+            style={rectangle}
+            aria-label="编辑器组"
+            onFocusCapture={() => workspace.activateTab(group.id)}
+            onPointerDownCapture={() => workspace.activateTab(group.id)}
+          >
+            <header className="editor-group-header">
+              <div
+                role="tablist"
+                aria-label="打开的标签页"
+                className={'editor-tab-strip' + (currentDrop?.zone === 'tabs' ? ' editor-tab-strip-dropping' : '')}
+                onDragOver={(event) => hoverDrop(event, { groupId: group.id, zone: 'tabs', index: insertionIndex(event, group.tabs.length) })}
+                onDrop={(event) => drop(event, { groupId: group.id, zone: 'tabs', index: insertionIndex(event, group.tabs.length) })}
+              >
+                {group.tabs.map((tab, index) => (
+                  <div
+                    key={tab.id}
+                    data-editor-tab-index={index}
+                    className={'editor-tab' + (tab.id === group.activeTabId ? ' editor-tab-active' : '')
+                      + (currentDrop?.zone === 'tabs' && currentDrop.index === index ? ' editor-tab-drop-before' : '')}
+                    draggable
+                    onDragStart={(event) => {
+                      const source: DraggedTab = { workspaceId: workspace.workspaceId, groupId: group.id, tabId: tab.id }
+                      event.dataTransfer.setData(tabDragType, JSON.stringify(source))
+                      event.dataTransfer.effectAllowed = 'move'
+                    }}
+                    onDragEnd={() => setDropTarget(undefined)}
+                  >
+                    <button type="button" className="editor-tab-select" role="tab" aria-selected={tab.id === group.activeTabId}
+                      title={tab.title} onClick={() => workspace.activateTab(group.id, tab.id)}>{tab.title}</button>
+                    <button type="button" className="editor-tab-close" aria-label={'关闭 ' + tab.title}
+                      onClick={() => workspace.closeTab(tab.id, group.id)}><X size={13} /></button>
+                  </div>
+                ))}
+              </div>
+              <div className="editor-group-actions">
+                {createTab && <button type="button" aria-label="新建标签页" title="新建标签页" onClick={addTab}><Plus size={15} /></button>}
+                <button type="button" aria-label="向右拆分" title="向右拆分"
+                  onClick={() => workspace.splitActive('right', undefined, group.id)}><PanelRightOpen size={15} /></button>
+                <button type="button" aria-label="向下拆分" title="向下拆分"
+                  onClick={() => workspace.splitActive('bottom', undefined, group.id)}><PanelBottomOpen size={15} /></button>
+                {!group.tabs.length && workspace.groups.length > 1 && <button type="button" aria-label="关闭编辑器组"
+                  onClick={() => workspace.closeGroup(group.id)}><X size={15} /></button>}
+              </div>
+            </header>
+            <div
+              className="editor-group-content"
+              onDragOver={(event) => hoverDrop(event, contentDropTarget(event, group.id))}
+              onDrop={(event) => drop(event, contentDropTarget(event, group.id))}
+            >
+              {group.tabs.map((tab) => {
+                const active = tab.id === group.activeTabId
+                return <div key={tab.id} className="editor-tab-content" hidden={!active} role="tabpanel">
+                  {renderTab(tab, { groupId: group.id, active, groupActive })}
+                </div>
+              })}
+              {!group.tabs.length && createTab && <button type="button" className="editor-group-empty" onClick={addTab}><Plus size={15} /> 新建标签页</button>}
+              {currentDrop && currentDrop.zone !== 'tabs' && (
+                <div className={'editor-drop-preview editor-drop-' + currentDrop.zone} aria-hidden="true" />
+              )}
+            </div>
+          </section>
+        )
+      })}
+      {positions.dividers.map((divider) => (
+        <div key={divider.id} className={'editor-divider editor-divider-' + divider.axis} style={divider.rectangle}
+          role="separator" aria-orientation={divider.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+          aria-label="调整编辑器组大小" aria-valuenow={Math.round(divider.ratio * 100)} tabIndex={0}
+          onPointerDown={(event) => sizeDivider(event, divider)} onKeyDown={(event) => resizeByKey(event, divider)} />
+      ))}
+    </div>
+  )
+}

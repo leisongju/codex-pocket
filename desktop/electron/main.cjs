@@ -1,0 +1,672 @@
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, shell, Tray } = require('electron')
+const { execFile, spawn } = require('node:child_process')
+const { randomUUID } = require('node:crypto')
+const fs = require('node:fs/promises')
+const path = require('node:path')
+const { promisify } = require('node:util')
+const { createDownloads } = require('./downloads.cjs')
+const { createCache } = require('./cache.cjs')
+const { artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference } = require('./artifact-store.cjs')
+const { createVoiceController } = require('./voice.cjs')
+const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
+const { createWorkspace } = require('./workspace.cjs')
+const { createAutomationScheduler } = require('./automation.cjs')
+const { createAutomationWebhook } = require('./automation-webhook.cjs')
+const { createLocalTeam } = require('./local-team.cjs')
+const { createTeamExecution } = require('./team-execution.cjs')
+const { createWorkItems } = require('./work-items.cjs')
+const { createWorkDispatcher } = require('./work-dispatcher.cjs')
+const { createDemoRuntime, demoHost } = require('../runtime/demo.cjs')
+const { createCodexRuntime } = require('../runtime/codex.cjs')
+const { listSshHosts } = require('../runtime/ssh-config.cjs')
+const execFileAsync = promisify(execFile)
+
+app.setName('Codex Pocket')
+const onWindows = process.platform === 'win32'
+const windowsIcon = path.join(__dirname, 'windows-icon.png')
+if (onWindows) app.setAppUserModelId('ai.codexpocket.desktop')
+protocol.registerSchemesAsPrivileged([{
+  scheme: artifactScheme,
+  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+}])
+if (process.env.CODEX_POCKET_DESKTOP_DATA) {
+  app.setPath('userData', path.resolve(process.env.CODEX_POCKET_DESKTOP_DATA))
+}
+
+const windows = new Map()
+let lastFocusedId
+let voiceOwnerId
+let windowSettings
+let workspace
+let cache
+let downloads
+let artifacts
+let team
+let work
+let workDispatcher
+let execution
+let automations
+let webhook
+let tray
+let quitting = false
+const publishCodex = (event) => broadcast('codex:event', event)
+const codex = createCodexRuntime({
+  onEvent: publishCodex,
+  getConfig: () => ({ queueRecoveryDirectory: path.join(app.getPath('userData'), 'queue-recovery') }),
+})
+const demo = createDemoRuntime({ onEvent: publishCodex })
+const runtimeFor = (options) => options?.host === demoHost ? demo : codex
+const voice = createVoiceController((event) => {
+  const owner = windows.get(voiceOwnerId)
+  if (event.type === 'state' && event.state === 'stopped') voiceOwnerId = undefined
+  send(owner, 'voice:event', event)
+})
+const indexFile = path.join(__dirname, '../dist/index.html')
+
+function send(record, channel, payload) {
+  if (!record || record.window.isDestroyed() || record.window.webContents.isDestroyed()) return
+  record.window.webContents.send(channel, payload)
+}
+
+function broadcast(channel, payload) {
+  for (const record of windows.values()) send(record, channel, payload)
+}
+
+function secureHandle(channel, handler) {
+  ipcMain.handle(channel, (event, value) => {
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    const record = windows.get(owner?.id)
+    if (!record || event.sender !== record.window.webContents || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Unknown renderer.')
+    }
+    return handler(value, record)
+  })
+}
+
+function windowContext(record) {
+  const { theme, fontSize, color, name, projectName } = windowSettings.read()
+  return {
+    id: record.window.id, primary: record.primary, theme, fontSize, platform: process.platform,
+    color: record.primary ? color : record.color,
+    name: record.primary ? name : record.name,
+    projectName: record.primary ? projectName : record.projectName,
+    ...(record.launch ? { launch: record.launch } : {}),
+  }
+}
+
+function appearanceBackground(theme) {
+  const dark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
+  return dark ? '#0e0e10' : '#f7f7f8'
+}
+
+function windowsOverlay(theme, tint) {
+  const isDark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
+  const chrome = isDark ? '#0e0e10' : '#f1f1f4'
+  let color = chrome
+  if (tint) {
+    color = '#' + [1, 3, 5].map((index) => {
+      const base = parseInt(chrome.slice(index, index + 2), 16)
+      const accent = parseInt(tint.slice(index, index + 2), 16)
+      return Math.round(base * .63 + accent * .37).toString(16).padStart(2, '0')
+    }).join('')
+  }
+  return { color, symbolColor: isDark ? '#e8e7ec' : '#24242a', height: 43 }
+}
+
+function refreshWindowTheme(record) {
+  const { theme, color } = windowContext(record)
+  record.window.setBackgroundColor(appearanceBackground(theme))
+  if (onWindows) record.window.setTitleBarOverlay(windowsOverlay(theme, color))
+}
+
+function updateWindowSettings(input, record) {
+  const patch = normalizeWindowPatch(input)
+  const before = windowContext(record)
+  const { color, name, ...global } = patch
+  windowSettings.update(record.primary ? patch : global)
+  if (!record.primary && color !== undefined) record.color = color
+  if (!record.primary && name !== undefined) record.name = name
+  const after = windowContext(record)
+  if (before.theme !== after.theme || before.fontSize !== after.fontSize) {
+    for (const recipient of windows.values()) {
+      refreshWindowTheme(recipient)
+      send(recipient, 'window:changed', windowContext(recipient))
+    }
+  } else if (after.color !== before.color || after.name !== before.name) {
+    if (onWindows && after.color !== before.color) refreshWindowTheme(record)
+    send(record, 'window:changed', after)
+  }
+  return after
+}
+
+function rememberWindowProject(candidate, record) {
+  const current = windowContext(record)
+  if (current.projectName) return current
+  const projectName = normalizeWindowName(candidate, true)
+  if (!projectName) return current
+  if (record.primary) windowSettings.update({ projectName })
+  else record.projectName = projectName
+  const next = windowContext(record)
+  send(record, 'window:changed', next)
+  return next
+}
+
+function normalizeLaunch(value) {
+  if (value == null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('窗口打开方式无效。')
+  const launch = {}
+  for (const key of ['hostId', 'threadId', 'directory']) {
+    const entry = value[key]
+    if (entry == null || entry === '') continue
+    if (typeof entry !== 'string' || entry.includes('\0') || entry.length > (key === 'directory' ? 4096 : 128)) {
+      throw new Error('窗口打开方式无效。')
+    }
+    launch[key] = entry
+  }
+  return Object.keys(launch).length ? launch : undefined
+}
+
+function activeWindow() {
+  return windows.get(BrowserWindow.getFocusedWindow()?.id) ?? windows.get(lastFocusedId) ??
+    [...windows.values()].at(-1)
+}
+
+function createWindow(launch) {
+  const primary = windows.size === 0
+  const preferences = windowSettings.read()
+  const titlebar = onWindows ? {
+    titleBarStyle: 'hidden',
+    titleBarOverlay: windowsOverlay(preferences.theme, primary ? preferences.color : null),
+    autoHideMenuBar: true,
+    icon: windowsIcon,
+  } : { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 15 } }
+  const window = new BrowserWindow({
+    width: 1320,
+    height: 940,
+    minWidth: 880,
+    minHeight: 600,
+    show: false,
+    title: 'Codex Pocket',
+    backgroundColor: appearanceBackground(preferences.theme),
+    ...titlebar,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      plugins: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  })
+  const id = window.id
+  const record = { window, primary, color: null, name: null, projectName: null, launch }
+  windows.set(id, record)
+  if (onWindows) window.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.key?.toLowerCase() !== 'w' ||
+        !input.control || input.meta || input.shift || input.alt) return
+    event.preventDefault()
+    if (!input.isAutoRepeat) send(record, 'window:action', 'close-tab')
+  })
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  window.once('ready-to-show', () => window.show())
+  window.on('focus', () => { lastFocusedId = id })
+  window.on('closed', () => {
+    if (voiceOwnerId === id) voice.cancel()
+    windows.delete(id)
+    if (lastFocusedId === id) lastFocusedId = undefined
+  })
+  void window.loadFile(indexFile)
+  return record
+}
+
+function focusOrCreateWindow() {
+  if (!workspace || quitting) return
+  const record = activeWindow()
+  if (!record) {
+    createWindow()
+    return
+  }
+  if (record.window.isMinimized()) record.window.restore()
+  record.window.show()
+  record.window.focus()
+}
+
+function installTray() {
+  if (!onWindows) return
+  tray = new Tray(nativeImage.createFromPath(windowsIcon))
+  tray.setToolTip('Codex Pocket')
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '打开 Codex Pocket', click: focusOrCreateWindow },
+    { type: 'separator' },
+    { label: '退出 Codex Pocket', click: () => app.quit() },
+  ]))
+  tray.on('click', focusOrCreateWindow)
+}
+
+function performWindowAction(action, target) {
+  if (quitting) return
+  const record = windows.get(target?.id) || activeWindow()
+  if (record) send(record, 'window:action', action)
+  else if (action === 'new-window' && workspace) createWindow()
+}
+
+async function workspacePath({ path: input, cwd }) {
+  if (typeof input !== 'string' || !input.trim() || typeof cwd !== 'string' || !cwd) {
+    throw new Error('文件来源不可用。')
+  }
+  const base = await fs.realpath(cwd)
+  const target = await fs.realpath(path.resolve(base, input))
+  const relative = path.relative(base, target)
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    throw new Error('文件位于当前项目目录之外。')
+  }
+  const meta = await fs.stat(target)
+  if (!meta.isFile()) throw new Error('所选路径不是普通文件。')
+  return { target, size: meta.size }
+}
+
+const textTypes = new Set(['.md', '.markdown', '.txt', '.log', '.csv', '.tsv', '.json', '.jsonl', '.py',
+  '.js', '.jsx', '.ts', '.tsx', '.css', '.html', '.xml', '.svg', '.yml', '.yaml', '.toml', '.ini',
+  '.sh', '.swift', '.m', '.mm', '.rs', '.go', '.java', '.c', '.cpp', '.h', '.sql'])
+
+async function previewFile(args) {
+  if (typeof args?.path !== 'string') throw new Error('文件来源不可用。')
+  let target
+  let contents
+  if (artifactType(args?.path)) return artifacts.prepare(artifactArgs(args))
+  if (args?.host === demoHost) throw new Error('这是离线演示文件。')
+  if (args.host) {
+    const file = await codex.readFile({ host: args.host, path: args.path, cwd: args.cwd })
+    target = file.path
+    contents = file.contents
+  } else {
+    const file = await workspacePath(args)
+    if (file.size > 8 * 1024 * 1024) throw new Error('文件超过 8 MB，可在系统文件管理器中打开。')
+    target = file.target
+    contents = await fs.readFile(target)
+  }
+  const name = path.basename(target)
+  const ext = path.extname(target).toLowerCase()
+  if (!ext || textTypes.has(ext)) {
+    return {
+      name,
+      path: target,
+      mime: 'text/plain',
+      text: contents.toString('utf8', 0, Math.min(contents.length, 512 * 1024)),
+    }
+  }
+  return { name, path: target, mime: 'application/octet-stream' }
+}
+
+async function chooseImages(window) {
+  const result = await dialog.showOpenDialog(window, {
+    title: '添加图片',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+  })
+  return result.canceled ? [] : result.filePaths.slice(0, 6)
+}
+
+async function chooseImageAttachments(window) {
+  const files = await chooseImages(window)
+  return Promise.all(files.map(async (filename) => {
+    const stat = await fs.stat(filename)
+    if (stat.size > 32 * 1024 * 1024) throw new Error('图片过大，请选择小于 32 MB 的原图。')
+    let image = nativeImage.createFromPath(filename)
+    if (image.isEmpty()) throw new Error('无法读取图片 ' + path.basename(filename))
+    const { width, height } = image.getSize()
+    if (Math.max(width, height) > 2048) {
+      image = image.resize(width >= height ? { width: 2048 } : { height: 2048 })
+    }
+    return { name: path.basename(filename), source: 'data:image/jpeg;base64,' + image.toJPEG(86).toString('base64') }
+  }))
+}
+
+async function downloadFile(args, window) {
+  if (args?.host === demoHost) throw new Error('这是离线演示文件。')
+  if (!args?.path || typeof args.path !== 'string') throw new Error('文件来源不可用。')
+  const source = args.host ? args.path : await resolveArtifactSource(resolveReference(args.path, args.cwd))
+  const result = await dialog.showSaveDialog(window, {
+    title: '保存文件',
+    defaultPath: path.join(app.getPath('downloads'), path.basename(source) || '下载文件'),
+    properties: ['createDirectory', 'showOverwriteConfirmation'],
+  })
+  if (result.canceled || !result.filePath) return false
+  return downloads.start({ ...args, path: source, destination: result.filePath, transferId: args.transferId || randomUUID() })
+}
+
+function scopedCacheArgs(options = {}) {
+  if (!options.host) return options
+  const profile = workspace.load().hosts.find(({ id }) => id === options.host)
+  return { ...options, host: [options.host, profile?.alias || ''].join(':') }
+}
+
+function artifactArgs({ path: source, cwd, host, cacheHost, id } = {}) {
+  if (host === demoHost) throw new Error('这是离线演示文件。')
+  const profile = workspace.load().hosts.find((item) => host ? item.alias === host : item.id === 'local')
+  const scope = scopedCacheArgs({ host: cacheHost || profile?.id || host || 'local' })
+  return { path: source, cwd, host: host || undefined, cacheHost: scope.host, id }
+}
+
+async function openArtifactExternally(options) {
+  const record = await artifacts.acquire(artifactArgs(options))
+  if (record.mime === 'text/html' && (onWindows || process.platform === 'darwin')) {
+    try {
+      const browser = await app.getApplicationInfoForProtocol('https://example.invalid/')
+      if (!path.isAbsolute(browser.path)) throw new Error('未配置默认浏览器。')
+      if (onWindows) {
+        await new Promise((resolve, reject) => {
+          const child = spawn(browser.path, [record.filename], { stdio: 'ignore', detached: true })
+          child.once('error', reject)
+          child.once('spawn', () => { child.unref(); resolve() })
+        })
+      } else {
+        await execFileAsync('/usr/bin/open', ['-a', browser.path, record.filename], { timeout: 10_000 })
+      }
+      return true
+    } catch (error) {
+      throw new Error('无法在默认浏览器打开附件。请检查系统默认浏览器，或下载后手动打开。' +
+        (error?.code ? '（' + error.code + '）' : ''))
+    }
+  }
+  const error = await shell.openPath(record.filename)
+  if (error) throw new Error('系统无法打开附件。请检查文件格式的默认应用，或下载后手动打开。')
+  return true
+}
+
+async function cacheStats(options) {
+  const scope = scopedCacheArgs(options)
+  const metadata = cache.stats(scope)
+  const documents = await artifacts.stats(scope)
+  return {
+    ...metadata,
+    ...Object.fromEntries(['files', 'images'].map((kind) => [kind, {
+      count: metadata[kind].count + documents[kind].count,
+      bytes: metadata[kind].bytes + documents[kind].bytes,
+    }])),
+  }
+}
+
+async function connectSshHost(alias) {
+  if (typeof alias !== 'string') throw new Error('请选择 SSH 主机。')
+  const configured = (await listSshHosts()).find((item) => item.alias === alias)
+  if (!configured) throw new Error('SSH 配置已更新，请刷新后重新选择主机。')
+  const availability = await codex.status({ host: configured.alias })
+  if (!availability.available) throw new Error(availability.error || '未能连接到远端 Codex。')
+
+  const saved = workspace.load().hosts.find((item) => item.alias.toLowerCase() === configured.alias.toLowerCase())
+  if (saved) return { host: saved, workspace: workspace.load() }
+  const host = { id: randomUUID(), name: configured.alias, alias: configured.alias, cwd: '' }
+  return { host, workspace: workspace.saveHost(host) }
+}
+
+function registerHandlers() {
+  async function opened(run) {
+    const result = await run.opened
+    if (result.error) throw new Error(result.error)
+    return result
+  }
+  const handlers = {
+    'window:context': (_options, record) => windowContext(record),
+    'window:settings': updateWindowSettings,
+    'window:remember-project': rememberWindowProject,
+    'window:new': (options) => windowContext(createWindow(normalizeLaunch(options))),
+    'window:close': (_options, record) => { record.window.close() },
+    'workspace:load': workspace.load,
+    'team:load': team.load,
+    'team:save': team.save,
+    'team:remove': team.remove,
+    'team:launch': (options) => opened(execution.launchAgent(options)),
+    'work:load': work.load,
+    'work:save': (draft) => work.save(draft),
+    'work:enqueue': work.enqueue,
+    'work:withdraw': work.withdraw,
+    'work:run': (id) => opened(execution.launchWork(id)),
+    'work:reveal': (id) => shell.showItemInFolder(work.filename(id)),
+    'automation:list': () => webhook.snapshot(automations.load()),
+    'automation:save': (draft) => webhook.snapshot(automations.save(draft)),
+    'automation:remove': (id) => webhook.snapshot(automations.remove(id)),
+    'automation:run': automations.runNow,
+    'cache:read': (args) => cache.read(scopedCacheArgs(args)),
+    'cache:write': (args) => cache.write(scopedCacheArgs(args)),
+    'cache:stats': cacheStats,
+    'cache:clear': async (args) => {
+      const scope = scopedCacheArgs(args)
+      if (scope.id && !scope.host) throw new Error('请选择缓存所属环境。')
+      await artifacts.clear(scope)
+      return cache.clear(scope)
+    },
+    'artifact:prepare': (args) => artifacts.prepare(artifactArgs(args)),
+    'artifact:open-external': openArtifactExternally,
+    'artifact:prefetch': (args) => {
+      if (!Array.isArray(args)) throw new Error('附件列表无效。')
+      return artifacts.prefetch(args.map(artifactArgs))
+    },
+    'workflow:show-markdown': (id) => shell.showItemInFolder(workspace.markdownPath(id)),
+    'workflow:export-markdown': async (id, record) => {
+      const { name, text } = workspace.markdownExport(id)
+      const safeName = name.replace(/[\\/:*?"<>|]/g, '-')
+      const result = await dialog.showSaveDialog(record.window, {
+        title: '导出工作流进度',
+        defaultPath: path.join(app.getPath('documents'), safeName + ' · 进度.md'),
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      })
+      if (result.canceled || !result.filePath) return false
+      await fs.writeFile(result.filePath, text, { mode: 0o600 })
+      return true
+    },
+    'voice:start': (locale, record) => {
+      if (voiceOwnerId !== undefined) return false
+      voiceOwnerId = record.window.id
+      const started = voice.start(locale)
+      if (!started) voiceOwnerId = undefined
+      return started
+    },
+    'voice:stop': (_options, record) => voiceOwnerId === record.window.id && voice.stop(),
+    'voice:cancel': (_options, record) => voiceOwnerId === record.window.id && voice.cancel(),
+    'workflow:save': workspace.saveWorkflow,
+    'workflow:remove': workspace.removeWorkflow,
+    'workflow:run': workspace.start,
+    'workflow:stop': workspace.stop,
+    'host:save': workspace.saveHost,
+    'ssh:list-hosts': () => listSshHosts(),
+    'ssh:connect': connectSshHost,
+    'host:remove': workspace.removeHost,
+    'system:directory': async (_options, record) => {
+      const result = await dialog.showOpenDialog(record.window, { title: '选择项目目录', properties: ['openDirectory'] })
+      return result.canceled ? null : result.filePaths[0]
+    },
+    'system:images': (_options, record) => chooseImages(record.window),
+    'system:image-attachments': (_options, record) => chooseImageAttachments(record.window),
+    'system:preview': previewFile,
+    'system:save-file': (options, record) => downloadFile(options, record.window),
+    'system:cancel-download': downloads.cancel,
+    'system:show-file': async (args) => {
+      if (args.host) return false
+      const { target } = await workspacePath(args)
+      shell.showItemInFolder(target)
+      return true
+    },
+    'system:open-link': (input) => {
+      const url = new URL(input)
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('只支持 HTTP 网页链接。')
+      return shell.openExternal(url.href)
+    },
+    'codex:start-run': (options) => {
+      const run = runtimeFor(options).startRun(options)
+      return { id: run.id }
+    },
+    'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
+    'codex:active-runs': () => [...codex.activeRuns(), ...demo.activeRuns()],
+  }
+  const methods = {
+    'codex:status': 'status',
+    'codex:list-threads': 'listThreads',
+    'codex:read-thread': 'readThread',
+    'codex:list-models': 'listModels',
+    'codex:list-skills': 'listSkills',
+    'codex:update-thread-settings': 'updateThreadSettings',
+    'codex:respond': 'respondToRequest',
+    'codex:start-goal': 'startGoal',
+    'codex:set-goal': 'setGoal',
+    'codex:get-goal': 'getGoal',
+    'codex:clear-goal': 'clearGoal',
+    'codex:compact': 'compact',
+    'codex:rename-thread': 'renameThread',
+    'codex:archive-thread': 'archiveThread',
+    'codex:enqueue-turn': 'enqueueTurn',
+    'codex:list-queue': 'listQueue',
+    'codex:promote-queued': 'promoteQueued',
+    'codex:cancel-thread': 'cancelThread',
+    'codex:delete-queued': 'deleteQueued',
+  }
+  for (const [channel, method] of Object.entries(methods)) {
+    handlers[channel] = (options) => {
+      const runtime = runtimeFor(options)
+      if (!runtime[method]) {
+        if (method === 'listQueue') return { items: [] }
+        if (method === 'listSkills') return []
+        throw new Error('当前执行环境不支持此操作。')
+      }
+      return runtime[method](options)
+    }
+  }
+  for (const [channel, handler] of Object.entries(handlers)) secureHandle(channel, handler)
+}
+
+function installMenu() {
+  const menuAction = (label, accelerator, action) => ({
+    label,
+    accelerator,
+    click: (_item, window) => performWindowAction(action, window),
+  })
+  const template = [
+    { label: app.name, submenu: [
+      { role: 'about' }, { type: 'separator' },
+      menuAction('偏好设置…', 'CommandOrControl+,', 'settings'),
+      ...(!onWindows ? [{ type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }] : []),
+      { type: 'separator' }, { role: 'quit' },
+    ] },
+    { label: '文件', submenu: [
+      menuAction('新建窗口', 'CommandOrControl+N', 'new-window'),
+      menuAction('关闭标签页', 'CommandOrControl+W', 'close-tab'),
+      { label: '关闭窗口', accelerator: process.platform === 'darwin' ? 'Command+Shift+W' : 'Alt+F4',
+        click: () => activeWindow()?.window.close() },
+    ] },
+    { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' },
+      { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+    { label: '显示', submenu: [
+      menuAction('切换侧边栏', 'CommandOrControl+\\', 'toggle-sidebar'),
+      menuAction('切换分屏', 'CommandOrControl+Alt+\\', 'toggle-split'),
+      { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+      { type: 'separator' }, { role: 'togglefullscreen' },
+    ] },
+    ...(onWindows ? [] : [{ role: 'windowMenu' }]),
+  ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', focusOrCreateWindow)
+  app.whenReady().then(() => {
+    const userData = app.getPath('userData')
+    windowSettings = createWindowSettings(path.join(userData, 'window-settings.json'))
+    workspace = createWorkspace({
+      directory: app.isPackaged ? app.getPath('home') : path.resolve(app.getAppPath(), '..'),
+      codex,
+      filename: path.join(userData, 'workspace.json'),
+      events: (value) => {
+        broadcast('workspace:changed', value)
+        automations?.observeWorkspace(value)
+      },
+      contextFor: (id) => team?.load().workspaces.find((item) => item.id === id)?.context || '',
+    })
+    team = createLocalTeam({
+      filename: path.join(userData, 'team.json'),
+      hosts: () => workspace.load().hosts,
+      emit: (state) => broadcast('team:changed', state),
+      references: (kind, id) => work.load().items.some((item) => kind === 'project' ? item.projectId === id : item.assignee?.kind === kind && item.assignee.id === id)
+        || automations.load().automations.some((rule) => kind === 'project' ? rule.projectId === id : kind === 'agent' && rule.agentId === id),
+    })
+    work = createWorkItems({
+      directory: path.join(userData, 'work'),
+      getTeam: team.load,
+      getHosts: () => workspace.load().hosts,
+      projectForDirectory: team.projectForDirectory,
+      events: (value) => {
+        broadcast('work:changed', value)
+        workDispatcher?.schedule()
+        automations?.observeWork(value)
+      },
+    })
+    execution = createTeamExecution({ codex, team, work, workspace })
+    workDispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork })
+    workDispatcher.schedule()
+    webhook = createAutomationWebhook({
+      filename: path.join(userData, 'webhook-port'),
+      trigger: (id, token) => automations.triggerWebhook(id, token),
+      changed: () => broadcast('automation:changed', webhook.snapshot(automations.load())),
+    })
+    automations = createAutomationScheduler({
+      filename: path.join(userData, 'automations.json'),
+      launch: execution.launchAutomation,
+      currentWorkspace: workspace.load,
+      emit: (state) => broadcast('automation:changed', webhook.snapshot(state)),
+    })
+    automations.observeWork(work.load())
+    automations.observeWorkspace(workspace.load())
+    automations.refresh()
+    webhook.snapshot(automations.load())
+    powerMonitor.on('resume', automations.refresh)
+    cache = createCache(path.join(app.getPath('userData'), 'cache'))
+    downloads = createDownloads({
+      codex: {
+        fileInfo: (options) => codex.fileInfo({ ...options, referencedFile: true }),
+        streamFile: (options) => codex.streamFile({ ...options, referencedFile: true }),
+      },
+      directory: path.join(app.getPath('userData'), 'downloads'),
+      emit: (event) => broadcast('download:event', event),
+    })
+    artifacts = createArtifactStore({
+      codex,
+      root: path.join(app.getPath('userData'), 'artifact-cache'),
+      staging: path.join(app.getPath('userData'), 'artifact-staging'),
+    })
+    protocol.handle(artifactScheme, artifacts.serve)
+    registerHandlers()
+    installMenu()
+    installTray()
+    createWindow()
+    nativeTheme.on('updated', () => {
+      if (windowSettings.read().theme !== 'system') return
+      for (const record of windows.values()) refreshWindowTheme(record)
+    })
+  }).catch((error) => {
+    dialog.showErrorBox('Codex Pocket 无法启动', error.message)
+    app.quit()
+  })
+
+  app.on('activate', focusOrCreateWindow)
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin' && !tray) app.quit()
+  })
+  app.on('before-quit', () => {
+    if (quitting) return
+    quitting = true
+    tray?.destroy()
+    voice.cancel()
+    downloads?.shutdown()
+    artifacts?.shutdown()
+    webhook?.shutdown()
+    automations?.shutdown()
+    workDispatcher?.shutdown()
+    work?.shutdown()
+    workspace?.shutdown()
+    demo.shutdown?.()
+    codex.shutdown()
+  })
+}

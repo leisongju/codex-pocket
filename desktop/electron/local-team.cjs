@@ -1,0 +1,158 @@
+const { randomUUID } = require('node:crypto')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const collections = {
+  workspace: 'workspaces', project: 'projects', agent: 'agents', squad: 'squads', member: 'members',
+}
+const roles = new Set(['owner', 'admin', 'member'])
+const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
+
+function label(value, length = 120) {
+  return typeof value === 'string' ? value.trim().slice(0, length) : ''
+}
+
+function identifier(value) {
+  if (typeof value !== 'string' || !safeId.test(value)) throw new Error('标识格式无效。')
+  return value
+}
+
+function workspaceOwner(workspaceId) {
+  return { id: workspaceId + '-owner', workspaceId, name: '我', role: 'owner' }
+}
+
+function atomicJson(filename, value) {
+  fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
+  const temporary = filename + '.' + randomUUID() + '.tmp'
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+    fs.renameSync(temporary, filename)
+  } finally { fs.rmSync(temporary, { force: true }) }
+}
+
+function createLocalTeam({ filename, hosts, emit, references = () => false }) {
+  let initial
+  try { initial = JSON.parse(fs.readFileSync(filename, 'utf8')) }
+  catch (error) { if (error.code !== 'ENOENT') throw error }
+  const data = initial || {
+    workspaces: [{ id: 'personal', name: '个人工作区', slug: 'personal', description: '', context: '', taskPrefix: 'CP' }],
+    projects: [], agents: [], squads: [], members: [workspaceOwner('personal')], runs: [],
+  }
+  for (const run of data.runs) {
+    if (run.status !== 'running') continue
+    run.status = 'interrupted'
+    run.finishedAt = Date.now()
+  }
+  atomicJson(filename, data)
+
+  function publish() {
+    atomicJson(filename, data)
+    emit(data)
+    return data
+  }
+
+  function save({ kind, record } = {}) {
+    const collection = collections[kind]
+    if (!collection || !record) throw new Error('无法保存此记录。')
+    const id = identifier(record.id)
+    const name = label(record.name)
+    if (!name) throw new Error('请输入名称。')
+    const prior = data[collection].find((item) => item.id === id)
+    const description = label(record.description, 12000)
+    let result
+    if (kind === 'workspace') {
+      const slug = prior?.slug || label(record.slug, 80).toLowerCase() || 'workspace-' + id.slice(0, 8)
+      const prefix = label(record.taskPrefix, 8).toUpperCase()
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(slug) || data.workspaces.some((item) => item.id !== id && item.slug === slug)) {
+        throw new Error('工作区标识应为唯一的小写字母、数字或连字符。')
+      }
+      if (!/^[A-Z][A-Z0-9]{0,7}$/.test(prefix)) throw new Error('任务前缀应为 1 至 8 位字母或数字，并以字母开头。')
+      result = { id, name, slug, description, context: label(record.context, 30000), taskPrefix: prefix }
+    } else {
+      const workspaceId = identifier(record.workspaceId)
+      if (!data.workspaces.some((item) => item.id === workspaceId)) throw new Error('工作区不存在。')
+      if (prior && prior.workspaceId !== workspaceId) throw new Error('记录所属工作区无法更改。')
+      const base = { id, workspaceId, name }
+      if (kind === 'agent' || kind === 'project') {
+        const hostId = identifier(record.hostId)
+        if (!hosts().some((host) => host.id === hostId)) throw new Error('请选择有效的执行环境。')
+        const directory = label(record.directory, 3000)
+        if (directory && !path.isAbsolute(directory)) throw new Error('请输入绝对项目路径。')
+        if (kind === 'project') {
+          const color = /^#[0-9a-f]{6}$/i.test(record.color) ? record.color : undefined
+          result = { ...base, description, hostId, directory, color }
+        } else {
+          const ownerId = record.ownerId || prior?.ownerId || workspaceOwner(workspaceId).id
+          if (!data.members.some((member) => member.id === ownerId && member.workspaceId === workspaceId)) {
+            throw new Error('智能体所有者必须是当前工作区成员。')
+          }
+          result = { ...base, description, hostId, directory, role: label(record.role), instructions: label(record.instructions, 30000),
+            model: label(record.model) || undefined, ownerId }
+        }
+      } else if (kind === 'squad') {
+        const leadId = identifier(record.leadId)
+        const agentIds = [...new Set([leadId, ...(Array.isArray(record.agentIds) ? record.agentIds : [])])]
+        if (!agentIds.every((agentId) => data.agents.some((agent) => agent.id === agentId && agent.workspaceId === workspaceId))) {
+          throw new Error('小队成员必须属于此工作区。')
+        }
+        result = { ...base, description, leadId, agentIds }
+      } else {
+        const role = id === workspaceOwner(workspaceId).id ? 'owner' : record.role
+        if (!roles.has(role)) throw new Error('请选择有效的成员角色。')
+        result = { ...base, role, email: label(record.email, 250) || undefined }
+      }
+    }
+    const index = data[collection].findIndex((item) => item.id === id)
+    if (index === -1) {
+      data[collection].push(result)
+      if (kind === 'workspace') data.members.push(workspaceOwner(id))
+    } else data[collection][index] = result
+    return publish()
+  }
+
+  function remove({ kind, id } = {}) {
+    const collection = collections[kind]
+    if (!collection) throw new Error('无法移除此记录。')
+    const row = data[collection].find((item) => item.id === id)
+    if (!row) return data
+    if (kind === 'workspace') throw new Error('工作区资料应先迁移后再移除。')
+    if (kind === 'member' && row.id === workspaceOwner(row.workspaceId).id) throw new Error('工作区的当前用户不能移除。')
+    if ((kind === 'agent' && data.squads.some((squad) => squad.agentIds.includes(id)))
+        || (kind === 'member' && data.agents.some((agent) => agent.ownerId === id)) || references(kind, id)) {
+      throw new Error('此记录仍用于小队、任务或自动化。请先更换关联。')
+    }
+    data[collection] = data[collection].filter((item) => item.id !== id)
+    return publish()
+  }
+
+  function recordRun(run) {
+    const index = data.runs.findIndex((item) => item.id === run.id)
+    if (index >= 0) data.runs[index] = { ...data.runs[index], ...run }
+    else data.runs.unshift(run)
+    data.runs = data.runs.filter((item, i) => i < 250 || item.status === 'running')
+    publish()
+  }
+
+  function projectForDirectory({ workspaceId, hostId, directory }) {
+    const host = hosts().find((item) => item.id === hostId)
+    if (!host) return
+    const paths = host.alias ? path.posix : path
+    const canonical = (value) => {
+      const normalized = paths.normalize(value)
+      return normalized.endsWith(paths.sep) && normalized !== paths.parse(normalized).root ? normalized.slice(0, -1) : normalized
+    }
+    const folder = canonical(directory)
+    const name = paths.basename(folder)
+    if (!name || !paths.isAbsolute(folder)) return
+    const existing = data.projects.find((project) => project.workspaceId === workspaceId && project.hostId === hostId &&
+      project.directory && canonical(project.directory) === folder)
+    if (existing) return existing.id
+    const id = randomUUID()
+    save({ kind: 'project', record: { id, workspaceId, hostId, directory: folder, name } })
+    return id
+  }
+
+  return { load: () => data, save, remove, recordRun, projectForDirectory }
+}
+
+module.exports = { createLocalTeam, workspaceOwner }

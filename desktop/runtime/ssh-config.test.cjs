@@ -61,3 +61,18 @@ test('Windows Include keeps drive, UNC, wildcard and trailing path separators', 
   assert.equal(expandInclude('$' + '{USERPROFILE}/.ssh/hosts.conf', state), windows.join(sshDirectory, 'hosts.conf'));
   assert.equal(expandInclude('%d/.ssh/hosts.conf', state), windows.join(sshDirectory, 'hosts.conf'));
 });
+
+test('native alias defaults cannot replace explicit settings discovered from a Windows Include', () => {
+  const { mergeNativeOptions } = require('./ssh-config.cjs');
+  const configured = { hostname: 'windows-smoke.invalid', user: 'smoke', port: '2222' };
+  const defaults = { hostname: 'WGC', user: 'runneradmin', port: '22' };
+  assert.deepEqual(mergeNativeOptions('wgc', configured, defaults, 'RunnerAdmin'), configured);
+  assert.deepEqual(mergeNativeOptions('wgc', { user: 'smoke', port: '2222' }, defaults, 'RunnerAdmin'),
+    { hostname: 'WGC', user: 'smoke', port: '2222' });
+
+  const resolved = { hostname: 'windows-effective.invalid', user: 'effective', port: '2299' };
+  assert.deepEqual(mergeNativeOptions('wgc', configured, resolved, 'RunnerAdmin'), resolved);
+  const resolvedWithDefaultPort = { ...resolved, port: '22' };
+  assert.deepEqual(mergeNativeOptions('wgc', configured, resolvedWithDefaultPort, 'RunnerAdmin'), resolvedWithDefaultPort);
+  assert.deepEqual(mergeNativeOptions('wgc', {}, defaults, 'RunnerAdmin'), defaults);
+});

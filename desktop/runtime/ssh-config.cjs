@@ -187,6 +187,22 @@ function resolveOptions(alias, directives, options = {}) {
   return options;
 }
 
+function mergeNativeOptions(alias, configured, native, defaultUser = userInfo().username) {
+  const merged = { ...configured };
+  const hostname = configured.hostname?.replaceAll('%h', alias);
+  const aliasName = alias.toLowerCase();
+  const nativeUsesAlias = !native.hostname || native.hostname.toLowerCase() === aliasName;
+  const unresolved = nativeUsesAlias && Boolean(hostname && hostname.toLowerCase() !== aliasName);
+  const defaults = { hostname: aliasName, user: defaultUser.toLowerCase(), port: '22' };
+  for (const key of ['hostname', 'user', 'port']) {
+    const value = native[key];
+    if (!value) continue;
+    if (configured[key] && nativeUsesAlias && (unresolved || value.toLowerCase() === defaults[key])) continue;
+    merged[key] = value;
+  }
+  return merged;
+}
+
 function hostDetails(alias, options) {
   const port = Number(options.port);
   return {
@@ -223,11 +239,11 @@ async function listSshHosts({ configPath } = {}) {
     const batch = aliases.slice(offset, offset + 6);
     hosts.push(...await Promise.all(batch.map(async (alias) => {
       const options = resolveOptions(alias, directives);
-      if (executable) Object.assign(options, await nativeOptions(executable, filename, alias));
-      return hostDetails(alias, options);
+      const effective = executable ? mergeNativeOptions(alias, options, await nativeOptions(executable, filename, alias)) : options;
+      return hostDetails(alias, effective);
     })));
   }
   return hosts;
 }
 
-module.exports = { listSshHosts, argumentsFor, expandInclude };
+module.exports = { listSshHosts, argumentsFor, expandInclude, mergeNativeOptions };

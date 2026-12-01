@@ -419,6 +419,7 @@
 .session-activity[open] > summary svg:first-child { transform: rotate(90deg); }
 .session-activity summary strong { flex-shrink: 0; font-weight: 580; }
 .session-activity summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--session-subtle); }
+.session-activity summary .session-activity-failure-count { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; color: var(--session-red); }
 .session-activity-items { margin: 6px 0 0 10px; padding: 2px 0 2px 10px; border-left: 1px solid var(--session-border); display: grid; gap: 10px; }
 .session-activity-item { min-width: 0; color: var(--session-muted); font-size: calc(12px * var(--font-scale, 1)); }
 .session-activity-item header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 24px; margin-bottom: 4px; }

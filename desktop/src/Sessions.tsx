@@ -3,7 +3,7 @@ import {
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, ImagePlus, Info, ListPlus, LoaderCircle, MessageSquare,
   ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Plus, Search, ShieldCheck, Square, Target, Terminal, X, Zap,
 } from 'lucide-react'
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
@@ -75,6 +75,28 @@ type NativeModel = Awaited<ReturnType<typeof pocket.listModels>>[number]
 type QueueItem = { id: string; text: string; attachmentCount: number; uncertain?: boolean }
 type SessionDetails = { id: string; contextUsage?: ContextUsage | null; settings?: ModelSettings }
 type HistorySnapshot = { thread: Thread; messages: Message[]; nextCursor?: string | null }
+type HistoryAnchor = {
+  view: HTMLDivElement
+  row?: Element
+  offset: number
+  scrollTop: number
+  scrollHeight: number
+}
+
+function captureHistoryAnchor(view: HTMLDivElement): HistoryAnchor {
+  const viewport = view.getBoundingClientRect()
+  const anchor = { view, scrollTop: view.scrollTop, scrollHeight: view.scrollHeight }
+  const container = view.querySelector('.session-transcript-inner')
+  for (const row of container?.children || []) {
+    if (row.matches('.session-earlier, .session-empty, .session-working')) continue
+    const bounds = row.getBoundingClientRect()
+    if (bounds.bottom > viewport.top && bounds.top < viewport.bottom) {
+      return { ...anchor, row, offset: bounds.top - viewport.top }
+    }
+  }
+  return { ...anchor, offset: 0 }
+}
+
 type CatalogSnapshot = { threads: Thread[]; nextCursor?: string | null }
 type CacheScope = { host?: string; id?: string }
 type CacheEntry = { host: string; id: string; kind: 'history' | 'file' | 'image' | 'catalog'; key?: string }
@@ -325,7 +347,8 @@ function timelineRows(messages: readonly Message[]): TranscriptRow[] {
       if (started && !seen.has(turnId)) rows.push({ kind: 'turn', id: 'start-' + turnId, time: started, label: '轮次开始' })
       seen.add(turnId)
     }
-    const collapsible = message.role === 'activity' && !isActivityError(message) && message.kind !== 'plan' && !message.images?.length
+    const collapsible = message.role === 'activity' && message.kind !== 'error' &&
+      (isActivityError(message) || (message.kind !== 'plan' && !message.images?.length))
     if (collapsible) {
       if (!group) {
         group = { kind: 'activities', id: 'activity-' + message.id, messages: [] }
@@ -509,11 +532,13 @@ function ActivityCard({ message, openFile }: { message: Message; openFile: (path
 
 function ActivityGroup({ messages, openFile }: { messages: Message[]; openFile: (path: string) => void }) {
   const kinds = [...new Set(messages.map(message => activityLabel(message.kind)))]
+  const failures = messages.filter(isActivityError).length
   return <details className="session-activity">
     <summary>
       <ChevronRight size={13} />
       <Terminal size={13} />
       <strong>{messages.length} 项活动</strong>
+      {failures > 0 && <span className="session-activity-failure-count"><CircleAlert size={12} />{failures} 项失败</span>}
       <span>{kinds.join(' · ')}</span>
     </summary>
     <div className="session-activity-items">
@@ -664,6 +689,9 @@ function HostSessions({
   const readGeneration = useRef(0)
   const olderLoaded = useRef(false)
   const olderLoading = useRef(false)
+  const olderAnchor = useRef<HistoryAnchor | null>(null)
+  const consumedCursors = useRef(new Set<string>())
+  const automaticCursor = useRef<string | null>(null)
   const threadGeneration = useRef(0)
   const previewGeneration = useRef(0)
   const cacheGeneration = useRef(0)
@@ -769,12 +797,15 @@ function HostSessions({
         if (reconciled) setRuns({ ...runBook.current })
       }
       setSelectedThread(result.thread)
-      if (older || !olderLoaded.current) setCursor(result.nextCursor || null)
       if (!fromCache && !older && result.nextCursor) {
         setArtifactCursor(previous => previous || result.nextCursor || undefined)
       }
       if (older) {
+        if (transcript.current && !olderAnchor.current) olderAnchor.current = captureHistoryAnchor(transcript.current)
         olderLoaded.current = true
+        consumedCursors.current.add(older)
+        const nextCursor = result.nextCursor
+        setCursor(nextCursor && !consumedCursors.current.has(nextCursor) ? nextCursor : null)
         setHistory(current => {
           const remaining = fromCache ? current : current.filter(item => !cachedIds.has(item.id))
           const remainingIds = new Set(remaining.map(item => item.id))
@@ -783,6 +814,7 @@ function HostSessions({
           return [...preceding, ...remaining]
         })
       } else {
+        if (!olderLoaded.current) setCursor(result.nextCursor || null)
         setHistory(current => {
           if (!olderLoaded.current) return messages
           const latestIds = new Set(messages.map(item => item.id))
@@ -790,7 +822,7 @@ function HostSessions({
           return uniqueMessages([...(overlap < 0 ? current : current.slice(0, overlap)), ...messages])
         })
       }
-      if (fromCache) setHistoryBusy(false)
+      if (fromCache && !older) setHistoryBusy(false)
       return messages
     }
     const cached = disk.cacheRead?.(entry).then(value => {
@@ -829,6 +861,9 @@ function HostSessions({
     historyGeneration.current += 1
     olderLoaded.current = false
     olderLoading.current = false
+    olderAnchor.current = null
+    consumedCursors.current.clear()
+    automaticCursor.current = null
     setSelectedId(id)
     setSelectedThread(null)
     setNativeDetails(undefined)
@@ -1043,6 +1078,19 @@ function HostSessions({
       if (run.threadId && selection.current === run.threadId) void refreshHistory(run.threadId)
     }
   }), [alias, observeThread, refreshHistory, refreshQueue, saveRun, select])
+
+  useLayoutEffect(() => {
+    const anchor = olderAnchor.current
+    if (!anchor) return
+    olderAnchor.current = null
+    const { view, row } = anchor
+    if (view !== transcript.current) return
+    if (row && view.contains(row)) {
+      view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.offset
+    } else {
+      view.scrollTop = anchor.scrollTop + view.scrollHeight - anchor.scrollHeight
+    }
+  }, [history])
 
   useEffect(() => {
     if (atBottom && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
@@ -1452,14 +1500,12 @@ function HostSessions({
     finally { setGoalBusy(false) }
   }
 
-  async function loadEarlier() {
-    if (!cursor || !selectedId || historyBusy) return
-    const view = transcript.current
-    const previousHeight = view?.scrollHeight || 0
-    const previousTop = view?.scrollTop || 0
+  function loadEarlier(automatic = false) {
+    if (!cursor || !selectedId || historyBusy || olderLoading.current) return
+    if (automatic && automaticCursor.current === cursor) return
+    automaticCursor.current = cursor
     setAtBottom(false)
-    await refreshHistory(selectedId, cursor)
-    requestAnimationFrame(() => { if (view) view.scrollTop = previousTop + view.scrollHeight - previousHeight })
+    void refreshHistory(selectedId, cursor)
   }
 
   const projectPaths = [...new Set(threads.map(item => item.cwd).filter((path): path is string => !!path))]
@@ -1588,12 +1634,23 @@ function HostSessions({
         {goal.status !== 'complete' && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => void changeGoal('complete')}>完成</button>}
         <button type="button" className="session-icon-button" aria-label="清除目标" title="清除目标" disabled={!canControl || goalBusy} onClick={() => openDialog('clear-goal', '')}><X size={13} /></button>
       </div>}
-      <div className="session-transcript" ref={transcript} onScroll={event => {
-        const element = event.currentTarget
-        setAtBottom(element.scrollHeight - element.scrollTop - element.clientHeight < 56)
-      }}>
+      <div className="session-transcript" ref={transcript} tabIndex={0} aria-label="聊天记录"
+        onScroll={event => {
+          const view = event.currentTarget
+          if (view.scrollTop > 1) automaticCursor.current = null
+          setAtBottom(view.scrollHeight - view.scrollTop - view.clientHeight < 56)
+        }}
+        onWheel={event => {
+          if (event.ctrlKey || event.metaKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
+          if (event.deltaY > 0) automaticCursor.current = null
+          if (event.deltaY < 0 && event.currentTarget.scrollTop <= 1) loadEarlier(true)
+        }}
+        onKeyDown={event => {
+          if (event.target !== event.currentTarget || event.currentTarget.scrollTop > 1) return
+          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || event.key === ' ' && event.shiftKey) loadEarlier(true)
+        }}>
         <div className="session-transcript-inner">
-          {cursor && <button type="button" className="session-earlier" disabled={historyBusy} onClick={() => void loadEarlier()}> {historyBusy ? '正在读取…' : '加载更早记录'}</button>}
+          {cursor && <button type="button" className="session-earlier" disabled={historyBusy} onClick={() => loadEarlier()}> {historyBusy ? '正在读取…' : '加载更早记录'}</button>}
           {!allMessages.length && !busy && (historyBusy
             ? <div className="session-empty"><LoaderCircle size={24} className="session-spin" /><p>正在读取会话</p></div>
             : <div className="session-empty"><div className="session-empty-icon"><Bot size={28} strokeWidth={1.65} /></div>

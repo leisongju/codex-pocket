@@ -209,11 +209,12 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     timer = setTimeout(publish, 300)
   }
 
-  function taskTarget(workflow, task) {
+  function taskTarget(workflow, task, retainArchived = false) {
     const agent = task.agentId && resolveAgent(task.agentId)
-    if (task.agentId && (!agent || agent.archivedAt || agent.workspaceId !== (workflow.workspaceId || 'personal'))) {
+    if (task.agentId && (!agent || agent.workspaceId !== (workflow.workspaceId || 'personal'))) {
       throw new Error('任务「' + task.title + '」的智能体已移除或不属于当前工作区。')
     }
+    if (agent?.archivedAt && !retainArchived) throw new Error('任务「' + task.title + '」的智能体已归档，请选择可用的智能体。')
     const host = workspace.hosts.find(({ id }) => id === (task.hostId || agent?.hostId || workflow.hostId))
     if (!host) throw new Error('任务「' + task.title + '」的执行环境已移除。')
     const cwd = (task.directory || (agent?.hostId === host.id && agent.directory) ||
@@ -292,8 +293,13 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         throw new Error('工作流关联的项目已移除或不属于当前工作区。')
       }
     }
+    const previous = workspace.workflows.find(({ id }) => id === workflow.id)
     for (const task of workflow.tasks) {
-      if (task.hostId || task.agentId) taskTarget(workflow, task)
+      if (!task.hostId && !task.agentId) continue
+      const previousTask = previous?.tasks.find(({ id }) => id === task.id)
+      const retainArchived = Boolean(previousTask && (previous.workspaceId || 'personal') === (workflow.workspaceId || 'personal') &&
+        previousTask.agentId === task.agentId && previousTask.hostId === task.hostId && previousTask.directory === task.directory)
+      taskTarget(workflow, task, retainArchived)
     }
     workflow = { ...workflow, createdAt: Number.isFinite(workflow.createdAt) ? workflow.createdAt : Date.now() }
     markdown.save(workflow)

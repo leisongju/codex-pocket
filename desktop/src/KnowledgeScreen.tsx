@@ -114,14 +114,13 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const project = projects.find(({ id }) => id === projectId) || projects[0]
   const [location, setLocation] = useState('library')
   const [query, setQuery] = useState('')
-  const [catalog, setCatalog] = useState(emptyCatalog)
+  const [catalogResult, setCatalogResult] = useState<{ key: string; catalog?: KnowledgeCatalog; error?: string }>()
   const [relative, setRelative] = useState('')
   const [doc, setDoc] = useState<KnowledgeDoc>()
   const [draft, setDraft] = useState('')
   const [draftRevision, setDraftRevision] = useState<string>()
   const [mode, setMode] = useState<'read' | 'edit' | 'history'>('read')
   const [error, setError] = useState('')
-  const [catalogError, setCatalogError] = useState('')
   const [loading, setLoading] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const [saving, setSaving] = useState(false)
@@ -138,6 +137,9 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const [noting, setNoting] = useState(false)
   const [taskTarget, setTaskTarget] = useState<string>()
   const [taskError, setTaskError] = useState('')
+  const [taskQuery, setTaskQuery] = useState('')
+  const [attachment, setAttachment] = useState<{ id: string; message: string }>()
+  const [quoteDestination, setQuoteDestination] = useState<'chat' | 'task'>()
 
   useEffect(() => {
     if (target && target.projectId === project?.id) {
@@ -155,8 +157,13 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const scope = useMemo(() => ({ projectId: project?.id || '', location: selectedLocation }), [project?.id, selectedLocation])
   const documentPath = useMemo<KnowledgePath>(() => ({ ...scope, relative }), [scope, relative])
   const draftKey = JSON.stringify(documentPath)
+  const catalogKey = JSON.stringify([scope.projectId, scope.location, query, refresh])
+  const matchingCatalog = catalogResult?.key === catalogKey ? catalogResult : undefined
+  const catalog = matchingCatalog?.catalog || emptyCatalog
   const tree = useMemo(() => makeTree(catalog.files), [catalog])
   const projectTasks = workItems.filter((item) => item.projectId === project?.id)
+  const taskTerm = taskQuery.trim().toLocaleLowerCase()
+  const matchedTasks = projectTasks.filter((item) => ('#' + item.number + ' ' + item.title).toLocaleLowerCase().includes(taskTerm))
   const changed = !!doc && draft !== doc.text
   const sourceScope = useMemo(() => doc && ({ host: doc.host, cwd: artifactDirectory(doc.absolute, doc.host) || doc.directory, cacheHost: doc.hostId }), [doc])
   const related = useMemo(() => doc && sourceScope ? artifactSources(doc.text, sourceScope) : [], [doc, sourceScope])
@@ -164,13 +171,12 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   useEffect(() => {
     if (!scope.projectId) return
     let current = true
-    setCatalogError('')
     const timer = window.setTimeout(() => {
-      void pocket.listKnowledge({ ...scope, query }).then((result) => { if (current) setCatalog(result) })
-        .catch((value) => { if (current) setCatalogError(errorText(value)) })
+      void pocket.listKnowledge({ ...scope, query }).then((result) => { if (current) setCatalogResult({ key: catalogKey, catalog: result }) })
+        .catch((value) => { if (current) setCatalogResult({ key: catalogKey, error: errorText(value) }) })
     }, query.trim() ? 220 : 0)
     return () => { current = false; window.clearTimeout(timer) }
-  }, [scope, query, refresh])
+  }, [scope, query, catalogKey])
 
   useEffect(() => {
     setDoc(undefined)
@@ -219,7 +225,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   function changeScope(action: () => void) {
     action()
     setQuery('')
-    setCatalog(emptyCatalog)
+    setCatalogResult(undefined)
     setRelative('')
     setMode('read')
   }
@@ -241,6 +247,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
       setDraftRevision(result.revision)
       if (readDraft(draftKey)?.text === draft) storeDraft(draftKey)
       setMode('read')
+      return result
     } catch (value) { setError(errorText(value)) }
     finally { setSaving(false) }
   }
@@ -325,6 +332,30 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     finally { setSaving(false) }
   }
 
+  function useDocument(destination: 'chat' | 'task', source: KnowledgeDoc) {
+    setQuoteDestination(undefined)
+    if (destination === 'chat') {
+      onUseInChat(source, documentPath)
+    } else {
+      setTaskError('')
+      setTaskQuery('')
+      setAttachment(undefined)
+      setTaskTarget('')
+    }
+  }
+
+  function requestReference(destination: 'chat' | 'task') {
+    if (!doc || saving) return
+    if (changed) setQuoteDestination(destination)
+    else useDocument(destination, doc)
+  }
+
+  async function saveAndReference() {
+    if (!quoteDestination) return
+    const saved = await save()
+    if (saved) useDocument(quoteDestination, saved)
+  }
+
   async function attachToTask() {
     if (!doc || !taskTarget || saving) return
     setTaskError('')
@@ -333,12 +364,13 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
       const current = (await pocket.loadWork()).items.find((item) => item.id === taskTarget && item.projectId === project?.id)
       if (!current) throw new Error('找不到所选任务。')
       const references = current.deliverables || []
-      if (!references.some((item) => item.path === doc.absolute && item.hostId === doc.hostId)) {
+      const exists = references.some((item) => item.path === doc.absolute && (item.hostId || current.hostId) === doc.hostId)
+      if (!exists) {
         await pocket.saveWorkItem({ id: current.id, title: current.title, workspaceId: current.workspaceId, deliverables: [
           ...references, { path: doc.absolute, hostId: doc.hostId, label: doc.relative, directory: doc.directory },
         ] })
       }
-      setTaskTarget(undefined)
+      setAttachment({ id: current.id, message: exists ? '此任务已引用该资料。' : '资料引用已添加。' })
     } catch (value) { setTaskError(errorText(value)) }
     finally { setSaving(false) }
   }
@@ -363,11 +395,16 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
           <label className="search-input"><Search size={14} /><input value={query} onChange={(event) => setQuery(event.target.value)}
             aria-label="搜索资料" placeholder="搜索名称或正文" /></label>
           <button className="icon-button" title="新建 Markdown" aria-label="新建 Markdown" disabled={saving}
-            onClick={() => { setNewPath(''); setCreateError(''); setCreating(true) }}><Plus size={17} /></button>
+            onClick={() => {
+              setNewPath(relative.slice(0, relative.lastIndexOf('/') + 1))
+              setCreateError('')
+              setCreating(true)
+            }}><Plus size={17} /></button>
           <button className="icon-button" title="刷新资料" aria-label="刷新资料" disabled={saving} onClick={() => void reload()}><RefreshCw size={15} /></button>
         </div>
         <div className="knowledge-tree">
-          {catalogError ? <p className="knowledge-error" role="alert">{catalogError}</p> : catalog.files.length ?
+          {!matchingCatalog ? <p className="knowledge-note" role="status">{query.trim() ? '正在搜索资料…' : '正在读取目录…'}</p> :
+          matchingCatalog.error ? <p className="knowledge-error" role="alert">{matchingCatalog.error}</p> : catalog.files.length ?
             <FileTree branch={tree} onMove={(source,target) => void organize(source,target,'move')} selected={relative} onOpen={(path) => { if (!saving) openDocument(path) }} /> :
             <p className="knowledge-note">{query ? '没有匹配资料' : '暂无 Markdown 文件'}</p>}
           {catalog.truncated && <p className="knowledge-note">目录较大，当前仅索引部分文件</p>}
@@ -379,11 +416,8 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
           {doc && <div className="knowledge-actions">
             <button className="icon-button" title="移动或重命名" aria-label="移动或重命名" disabled={saving} onClick={() => void organize(relative, relative, 'move')}><FolderInput size={16} /></button>
             <button className="icon-button" title="删除资料" aria-label="删除资料" disabled={saving} onClick={() => void organize(relative, '', 'delete')}><Trash2 size={16} /></button>
-            <button className="icon-button" title="引用到会话" aria-label="引用到会话" onClick={() => onUseInChat(doc, documentPath)}><MessageSquare size={16} /></button>
-            <button className="icon-button" title="引用到任务" aria-label="引用到任务" onClick={() => {
-              setTaskError('')
-              setTaskTarget('')
-            }}><ClipboardList size={16} /></button>
+            <button className="icon-button" title="引用到会话" aria-label="引用到会话" disabled={saving} onClick={() => requestReference('chat')}><MessageSquare size={16} /></button>
+            <button className="icon-button" title="引用到任务" aria-label="引用到任务" disabled={saving} onClick={() => requestReference('task')}><ClipboardList size={16} /></button>
             <button className="icon-button" title="版本历史" aria-label="版本历史" aria-pressed={mode === 'history'} disabled={saving}
               onClick={() => { setMode(mode === 'history' ? 'read' : 'history'); setVersion(undefined) }}><History size={17} /></button>
             <button className="icon-button" title={mode === 'edit' ? '预览 Markdown' : '编辑 Markdown'} aria-label={mode === 'edit' ? '预览 Markdown' : '编辑 Markdown'}
@@ -456,16 +490,35 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
       {createError && <p className="knowledge-error" role="alert">{createError}</p>}
       <div className="form-actions"><button className="button primary" disabled={saving || !newPath.trim()}>创建</button></div>
     </form></Dialog>}
+    {quoteDestination && doc && <Dialog title="引用资料" onClose={() => { if (!saving) setQuoteDestination(undefined) }}>
+      <div className="form-stack">
+        <p>「{doc.relative}」有未保存的更改。请选择要引用的版本。</p>
+        {error && <p className="knowledge-error" role="alert">{error}</p>}
+        <div className="form-actions">
+          <button type="button" className="button secondary" disabled={saving} onClick={() => useDocument(quoteDestination, doc)}>引用已保存版本</button>
+          <button type="button" className="button primary" disabled={saving} onClick={() => void saveAndReference()}>保存后引用</button>
+        </div>
+      </div>
+    </Dialog>}
     {taskTarget !== undefined && doc && <Dialog title="引用到任务" onClose={() => { if (!saving) setTaskTarget(undefined) }}><form className="form"
       onSubmit={(event) => { event.preventDefault(); void attachToTask() }}>
-      <label>已有任务<select value={taskTarget} onChange={(event) => setTaskTarget(event.target.value)} disabled={!projectTasks.length}>
-        <option value="">{projectTasks.length ? '选择任务…' : '此项目暂无任务'}</option>
-        {projectTasks.map((item) => <option key={item.id} value={item.id}>#{item.number} · {item.title}</option>)}
-      </select></label>
+      {attachment ? <p role="status">{attachment.message}</p> : <>
+        <label>搜索项目任务<input type="search" autoFocus value={taskQuery} disabled={saving || !projectTasks.length}
+          placeholder="任务编号或标题" onChange={(event) => { setTaskQuery(event.target.value); setTaskTarget('') }} /></label>
+        <label>已有任务<select value={taskTarget} onChange={(event) => setTaskTarget(event.target.value)} disabled={saving || !matchedTasks.length}>
+          <option value="">{matchedTasks.length ? '选择任务…' : projectTasks.length ? '没有匹配任务' : '此项目暂无任务'}</option>
+          {matchedTasks.map((item) => <option key={item.id} value={item.id}>#{item.number} · {item.title}</option>)}
+        </select></label>
+      </>}
       {taskError && <p className="knowledge-error" role="alert">{taskError}</p>}
       <div className="form-actions">
-        <button type="button" className="button secondary" disabled={saving} onClick={() => { setTaskTarget(undefined); onUseInTask(doc, documentPath, project) }}>新建任务</button>
-        <button className="button primary" disabled={saving || !taskTarget}>添加引用</button>
+        {attachment ? <>
+          <button type="button" className="button secondary" onClick={() => setTaskTarget(undefined)}>完成</button>
+          <button type="button" className="button primary" onClick={() => { setTaskTarget(undefined); onWork(attachment.id) }}>打开任务</button>
+        </> : <>
+          <button type="button" className="button secondary" disabled={saving} onClick={() => { setTaskTarget(undefined); onUseInTask(doc, documentPath, project) }}>新建任务</button>
+          <button className="button primary" disabled={saving || !taskTarget}>添加引用</button>
+        </>}
       </div>
     </form></Dialog>}
   </div>

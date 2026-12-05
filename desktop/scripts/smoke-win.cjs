@@ -333,6 +333,23 @@ async function main() {
       await browser.request('Input.dispatchKeyEvent', { ...key, type: 'rawKeyDown' })
       await browser.request('Input.dispatchKeyEvent', { ...key, type: 'keyUp' }).catch(() => {})
     }
+    await browser.evaluate(`document.querySelector('.editor-group-actions button[aria-label="新建标签页"]').click()`)
+    await until(() => browser.evaluate('document.querySelectorAll(".editor-tab-strip [role=tab]").length === 2'),
+      'The new Windows chat tab did not open.')
+    await browser.evaluate(`document.querySelector('.editor-tab-strip [aria-selected="true"]').focus()`)
+    for (const [key, code, index] of [['Home', 36, 0], ['End', 35, 1]]) {
+      const input = { key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code }
+      await browser.request('Input.dispatchKeyEvent', { ...input, type: 'rawKeyDown' })
+      await browser.request('Input.dispatchKeyEvent', { ...input, type: 'keyUp' })
+      await until(() => browser.evaluate(`(() => {
+        const tabs = [...document.querySelectorAll('.editor-tab-strip [role="tab"]')]
+        return tabs[${index}] === document.activeElement && tabs[${index}].getAttribute('aria-selected') === 'true'
+          && tabs.filter(tab => tab.tabIndex === 0).length === 1
+      })()`), key + ' did not move selection and focus together within the tab group.')
+    }
+    await typeW()
+    await until(() => browser.evaluate('document.querySelectorAll(".editor-tab-strip [role=tab]").length === 1'),
+      'Closing a tab should reveal its neighbour.')
     assert.equal(await browser.evaluate('document.querySelectorAll(".editor-tab-strip [role=tab]").length'), 1)
     await typeW()
     await until(() => browser.evaluate('document.querySelectorAll(".editor-tab-strip [role=tab]").length === 0'),

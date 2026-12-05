@@ -325,11 +325,11 @@
 .main-pane .task-page { padding: 0; background: var(--background); }
 .task-page-heading { padding: 12px 18px 9px; }
 :is(.flow-page, .task-page) .task-list-frame { border: 0; border-radius: 0; background: var(--background); }
-.task-page .task-list-top,
-.task-page .task-list-top label { display: flex; align-items: center; gap: 8px; }
-.task-page .task-list-top { justify-content: space-between; padding: 7px 22px; }
-.task-page .task-list-top label { color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); }
-.task-page .task-list-top select { min-height: 28px; }
+.task-list-top,
+.task-list-top label { display: flex; align-items: center; gap: 8px; }
+.task-list-top { justify-content: space-between; padding: 7px 22px; }
+.task-list-top label { color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); }
+.task-list-top select { min-height: 28px; }
 .flow-table-contain { flex: 1; min-height: 0; overflow: auto; }
 
 :is(.flow-page, .task-page) .task-table { min-width: 520px; }

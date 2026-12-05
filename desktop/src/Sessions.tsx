@@ -3,7 +3,7 @@ import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import {
   ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
-  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, LoaderCircle,
+  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, ListOrdered, LoaderCircle, Maximize2,
   ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
@@ -145,6 +145,12 @@ const effortLabels: Record<string, string> = {
 const tokenFormatter = new Intl.NumberFormat('zh-CN')
 const goalLabels: Record<string, string> = {
   active: '进行中', paused: '已暂停', blocked: '已阻塞', complete: '已完成', budgetLimited: '预算已用尽', usageLimited: '用量受限',
+}
+
+function parentDirectory(path: string) {
+  const trimmed = path.replace(/[\\/]+$/, '')
+  const end = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  return end >= 0 ? trimmed.slice(0, Math.max(1, end)) : ''
 }
 
 const shortPath = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) || path
@@ -553,6 +559,10 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
 
 function ChatCodeBlock({ value, language }: { value: string; language?: string }) {
   const [wrapped, setWrapped] = useState(true)
+  const [numbered, setNumbered] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const lineCount = value.split('\n').length - Number(value.endsWith('\n'))
+  const long = lineCount > 22 || value.length > 1600
   const block = useRef<HTMLPreElement>(null)
   const [highlight, setHighlight] = useState<{ source: string; language: string; html: string }>()
   useEffect(() => {
@@ -577,13 +587,21 @@ function ChatCodeBlock({ value, language }: { value: string; language?: string }
   const html = highlight?.source === value && highlight.language === language ? highlight.html : undefined
   return <div className="session-code">
     <div className="session-code-label"><span>{language || '代码'}</span>
-      <button type="button" className="session-icon-button" aria-label="代码自动换行" aria-pressed={wrapped}
-        title={wrapped ? '按原始行宽显示' : '自动换行'} onClick={() => setWrapped(!wrapped)}><WrapText size={14} /></button>
+      <button type="button" className="session-icon-button" aria-label="代码自动换行" aria-pressed={wrapped && !numbered}
+        title={numbered ? '关闭行号后可自动换行' : wrapped ? '按原始行宽显示' : '自动换行'} disabled={numbered} onClick={() => setWrapped(!wrapped)}><WrapText size={14} /></button>
+      <button type="button" className="session-icon-button" aria-label="代码行号" aria-pressed={numbered}
+        title={numbered ? '隐藏行号' : '显示行号'} onClick={() => setNumbered(!numbered)}><ListOrdered size={14} /></button>
       <CopyButton value={value} title="复制代码" />
     </div>
-    <pre ref={block} tabIndex={0} data-wrap={wrapped} aria-label={language ? `${language} 代码` : '代码'}>{html === undefined
-      ? <code className={language ? `language-${language}` : undefined}>{value}</code>
-      : <code className={`language-${language}`} dangerouslySetInnerHTML={{ __html: html }} />}</pre>
+    <pre ref={block} tabIndex={0} data-wrap={wrapped && !numbered} data-limited={long && !expanded}
+      aria-label={language ? `${language} 代码` : '代码'}>
+      {numbered && <span className="session-code-line-numbers" aria-hidden="true">{Array.from({ length: lineCount }, (_, index) => index + 1).join('\n')}</span>}
+      {html === undefined
+        ? <code className={language ? `language-${language}` : undefined}>{value}</code>
+        : <code className={`language-${language}`} dangerouslySetInnerHTML={{ __html: html }} />}
+    </pre>
+    {long && <button type="button" className="session-inline-link session-code-expand" aria-expanded={expanded}
+      onClick={() => setExpanded(!expanded)}>{expanded ? '收起代码' : '展开代码'} · {lineCount} 行</button>}
   </div>
 }
 
@@ -623,16 +641,18 @@ function MessageImages({ images, openFile }: { images?: Image[]; openFile: (sour
 function ActivityCard({ message, openFile, rowId }: { message: Message; openFile: (path: string) => void; rowId?: string }) {
   const failed = isActivityError(message)
   const title = message.kind === 'error' ? '错误' : activityLabel(message.kind) + (failed ? '失败' : '')
-  return <article className={`session-activity-item ${failed ? 'session-activity-error' : ''}`} data-session-row={rowId}>
+  const output = [message.text, message.detail].filter(Boolean).join('\n\n')
+  return <article tabIndex={failed ? -1 : undefined} className={`session-activity-item ${failed ? 'session-activity-error' : ''}`} data-session-row={rowId}>
     <header>
       {failed ? <CircleAlert size={14} /> : <Terminal size={13} />}
       <strong>{title}</strong>
       {failed && typeof message.exitCode === 'number' && <small>退出码 {message.exitCode}</small>}
       <TranscriptClock timestamp={message.completedAt ?? message.startedAt} label="活动时间" />
+      {output && <CopyButton value={output} title="复制活动输出" />}
     </header>
     <NativeAgentBadges agents={message.nativeAgents} />
     {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={openFile} /></div>
-      : (message.text || message.detail) && <pre>{[message.text, message.detail].filter(Boolean).join('\n\n')}</pre>}
+      : output && <pre>{output}</pre>}
     <MessageImages images={message.images} openFile={openFile} />
   </article>
 }
@@ -649,6 +669,11 @@ function ActivityGroup({ messages, openFile, rowId }: { messages: Message[]; ope
       <span>{kinds.join(' · ')}</span>
     </summary>
     <div className="session-activity-items">
+      {failures > 0 && <button type="button" className="session-inline-link" onClick={(event) => {
+        const failed = event.currentTarget.parentElement?.querySelector<HTMLElement>('.session-activity-error')
+        failed?.focus({ preventScroll: true })
+        failed?.scrollIntoView({ block: 'nearest' })
+      }}>定位首个失败</button>}
       {messages.map(message => <ActivityCard key={message.id} message={message} openFile={openFile} />)}
     </div>
   </details>
@@ -734,6 +759,7 @@ function HostSessions({
   const [threadCursor, setThreadCursor] = useState<string | null>(null)
   const [selectedThread, setSelectedThread] = useState<Thread | null>(null)
   const [query, setQuery] = useState('')
+  const [catalogTerm, setCatalogTerm] = useState('')
   const [directory, setDirectory] = useState(() => (!openThreadId ? readPreference(scope, 'directory') : '') || initialDirectory || host.cwd || '')
   const [filterProject, setFilterProject] = useState(false)
   const [models, setModels] = useState<NativeModel[]>([])
@@ -776,6 +802,10 @@ function HostSessions({
   const submittingMessage = useRef(false)
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [queuePending, setQueuePending] = useState<string>()
+  const [queuePreview, setQueuePreview] = useState<{ threadId: string; item: QueueItem }>()
+  const [queueMerge, setQueueMerge] = useState<{ threadId: string; item: QueueItem }>()
+  const [expandedComposer, setExpandedComposer] = useState(false)
+  const [selectedQuote, setSelectedQuote] = useState<{ threadId: string; text: string }>()
   const [interruptTarget, setInterruptTarget] = useState<{ threadId: string; turnId: string; item: QueueItem }>()
   const [goal, setGoal] = useState<Goal | null>(null)
   const [goalBusy, setGoalBusy] = useState(false)
@@ -873,11 +903,31 @@ function HostSessions({
     (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length)
   const hasDraft = !!draft.trim() || !!images.length || !!skills.length || !!chosenReferences.length
   const offersQueue = !!selectedId && (busy || queueOnly)
+  const hasPromptText = !!draft.trim() || !!chosenReferences.length
+  const canSteer = offersQueue && busy && canControl && canSubmit && hasPromptText && !images.length && !skills.length
+  const uncertainCount = queue.filter(item => item.uncertain && !item.editable).length
   const requests = [...new Map([
     ...nativeRequests.filter(event => (event.host || undefined) === alias && event.sessionId === selectedId && event.id && event.method)
       .map(event => ({ id: String(event.id), method: event.method || '', params: event.params || {} })),
     ...openRuns.flatMap(run => run.requests),
   ].map(request => [request.id, request])).values()]
+  useEffect(() => {
+    const view = transcript.current
+    if (!view || thread?.canAcceptDirectInput === false) return
+    const updateQuote = () => {
+      const current = document.getSelection()
+      const articleBody = (node: Node | null | undefined) => (node instanceof Element ? node : node?.parentElement)
+        ?.closest('.session-message > .session-message-body')
+      const body = articleBody(current?.anchorNode)
+      const text = body && view.contains(body) && body === articleBody(current?.focusNode) ? current?.toString().trim() : ''
+      setSelectedQuote(previous => text
+        ? previous?.text === text && previous.threadId === selectedId ? previous : { threadId: selectedId, text }
+        : previous ? undefined : previous)
+    }
+    document.addEventListener('selectionchange', updateQuote)
+    return () => document.removeEventListener('selectionchange', updateQuote)
+  }, [selectedId, thread?.canAcceptDirectInput])
+
   const latestRunError = openRuns.at(-1)?.error
   const allMessages = useMemo(() => openRuns.reduce(mergeRunMessages, history), [history, openRuns])
   const finalRepliesByTurn = useMemo(() => {
@@ -1115,6 +1165,7 @@ function HostSessions({
         })
       })
       setThreadCursor(snapshot.nextCursor || null)
+      setCatalogTerm(term)
     }
     setCatalogBusy(true)
     setCatalogError('')
@@ -1211,6 +1262,11 @@ function HostSessions({
   }), [])
 
   const setDraft = (value: string) => setDrafts(old => ({ ...old, [draftKey]: value }))
+  const supportsLocalCommand = (text: string) => {
+    const command = /^\/(task|tasks|agent|workflow)(?:$|\s)/i.exec(text.trim())?.[1].toLowerCase()
+    return command === 'task' && !!onCreateWork || command === 'tasks' && !!onPlanWork ||
+      command === 'agent' && !!onSaveAgent || command === 'workflow' && !!onCreateWorkflow
+  }
   const selectDirectory = (value: string) => {
     setDirectory(value)
     writePreference(scope, 'directory', value)
@@ -1393,7 +1449,7 @@ function HostSessions({
     writePreference(scope, 'positions', JSON.stringify(readPositions.current))
   }
 
-  function jumpToLatest() {
+  function jumpToLatest(focus = false) {
     const view = transcript.current
     if (!view) return
     pendingPosition.current = undefined
@@ -1403,6 +1459,28 @@ function HostSessions({
     view.scrollTop = view.scrollHeight
     lastTranscriptScroll.current = { top: view.scrollTop, end: view.scrollHeight - view.clientHeight }
     rememberTranscriptPosition(view, true)
+    if (focus) view.focus({ preventScroll: true })
+  }
+
+  function jumpPrompt(view: HTMLDivElement, direction: number) {
+    const prompts = [...view.querySelectorAll<HTMLElement>('.session-message-user')]
+    const edge = view.getBoundingClientRect().top + 16
+    const rows = direction < 0 ? prompts.reverse() : prompts
+    const nearest = rows.find(row => (row.getBoundingClientRect().top - edge) * direction > 2)
+    if (!nearest) return
+    markTranscriptInput()
+    followsLiveEnd.current = false
+    setAtBottom(false)
+    view.scrollTop += nearest.getBoundingClientRect().top - edge
+  }
+
+  function quoteSelection() {
+    if (!selectedQuote || selectedQuote.threadId !== selectedId) return
+    const quote = selectedQuote.text.split('\n').map(line => '> ' + line).join('\n')
+    setDrafts(previous => ({ ...previous, [draftKey]: [previous[draftKey], quote].filter(Boolean).join('\n\n') + '\n\n' }))
+    document.getSelection()?.removeAllRanges()
+    setSelectedQuote(undefined)
+    composer.current?.focus({ preventScroll: true })
   }
 
   function markTranscriptInput() {
@@ -1965,6 +2043,11 @@ function HostSessions({
     composer.current?.focus()
   }
 
+  function requestQueueEdit(item: QueueItem) {
+    if (hasDraft) setQueueMerge({ threadId: selectedId, item })
+    else void editQueueItem(item)
+  }
+
   async function editQueueItem(item: QueueItem) {
     if (!selectedId || queuePending || item.uncertain && !item.editable) return
     const id = selectedId
@@ -2035,14 +2118,26 @@ function HostSessions({
           {overlayList && <button type="button" className="session-icon-button" title="收起列表" aria-label="收起列表" onClick={closeList}><X size={16} /></button>}
         </div>
       </div>
-      <label className="session-search"><Search size={15} /><input ref={listSearch} aria-label="搜索会话" placeholder="搜索会话…" value={query} onChange={event => setQuery(event.target.value)} /></label>
+      <div className="session-search"><Search size={15} /><input ref={listSearch} aria-label="搜索会话" placeholder="搜索会话…" value={query}
+        onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+          if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+              !query.trim() || catalogBusy || catalogTerm !== query.trim() || listView !== 'threads' || !threads.length) return
+          event.preventDefault()
+          pickThread(threads[0])
+        }} />
+        {query && <button type="button" className="session-icon-button" title="清除会话搜索" aria-label="清除会话搜索"
+          onClick={() => { setQuery(''); listSearch.current?.focus() }}><X size={13} /></button>}
+      </div>
       <div className="session-list-tabs">
         <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => setListView('threads')}>最近</button>
         <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => { setListView('projects'); setFilterProject(false) }}>项目</button>
       </div>
       <div className="session-list-scroll">
         {listView === 'projects' ? projectPaths.map(path => <button type="button" className="session-thread" key={path} title={path}
-          onClick={() => { selectDirectory(path); setFilterProject(true); setListView('threads') }}><Folder size={15} /><span>{shortPath(path)}</span><ChevronRight size={13} /></button>)
+          onClick={() => { selectDirectory(path); setFilterProject(true); setListView('threads') }}><Folder size={15} /><span className="session-project-path">
+            <strong>{shortPath(path)}</strong>
+            {parentDirectory(path) && <small dir="auto">{parentDirectory(path)}</small>}
+          </span><ChevronRight size={13} /></button>)
           : <>
             {filterProject && <button type="button" className="session-project-filter" onClick={() => setFilterProject(false)} title="清除项目筛选"><Folder size={12} /> <span>{shortPath(directory)}</span> <X size={12} /></button>}
             {threads.map(item => {
@@ -2135,6 +2230,7 @@ function HostSessions({
           <div className="session-heading-meta">
           <button type="button" title={cwd || '选择工作目录'} className="session-directory" disabled={!!selectedId}
             onClick={() => openDialog('directory', directory)}><Folder size={13} /><span>{cwd || '选择工作目录'}</span>{!selectedId && <ChevronDown size={12} />}</button>
+          {selectedId && cwd && <CopyButton value={cwd} title="复制工作目录" />}
           {thread?.titleState && <small className="session-title-state">{thread.titleState === 'preview' ? '暂用标题' : '已同步至 Codex'}</small>}
           </div>
         </div>
@@ -2167,7 +2263,7 @@ function HostSessions({
         <button type="button" className="session-icon-button" aria-label="清除目标" title="清除目标" disabled={!canControl || goalBusy} onClick={() => openDialog('clear-goal', '')}><X size={13} /></button>
       </div>}
       <div key={selectedId} className="session-transcript" ref={transcript} tabIndex={0} aria-label="聊天记录"
-        data-follow-live-end={atBottom}
+        data-follow-live-end={atBottom} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
         onPointerDownCapture={markTranscriptInput}
         onTouchMoveCapture={markTranscriptInput}
         onScroll={event => {
@@ -2194,6 +2290,12 @@ function HostSessions({
           if (event.deltaY < 0 && event.currentTarget.scrollTop <= 1) loadEarlier(true)
         }}
         onKeyDown={event => {
+          if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.target === event.currentTarget &&
+              (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+            event.preventDefault()
+            jumpPrompt(event.currentTarget, event.key === 'ArrowUp' ? -1 : 1)
+            return
+          }
           if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) markTranscriptInput()
           if (event.target !== event.currentTarget || event.currentTarget.scrollTop > 1) return
           if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || event.key === ' ' && event.shiftKey) loadEarlier(true)
@@ -2224,8 +2326,11 @@ function HostSessions({
               <div className="session-message-body"><Markdown text={message.text || ''} openFile={path => void inspectFile(path)} />
                 <MessageImages images={message.images} openFile={source => void inspectFile(source)} />
               </div>
-              {user ? <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
-                label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} /> :
+              {user ? <footer className="session-message-actions">
+                <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
+                  label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} />
+                {!!message.text.trim() && <CopyButton value={message.text} title="复制提示" />}
+              </footer> :
                 <ReplyFooter message={message} streaming={streaming} finalInTurn={!!message.turnId && finalRepliesByTurn.get(message.turnId) === message.id} />}
             </article>
           })}
@@ -2247,7 +2352,12 @@ function HostSessions({
           {latestRunError && <button className="session-inline-link" type="button" onClick={() => { if (errorRow.current) { errorRow.current.open = true; errorRow.current.scrollIntoView({ block: 'nearest' }) } }}>查看执行错误</button>}
         </div>
       </div>
-      {!atBottom && allMessages.length > 0 && <button type="button" className="session-to-bottom" title="回到最新消息" aria-label="回到最新消息" onClick={jumpToLatest}><ArrowDown size={16} /></button>}
+      {(!atBottom && allMessages.length > 0 || selectedQuote?.threadId === selectedId) && <div className="session-reading-actions">
+        {selectedQuote?.threadId === selectedId && <button className="session-quiet" type="button"
+          onPointerDown={event => event.preventDefault()} onClick={quoteSelection}>引用所选文字</button>}
+        {!atBottom && allMessages.length > 0 && <button type="button" className="session-to-bottom" title="回到最新消息"
+          aria-label="回到最新消息" onClick={event => jumpToLatest(event.detail === 0)}><ArrowDown size={16} /></button>}
+      </div>}
       <div className="session-composer-area">
         {selectedId && wakes?.(selectedId, cwd)}
         {(hasCachedHistory || connectionError || offersQueue) && <div className="session-connection-state" role="status">
@@ -2266,8 +2376,10 @@ function HostSessions({
           onClick={() => { setChatError(''); const latest = openRuns.at(-1); if (latest?.error) saveRun({ ...latest, error: undefined }) }}><X size={14} /></button></div>}
         {notice && <div className="session-error session-notice" role="status"><Info size={15} /><span>{notice}</span><button className="session-icon-button" type="button" aria-label="关闭提示" onClick={() => setNotice('')}><X size={14} /></button></div>}
         {download && savingFile && !preview && !previewSource && !previewError && <DownloadProgress transfer={download} cancel={cancelDownload} />}
-        {queue.length > 0 && <details className="session-queue">
-          <summary><ListPlus size={14} /> 待处理消息 <strong>{queue.length}</strong></summary>
+        {queue.length > 0 && <details key={selectedId} className="session-queue">
+          <summary><ListPlus size={14} /> 待处理消息 <strong>{queue.length}</strong>
+            {uncertainCount > 0 && <small className="session-queue-uncertain">{uncertainCount} 条待核对</small>}
+          </summary>
           {canControl && <div className="session-queue-tools">
             <small>排队等待当前轮次结束，立即引导会将纯文字送入当前轮次。</small>
             <button type="button" className="session-inline-link" disabled={!!queuePending || !queue.some((item) => !item.uncertain || item.editable)}
@@ -2281,14 +2393,18 @@ function HostSessions({
               }}>停止本轮并执行队首</button>}
           </div>}
           <div>{queue.map(item => <div key={item.id} className="session-queue-row">
-            <span title={item.text}>{item.text || `${item.attachmentCount} 张图片`}</span>
+            {item.text ? <button type="button" className="session-inline-link session-queue-preview"
+              aria-label="预览待处理消息" title={item.text} onClick={() => setQueuePreview({ threadId: selectedId, item })}>{item.text}</button>
+              : <span>{item.attachmentCount} 个附件</span>}
+            {item.text && item.attachmentCount > 0 && <small className="session-queue-attachments">{item.attachmentCount} 个附件</small>}
             <div className="session-queue-actions">
+              {item.text && <CopyButton value={item.text} title="复制待处理消息" />}
               {item.uncertain && !item.editable ? <small role="status">发送待核对</small> : !item.uncertain && canControl && <button type="button" className="session-inline-link"
                 disabled={!!queuePending || updatingSettings || compactBusy} onClick={() => void updateQueued(item, true)}>
                 {busy ? '引导本轮' : '立即开始'}
               </button>}
               {(item.editable || !item.uncertain && canControl) && <button type="button" className="session-inline-link"
-                disabled={!!queuePending} onClick={() => void editQueueItem(item)}>{item.editable ? '恢复草稿' : '编辑'}</button>}
+                disabled={!!queuePending} onClick={() => requestQueueEdit(item)}>{item.editable ? '恢复草稿' : '编辑'}</button>}
               <button className="session-icon-button" type="button" disabled={!!queuePending}
                 aria-label={item.uncertain ? '移除待核对记录' : '移除排队消息'} onClick={() => void updateQueued(item)}><X size={13} /></button>
             </div>
@@ -2348,7 +2464,7 @@ function HostSessions({
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          <textarea aria-label="消息" ref={composer} rows={1} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : '给 ' + replyActor.name + ' 发消息…'}
+          <textarea aria-label="消息" ref={composer} rows={1} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
             onPaste={event => {
               if (!canControl) return
@@ -2358,7 +2474,14 @@ function HostSessions({
               void importImages(files)
             }}
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); void submit() }
+              if (event.key !== 'Enter' || event.shiftKey || event.defaultPrevented ||
+                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              const allowed = event.altKey
+                ? canSteer && !event.metaKey && !event.ctrlKey
+                : canSubmit && hasDraft || !importingImages[draftKey] && supportsLocalCommand(draft)
+              if (!allowed) return
+              event.preventDefault()
+              void submit(undefined, event.altKey ? 'steer' : 'queue')
             }} />
           <KnowledgeMention key={draftKey} value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />
           <div className="session-composer-controls">
@@ -2382,6 +2505,12 @@ function HostSessions({
                 void createWorkflow(command?.[1] || draft.trim(), !!command)
               }}><GitBranch size={15} />从草稿创建工作流</button>}
             </div>
+            {(expandedComposer || draft.includes('\n')) && <button type="button" className="session-icon-button"
+              aria-label={expandedComposer ? '收起输入区' : '展开输入区'} aria-pressed={expandedComposer}
+              title={expandedComposer ? '收起输入区' : '展开输入区'}
+              onClick={() => { setExpandedComposer(!expandedComposer); composer.current?.focus({ preventScroll: true }) }}>
+              {expandedComposer ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+            </button>}
             <button type="button" className={`session-icon-button ${dictation ? 'session-recording' : ''}`} title="听写" aria-label="听写" disabled={!!dictation} onClick={() => void startVoice()}><Mic size={16} /></button>
             <button type="button" className={`session-goal-button ${goal?.status === 'active' ? 'active' : ''}`}
               title="Goal · 会话目标" aria-label="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /><span>Goal</span></button>
@@ -2418,7 +2547,7 @@ function HostSessions({
               {offersQueue && <button type="submit" className="session-send session-send-label session-queue-send"
                 title="排队发送，沿用当前会话设置" aria-label="排队发送" disabled={!canSubmit || !hasDraft}>排队</button>}
               {offersQueue && !queueOnly && <button type="button" className="session-send session-send-label"
-                title="把纯文字发送给正在执行的 Codex，含图片或技能的消息可排队" disabled={!canSubmit || !hasDraft || !!images.length || !!skills.length} onClick={() => void submit(undefined, 'steer')}>立即引导</button>}
+                title="把纯文字发送给正在执行的 Codex（Alt+Enter）" aria-keyshortcuts="Alt+Enter" disabled={!canSteer} onClick={() => void submit(undefined, 'steer')}>立即引导</button>}
               {!offersQueue && !busy && <button className="session-send" type="submit" title="发送" aria-label="发送"
                 disabled={!canSubmit || !hasDraft}><ArrowUp size={18} /></button>}
             </div>
@@ -2462,6 +2591,25 @@ function HostSessions({
         <div className="session-composer-footer"><span><Terminal size={12} /> {host.id === 'demo' ? '离线演示' : alias ? 'SSH · Codex CLI' : '本机 · Codex CLI'}</span><span><Command size={11} /> Enter 发送，Shift + Enter 换行</span></div>
       </div>
     </main>
+    {queuePreview?.threadId === selectedId && <Dialog title="待处理消息" onClose={() => setQueuePreview(undefined)}>
+      <div className="form-stack">
+        <pre className="session-queue-preview-text" tabIndex={0}>{queuePreview.item.text}</pre>
+        {queuePreview.item.attachmentCount > 0 && <small>{queuePreview.item.attachmentCount} 个附件</small>}
+        <div className="dialog-actions"><CopyButton value={queuePreview.item.text} title="复制待处理消息" />
+          <button type="button" className="button secondary" onClick={() => setQueuePreview(undefined)}>关闭预览</button></div>
+      </div>
+    </Dialog>}
+    {queueMerge?.threadId === selectedId && <Dialog title="把待处理消息加入现有草稿" onClose={() => setQueueMerge(undefined)}>
+      <div className="form-stack"><p>输入区已有草稿。取回消息会把它追加到现有草稿，两段内容将一起保留。</p>
+        <div className="dialog-actions">
+          <button type="button" className="button secondary" onClick={() => setQueueMerge(undefined)}>取消</button>
+          <button type="button" className="button primary" disabled={!!queuePending} onClick={() => {
+            setQueueMerge(undefined)
+            void editQueueItem(queueMerge.item)
+          }}>取回并合并</button>
+        </div>
+      </div>
+    </Dialog>}
     {interruptTarget && <Dialog title="停止本轮并执行队首" onClose={() => { if (!queuePending) setInterruptTarget(undefined) }}>
       <div className="form-stack">
         <p>Codex 会停止当前轮次，并尝试开始处理这条已排队的消息。</p>

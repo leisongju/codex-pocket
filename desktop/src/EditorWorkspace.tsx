@@ -178,7 +178,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
       const from = all.find((group) => group.id === fromId)
       const to = all.find((group) => group.id === toId)
       const tab = from?.tabs.find((item) => item.id === tabId)
-      if (!from || !to || !tab) return current
+      if (!from || !to || !tab || (fromId === toId && split && from.tabs.length === 1)) return current
       const reduced = takeTab(from, tabId)
       if (fromId === toId && !split) {
         const at = from.tabs.indexOf(tab)
@@ -279,6 +279,7 @@ export interface EditorTabContext {
 interface EditorWorkspaceProps<T extends EditorTab> {
   workspace: ReturnType<typeof useEditorWorkspace<T>>
   renderTab: (tab: T, context: EditorTabContext) => ReactNode
+  describeTab?: (tab: T) => string
   createTab?: (groupId: string) => T | undefined
   resolveDroppedTab?: (serialized: string) => T | undefined
 }
@@ -305,11 +306,11 @@ function insertionIndex(event: DragEvent, count: number) {
   return Number(tab.dataset.editorTabIndex) + Number(event.clientX >= left + width / 2)
 }
 
-export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, resolveDroppedTab }: EditorWorkspaceProps<T>) {
+export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab }: EditorWorkspaceProps<T>) {
   const surface = useRef<HTMLDivElement>(null)
   const cancelResize = useRef<(() => void) | undefined>(undefined)
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
-  const [tabMenu, setTabMenu] = useState<{ tab: T; group: Group<T> }>()
+  const [tabMenu, setTabMenu] = useState<{ tab: T; group: Group<T>; trigger: HTMLElement; left: number }>()
   const [dropTarget, setDropTarget] = useState<DropTarget>()
 
   useLayoutEffect(() => {
@@ -321,13 +322,35 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
     update()
     return () => observer.disconnect()
   }, [])
+  useLayoutEffect(() => {
+    surface.current?.querySelectorAll<HTMLElement>('.editor-tab-strip').forEach((strip) => {
+      const active = strip.querySelector('.editor-tab-active')?.getBoundingClientRect()
+      if (!active || !strip.clientWidth) return
+      const bounds = strip.getBoundingClientRect()
+      if (active.left < bounds.left) strip.scrollLeft += active.left - bounds.left
+      else if (active.right > bounds.right) strip.scrollLeft += active.right - bounds.right
+    })
+  }, [workspace.state.root, dimensions])
+
+  function showTabMenu(tab: T, group: Group<T>, element: HTMLElement) {
+    const trigger = element.closest('.editor-tab')?.querySelector<HTMLElement>('[role="tab"]')
+    const pane = trigger?.closest('.editor-group')?.getBoundingClientRect()
+    if (!trigger || !pane) return
+    const left = Math.max(4, Math.min(trigger.getBoundingClientRect().left - pane.left, pane.width - 156))
+    setTabMenu({ tab, group, trigger, left })
+  }
   useEffect(() => () => cancelResize.current?.(), [])
   useEffect(() => {
     if (!tabMenu) return
+    surface.current?.querySelector<HTMLElement>('.editor-tab-menu button')?.focus({ preventScroll: true })
     const close = (event: globalThis.PointerEvent) => {
       if (event.target instanceof Element && !event.target.closest('.editor-tab-menu')) setTabMenu(undefined)
     }
-    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') setTabMenu(undefined) }
+    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') {
+      event.preventDefault()
+      tabMenu.trigger.focus({ preventScroll: true })
+      setTabMenu(undefined)
+    } }
     window.addEventListener('pointerdown', close)
     window.addEventListener('keydown', escape)
     return () => {
@@ -418,9 +441,10 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
     const horizontal = divider.axis === 'horizontal'
     const keys = horizontal ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown']
     const at = keys.indexOf(event.key)
-    if (at < 0) return
+    if (at < 0 && event.key !== 'Enter') return
     event.preventDefault()
-    workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, divider.ratio + (at ? .025 : -.025))))
+    const ratio = event.key === 'Enter' ? .5 : divider.ratio + (at ? .025 : -.025)
+    workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, ratio)))
   }
 
   return (
@@ -461,7 +485,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                       event.preventDefault()
                       workspace.closeTab(tab.id, group.id)
                     }}
-                    onContextMenu={(event) => { event.preventDefault(); setTabMenu({ tab, group }) }}
+                    onContextMenu={(event) => { event.preventDefault(); showTabMenu(tab, group, event.currentTarget) }}
                     onDragStart={(event) => {
                       const source: DraggedTab = { workspaceId: workspace.workspaceId, groupId: group.id, tabId: tab.id }
                       event.dataTransfer.setData(tabDragType, JSON.stringify(source))
@@ -470,12 +494,19 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                     onDragEnd={() => setDropTarget(undefined)}
                   >
                     <button type="button" className="editor-tab-select" role="tab" aria-selected={tab.id === group.activeTabId}
-                      title={tab.title} onClick={() => workspace.activateTab(group.id, tab.id)}
+                      title={describeTab?.(tab) || tab.title} tabIndex={tab.id === group.activeTabId ? 0 : -1} onClick={() => workspace.activateTab(group.id, tab.id)}
                       onKeyDown={(event) => { if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') {
                         event.preventDefault()
-                        setTabMenu({ tab, group })
+                        showTabMenu(tab, group, event.currentTarget)
+                      } else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) && !event.altKey && !event.metaKey && !event.ctrlKey) {
+                        event.preventDefault()
+                        const count = group.tabs.length
+                        const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 :
+                          (index + (event.key === 'ArrowRight' ? 1 : count - 1)) % count
+                        workspace.activateTab(group.id, group.tabs[next].id)
+                        event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus({ preventScroll: true })
                       } }}>{tab.pinned && <Pin size={11} />}{tab.title}</button>
-                    {!tab.pinned && <button type="button" className="editor-tab-close" aria-label={'关闭 ' + tab.title}
+                    {!tab.pinned && <button type="button" className="editor-tab-close" tabIndex={tab.id === group.activeTabId ? 0 : -1} aria-label={'关闭 ' + tab.title}
                       onClick={() => workspace.closeTab(tab.id, group.id)}><X size={13} /></button>}
                   </div>
                 ))}
@@ -490,19 +521,30 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                   onClick={() => workspace.closeGroup(group.id)}><X size={15} /></button>}
               </div>
             </header>
-            {tabMenu?.group.id === group.id && <div className="editor-tab-menu" role="menu">
+            {tabMenu?.group.id === group.id && <div className="editor-tab-menu" role="menu" style={{ left: tabMenu.left }} onKeyDown={(event) => {
+              if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+              event.preventDefault()
+              const buttons = [...event.currentTarget.querySelectorAll('button')]
+              const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+              const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+                (index + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length
+              buttons[next]?.focus()
+            }}>
               <button type="button" role="menuitem" onClick={() => {
                 workspace.updateTab(tabMenu.tab.id, { pinned: !tabMenu.tab.pinned } as TabPatch<T>, group.id)
+                tabMenu.trigger.focus({ preventScroll: true })
                 setTabMenu(undefined)
               }}>{tabMenu.tab.pinned ? '取消固定' : '固定标签页'}</button>
               <button type="button" role="menuitem" onClick={() => {
                 const index = group.tabs.findIndex(({ id }) => id === tabMenu.tab.id)
                 for (const tab of group.tabs.slice(index + 1)) if (!tab.pinned) workspace.closeTab(tab.id, group.id)
+                tabMenu.trigger.focus({ preventScroll: true })
                 setTabMenu(undefined)
               }}>关闭右侧标签页</button>
               <button type="button" role="menuitem" onClick={() => {
                 for (const tab of group.tabs) if (tab.id !== tabMenu.tab.id && !tab.pinned) workspace.closeTab(tab.id, group.id)
                 workspace.activateTab(group.id, tabMenu.tab.id)
+                tabMenu.trigger.focus({ preventScroll: true })
                 setTabMenu(undefined)
               }}>关闭其他标签页</button>
             </div>}
@@ -528,6 +570,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
       {positions.dividers.map((divider) => (
         <div key={divider.id} className={'editor-divider editor-divider-' + divider.axis} style={divider.rectangle}
           role="separator" aria-orientation={divider.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+          title="拖动调整，双击或按 Enter 均分" onDoubleClick={() => workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, .5)))}
           aria-label="调整编辑器组大小" aria-valuenow={Math.round(divider.ratio * 100)} tabIndex={0}
           onPointerDown={(event) => sizeDivider(event, divider)} onKeyDown={(event) => resizeByKey(event, divider)} />
       ))}

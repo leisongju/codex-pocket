@@ -25,7 +25,7 @@ type TeamTab = 'agents' | 'squads' | 'skills' | 'runtimes' | 'stats' | 'operatio
 type SessionLink = { hostId: string; sessionId: string; directory?: string; title?: string }
 type RunLink = SessionLink & RunInspectorTarget & { id: string; running: boolean; workId?: string; workNumber?: number }
 type Editor =
-  | { type: 'edit'; kind: RecordKind; record?: Entity; draft?: boolean }
+  | { type: 'edit'; kind: RecordKind; record?: Entity; draft?: boolean; projectId?: string }
   | { type: 'remove'; kind: RecordKind; record: Entity }
   | { type: 'launch'; agent: TeamAgent; squad?: TeamSquad }
 
@@ -113,7 +113,7 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, o
   onCopy: (agent: TeamAgent) => void
   onArchive: (agent: TeamAgent) => void
   launch: (agent: TeamAgent) => void
-  onAdd: () => void
+  onAdd: (projectId?: string) => void
   onInspect: (link: RunLink) => void
   onOpenSession: (link: SessionLink) => void
   onOpenWork: (id: string) => void
@@ -139,7 +139,7 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, o
       <div className="team-toolbar-actions">
         <label><input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} /> 已归档</label>
         <SearchField name="搜索智能体" value={query} onChange={setQuery} />
-        <button className="button primary" type="button" onClick={onAdd}><Plus size={15} /> 新建智能体</button>
+        <button className="button primary" type="button" onClick={() => onAdd(projectId || undefined)}><Plus size={15} /> 新建智能体</button>
       </div>
     </div>
     <div className="team-workbench-layout">
@@ -316,7 +316,7 @@ function SquadList({ squads, agents, items, onOpenWork, onEdit, onAdd, launch }:
       {squads.map((squad) => {
         const lead = agents.find((agent) => agent.id === squad.leadId)
         const configured = squad.agentIds.map((id) => agents.find((agent) => agent.id === id)).filter((agent) => !!agent)
-        const canDispatch = configured.some((agent) => agent.id !== lead?.id && agent.hostId === lead?.hostId)
+        const canDispatch = Boolean(lead && !lead.archivedAt && configured.some((agent) => !agent.archivedAt && agent.id !== lead.id && agent.hostId === lead.hostId))
         const assigned = items.filter((item) => item.assignee?.kind === 'squad' && item.assignee.id === squad.id &&
           item.status !== 'done' && item.status !== 'canceled')
         return <div className="team-row" key={squad.id}>
@@ -324,17 +324,17 @@ function SquadList({ squads, agents, items, onOpenWork, onEdit, onAdd, launch }:
           <div className="team-row-title"><strong>{squad.name}</strong>
             {squad.description && <span>{squad.description}</span>}
             <div className="team-squad-roles">
-              {configured.map((agent) => <span className="team-badge" key={agent.id}><AgentAvatar identity={agent.id} icon={agent.icon} size={16} />{agent.id === squad.leadId ? '队长 · ' : ''}{agent.name}</span>)}
+              {configured.map((agent) => <span className="team-badge" key={agent.id}><AgentAvatar identity={agent.id} icon={agent.icon} size={16} />{agent.id === squad.leadId ? '队长 · ' : ''}{agent.name}{agent.archivedAt ? '（已归档）' : ''}</span>)}
             </div>
             <details className="team-squad-preview"><summary>预览交接上下文</summary>
               {squad.instructions && <p>{squad.instructions}</p>}
-              {configured.map((agent) => <p key={agent.id}>{[agent.name, agent.role, agent.description].filter(Boolean).join(' · ')}</p>)}
+              {configured.map((agent) => <p key={agent.id}>{[agent.name, squad.memberRoles?.[agent.id] || agent.role, agent.description].filter(Boolean).join(' · ')}</p>)}
             </details>
             {assigned.length > 0 && <details className="team-squad-preview"><summary>跟进任务（{assigned.length}）</summary>
               {assigned.map((item) => <button key={item.id} type="button" className="button secondary compact"
                 onClick={() => onOpenWork(item.id)}>{item.title}<ArrowUpRight size={13} /></button>)}
             </details>}
-            {!canDispatch && <small>添加与队长执行环境相同的成员即可派工。</small>}
+            {!canDispatch && <small>{!lead || lead.archivedAt ? '请选择可用的队长。' : '添加与队长执行环境相同的活跃成员即可派工。'}</small>}
           </div>
           {lead && <button type="button" className="button secondary compact" disabled={!canDispatch} onClick={() => launch(lead, squad)}><Play size={13} /> 由队长启动</button>}
           <EditButton label={'编辑 ' + squad.name} onClick={() => onEdit(squad)} />
@@ -593,6 +593,8 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
   const [tier, setTier] = useState(record?.tier || '')
   const [projectId, setProjectId] = useState(record ? record.projectId || '' : projectForHost?.id || '')
   const [models, setModels] = useState<CodexModel[]>([])
+  const [modelError, setModelError] = useState('')
+  const [modelRetry, setModelRetry] = useState(0)
   const [skills, setSkills] = useState<SkillReference[]>(record?.skills || [])
   const [skillCatalog, setSkillCatalog] = useState<CodexSkill[]>([])
   const host = hosts.find((profile) => profile.id === hostId)
@@ -605,9 +607,10 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
     if (!host) return
     let current = true
     setModels([])
-    void pocket.listModels({ host: host.alias || undefined }).then((result) => { if (current) setModels(result) }, () => {})
+    setModelError('')
+    void pocket.listModels({ host: host.alias || undefined }).then((result) => { if (current) setModels(result) }, (error) => { if (current) setModelError(errorText(error) || '模型列表暂不可用') })
     return () => { current = false }
-  }, [host?.id, host?.alias])
+  }, [host?.id, host?.alias, modelRetry])
   useEffect(() => {
     if (!host) return
     let current = true
@@ -659,6 +662,8 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
       {model && !models.some((item) => (item.model || item.id) === model) && <option value={model}>{model}</option>}
       {models.map((item) => <option key={item.id} value={item.model || item.id}>{item.displayName || item.model || item.id}</option>)}
     </select></label>
+    {modelError && <div className="team-form-grid"><p className="team-error" role="alert">无法获取模型列表。{modelError}</p>
+      <button type="button" className="button secondary compact" onClick={() => setModelRetry((attempt) => attempt + 1)}>重试获取模型</button></div>}
     <div className="team-form-grid">
       <label>推理强度<select name="effort" value={effort} onChange={(event) => setEffort(event.target.value)}>
         <option value="">Codex 默认</option>{efforts.map((option) => <option key={option}>{option}</option>)}
@@ -727,18 +732,25 @@ function AgentEnvironment({ record, fail }: { record?: TeamAgent; fail: (message
 }
 
 function SquadFields({ record, agents }: { record?: TeamSquad; agents: TeamAgent[] }) {
+  const [leadId, setLeadId] = useState(record?.leadId || '')
+  const [memberIds, setMemberIds] = useState(() => record?.agentIds || [])
   return <>
     <label>小队名称<input name="name" defaultValue={record?.name} required maxLength={100} /></label>
     <label>说明<textarea name="description" defaultValue={record?.description} rows={2} /></label>
     <label>小队指令<textarea name="instructions" defaultValue={record?.instructions} rows={4}
       placeholder="小队共同使用的工作约定和交接要求" /></label>
-    <label>队长<select name="leadId" defaultValue={record?.leadId || ''} required>
-      <option value="">选择智能体</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+    <label>队长<select name="leadId" value={leadId} required onChange={(event) => {
+      setLeadId(event.target.value)
+      setMemberIds((ids) => [...new Set([...ids, event.target.value].filter(Boolean))])
+    }}>
+      <option value="">选择智能体</option>{agents.filter((agent) => !agent.archivedAt || agent.id === leadId).map((agent) => <option key={agent.id} value={agent.id}>{agent.name}{agent.archivedAt ? '（已归档）' : ''}</option>)}
     </select></label>
     <label><input type="checkbox" name="directHandoff" defaultChecked={record?.directHandoff} /> 允许成员直接接力</label>
     <fieldset className="team-checks"><legend>小队智能体</legend>
       {agents.length ? agents.map((agent) => <div key={agent.id}><label><input type="checkbox" name="agentIds" value={agent.id}
-        defaultChecked={record?.agentIds.includes(agent.id)} /> {agent.name}</label><input name={'role-' + agent.id} placeholder="小队职责" aria-label={agent.name + '的小队职责'} defaultValue={record?.memberRoles?.[agent.id]} /></div>) : <p>先在智能体页面创建配置。</p>}
+        checked={agent.id === leadId || memberIds.includes(agent.id)} disabled={agent.id === leadId || (!!agent.archivedAt && !memberIds.includes(agent.id))}
+        onChange={(event) => setMemberIds((ids) => event.target.checked ? [...ids, agent.id] : ids.filter((id) => id !== agent.id))} />
+        {' '}{agent.name}{agent.id === leadId ? '（队长）' : agent.archivedAt ? '（已归档）' : ''}</label><input name={'role-' + agent.id} placeholder="小队职责" aria-label={agent.name + '的小队职责'} defaultValue={record?.memberRoles?.[agent.id]} /></div>) : <p>先在智能体页面创建配置。</p>}
     </fieldset>
   </>
 }
@@ -762,6 +774,7 @@ export function TeamWorkspace({
   const [agentDefaults, setAgentDefaults] = useState<TeamWorkspaceProps['setupAgent']>()
   const [inspected, setInspected] = useState<RunLink>()
   const [saving, setSaving] = useState(false)
+  const [launchPrompt, setLaunchPrompt] = useState('')
   const [failure, setFailure] = useState('')
   const [generalError, setGeneralError] = useState('')
 
@@ -776,7 +789,7 @@ export function TeamWorkspace({
 
   function begin(next: Editor) { setAgentDefaults(undefined); setFailure(''); setEditor(next) }
   function close() { if (!saving) setEditor(undefined) }
-  function launch(agent: TeamAgent, squad?: TeamSquad) { begin({ type: 'launch', agent, squad }) }
+  function launch(agent: TeamAgent, squad?: TeamSquad) { setLaunchPrompt(''); begin({ type: 'launch', agent, squad }) }
 
   async function save(kind: RecordKind, values: FormData, record?: Entity) {
     const nextId = record?.id || (kind === 'agent' ? field(values, 'agentId') : crypto.randomUUID())
@@ -792,12 +805,14 @@ export function TeamWorkspace({
       const hostId = field(values, 'hostId')
       const host = workspace.hosts.find((profile) => profile.id === hostId)
       if (!host) throw new Error('请选择 Codex 执行环境。')
+      const starters = [1, 2, 3].map((slot) => ({ label: field(values, 'starter-label-' + slot), prompt: field(values, 'starter-prompt-' + slot) }))
+      const incomplete = starters.findIndex(({ label, prompt }) => Boolean(label) !== Boolean(prompt))
+      if (incomplete !== -1) throw new Error('请补全第 ' + (incomplete + 1) + ' 条开场提示的' + (starters[incomplete].label ? '提示内容' : '快捷名称') + '。')
       next = { ...common, workspaceId: id, description, icon: field(values, 'icon'), role: field(values, 'role'), instructions: field(values, 'instructions'), hostId,
         directory: field(values, 'directory') || host.cwd,
         projectId: field(values, 'projectId') || undefined, ownerId: (record as TeamAgent | undefined)?.ownerId, model: field(values, 'model') || undefined,
         effort: field(values, 'effort') || undefined, tier: field(values, 'tier') || undefined,
-        starters: [1, 2, 3].map((slot) => ({ label: field(values, 'starter-label-' + slot), prompt: field(values, 'starter-prompt-' + slot) }))
-          .filter((entry) => entry.label && entry.prompt),
+        starters: starters.filter((entry) => entry.label),
         ...(values.has('envRevision') ? { environmentRevision: field(values, 'envRevision') || undefined,
           environment: values.getAll('envName').flatMap((name, index) => String(name).trim()
             ? [{ name: String(name).trim(), value: String(values.getAll('envValue')[index] || '') }] : []) } : {}),
@@ -881,7 +896,7 @@ export function TeamWorkspace({
         onCopy={(agent) => begin({ type: 'edit', kind: 'agent', draft: true, record: { ...agent, name: agent.name + ' 副本', environmentNames: undefined, environmentRevision: undefined } })}
         onArchive={(agent) => void pocket.archiveAgent({ id: agent.id, archived: !agent.archivedAt })
           .then((data) => onTeamChange?.(data)).catch((error) => notify?.(errorText(error)))}
-        launch={launch} onAdd={() => begin({ type: 'edit', kind: 'agent' })}
+        launch={launch} onAdd={(projectId) => begin({ type: 'edit', kind: 'agent', projectId })}
         onInspect={setInspected} onOpenSession={onOpenSession} onOpenWork={onOpenWork} onOpenAgentChat={onOpenAgentChat} onPlanWork={onPlanWork} />}
       {view === 'team' && tab === 'squads' && <SquadList {...lists} onOpenWork={onOpenWork}
         onEdit={(record) => begin({ type: 'edit', kind: 'squad', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'squad' })} />}
@@ -903,13 +918,18 @@ export function TeamWorkspace({
       <form className="form-stack team-editor" onSubmit={(event) => void submit(event)}>
         {editor.type === 'launch' && <>
           <p>{[editor.squad ? '队长 ' + editor.agent.name : editor.agent.role, runtimeName(workspace.hosts.find((host) => host.id === editor.agent.hostId)), editor.agent.directory].filter(Boolean).join(' · ')}</p>
-          <label>任务<textarea name="prompt" autoFocus required rows={6} placeholder="描述要交给 Codex 的任务" /></label>
+          <label>任务<textarea name="prompt" value={launchPrompt} onChange={(event) => setLaunchPrompt(event.target.value)}
+            autoFocus required rows={6} placeholder="描述要交给 Codex 的任务" /></label>
+          {!!editor.agent.starters?.length && <div className="team-toolbar-actions" role="group" aria-label="开场提示">
+            {editor.agent.starters.map(({ label, prompt }, index) => <button key={index} type="button" className="button secondary compact"
+              onClick={() => setLaunchPrompt((text) => [text, prompt].filter(Boolean).join('\n\n'))}>{label}</button>)}
+          </div>}
         </>}
         {editor.type === 'remove' && <p>确定删除「{editor.record.name}」{names[editor.kind]}？</p>}
         {editable && editor.kind === 'workspace' && <WorkspaceFields record={editor.record as LocalWorkspace | undefined} />}
         {editable && editor.kind === 'agent' && <AgentFields record={editor.record as TeamAgent | undefined} draft={!!editor.draft}
-          hosts={workspace.hosts} projects={lists.projects} preferredHostId={agentDefaults?.hostId || preferredHostId}
-          preferredProjectId={agentDefaults?.projectId} fail={setFailure} />}
+          hosts={workspace.hosts} projects={lists.projects} preferredHostId={agentDefaults?.hostId || (!editor.projectId ? preferredHostId : undefined)}
+          preferredProjectId={agentDefaults?.projectId || editor.projectId} fail={setFailure} />}
         {editable && editor.kind === 'squad' && <SquadFields record={editor.record as TeamSquad | undefined} agents={lists.agents} />}
         {failure && <p className="team-error" role="alert"><CircleAlert size={15} /> {failure}</p>}
         <div className="team-form-footer">

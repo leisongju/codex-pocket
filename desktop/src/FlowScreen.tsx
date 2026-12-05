@@ -4,12 +4,12 @@ import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, 
 import type { Connection, Edge, Node, NodeProps } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Circle, CircleCheck,
-  CircleDashed, CircleX, Clock3, Download, FileText, Folder, GitBranch, History,
+  CircleDashed, CircleX, Clock3, Copy, Download, FileText, Folder, GitBranch, History,
   ListChecks, LoaderCircle, LockKeyhole, Network, Pencil, Play, Plus, Save, Settings2, Square,
   Terminal, Trash2, X } from 'lucide-react'
 import { basename, pocket } from './desktop'
 import type { ArtifactSource, CodexEvent, TeamData, Workspace, WorkspaceWorkflow, WorkflowRun } from './desktop'
-import { connectTasks, copyWorkflowFromTemplate, disconnectTasks, getTaskReadiness, resetWorkflowTask } from './workflow'
+import { connectTasks, copyWorkflowFromTemplate, disconnectTasks, getTaskReadiness, resetWorkflowTask, workflowTargets } from './workflow'
 import type { TaskStatus, WorkflowTask } from './workflow'
 import { Dialog, errorText } from './components'
 import { RequestCard } from './Sessions'
@@ -110,8 +110,10 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
   const project = projects.find((entry) => entry.id === flow.projectId)
   const taskAgent = agents.find((agent) => agent.id === task?.agentId)
   const savedTask = draft && flow.tasks.find(({ id }) => id === draft.id)
+  const availableAgents = agents.filter((agent) => !agent.archivedAt || savedTask?.agentId === agent.id)
   const definitionChanged = Boolean(savedTask && draft && taskDefinition(savedTask) !== taskDefinition(draft))
   const draftChanged = Boolean(draft && (!savedTask || draft.title.trim() !== savedTask.title.trim() || definitionChanged))
+  const resetByEdit = definitionChanged && savedTask ? workflowTargets(flow.tasks, savedTask.id, true) : []
   const canSaveTask = Boolean(canEdit && draftChanged && draft?.title.trim() && draft.prompt.trim())
 
   useEffect(() => { if (initialTask) { setTaskId(initialTask); setTab('canvas') } }, [initialTask])
@@ -152,6 +154,17 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
 
   function addTask() {
     setDraft({ id: crypto.randomUUID(), title: '', prompt: '', dependencies: [], status: 'ready', handoff: 'outputs' })
+    setDialog('task')
+  }
+
+  function duplicateTask(source: WorkflowTask) {
+    setDraft(resetWorkflowTask({
+      ...source,
+      id: crypto.randomUUID(),
+      title: source.title.slice(0, 77) + ' 副本',
+      position: undefined,
+      agentId: agents.some((agent) => agent.id === source.agentId && !agent.archivedAt) ? source.agentId : undefined,
+    }))
     setDialog('task')
   }
 
@@ -291,7 +304,7 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
           agent={taskAgent?.name} host={workspace.hosts.find(({ id }) => id === (task.hostId || taskAgent?.hostId || flow.hostId))?.name}
           request={activeRequest} notify={notify} onSelect={setTaskId}
           onOpenArtifact={onOpenArtifact}
-          onEdit={() => { setDraft(task); setDialog('task') }}
+          onEdit={() => { setDraft(task); setDialog('task') }} onDuplicate={() => duplicateTask(task)}
           onDelete={() => setDialog('delete-task')} onStart={() => void start(task.id)}
           onStartFresh={() => void start(task.id, 'fresh')}
           onResume={() => void start(task.id, undefined, true)}
@@ -317,7 +330,7 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
           <div className="form-stack">
             <label>智能体<select value={draft.agentId || ''} onChange={(event) => setDraft({ ...draft, agentId: event.target.value || undefined })}>
               <option value="">默认 Codex</option>
-              {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+              {availableAgents.map((agent) => <option key={agent.id} value={agent.id} disabled={!!agent.archivedAt}>{agent.name}{agent.archivedAt ? '（已归档）' : ''}</option>)}
             </select></label>
             <label>执行环境<select value={draft.hostId || ''} onChange={(event) => setDraft({ ...draft, hostId: event.target.value || undefined })}>
               <option value="">跟随智能体或工作流</option>
@@ -333,6 +346,7 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
               onChange={(event) => setDraft({ ...draft, deliverables: event.target.value.split('\n').map((line) => line.trim()).filter(Boolean) })} /></label>
           </div>
         </details>}
+        {!!resetByEdit.length && <p role="status">保存后将重置这些节点的运行状态：{resetByEdit.map(({ title }) => title).join('、')}。</p>}
         <div className="form-actions">
           {savedTask && draftChanged && <span className="quiet" role="status">有未保存的更改</span>}
           <button className="button secondary" type="button" onClick={closeDialog}>取消</button>
@@ -351,7 +365,9 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
       <WorkflowSettings flow={flow} workspace={workspace} projects={projects} notify={notify} onSave={saveSettings} busy={busy} onRemove={() => setDialog('delete-workflow')} />
     </Dialog>}
     {dialog === 'delete-task' && task && <Dialog title="移除此任务？" onClose={closeDialog}>
-      <div className="form-stack"><p>将移除「{task.title}」和关联依赖，既有执行记录仍可查看。</p><div className="form-actions">
+      <div className="form-stack"><p>将移除「{task.title}」和关联依赖，既有执行记录仍可查看。</p>
+        {workflowTargets(flow.tasks, task.id, true).filter(({ id }) => id !== task.id).map(({ id, title }) => <div key={id}>重置运行状态 · {title}</div>)}
+        <div className="form-actions">
         <button className="button secondary" onClick={closeDialog}>取消</button>
         <button className="button danger" onClick={() => {
           const next = resetDownstream(flow.tasks, task.id).filter(({ id }) => id !== task.id)
@@ -375,12 +391,7 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
 }
 
 function resetDownstream(tasks: WorkflowTask[], id: string) {
-  const reset = new Set([id])
-  let previousSize = 0
-  while (previousSize !== reset.size) {
-    previousSize = reset.size
-    for (const task of tasks) if (task.dependencies.some((source) => reset.has(source))) reset.add(task.id)
-  }
+  const reset = new Set(workflowTargets(tasks, id, true).map((task) => task.id))
   return tasks.map((task) => reset.has(task.id) ? resetWorkflowTask(task) : task)
 }
 
@@ -404,12 +415,12 @@ function WorkflowSettings({ flow, workspace, projects, busy, onSave, onRemove, n
   </form>
 }
 
-function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, request, notify, onSelect, onEdit, onDelete, onStart, onStartFresh, onResume,
+function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, request, notify, onSelect, onEdit, onDuplicate, onDelete, onStart, onStartFresh, onResume,
   onApprove, onOpenThread, onOpenArtifact, onConnect, onDisconnect }: {
   task: WorkflowTask; flow: WorkspaceWorkflow; run?: WorkflowRun; canEdit: boolean; request?: CodexEvent; notify: (message: string) => void;
   workspace: Workspace; onOpenArtifact?: FlowProps['onOpenArtifact'];
   agent?: string; host?: string;
-  onSelect: (id: string) => void; onEdit: () => void; onDelete: () => void; onStart: () => void; onOpenThread: () => void;
+  onSelect: (id: string) => void; onEdit: () => void; onDuplicate: () => void; onDelete: () => void; onStart: () => void; onOpenThread: () => void;
   onStartFresh: () => void; onResume: () => void; onApprove: () => void;
   onConnect: (id: string) => void; onDisconnect: (id: string) => void
 }) {
@@ -419,11 +430,16 @@ function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, reque
   const ready = visualStatus(task, flow.tasks)
   const manual = task.execution === 'manual'
   const mayRetry = ['failed', 'cancelled', 'blocked'].includes(task.status)
-  const choices = flow.tasks.filter((item) => item.id !== task.id && !task.dependencies.includes(item.id))
+  const downstream = new Set(workflowTargets(flow.tasks, task.id, true).map(({ id }) => id))
+  const choices = flow.tasks.filter((item) => !downstream.has(item.id) && !task.dependencies.includes(item.id))
+  const upstream = flow.tasks.filter((input) => task.dependencies.includes(input.id))
   return <aside className="task-inspector" aria-label="任务详情">
     <header className="inspector-heading">
       <div><h2>{task.title}</h2>{task.awaitingApproval ? <span className="task-status waiting"><Clock3 size={12} />待人工验收</span> : <Status state={ready} />}</div>
-      <button className="icon-button" title="编辑任务" aria-label="编辑任务" disabled={!canEdit} onClick={onEdit}><Pencil size={14} /></button>
+      <div className="flow-toolbar-actions">
+        <button className="icon-button" title="复制任务" aria-label="复制任务" disabled={!canEdit} onClick={onDuplicate}><Copy size={14} /></button>
+        <button className="icon-button" title="编辑任务" aria-label="编辑任务" disabled={!canEdit} onClick={onEdit}><Pencil size={14} /></button>
+      </div>
     </header>
     <div className="inspector-scroll">
       <div className="inspector-section"><h3>{manual ? '验收条件' : 'Codex 指令'}</h3><p className="task-prompt">{task.prompt}</p></div>
@@ -436,16 +452,20 @@ function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, reque
         <Deliverables task={task} hostId={flow.hostId} directory={flow.directory} workspace={workspace} onOpen={onOpenArtifact} />
         {task.resultSummary && <details><summary>结果摘要</summary><div className="activity-preview">{task.resultSummary}</div></details>}
       </div>}
-      {manual && task.awaitingApproval && <div className="inspector-section"><h3>验收材料</h3>
-        {flow.tasks.filter((input) => task.dependencies.includes(input.id)).map((input) => <details key={input.id}>
+      {(!manual || task.awaitingApproval) && upstream.length > 0 && <div className="inspector-section">
+        <h3>{manual ? '验收材料' : '上游交接'}</h3>
+        {!manual && <p className="quiet">{task.handoff === 'outputs' ? '带上结果摘要及交付路径' : '仅等待前置任务完成'}</p>}
+        {(manual || task.handoff === 'outputs') && upstream.map((input) => <details key={input.id}>
           <summary>{input.title}</summary>
           {input.resultSummary && <div className="activity-preview">{input.resultSummary}</div>}
+          {!input.resultSummary && !input.deliverables?.length && <p className="quiet">暂无摘要或交付文件</p>}
           <Deliverables task={input} hostId={flow.hostId} directory={flow.directory} workspace={workspace} onOpen={onOpenArtifact} />
         </details>)}
       </div>}
       <div className="inspector-section">
         <h3>前置任务{canEdit && choices.length > 0 && <button className="icon-button" onClick={() => setAdding(!adding)} aria-label="添加前置任务" title="添加前置任务"><Plus size={14} /></button>}</h3>
         {task.dependencies.length === 0 && <p className="quiet">无</p>}
+        {canEdit && !choices.length && flow.tasks.length > 1 && <p className="quiet">没有可添加的前置任务。</p>}
         {task.dependencies.map((id) => {
           const upstream = flow.tasks.find((item) => item.id === id)
           return <div key={id} className="dependency-row"><button onClick={() => onSelect(id)}><GitBranch size={13} />{upstream?.title ?? '未知任务'}</button>
@@ -480,28 +500,31 @@ function NativeRequest({ request, notify }: { request: CodexEvent; notify: (mess
 }
 
 export function TaskList({ workspace, onOpen }: { workspace: Workspace; onOpen: (flowId: string, taskId: string) => void }) {
-  const [filter, setFilter] = useState('all')
-  const entries = workspace.workflows.flatMap((flow) => flow.tasks.map((task) => ({ flow, task })))
-  const filtered = entries.filter(({ flow, task }) => filter === 'all' || visualStatus(task, flow.tasks) === filter)
-
   return <div className="page-scroll task-page">
     <header className="task-page-heading"><h1>全部任务</h1></header>
     <div className="task-list-frame">
-      <div className="task-list-top"><strong>{filtered.length} 个任务</strong><label>状态<select value={filter} onChange={(event) => setFilter(event.target.value)}><option value="all">全部</option>
-        {Object.entries(stateInfo).map(([value, state]) => <option key={value} value={value}>{state.label}</option>)}</select></label></div>
-      <TasksTable tasks={filtered} onOpen={onOpen} />
+      <TasksTable tasks={workspace.workflows.flatMap((flow) => flow.tasks.map((task) => ({ flow, task })))} onOpen={onOpen} />
     </div>
   </div>
 }
 
 function TasksTable({ tasks, onOpen }: { tasks: { task: WorkflowTask; flow: WorkspaceWorkflow }[]; onOpen: (flowId: string, taskId: string) => void }) {
-  if (!tasks.length) return <div className="center-state moderate"><ListChecks size={24} /><h2>暂无任务</h2></div>
-  return <div className="task-table" role="table" aria-label="任务">
+  const [filter, setFilter] = useState('all')
+  const visible = tasks.filter(({ flow, task }) => filter === 'all' || (filter === 'approval' ? task.awaitingApproval : !task.awaitingApproval && visualStatus(task, flow.tasks) === filter))
+  return <>
+    {!!tasks.length && <div className="task-list-top"><strong>{visible.length} 个任务</strong>
+      <label>状态<select value={filter} onChange={(event) => setFilter(event.target.value)}>
+        <option value="all">全部</option><option value="approval">待人工验收</option>
+        {Object.entries(stateInfo).map(([value, state]) => <option key={value} value={value}>{state.label}</option>)}
+      </select></label>
+    </div>}
+    {visible.length ? <div className="task-table" role="table" aria-label="任务">
     <div className="task-table-row table-header" role="row"><span role="columnheader">任务</span><span role="columnheader">工作流</span><span role="columnheader">状态</span><span role="columnheader">前置任务</span><span /></div>
-    {tasks.map(({ task, flow }) => <button className="task-table-row" key={flow.id + task.id} onClick={() => onOpen(flow.id, task.id)}>
-      <span><Terminal size={15} /><strong title={task.title}>{task.title}</strong></span><span title={flow.name}>{flow.name}</span><span><Status state={visualStatus(task, flow.tasks)} /></span><span>{task.dependencies.length}</span><ArrowDownRight size={15} />
+    {visible.map(({ task, flow }) => <button className="task-table-row" key={flow.id + task.id} onClick={() => onOpen(flow.id, task.id)}>
+      <span><Terminal size={15} /><strong title={task.title}>{task.title}</strong></span><span title={flow.name}>{flow.name}</span><span>{task.awaitingApproval ? <span className="task-status waiting"><Clock3 size={12} />待人工验收</span> : <Status state={visualStatus(task, flow.tasks)} />}</span><span>{task.dependencies.length}</span><ArrowDownRight size={15} />
     </button>)}
-  </div>
+    </div> : <div className="center-state moderate"><ListChecks size={24} /><h2>{tasks.length ? '没有匹配状态的任务' : '暂无任务'}</h2></div>}
+  </>
 }
 
 function Deliverables({ task, hostId, directory, workspace, onOpen }: {

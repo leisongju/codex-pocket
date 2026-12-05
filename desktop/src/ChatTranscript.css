@@ -15,10 +15,9 @@
   border-radius: 16px;
   background: var(--session-surface);
 }
-.session-message-user > time {
-  display: block;
+.session-message-user > .session-message-actions {
+  justify-content: flex-end;
   margin: 4px 3px 0;
-  text-align: end;
 }
 
 .session-message-author {
@@ -144,6 +143,11 @@
   outline: 1px solid var(--session-accent);
   outline-offset: -1px;
 }
+.session-code pre[data-limited="true"] { max-height: min(18rem, 38vh); overflow: auto; }
+.session-code pre:has(.session-code-line-numbers) { display: flex; align-items: flex-start; gap: 12px; }
+.session-code pre > code { font: inherit; }
+.session-code-line-numbers { flex: 0 0 auto; color: var(--session-muted); user-select: none; text-align: end; }
+.session-code-expand { margin: 4px 11px; }
 .session-code pre[data-wrap="true"] { white-space: pre-wrap; overflow-wrap: anywhere; }
 .session-code-label > span { flex: 1; }
 .session-code-label > button { opacity: 0; }

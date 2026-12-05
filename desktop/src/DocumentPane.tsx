@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUpRight, FileCode2, FileText, LoaderCircle, RotateCw, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, FileCode2, FileText, LoaderCircle, RotateCw, X } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactPreview, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
@@ -68,18 +68,51 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const [wrap, setWrap] = useState(false)
   const [sort, setSort] = useState<{ index: number; descending: boolean }>()
   const isTable = source.kind === 'text' && /\.(csv|tsv)$/i.test(source.path)
-  const isLog = source.kind === 'text' && /\.log$/i.test(source.path)
+  const [copied, setCopied] = useState(false)
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(copyTimer.current), [])
+  async function copyPath() {
+    try {
+      await pocket.copyText(source.path)
+      setExternalError('')
+      setCopied(true)
+      clearTimeout(copyTimer.current)
+      copyTimer.current = setTimeout(() => setCopied(false), 1500)
+    } catch (error) { setExternalError(errorText(error)) }
+  }
 
   function readPosition() {
     try { return JSON.parse(localStorage.getItem(positionKey) || '{"x":0,"y":0}') as { x: number; y: number } }
     catch { return { x: 0, y: 0 } }
   }
 
-  function savePosition(x: number, y: number) {
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return
-    try { localStorage.setItem(positionKey, JSON.stringify({ x, y })) }
-    catch { /* Reading still works if local storage is full. */ }
-  }
+  const positionWriter = useMemo(() => {
+    let pending: { x: number; y: number } | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function flush() {
+      clearTimeout(timer)
+      timer = undefined
+      if (!pending) return
+      try { localStorage.setItem(positionKey, JSON.stringify(pending)) }
+      catch { /* A full store must not prevent reading. */ }
+      pending = undefined
+    }
+    return { flush, record(x: number, y: number) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return
+      pending = { x, y }
+      if (timer === undefined) timer = setTimeout(flush, 160)
+    } }
+  }, [positionKey])
+  useEffect(() => {
+    const hidden = () => { if (document.hidden) positionWriter.flush() }
+    window.addEventListener('pagehide', positionWriter.flush)
+    document.addEventListener('visibilitychange', hidden)
+    return () => {
+      positionWriter.flush()
+      window.removeEventListener('pagehide', positionWriter.flush)
+      document.removeEventListener('visibilitychange', hidden)
+    }
+  }, [positionWriter])
 
   useEffect(() => {
     if (!preview || source.kind === 'html') return
@@ -91,12 +124,15 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     function onPosition(event: MessageEvent) {
       const current = frame.current?.contentWindow
       if (!current || event.source !== current) return
-      if (event.data?.reportReady === positionKey) current.postMessage({ restoreReport: positionKey, ...readPosition() }, '*')
-      if (event.data?.reportPosition === positionKey) savePosition(event.data.x, event.data.y)
+      if (event.data?.reportReady === positionKey) {
+        positionWriter.flush()
+        current.postMessage({ restoreReport: positionKey, ...readPosition() }, '*')
+      }
+      if (event.data?.reportPosition === positionKey) positionWriter.record(event.data.x, event.data.y)
     }
     window.addEventListener('message', onPosition)
     return () => window.removeEventListener('message', onPosition)
-  }, [positionKey])
+  }, [positionKey, positionWriter])
 
   useEffect(() => {
     let alive = true
@@ -169,27 +205,28 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       </div>}
       <Icon size={17} />
       <h2 title={source.path}>{title}</h2>
+      <button type="button" className="icon-button" title={copied ? '已复制路径' : '复制文件路径'} aria-label={copied ? '已复制路径' : '复制文件路径'} onClick={() => void copyPath()}>{copied ? <Check size={14} /> : <Copy size={14} />}</button>
       <button className="button secondary compact artifact-external" disabled={opening} onClick={() => void openExternally()}>
         <ArrowUpRight size={14} />{externalLabel}
       </button>
       <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>
     </header>
-    {(isTable || isLog || source.kind === 'html') && <div className="artifact-tools">
-      {isTable && <button className="button secondary compact" type="button" onClick={() => setRaw(!raw)}>{raw ? '查看表格' : '查看原文'}</button>}
-      {isLog && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
+    {(['markdown', 'text', 'html'].includes(source.kind)) && <div className="artifact-tools">
+      {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button" onClick={() => setRaw(!raw)}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
+      {(raw || (source.kind === 'text' && !isTable)) && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
       {source.kind === 'html' && <button className="button secondary compact" type="button" aria-pressed={interactive} onClick={() => setInteractive(!interactive)}>{interactive ? '返回静态预览' : '启用交互预览'}</button>}
     </div>}
     {externalError && <div role="alert" className="artifact-warning">{externalError}</div>}
     {preview?.truncated && <div className="artifact-warning">这里只显示文件的开头。可用外部应用查看完整文件。</div>}
     <div className="artifact-body" ref={body} onScroll={(event) => {
-      if (source.kind !== 'html') savePosition(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)
+      if (source.kind !== 'html') positionWriter.record(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)
     }}>
       {loadError ? <div className="center-state artifact-message">
         <FileText size={23} /><h3>无法打开文件</h3><p>{loadError}</p>
         <button className="button secondary compact" onClick={() => setAttempt((value) => value + 1)}><RotateCw size={14} />重试</button>
       </div> : !preview ? <div className="center-state artifact-message" role="status">
         <LoaderCircle size={19} className="artifact-spinner" />正在读取附件…
-      </div> : source.kind === 'markdown' ? <article className="artifact-markdown session-message-body">
+      </div> : source.kind === 'markdown' && !raw ? <article className="artifact-markdown session-message-body">
         <Markdown text={preview.text || ''} openFile={openReference} />
       </article> : isTable && !raw && columnCount ? <>
         {(table?.limited || visibleRows.length < tableRows.length || table?.rows.some((row) => row.length > columnCount)) &&
@@ -197,14 +234,14 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
         <table className="artifact-table">
           <thead><tr>{Array.from({ length: columnCount }, (_, index) => <th key={index}
             aria-sort={sort?.index === index ? sort.descending ? 'descending' : 'ascending' : 'none'}>
-            <div><button type="button" onClick={() => setSort({ index, descending: sort?.index === index && !sort.descending })}>
+            <div><button type="button" onClick={() => setSort(sort?.index === index && sort.descending ? undefined : { index, descending: sort?.index === index })}>
               {table?.rows[0]?.[index] || `第 ${index + 1} 列`}{sort?.index === index && (sort.descending ? ' ↓' : ' ↑')}
             </button></div>
           </th>)}</tr></thead>
           <tbody>{visibleRows.map((row, index) => <tr key={index}>{Array.from({ length: columnCount }, (_, column) =>
             <td key={column}>{row[column]}</td>)}</tr>)}</tbody>
         </table>
-      </> : source.kind === 'text' ? <pre className={'artifact-text' + (wrap ? ' artifact-text-wrap' : '')}><code>{preview.text || ''}</code></pre> :
+      </> : (source.kind === 'text' || source.kind === 'markdown') ? <pre className={'artifact-text' + (wrap ? ' artifact-text-wrap' : '')}><code>{preview.text || ''}</code></pre> :
         source.kind === 'html' ? frameUrl && <iframe ref={frame} sandbox="allow-scripts" src={frameUrl} title={title} /> :
         preview.url || preview.dataUrl ? <iframe src={preview.url || preview.dataUrl} title={title} /> : null}
     </div>

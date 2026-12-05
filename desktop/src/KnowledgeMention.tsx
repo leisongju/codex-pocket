@@ -15,17 +15,33 @@ type Suggestion = KnowledgePath & { title?: string }
 const normalize = (path: string) => path.replaceAll('\\', '/').replace(/\/$/, '')
 
 export function KnowledgeMention({ value, change, projectId, workspaceId, hostId, directory }: Props) {
-  const query = /(?:^|\s)@([^\s@]{0,80})$/u.exec(value)?.[1]
-  const requestKey = JSON.stringify([query, projectId, hostId, directory, workspaceId])
+  const [caret, setCaret] = useState<number>()
+  const query = caret === undefined || (caret < value.length && !/\s/u.test(value[caret]))
+    ? undefined : /(?:^|\s)@([^\s@]{0,80})$/u.exec(value.slice(0, caret))?.[1]
+  const requestKey = JSON.stringify([query, caret, projectId, hostId, directory, workspaceId])
   const listId = useId()
   const anchor = useRef<HTMLDivElement>(null)
-  const [result, setResult] = useState<{ key: string; items: Suggestion[] }>()
+  const [result, setResult] = useState<{ key: string; items: Suggestion[]; unavailable?: boolean }>()
   const [error, setError] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const [dismissed, setDismissed] = useState(false)
   const read = useRef<symbol | null>(null)
-  const items = result?.key === requestKey ? result.items : []
-  const expanded = query !== undefined && !dismissed && !!(items.length || error)
+  const matchingResult = result?.key === requestKey ? result : undefined
+  const items = matchingResult?.items || []
+  const expanded = query !== undefined && !dismissed && !matchingResult?.unavailable
+
+  useLayoutEffect(() => {
+    const editor = anchor.current?.previousElementSibling
+    if (!(editor instanceof HTMLTextAreaElement)) return
+    const updateCaret = () => {
+      setCaret(document.activeElement === editor && !editor.readOnly && !editor.disabled &&
+        editor.selectionStart === editor.selectionEnd ? editor.selectionStart : undefined)
+    }
+    const events = ['focus', 'blur', 'click', 'keyup', 'input', 'select'] as const
+    events.forEach(event => editor.addEventListener(event, updateCaret))
+    updateCaret()
+    return () => events.forEach(event => editor.removeEventListener(event, updateCaret))
+  }, [])
 
   useLayoutEffect(() => {
     setActiveIndex(0)
@@ -33,8 +49,6 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
     setError('')
     return () => { read.current = null }
   }, [value, requestKey])
-
-  useLayoutEffect(() => { setResult(undefined) }, [requestKey])
 
   useEffect(() => {
     let live = true
@@ -53,7 +67,8 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
           return env.project.workspaceId === workspaceId && env.hostId === hostId && !!root && (cwd === root || cwd.startsWith(root + '/'))
         })
         const env = matching.sort((a,b) => Number(b.hostId === hostId) - Number(a.hostId === hostId) || b.directory.length - a.directory.length)[0]
-        if (!env || !live) return
+        if (!live) return
+        if (!env) { setResult({ key: requestKey, items: [], unavailable: true }); return }
         const lists = await Promise.allSettled([env.location, 'library'].map(async location => {
           const scope = { projectId: env.project.id, location }
           const result = await pocket.listKnowledge({ ...scope, query })
@@ -71,7 +86,7 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
   }, [query, projectId, hostId, directory, workspaceId, requestKey])
 
   async function insert(item: Suggestion) {
-    if (query === undefined || read.current) return
+    if (query === undefined || caret === undefined || read.current) return
     const editor = anchor.current?.previousElementSibling
     if (!(editor instanceof HTMLTextAreaElement) || editor.readOnly || editor.disabled) return
     const token = Symbol()
@@ -79,13 +94,22 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
     editor.focus()
     try {
       const doc = await pocket.readKnowledge(item)
-      if (read.current !== token || !editor.isConnected || editor.value !== value) return
+      if (read.current !== token || !editor.isConnected || editor.value !== value ||
+          editor.selectionStart !== caret || editor.selectionEnd !== caret) return
       const title = (item.title || doc.text.match(/^#\s+(.+)$/m)?.[1] || doc.relative).replace(/[[\]]/g, '')
       const link = '[' + title + '](' + knowledgeHref(item) + ')'
       const reference = hostId && doc.hostId !== hostId
         ? link + '\n\n' + doc.text.slice(0, 8000)
         : link + ' (`' + doc.absolute + '`)'
-      change(value.slice(0, -query.length - 1) + reference + ' ')
+      const separator = caret === value.length ? ' ' : ''
+      const nextCaret = caret - query.length - 1 + reference.length + separator.length
+      const nextValue = value.slice(0, caret - query.length - 1) + reference + separator + value.slice(caret)
+      change(nextValue)
+      window.requestAnimationFrame(() => {
+        if (editor.isConnected && document.activeElement === editor && editor.value === nextValue) {
+          editor.setSelectionRange(nextCaret, nextCaret)
+        }
+      })
     } catch (cause) {
       if (read.current === token) setError(String(cause))
     } finally {
@@ -97,8 +121,8 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
     const editor = anchor.current?.previousElementSibling
     if (!expanded || !(editor instanceof HTMLTextAreaElement) || editor.readOnly || editor.disabled) return
     const activeId = listId + '-' + activeIndex
+    editor.setAttribute('aria-controls', listId)
     if (items[activeIndex]) {
-      editor.setAttribute('aria-controls', listId)
       editor.setAttribute('aria-activedescendant', activeId)
       document.getElementById(activeId)?.scrollIntoView({ block: 'nearest' })
     }
@@ -111,7 +135,12 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
         setDismissed(true)
         return
       }
-      if (!(editor instanceof HTMLTextAreaElement) || editor.selectionStart !== editor.value.length || editor.selectionEnd !== editor.value.length) return
+      if (!(editor instanceof HTMLTextAreaElement) || editor.selectionStart !== caret || editor.selectionEnd !== caret) return
+      if (event.key === 'Enter' && !matchingResult && !error) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
       if (!items.length || !['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key)) return
       event.preventDefault()
       event.stopPropagation()
@@ -140,6 +169,8 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
         {item.location === 'library' ? '资料库' : '项目'} · {item.title && item.title + ' · '}{item.relative}
       </button>)}
     </div>
-    {error && <small role="alert">{error}</small>}
+    {error ? <small role="alert">{error}</small> :
+      !matchingResult ? <small role="status">正在查找项目资料…</small> :
+      items.length === 0 && <small role="status">未找到匹配资料</small>}
   </div>
 }

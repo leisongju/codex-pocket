@@ -4,7 +4,10 @@ import { ArrowUpRight, Bot, Folder, LoaderCircle, Server } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type { HostProfile, TeamData, WorkPlanRequest, WorkPlanResult } from './desktop'
+import { workStatusLabels } from './WorkViews'
 import './TaskComposer.css'
+
+const planShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ + Enter' : 'Ctrl + Enter'
 
 export type TaskPlannerSeed = Omit<WorkPlanRequest, 'agentId' | 'prompt' | 'requestId' | 'dispatch'> & {
   agentId?: string
@@ -44,6 +47,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   const host = hosts.find(({ id }) => id === (seed.hostId || agent?.hostId))
   const directory = seed.directory || agent?.directory || host?.cwd || ''
   const planningSession = result?.sessionId
+  const promptTooLong = prompt.trim().length > 24000
 
   function close() {
     closed.current = true
@@ -52,7 +56,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending.current || !agent || !prompt.trim()) return
+    if (pending.current || !agent || !prompt.trim() || promptTooLong) return
     const key = JSON.stringify([agent.id, prompt.trim(), dispatch])
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
     pending.current = true
@@ -84,7 +88,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
       {result.sourceContext && result.sourceContext !== 'included' && <p className="quiet">此次规划使用了输入的目标。来源会话暂时无法读取。</p>}
       <div className="task-planner-items" aria-label="已创建的任务">
         {result.items.map((item) => <button className="button secondary" key={item.id} onClick={() => { close(); onOpenTask(item.id) }}>
-          <span>{item.title}</span><ArrowUpRight size={14} />
+          <span>{item.title}</span><small className="quiet">{item.status === 'queued' && item.dispatchRequestedAt ? '已排队' : workStatusLabels[item.status]}</small><ArrowUpRight size={14} />
         </button>)}
       </div>
       <div className="form-actions">
@@ -101,7 +105,11 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
       </select></label>
       <label>目标<textarea autoFocus rows={5} value={prompt} disabled={planning} required maxLength={24000}
         placeholder="描述目标和约束，Agent 会把执行步骤、验收标准和依赖写入任务卡。"
-        onChange={(event) => setPrompt(event.target.value)} /></label>
+        onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => {
+          if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing || event.repeat) return
+          event.preventDefault()
+          event.currentTarget.form?.requestSubmit()
+        }} /></label>
       {(host || project || directory) && <div className="task-composer-context">
         {host && <span><Server size={13} /><span>{host.name}</span></span>}
         {(project || directory) && <span title={directory}><Folder size={13} /><span>{project?.name || directory}</span></span>}
@@ -112,13 +120,14 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
         <input type="checkbox" checked={dispatch} disabled={planning} onChange={(event) => setDispatch(event.target.checked)} />
         创建后加入队列
       </label>
+      {promptTooLong && <div className="task-composer-error" role="alert">目标含验收标准最多可输入 24,000 字符，请缩短后规划。</div>}
       {error && <div className="task-composer-error" role="alert">{error}</div>}
       <div className="form-actions">
         <button className="button secondary" type="button" onClick={close}>{planning ? '转到后台' : '取消'}</button>
         {!agents.length ? <button className="button primary" type="button" onClick={() => { close(); onCreateAgent({ ...seed, prompt }) }}><Bot size={15} />新建 Agent</button>
-          : <button className="button primary" disabled={planning || !agent || !prompt.trim()}>
+          : <button className="button primary" title={'规划并创建 · ' + planShortcut} aria-keyshortcuts="Meta+Enter Control+Enter" disabled={planning || !agent || !prompt.trim() || promptTooLong}>
             {planning ? <LoaderCircle size={15} className="task-composer-spinner" /> : agent && <AgentAvatar identity={agent.id} icon={agent.icon} size={18} />}
-            {planning ? '正在规划…' : '规划并创建'}
+            {planning ? '正在规划…' : '规划并创建'}{!planning && <kbd>{planShortcut}</kbd>}
           </button>}
       </div>
     </form>}

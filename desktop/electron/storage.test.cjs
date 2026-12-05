@@ -228,3 +228,30 @@ test('workflow approval, remote-agent handoff and descendant retry preserve comp
   assert.equal(second.tasks[0].sessionId, first.tasks[0].sessionId)
   assert.equal(launched.length, 4)
 })
+
+test('workflow edits preserve existing archived Agent bindings and reject new ones', async (scope) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-archived-agent-'))
+  const agent = { workspaceId: 'personal', hostId: 'local', directory }
+  const workspace = createWorkspace({
+    directory, filename: path.join(directory, 'workspace.json'), events() {},
+    codex: { startRun() { assert.fail('An archived Agent must not run') } },
+    resolveAgent: (id) => id === 'archived-agent' ? agent : undefined,
+  })
+  scope.after(async () => { workspace.shutdown(); await fs.rm(directory, { recursive: true, force: true }) })
+  const plan = workflow(directory)
+  plan.tasks[0].agentId = 'archived-agent'
+  workspace.saveWorkflow(plan)
+  agent.archivedAt = Date.now()
+  plan.tasks[1].prompt = '修订另一节点的指令'
+  assert.doesNotThrow(() => workspace.saveWorkflow(plan))
+  assert.throws(() => workspace.saveWorkflow({
+    ...plan,
+    tasks: [...plan.tasks, { ...plan.tasks[0], id: 'new-node' }],
+  }), /智能体已归档/)
+  const run = workspace.start({ id: plan.id, taskId: plan.tasks[0].id })
+  const result = await workspace.waitRun(run.id)
+  assert.equal(result.status, 'failed')
+  assert.match(result.tasks[0].error, /智能体已归档/)
+  const repaired = { ...plan, tasks: [{ ...plan.tasks[0], agentId: undefined }, plan.tasks[1]] }
+  assert.doesNotThrow(() => workspace.saveWorkflow(repaired))
+})

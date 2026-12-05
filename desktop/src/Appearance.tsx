@@ -74,6 +74,9 @@ export function Appearance({ context, update }: { context: WindowContext; update
           <option value="system">跟随系统</option><option value="sans">黑体</option><option value="serif">宋体</option>
         </select>
       </div>
+      <div className="setting-row"><div><h2>聊天正文预览</h2>
+        <div style={{ fontSize: 'var(--chat-font-size)', lineHeight: 1.65, color: 'var(--body-text)' }}>Agent 已完成 3 项任务，耗时 12.5 秒。</div>
+      </div></div>
       <div className="setting-row">
         <div><h2>界面密度</h2><p>调整会话、侧栏与任务卡的间距</p></div>
         <select aria-label="界面密度" value={context.density ?? 'roomy'} onChange={(event) => update({ density: event.target.value as WindowContext['density'] })}>

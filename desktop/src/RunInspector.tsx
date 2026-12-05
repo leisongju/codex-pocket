@@ -1,10 +1,11 @@
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
-import { ArrowUpRight, CircleAlert, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
+import { ArrowUpRight, CircleAlert, Copy, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type { CodexMessage, CodexRunUsage, HostProfile } from './desktop'
 import { Markdown } from './Sessions'
+import './RunInspector.css'
 
 export type RunInspectorTarget = {
   hostId: string; sessionId: string; turnId?: string; directory?: string; title?: string; running?: boolean
@@ -22,6 +23,7 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
   const [cursor, setCursor] = useState<string | null>()
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState('')
+  const [copyFeedback, setCopyFeedback] = useState('')
   const generation = useRef(0)
   const pending = useRef(false)
   const olderLoaded = useRef(false)
@@ -50,6 +52,7 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
     setCursor(undefined)
     setBusy(false)
     setFailure('')
+    setCopyFeedback('')
     load()
     return () => { generation.current++ }
   }, [load])
@@ -63,12 +66,20 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
   return <Dialog title={target.title || '本次执行'} onClose={onClose}>
     <div className="run-inspector">
       <div className="run-inspector-toolbar">
-        <span title={target.directory}><Terminal size={14} /> {host?.name || '执行环境已移除'}</span>
+        <span><Terminal size={14} /> {host?.name || '执行环境已移除'}</span>
         <button className="button secondary compact" type="button" disabled={!host}
           onClick={() => onOpenSession(target.sessionId, target.hostId, target.directory || '')}>打开原会话 <ArrowUpRight size={13} /></button>
         {target.turnId && <button className="icon-button" type="button" aria-label="刷新本次执行" title="刷新本次执行"
           disabled={busy || !host} onClick={() => load()}><RefreshCw size={14} /></button>}
       </div>
+      {target.directory && <div className="run-inspector-location">
+        <code>{target.directory}</code>
+        <button type="button" className="button secondary compact" aria-label="复制本轮执行目录"
+          onClick={() => void pocket.copyText(target.directory!).then(() => setCopyFeedback('已复制目录')).catch((error) => setCopyFeedback(errorText(error)))}>
+          <Copy size={13} />复制目录
+        </button>
+      </div>}
+      {copyFeedback && <small role="status">{copyFeedback}</small>}
       {target.usage && <small>{target.usage.totalTokens.toLocaleString('zh-CN')} tokens</small>}
       {(target.error || failure) && <p role="alert" className="run-inspector-error"><CircleAlert size={15} /> {failure || target.error}</p>}
       {cursor && <button className="button secondary compact" type="button" disabled={busy} onClick={() => load(cursor)}>加载本轮更早记录</button>}

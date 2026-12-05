@@ -3,6 +3,11 @@ import type { LocalProject, WorkAssignee, WorkDraft, WorkItem, WorkStatus } from
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { loadLocalWork, saveLocalWork } from './workFeatures'
 
+export const workStatusLabels: Record<WorkStatus, string> = {
+  backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中', blocked: '已阻塞',
+  done: '已完成', failed: '失败', canceled: '已取消',
+}
+
 export const cardFields = { assignee: '执行者', due: '截止日期', project: '项目', priority: '优先级', labels: '标签' }
 export type BoardDisplay = { group?: 'agent' | 'parent'; hidden?: string[]; fields?: (keyof typeof cardFields)[]; includeChildren?: boolean }
 

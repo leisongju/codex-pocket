@@ -181,7 +181,7 @@
 .work-filters, .work-project-defaults { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 7px 18px; border-bottom: 1px solid var(--border); }
 .work-filters > svg { color: var(--subtle); }
 .work-filter-count { margin-left: auto; color: var(--muted); font-size: var(--text-micro, .79rem); font-variant-numeric: tabular-nums; }
-.work-filters select { max-width: 155px; min-height: 28px; padding: 3px 6px; border: 1px solid var(--border); border-radius: var(--radius-control, 6px);
+.work-filters select, .work-inbox-toolbar > select { max-width: 155px; min-height: 28px; padding: 3px 6px; border: 1px solid var(--border); border-radius: var(--radius-control, 6px);
   background: var(--panel); color: var(--muted); font: inherit; font-size: var(--text-caption, .86rem); }
 .work-project-defaults span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted);
   font-size: calc(12px * var(--font-scale, 1)); padding: 3px 6px; border: 1px solid var(--border); border-radius: 5px; }
@@ -357,3 +357,12 @@
 .work-stage-directory-row { display: grid; grid-template-columns: minmax(105px, 1fr) minmax(50px, auto) minmax(125px, 1fr) repeat(3, 26px); gap: 5px; align-items: end; }
 .work-stage-directory-row label { min-width: 0; }
 .work-stage-directory-row input, .work-stage-directory-row select { min-width: 0; width: 100%; }
+
+.work-search button { display: grid; flex: none; place-items: center; padding: 2px; border-radius: 4px; color: var(--muted); }
+.work-search button:hover { background: var(--hover); color: var(--text); }
+.work-board-empty { margin: 8px 16px; color: var(--muted); }
+.work-board-empty button { margin-inline-start: 6px; }
+.work-card-note { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); white-space: nowrap; }
+.work-list-name { display: grid; min-width: 0; gap: 2px; padding-block: 5px; }
+.work-list-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-inspector-heading .work-copy-task { margin-inline-end: auto; font-variant-numeric: tabular-nums; }

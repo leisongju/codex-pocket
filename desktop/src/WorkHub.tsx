@@ -3,14 +3,14 @@ import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { BoardShare } from './BoardShare'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactSource, CodexMessage, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { WorkActionMenu, type WorkMenuAction, type WorkMenuAnchor } from './WorkActionMenu'
 import { Dialog, errorText } from './components'
 import { DocumentPane } from './DocumentPane'
 import { Markdown } from './Sessions'
-import { WorkInspectorTable, WorkGantt, WorkLaneScroll, cardFields, groupedProjects, ProjectActivity, type BoardDisplay } from './WorkViews'
+import { WorkInspectorTable, WorkGantt, WorkLaneScroll, cardFields, groupedProjects, ProjectActivity, workStatusLabels as statuses, type BoardDisplay } from './WorkViews'
 import { WorkOrganize, WorkCustomFields, WorkPromptActions } from './WorkManagement'
 import { WorkStageDirectory, stageBehaviors } from './WorkStageDirectory'
 import { WorkOverview } from './WorkOverview'
@@ -20,7 +20,7 @@ import { MiniWorkInbox, WorkInbox, type InboxTarget, type WorkInboxModel } from 
 import { WorkDeliverables, WorkTimeline, useWorkArtifacts } from './WorkTaskExtras'
 import { RunInspector } from './RunInspector'
 import { deliveryReferencePath } from './artifactPaths'
-import { createArtifactSource } from './sessionArtifacts'
+import { artifactKey, createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { defaultWorkFilters, dueFilterMatches, loadLocalWork, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
 import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
@@ -49,9 +49,6 @@ const columns = [
 ] as const
 const canceledColumn = { id: 'canceled', label: '已取消', icon: CircleX } as const
 const editableStates = [...columns, canceledColumn]
-const statuses: Record<WorkStatus, string> = {
-  backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中', blocked: '已阻塞', done: '已完成', failed: '失败', canceled: '已取消',
-}
 const runStatuses: Record<string, string> = {
   queued: '已排队', running: '执行中', succeeded: '成功', completed: '完成', done: '完成',
   failed: '失败', canceled: '取消', interrupted: '中断',
@@ -128,7 +125,7 @@ function WorkState({ item, waitingInput, blocked, inLane = false }: { item: Work
   const pending = item.status === 'queued' && item.dispatchRequestedAt !== undefined
   if (inLane && !pending && item.status !== 'failed') return null
   return <span className={'work-state state-' + (pending ? 'dispatch' : item.status)} title={item.queueReason}>
-    {pending ? item.queueReason || '等待 Codex' : statuses[item.status]}
+    {pending ? inLane ? '排队中' : item.queueReason || '等待 Codex' : statuses[item.status]}
   </span>
 }
 
@@ -224,6 +221,7 @@ export function WorkHub({
   const [bulkReceipts, setBulkReceipts] = useState<{ action: string; value: string; rows: { id: string; ok: boolean; error?: string }[] }>()
   const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set())
   const [query, setQuery] = useState('')
+  const searchInput = useRef<HTMLInputElement>(null)
   const [priorityFilter, setPriorityFilter] = useState('')
   const [assigneeFilter, setAssigneeFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
@@ -780,9 +778,20 @@ export function WorkHub({
   }
 
   function showCard(item: WorkItem) {
-    const show = (field: keyof typeof cardFields) => !display.fields || display.fields.includes(field)
+    const show = cardsShow
     const projectName = show('project') && !project && item.projectId ? projectMap.get(item.projectId)?.name : undefined
     const owner = show('assignee') && (item.assignee ? ownerMap.get(item.assignee.id) || '成员' : item.workerRole || '默认 Codex')
+    const dependencies = unresolvedWorkDependencies(item, itemsById)
+    const firstDependency = allById.get(dependencies[0])
+    const otherDependencies = dependencies.length - Number(!!firstDependency)
+    const queued = item.status === 'queued' && item.dispatchRequestedAt !== undefined
+    const dependencyTitles = dependencies.map((id) => allById.get(id)?.title || id)
+    const cardTooltip = [
+      item.sessionId && '双击打开执行会话',
+      dependencyTitles.length > 0 && '等待 ' + dependencyTitles.join('、'),
+      queued && item.queueReason,
+      show('labels') && item.labels.length > 2 && item.labels.join('、'),
+    ].filter(Boolean).join('\n')
     const overdue = item.dueAt && item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled'
     const lane = boardLane(item, blocked(item))
     return <article key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)} data-insert={insert?.id === item.id ? (insert.after ? 'after' : 'before') : undefined}
@@ -807,19 +816,24 @@ export function WorkHub({
       }} onDrop={(event) => drop(event, lane, item.id, insert?.id === item.id ? insert.after : false)}>
       {selectionButton(item)}
       <button type="button" className="work-card-open" aria-label={taskNumber(item) + ' ' + item.title}
-        title={item.sessionId ? '双击打开执行会话' : undefined}
+        title={cardTooltip || undefined}
         onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)} />
       <div className="work-card-main">
         <span className="work-card-meta"><span className="work-card-id">{show('priority') && cardPriority(item)}{taskNumber(item)}</span>
           <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} inLane />
         </span>
         <strong>{item.title}</strong>
+        {dependencies.length > 0 && <small className="work-card-note">
+          等待 {firstDependency?.title || ''}{otherDependencies > 0 ? (firstDependency ? ' + ' : '') + otherDependencies + ' 项依赖' : ''}
+        </small>}
+        {queued && item.queueReason && <small className="work-card-note">{item.queueReason}</small>}
         {(projectName || owner || show('due') && item.dueAt || show('labels') && item.labels.length > 0) &&
           <span className="work-card-footer">
             {projectName && <span className="work-card-context" title={projectName}><Folder size={11} /><span>{projectName}</span></span>}
             {owner && cardAssignee(item, owner)}
             {show('due') && !!item.dueAt && <span className={overdue ? 'work-overdue' : undefined}><CalendarDays size={11} />{workDate(item.dueAt)}</span>}
             {show('labels') && item.labels.slice(0, 2).map((label) => <span key={label} className="work-card-tag" title={label}>{label}</span>)}
+            {show('labels') && item.labels.length > 2 && <span className="work-card-tag" title={item.labels.join('、')}>+{item.labels.length - 2}</span>}
           </span>}
       </div>
       {item.sessionId && <button type="button" className="icon-button work-card-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
@@ -855,12 +869,27 @@ export function WorkHub({
     </button> : <p key={id} className="work-missing-link">此任务当前无法读取。</p>
   }
 
+  const dueOptions = [['overdue', '已逾期'], ['week', '未来七天'], ['none', '无截止日期']] as const
   const assigneeOptions = [
     ...agents.filter(row => !row.archivedAt).map((row) => ({ ...row, kind: 'agent' as const })),
     ...squads.map((row) => ({ ...row, kind: 'squad' as const })),
   ]
   const customStages = project?.customStages || []
   const customColumns = customStages.map(({ id, name, color, status }) => ({ id, label: name, color, status }))
+  const cardsShow = (field: keyof typeof cardFields) => !display.fields || display.fields.includes(field)
+  const activeFilters = [
+    { value: statusFilter, label: statusFilter.startsWith('custom:') ? customStages.find(({ id }) => 'custom:' + id === statusFilter)?.name : statuses[statusFilter as WorkStatus], clear: () => setStatusFilter('') },
+    { value: priorityFilter, label: priorities[priorityFilter as WorkPriority], clear: () => setPriorityFilter('') },
+    { value: assigneeFilter, label: ownerMap.get(assigneeFilter), clear: () => setAssigneeFilter('') },
+    { value: labelFilter, label: labelFilter, clear: () => setLabelFilter('') },
+    { value: dueFilter, label: dueOptions.find(([id]) => id === dueFilter)?.[1], clear: () => setDueFilter('') },
+    { value: fieldFilter, label: fields.includes(fieldFilter) ? (JSON.parse(fieldFilter) as unknown[]).join(' · ') : '自定义字段', clear: () => setFieldFilter('') },
+  ].filter(({ value }) => value)
+  function clearFilters() {
+    const empty = defaultWorkFilters
+    setQuery(empty.query)
+    activeFilters.forEach(({ clear }) => clear())
+  }
   const baseColumnIds = (statusFilter === 'canceled' ? [canceledColumn] : columns).filter(({ id }) => !display.hidden?.includes(id))
   const customColumnIds = customColumns.filter(({ id }) => !display.hidden?.includes(id))
   const activityShowing = !!project && projectActivity
@@ -991,11 +1020,13 @@ export function WorkHub({
             <button className="button secondary compact" onClick={() => changeView('all')}><ListChecks size={15} />全部任务</button>
           </> : showingInbox ? <button className="button secondary compact" onClick={() => changeView('all')}><ListChecks size={15} />全部任务</button> : <>
             {sidebarHidden && <button className="button secondary compact" onClick={() => changeView('overview')}><LayoutGrid size={15} />项目总览</button>}
-            <label className="work-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索任务…" aria-label="搜索任务" /></label>
+            <div className="work-search"><Search size={15} aria-hidden="true" /><input ref={searchInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索任务…" aria-label="搜索任务" />
+              {query && <button type="button" aria-label="清除任务搜索" title="清除任务搜索" onClick={() => { setQuery(''); searchInput.current?.focus() }}><X size={13} /></button>}
+            </div>
             {showingTasks && !shelf && <button type="button" className="button secondary compact work-filter-toggle" aria-expanded={filtersOpen}
               title="筛选、排序及看板显示" onClick={() => setFiltersOpen(value => !value)}>
               <SlidersHorizontal size={14} />筛选与视图
-              {[statusFilter, priorityFilter, assigneeFilter, labelFilter, dueFilter, fieldFilter].filter(Boolean).length || ''}
+              {activeFilters.length || ''}
             </button>}
             {!shelf && <div className="work-format" role="group" aria-label="任务显示">
             <button title="看板" aria-label="看板" aria-pressed={format === 'board'} onClick={() => setFormat('board')}><Columns3 size={16} /></button>
@@ -1049,7 +1080,7 @@ export function WorkHub({
           <option value="">所有标签</option>{labels.map((label) => <option key={label}>{label}</option>)}
         </select>}
         <select value={dueFilter} aria-label="按截止日期筛选" onChange={(event) => setDueFilter(event.target.value)}>
-          <option value="">所有截止日期</option><option value="overdue">已逾期</option><option value="week">未来七天</option><option value="none">无截止日期</option>
+          <option value="">所有截止日期</option>{dueOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
         </select>
         <select value={sort} aria-label="任务排序" onChange={(event) => setSort(event.target.value as WorkFilters['sort'])}>
           <option value="manual">手动顺序</option><option value="recent">最近更新</option><option value="priority">按优先级</option><option value="due">按截止日期</option>
@@ -1069,8 +1100,8 @@ export function WorkHub({
           })}</fieldset>
           {!display.group && <fieldset><legend>显示列</legend>{[...columns, ...customColumns].map(({ id, label }) => <label key={id}><input type="checkbox" checked={!display.hidden?.includes(id)} onChange={(event) => setDisplay({ ...display, hidden: event.target.checked ? display.hidden?.filter((value) => value !== id) : [...(display.hidden || []), id] })} />{label}</label>)}</fieldset>}
         </details>}
-        {(fieldFilter || query || statusFilter || priorityFilter || assigneeFilter || labelFilter || dueFilter) && <button type="button" className="button secondary compact"
-          onClick={() => { const empty = defaultWorkFilters; setQuery(empty.query); setStatusFilter(empty.status); setPriorityFilter(empty.priority); setAssigneeFilter(empty.assignee); setLabelFilter(empty.label); setDueFilter(empty.due); setFieldFilter('') }}><X size={13} />清除筛选</button>}
+        {(activeFilters.length > 0 || query) && <button type="button" className="button secondary compact"
+          onClick={clearFilters}><X size={13} />清除筛选</button>}
         {sidebarHidden && !!savedViews.length && <select aria-label="已保存视图" value={activeSavedView} onChange={(event) => {
           const chosen = savedViews.find(({ id }) => id === event.target.value)
           if (chosen) applySaved(chosen)
@@ -1082,6 +1113,12 @@ export function WorkHub({
         <button type="button" className="button secondary compact" aria-pressed={bulkMode} onClick={() => { setBulkMode(!bulkMode); setBulk(new Set()) }}><ListChecks size={14} />{bulkMode ? '退出多选' : '多选'}</button>
         <span className="work-filter-count" aria-live="polite">{selectionRows.length} 个任务</span>
       </div>}
+      {showingTasks && !shelf && activeFilters.length > 0 && <div className="work-filters work-active-filters" aria-label="已应用筛选">
+        {activeFilters.map(({ value, label, clear }, index) => <button className="button secondary compact" type="button" key={index} onClick={clear}
+          aria-label={'移除筛选 ' + (label || value)}>{label || value}<X size={12} /></button>)}
+      </div>}
+      {showingTasks && !shelf && format === 'board' && !selectionRows.length && (query || activeFilters.length > 0) &&
+        <p className="work-board-empty" role="status">没有匹配的任务 <button className="button secondary compact" type="button" onClick={clearFilters}>清除当前搜索与筛选</button></p>}
       {showingTasks && bulkMode && <div className="work-bulk" aria-label="批量编辑">
         <label><input type="checkbox" aria-label="选择所有可见任务" checked={!!selectionRows.length && selectionRows.every(({ id }) => bulk.has(id))} onChange={(event) => setBulk(event.target.checked ? new Set(selectionRows.map(({ id }) => id)) : new Set())} />已选 {selectedIds.length} 项</label>
         <select aria-label="批量编辑项目" value={bulkAction} onChange={(event) => { setBulkAction(event.target.value); setBulkValue(''); setBulkMoveStage('') }}>
@@ -1116,8 +1153,8 @@ export function WorkHub({
       : !shelf && format === 'board' && display.group ? <WorkBoard archived={false} storageKey={laneMemory('horizontal:' + display.group)}>
         {[...new Set(rows.map(groupKey))].map((key) => {
           const cards = rows.filter((item) => groupKey(item) === key)
-          const label = display.group === 'agent' ? ownerMap.get(key) || '未分配' : allById.get(key)?.title || '无父任务'
-          return <section className="work-column" key={key}><header><h2>{label}</h2><span>{cards.length}</span></header>
+          const label = display.group === 'agent' ? key ? ownerMap.get(key) || '执行者已移除' : '默认 Codex' : allById.get(key)?.title || '无父任务'
+          return <section className="work-column" key={key}><header>{display.group === 'agent' && assigneeIcon(cards[0], 16)}<h2>{label}</h2><span>{cards.length}</span></header>
             <WorkLaneScroll storageKey={laneMemory(display.group + ':' + key)}>{cards.map(showCard)}</WorkLaneScroll></section>
         })}
       </WorkBoard> : !shelf && format === 'board' ? <WorkBoard archived={statusFilter === 'canceled'} storageKey={laneMemory('horizontal')}>
@@ -1160,7 +1197,11 @@ export function WorkHub({
           {selectionButton(item)}
           <button className="work-list-row" title={item.sessionId ? '双击打开执行会话' : undefined}
             onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
-            <small className="work-card-id">{(!display.fields || display.fields.includes('priority')) && <WorkPriorityIcon priority={item.priority} />}{taskNumber(item)}</small><strong>{item.title}</strong>{shelf ? <small>{workDate(item.trashedAt || item.archivedAt || item.updatedAt, true)}</small> : <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} />}
+            <small className="work-card-id">{cardsShow('priority') && <WorkPriorityIcon priority={item.priority} />}{taskNumber(item)}</small>
+            <span className="work-list-name"><strong>{item.title}</strong>
+              {!shelf && <small>{[cardsShow('project') && !project && projectMap.get(item.projectId || '')?.name,
+                cardsShow('assignee') && (item.assignee ? ownerMap.get(item.assignee.id) || '执行者已移除' : item.workerRole || '默认 Codex')].filter(Boolean).join(' · ')}</small>}
+            </span>{shelf ? <small>{workDate(item.trashedAt || item.archivedAt || item.updatedAt, true)}</small> : <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} />}
           </button>
           {item.sessionId && <button type="button" className="icon-button work-list-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
             onClick={() => openTaskThread(item)}><ArrowUpRight size={15} /></button>}
@@ -1169,9 +1210,12 @@ export function WorkHub({
       </div>}
     </section>
     {detail && <aside className={'work-inspector' + (fullDetail ? ' work-inspector-full' : '')} aria-label="任务详情">
-      {artifact ? <DocumentPane source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
+      {artifact ? <DocumentPane key={artifactKey(artifact)} source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
       <header className="work-inspector-heading">
-        <span>{taskNumber(detail)}</span>
+        <button type="button" className="button secondary compact work-copy-task" title="复制任务编号" aria-label={'复制任务编号 ' + taskNumber(detail)}
+          onClick={() => void pocket.copyText(taskNumber(detail)).then(() => notify('已复制 ' + taskNumber(detail))).catch((error) => notify(errorText(error)))}>
+          <Copy size={13} />{taskNumber(detail)}
+        </button>
         {menuButton(detail)}
         <button className="button secondary compact" aria-pressed={!!fullDetail} onClick={() => onLocationChange((current) => ({ ...current, fullDetail: !current.fullDetail }))}>{fullDetail ? '侧栏详情' : '整页详情'}</button>
         <button className="icon-button" aria-label="上一任务" title="上一任务" disabled={detailIndex < 1} onClick={() => showDetail(rows[detailIndex - 1].id)}><ChevronLeft size={15} /></button>
@@ -1181,7 +1225,8 @@ export function WorkHub({
       <div className="work-inspector-scroll" key={detail.id}><div className="work-detail">
         <div className="work-detail-title"><h2>{detail.title}</h2><WorkState item={detail} waitingInput={waitingInput(detail)} blocked={blocked(detail)} /></div>
         <div className="work-detail-meta">
-          {detail.projectId && <span><Folder size={14} />{projectMap.get(detail.projectId)?.name || '项目'}</span>}
+          {detailProject && <button type="button" className="button secondary compact" title="打开项目看板"
+            onClick={() => { drillProject(detailProject.id, ''); setFormat('board') }}><Folder size={14} />{detailProject.name}</button>}
           {(detail.assignee || detail.workerRole) && <span>{assigneeIcon(detail, 17)}
             {detail.assignee ? ownerMap.get(detail.assignee.id) : detail.workerRole}
           </span>}
@@ -1361,7 +1406,7 @@ export function WorkHub({
       </div></div></>}
     </aside>}
     {storedDetail && <aside className="work-inspector" aria-label="任务详情">
-      {artifact ? <DocumentPane source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
+      {artifact ? <DocumentPane key={artifactKey(artifact)} source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
       <header className="work-inspector-heading"><span>{taskNumber(storedDetail)}</span>{menuButton(storedDetail)}
         <button className="icon-button" aria-label="关闭任务详情" title="关闭任务详情" onClick={() => setDetailId(undefined)}><X size={17} /></button>
       </header>
@@ -1429,8 +1474,8 @@ export function WorkHub({
         })
       }}>
         <label>接手智能体<select autoFocus required value={handoff.agentId} onChange={(event) => setHandoff({ ...handoff, agentId: event.target.value })}>
-          <option value="">选择智能体</option>{agents.filter(({ id }) => detail.assignee?.kind !== 'agent' || detail.assignee.id !== id)
-            .map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+          <option value="">选择智能体</option>{agents.filter(({ id, archivedAt }) => !archivedAt && (detail.assignee?.kind !== 'agent' || detail.assignee.id !== id))
+            .map(({ id, name, hostId }) => <option key={id} value={id}>{name} · {hostName(hostId)}</option>)}
         </select></label>
         <label>交接说明<textarea rows={4} maxLength={12000} value={handoff.note} onChange={(event) => setHandoff({ ...handoff, note: event.target.value })}
           placeholder="说明已有成果和下一步" /></label>

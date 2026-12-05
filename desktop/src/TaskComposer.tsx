@@ -1,6 +1,6 @@
 import { KnowledgeMention } from './KnowledgeMention'
 import { VoiceInput } from './VoiceInput'
-import { useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { Bot, ChevronRight, Folder, LoaderCircle, Server, SlidersHorizontal, Terminal } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { basename } from './desktop'
@@ -77,6 +77,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const [location, setLocation] = useState(() => initialLocation(seed, hosts, projects))
   const [assignment, setAssignment] = useState<string>()
   const [priority, setPriority] = useState<WorkPriority>('normal')
+  const dateErrorId = useId()
   const [plannedStart, setPlannedStart] = useState('')
   const [customStageId, setCustomStageId] = useState(seed.customStageId || '')
   const [due, setDue] = useState('')
@@ -96,6 +97,10 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const inheritedAssignment = project?.defaultAgentId ? 'agent:' + project.defaultAgentId : ''
   const assignee = groups.flatMap(({ kind, entries }) => entries.map(({ id }) => ({ kind, id })))
     .find((candidate) => assignmentKey(candidate) === (assignment ?? inheritedAssignment))
+  const assigneeName = assignee?.kind === 'agent' ? agents.find(({ id }) => id === assignee.id)?.name
+    : assignee?.kind === 'squad' ? squads.find(({ id }) => id === assignee.id)?.name : undefined
+  const invalidDates = !!(plannedStart && due && plannedStart > due)
+  const acceptanceText = acceptance.trim()
   const canDispatch = status === 'queued' || status === 'running'
   const sourceCompatible = !!seed.sourceSessionId && seed.sourceHostId === host?.id && !isolate
 
@@ -134,7 +139,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   }
 
   async function submit(dispatch: boolean) {
-    if (!inferredTitle || submitting.current) return
+    if (!inferredTitle || invalidDates || submitting.current) return
     if (dispatch && !host) {
       setError('请在高级设置中选择可用的执行环境。')
       return
@@ -157,7 +162,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
         plannedStartAt: plannedStart ? new Date(plannedStart + 'T00:00:00').getTime() : undefined,
         dueAt: taskDueAt(due),
         customStageId: customStage?.id,
-        acceptance: acceptance.trim() || undefined,
+        acceptance: acceptanceText || undefined,
         reviewRequired: reviewRequired || undefined,
         isolate: isolate || undefined,
         sourceSessionId: seed.sourceSessionId,
@@ -204,7 +209,13 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
       <div className="task-composer-context" aria-label="执行环境和目录">
         <span title={host?.name || '未选择执行环境'}><Server size={13} /><span>{host?.name || '未选择执行环境'}</span></span>
         <span title={directory || project?.name || '未指定目录'}><Folder size={13} /><span>{locationLabel}</span></span>
+        <span title={'负责人 · ' + (assigneeName || '默认 Codex')}><Bot size={13} /><span>{assigneeName || '默认 Codex'}</span></span>
       </div>
+      <label className="task-composer-toggle">
+        <input type="checkbox" checked={reviewRequired || !!acceptanceText} disabled={!!busy || !!acceptanceText}
+          onChange={(event) => setReviewRequired(event.target.checked)} />
+        完成后进入待验收
+      </label>
       <details className="task-composer-advanced">
         <summary>
           <SlidersHorizontal size={14} />
@@ -249,7 +260,9 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
               <option value="">默认 Codex</option>
               {groups.filter(({ entries }) => entries.length > 0).map(({ label, kind, entries }) =>
                 <optgroup key={kind} label={label}>
-                  {entries.map(({ id, name }) => <option key={id} value={assignmentKey({ kind, id })}>{name}</option>)}
+                  {entries.map((entry) => <option key={entry.id} value={assignmentKey({ kind, id: entry.id })}>
+                    {entry.name}{'hostId' in entry && ' · ' + (hosts.find(({ id }) => id === entry.hostId)?.name || '执行环境已移除')}
+                  </option>)}
                 </optgroup>
               )}
             </select>
@@ -263,15 +276,12 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
             <option value="">使用内置状态</option>{project.customStages.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
           </select></label>}
           <label>计划开始<input type="date" value={plannedStart} onChange={(event) => setPlannedStart(event.target.value)} /></label>
-          <label>截止日期<input type="date" value={due} onChange={(event) => setDue(event.target.value)} /></label>
+          <label>截止日期<input type="date" value={due} aria-invalid={invalidDates}
+            aria-describedby={invalidDates ? dateErrorId : undefined} onChange={(event) => setDue(event.target.value)} /></label>
+          {invalidDates && <div className="task-composer-wide task-composer-error" id={dateErrorId} role="alert">截止日期须为计划开始当天或之后。</div>}
           <label className="task-composer-wide">验收标准
             <textarea rows={2} value={acceptance} maxLength={12000} placeholder="完成后要核对什么"
               onChange={(event) => setAcceptance(event.target.value)} />
-          </label>
-          <label className="task-composer-toggle task-composer-wide">
-            <input type="checkbox" checked={reviewRequired || !!acceptance.trim()} disabled={!!acceptance.trim()}
-              onChange={(event) => setReviewRequired(event.target.checked)} />
-            完成后进入待验收
           </label>
           <label className="task-composer-toggle task-composer-wide">
             <input type="checkbox" checked={isolate} onChange={(event) => setIsolate(event.target.checked)} />
@@ -287,17 +297,17 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
       {error && <div className="task-composer-error" role="alert">{error}</div>}
       <div className="task-composer-actions">
         {onPlan && <button className="button secondary" type="button" disabled={!!busy} onClick={() => onPlan({
-          prompt: text, hostId: host?.id, directory, projectId: project?.id, parentId: seed.parentId,
+          prompt: [text.trim(), acceptanceText && '验收标准\n' + acceptanceText].filter(Boolean).join('\n\n'), hostId: host?.id, directory, projectId: project?.id, parentId: seed.parentId,
           agentId: assignee?.kind === 'agent' ? assignee.id : undefined,
         })}><Bot size={15} />让 Agent 规划</button>}
-        {canDispatch && <button className="button secondary" type="button" disabled={!!busy || !inferredTitle} onClick={() => void submit(false)}>
+        {canDispatch && <button className="button secondary" type="button" disabled={!!busy || !inferredTitle || invalidDates} onClick={() => void submit(false)}>
           {busy === 'save' && <LoaderCircle className="task-composer-spinner" size={15} />}
           保存待领取
         </button>}
-        <button className="button primary" type="submit" disabled={!!busy || !inferredTitle || (canDispatch && !host)}>
+        <button className="button primary" type="submit" disabled={!!busy || !inferredTitle || invalidDates || (canDispatch && !host)}>
           {busy === (canDispatch ? 'dispatch' : 'save') ? <LoaderCircle className="task-composer-spinner" size={15} /> :
             canDispatch && <Terminal size={15} />}
-          {canDispatch ? '交给 Codex' : manualLabel}
+          {canDispatch ? '交给 ' + (assigneeName || 'Codex') : manualLabel}
         </button>
       </div>
     </form>

@@ -160,3 +160,6 @@
 }
 
 .task-planner-agent-label { display: inline-flex; align-items: center; gap: 6px; }
+
+.task-composer button > kbd { opacity: .75; font: inherit; font-size: var(--text-micro, .79rem); }
+.task-planner-items > .button small { margin-inline-start: auto; white-space: nowrap; }

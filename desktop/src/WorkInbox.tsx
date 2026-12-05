@@ -220,6 +220,7 @@ export function MiniWorkInbox({ inbox, selected, expanded, onExpanded, onShow, o
 }) {
   const previewId = useId()
   const recent = inbox.records.filter((item) => !item.archived && !snoozed(item, inbox.now, inbox.activeRuns))
+    .sort((a, b) => Number(inbox.isUnread(b)) - Number(inbox.isUnread(a)) || b.at - a.at)
   return <nav className="work-mini-inbox" aria-label="待处理箱">
     <div className="work-mini-inbox-heading">
       <button type="button" className={selected ? 'selected' : ''} aria-current={selected ? 'page' : undefined} onClick={() => onShow()}>
@@ -249,19 +250,34 @@ export function MiniWorkInbox({ inbox, selected, expanded, onExpanded, onShow, o
 }
 
 export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxModel; onOpen: (target: InboxTarget) => void; all?: boolean }) {
-  const [tab, setTab] = useState<'unread' | 'all' | 'later' | 'archived'>(all ? 'all' : 'unread')
+  const [tab, setTab] = useState<'unread' | 'pending' | 'all' | 'later' | 'archived'>(all ? 'all' : 'unread')
+  const [projectFilter, setProjectFilter] = useState('*')
+  const [kindFilter, setKindFilter] = useState<InboxKind | ''>('')
   const [cursor, setCursor] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [undo, setUndo] = useState<{ run: () => void; count: number }>()
   const [subscription, setSubscription] = useState('*')
   const [settingReminder, setSettingReminder] = useState('')
   const [customTime, setCustomTime] = useState('')
-  const records = inbox.records.filter((item) => {
+  const pending = (item: InboxRecord) => !item.archived && !snoozed(item, inbox.now, inbox.activeRuns)
+    && defaultKinds.includes(item.kind) && inbox.active.has(item.id)
+  const pendingCount = inbox.records.filter(pending).length
+  const matching = inbox.records.filter((item) => (projectFilter === '*' || (item.projectId || '') === projectFilter) && (!kindFilter || item.kind === kindFilter))
+  const records = matching.filter((item) => {
+    if (tab === 'pending') return pending(item)
     if (tab === 'archived') return item.archived
     const waiting = snoozed(item, inbox.now, inbox.activeRuns)
     if (tab === 'later') return !item.archived && waiting
-    return !item.archived && !waiting && (tab === 'all' || (!item.read && inbox.eligible(item) && isAction(item, inbox.active)))
+    return !item.archived && !waiting && (tab === 'all' || inbox.isUnread(item))
   })
+  const projectNames = new Map(inbox.projects.map(({ id, name }) => [id, name]))
+  for (const { projectId } of inbox.records) {
+    if (projectId && !projectNames.has(projectId)) projectNames.set(projectId, '已移除项目 · ' + projectId)
+  }
+  function resetFocus() {
+    setSelected(new Set())
+    setCursor('')
+  }
   const selection = records.filter(({ id }) => selected.has(id))
   function open(item: InboxRecord) {
     const index = records.findIndex(({ id }) => id === item.id)
@@ -287,6 +303,9 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
     setSettingReminder('')
   }
   return <div className="work-inbox" tabIndex={0} aria-label="待处理箱，可使用 J、K、回车连续处理"
+    onFocus={(event) => {
+      if (event.target === event.currentTarget) setCursor((previous) => records.some(({ id }) => id === previous) ? previous : records[0]?.id || '')
+    }}
     onKeyDown={(event) => {
       if (event.altKey || event.metaKey || event.ctrlKey || event.defaultPrevented || !(event.target instanceof HTMLElement) ||
           event.target.closest('input, select, textarea, [contenteditable]')) return
@@ -300,13 +319,22 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
           event.currentTarget.focus({ preventScroll: true })
         }
       }
-      if (event.key === 'Enter' && event.target === event.currentTarget && records[index]) { event.preventDefault(); open(records[index]) }
+      if (event.key === 'Enter' && event.target === event.currentTarget && records.length) {
+        event.preventDefault()
+        open(records[Math.max(0, index)])
+      }
     }}>
     <div className="work-inbox-toolbar">
       <div className="work-format" role="group" aria-label="待处理筛选">
-        {([['unread', '未读'], ['all', '全部'], ['later', '稍后处理'], ['archived', '已归档']] as const).map(([id, label]) =>
-          <button key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setSelected(new Set()); setCursor('') }}>{label}{id === 'unread' && !!inbox.unreadCount && ` ${inbox.unreadCount}`}</button>)}
+        {([['unread', '未读', inbox.unreadCount], ['pending', '待处理', pendingCount], ['all', '全部', 0], ['later', '稍后处理', 0], ['archived', '已归档', 0]] as const).map(([id, label, count]) =>
+          <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); resetFocus() }}>{label}{count > 0 && ` ${count}`}</button>)}
       </div>
+      <select aria-label="按项目筛选待处理事项" value={projectFilter} onChange={(event) => { setProjectFilter(event.target.value); resetFocus() }}>
+        <option value="*">所有项目</option><option value="">无项目事项</option>{[...projectNames].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+      </select>
+      <select aria-label="按类型筛选待处理事项" value={kindFilter} onChange={(event) => { setKindFilter(event.target.value as InboxKind | ''); resetFocus() }}>
+        <option value="">所有类型</option>{Object.entries(descriptions).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
+      </select>
       <button className="button secondary compact" disabled={!inbox.unreadCount} onClick={() => inbox.markRead()}><CheckCheck size={14} />全部标为已读</button>
       {tab !== 'archived' && !!selection.length && <button className="button secondary compact" onClick={() => archive(selection.map(({ id }) => id))}>归档所选 · {selection.length}</button>}
       <details><summary>通知订阅</summary>
@@ -324,18 +352,25 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
     {records.length ? <ul>{records.map((item) => {
       const Icon = item.kind === 'approval' ? Bell : item.kind === 'review' ? ClipboardCheck : CircleAlert
       const agent = inbox.agents.find(({ id }) => id === item.agentId)
-      const pending = isAction(item, inbox.active)
-      return <li key={item.id} id={'work-inbox-' + item.id} data-unread={!item.read && pending} data-cursor={cursor === item.id}>
+      const actionable = isAction(item, inbox.active)
+      const taskId = item.kind === 'review' && item.target.type === 'chat' ? item.target.workId : undefined
+      const context = [item.projectId ? projectNames.get(item.projectId) : '无项目', agent?.name || (item.agentId ? 'Agent 已移除' : '')].filter(Boolean).join(' · ')
+      return <li key={item.id} id={'work-inbox-' + item.id} data-unread={!item.read && actionable} data-cursor={cursor === item.id}>
         {!item.archived && <input type="checkbox" aria-label={'选择 ' + item.title} checked={selected.has(item.id)} onChange={(event) => {
           const checked = event.target.checked
           setSelected((before) => new Set(checked ? [...before, item.id] : [...before].filter((id) => id !== item.id)))
         }} />}
         <button className="work-inbox-open" onClick={() => open(item)}>
           <span className={'work-inbox-icon kind-' + item.kind}>{item.agentId ? <AgentAvatar identity={item.agentId} icon={agent?.icon} size={27} /> : <Icon size={17} />}</span>
-          <span><small>{descriptions[item.kind]}{!pending && ' · 已处理'}</small><strong>{item.title}</strong>{item.subTitle && <small title={item.subTitle}>{item.subTitle}</small>}</span>
+          <span><small>{descriptions[item.kind]}{!actionable && ' · 已处理'}</small><strong>{item.title}</strong>
+            {context && <small title={context}>{context}</small>}{item.subTitle && <small title={item.subTitle}>{item.subTitle}</small>}</span>
           <time dateTime={new Date(item.at).toISOString()}>{tab === 'later' ? item.snoozedUntil ? workDate(item.snoozedUntil, true) : '本轮结束后' : workDate(item.at, true)}</time><ChevronRight size={15} />
         </button>
-        {!item.archived && pending && inbox.eligible(item) && <button type="button" className="icon-button"
+        {taskId && <button type="button" className="icon-button" aria-label={'打开验收任务 ' + item.title} title="打开验收任务" onClick={() => {
+          inbox.markRead(item.id)
+          onOpen({ type: 'work', id: taskId })
+        }}><ClipboardCheck size={15} /></button>}
+        {!item.archived && actionable && inbox.eligible(item) && <button type="button" className="icon-button"
           title={item.read ? '标为未读' : '标为已读'} aria-label={(item.read ? '标为未读 ' : '标为已读 ') + item.title}
           onClick={(event) => {
             if (tab === 'unread') {
@@ -362,6 +397,6 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
         <button className="icon-button" title={item.archived ? '移出归档' : '归档'} aria-label={(item.archived ? '移出归档 ' : '归档 ') + item.title}
           onClick={() => archive([item.id], !item.archived)}>{item.archived ? <ArrowUpRight size={15} /> : <Archive size={15} />}</button>
       </li>
-    })}</ul> : <div className="center-state moderate"><Inbox size={24} /><h2>{tab === 'unread' ? '没有未读事项' : tab === 'later' ? '没有稍后处理的事项' : tab === 'archived' ? '没有归档事项' : '没有待处理事项'}</h2></div>}
+    })}</ul> : <div className="center-state moderate"><Inbox size={24} /><h2>{projectFilter !== '*' || kindFilter ? '没有符合筛选条件的事项' : tab === 'unread' ? '没有未读事项' : tab === 'later' ? '没有稍后处理的事项' : tab === 'archived' ? '没有归档事项' : '没有待处理事项'}</h2></div>}
   </div>
 }

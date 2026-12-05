@@ -3,7 +3,7 @@ import type { KnowledgePath } from './desktop'
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes, ChevronDown, Columns2, Layers3,
-  CircleCheck, Command, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
+  CircleCheck, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
   Settings2, Terminal, Users, X, Zap } from 'lucide-react'
 import { basename, pocket } from './desktop'
 import type { AppearancePatch, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
@@ -24,7 +24,7 @@ import { loadLocalWork, saveLocalWork, searchWorkItems } from './workFeatures'
 import { nativeRequestLabel, useWorkInbox, type InboxTarget } from './WorkInbox'
 import { useWindowNavigation } from './useWindowNavigation'
 import { usePaletteSearch } from './usePaletteSearch'
-import { shortcutAction } from './Shortcuts'
+import { shortcutAction, useShortcutLabel } from './Shortcuts'
 import { SessionWakes } from './SessionWakes'
 
 const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
@@ -160,6 +160,8 @@ export default function App() {
   const [modal, setModal] = useState<Modal>(null)
   const [search, setSearch] = useState('')
   const [searchSelection, setSearchSelection] = useState('')
+  const searchShortcut = useShortcutLabel('search')
+  const searchInput = useRef<HTMLInputElement>(null)
   const searchListId = useId()
   const searchList = useRef<HTMLDivElement>(null)
   const [hint, setHint] = useState('')
@@ -563,7 +565,7 @@ export default function App() {
   }, [team, work?.items])
 
   const paletteProjects = useMemo(() => team?.projects.filter((project) => project.workspaceId === workspaceId && !project.archivedAt) || noProjects, [team?.projects, workspaceId])
-  const palette = usePaletteSearch(modal === 'search', search, workspace?.hosts || noHosts, paletteProjects)
+  const palette = usePaletteSearch(modal === 'search', search, workspace?.hosts || noHosts, paletteProjects, activeHost?.id)
   const referenceItems = useMemo(() => [
     ...paletteProjects.map((project) => ({
       id: 'project:' + project.id, label: '项目 · ' + project.name,
@@ -919,8 +921,8 @@ export default function App() {
           Codex Pocket{windowName && <span className="titlebar-project"><span aria-hidden="true">—</span> {windowName}</span>}
         </button>
       </div>
-      <button className="titlebar-search" onClick={() => setModal('search')} aria-label="搜索工作台" title={isWindows ? '搜索工作台 Ctrl+K' : '搜索工作台 ⌘K'}>
-        <Search size={15} /><span>搜索工作台</span><kbd>{isWindows ? 'Ctrl+' : <Command size={10} />}K</kbd>
+      <button className="titlebar-search" onClick={() => setModal('search')} aria-label="搜索工作台" title={'搜索工作台 ' + searchShortcut}>
+        <Search size={15} /><span>搜索工作台</span><kbd>{searchShortcut}</kbd>
       </button>
       <div className="titlebar-tools">
         {scope && <div className="titlebar-scope" title="切换工作区"><Layers3 size={14} aria-hidden="true" />
@@ -1057,7 +1059,10 @@ export default function App() {
           {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} paneId="catalog-only"
             catalogTarget={catalogTarget} catalogAgents={catalogAgents} onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
-          <EditorWorkspace workspace={editor} createTab={() => newChat(undefined, activeChat?.hostId || host.id)} resolveDroppedTab={droppedChat}
+          <EditorWorkspace workspace={editor} describeTab={(tab) => {
+              const place = tab.kind === 'chat' ? (workspace.hosts.find((h) => h.id === (tab.hostId || host.id)) || host) : undefined
+              return [tab.title, tab.kind === 'chat' ? place?.name : tab.source.host || '本机', tab.kind === 'chat' ? tab.directory || place?.cwd : tab.source.path].filter(Boolean).join(' · ')
+            }} createTab={() => newChat(undefined, activeChat?.hostId || host.id)} resolveDroppedTab={droppedChat}
             renderTab={(tab, { groupId, active, groupActive }) => {
               if (tab.kind === 'document') {
                 const trail = tab.trail || [tab.source]
@@ -1193,10 +1198,11 @@ export default function App() {
         }} /></Suspense>
     </Dialog>}
     {modal === 'search' && <Dialog title="搜索工作台" onClose={closeModal}>
-      <div className="search-input"><Search size={16} aria-hidden="true" /><input aria-label="搜索工作台" role="combobox"
+      <div className="search-input"><Search size={16} aria-hidden="true" /><input ref={searchInput} aria-label="搜索工作台" role="combobox"
         aria-expanded="true" aria-controls={searchListId} aria-activedescendant={searchSelection || undefined}
         aria-autocomplete="list" autoFocus placeholder="搜索任务、项目、Agent、文档和 SSH 会话…" value={search}
-        onKeyDown={searchKey} onChange={(event) => { setSearch(event.target.value); setSearchSelection('') }} /></div>
+        onKeyDown={searchKey} onChange={(event) => { setSearch(event.target.value); setSearchSelection('') }} />
+        {search && <button type="button" className="icon-button" aria-label="清空搜索" onClick={() => { setSearch(''); searchInput.current?.focus() }}><X size={14} /></button>}</div>
       <div className="search-results" ref={searchList} id={searchListId} role="listbox" aria-label="搜索结果">
         {!search.trim() || search.startsWith('>') ? <>
           <div className="search-section-label">操作</div>
@@ -1222,7 +1228,7 @@ export default function App() {
               <><Users size={16} /><span>{agent.name}</span><small>Agent</small><ArrowRight size={14} /></>))}
           {palette.sessions.slice(0, 18).map(({ thread, host: source }) => searchOption('session:' + source.id + ':' + thread.id,
             () => { openThread(thread.id, source.id, thread.cwd); closeModal() },
-            <><MessageSquare size={16} /><span>{thread.title}</span><small>{source.name}</small><ArrowRight size={14} /></>))}
+            <><MessageSquare size={16} /><span>{thread.title}</span><small title={thread.cwd}>{[source.name, thread.cwd].filter(Boolean).join(' · ')}</small><ArrowRight size={14} /></>))}
           {palette.documents.slice(0, 18).map((doc) => searchOption('doc:' + [doc.projectId, doc.location, doc.relative].map(encodeURIComponent).join(':'), () => {
             closeModal()
             void pocket.readKnowledge(doc).then((file) => {
@@ -1230,7 +1236,8 @@ export default function App() {
               if (source) { openArtifact(source, []); setView('sessions') }
               else openKnowledge(doc.projectId)
             }).catch((error) => notify(errorText(error)))
-          }, <><BookOpen size={16} /><span>{doc.relative}</span><small>文档</small><ArrowRight size={14} /></>))}
+          }, <><BookOpen size={16} /><span>{doc.relative}</span><small title={doc.label}>{doc.label}</small><ArrowRight size={14} /></>))}
+          {!searchSelection && !palette.loading && <p className="search-section-label" role="status">{search.trim().length < 2 ? '没有本地匹配项。输入至少两个字符可搜索会话和资料。' : '没有匹配结果，试试任务名、目录或 SSH 别名。'}</p>}
           {palette.loading && <p className="search-section-label" role="status">正在查询会话和项目资料…</p>}
           {palette.unavailable > 0 && <p className="search-section-label" role="status">{palette.unavailable} 个来源暂不可用</p>}
         </>}
@@ -1276,28 +1283,39 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
 }) {
   const [editing, setEditing] = useState<HostProfile>()
   const [status, setStatus] = useState<Record<string, CodexStatus>>({})
-  const [checking, setChecking] = useState<string>()
+  const [checking, setChecking] = useState<Set<string>>(new Set())
+  const [filter, setFilter] = useState('')
+  const [saveError, setSaveError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const writing = useRef(false)
+  const matches = (...parts: (string | undefined)[]) => parts.some((part) => part?.toLowerCase().includes(filter.trim().toLowerCase()))
+  const saved = hosts.filter((host) => matches(host.name, host.alias, host.cwd))
+  const discovered = unsavedSsh.filter((host) => matches(host.alias, host.hostname, host.user))
   const [removing, setRemoving] = useState<HostProfile>()
-  const close = useCallback(() => setEditing(undefined), [])
+  const close = useCallback(() => { if (!writing.current) { setEditing(undefined); setSaveError('') } }, [])
   const closeRemove = useCallback(() => setRemoving(undefined), [])
 
   async function check(host: HostProfile) {
-    setChecking(host.id)
+    setChecking((current) => new Set(current).add(host.id))
     try {
       const result = await pocket.status({ host: host.alias || undefined })
       setStatus((previous) => ({ ...previous, [host.id]: result }))
       if (!host.alias) onRefresh(result)
     } catch (error) { notify(errorText(error)) }
-    finally { setChecking(undefined) }
+    finally { setChecking((current) => { const next = new Set(current); next.delete(host.id); return next }) }
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!editing) return
+    if (!editing || writing.current) return
+    writing.current = true
+    setSaving(true)
+    setSaveError('')
     try {
       await pocket.saveHost(editing)
-      close()
-    } catch (error) { notify(errorText(error)) }
+      setEditing(undefined)
+    } catch (error) { setSaveError(errorText(error)) }
+    finally { writing.current = false; setSaving(false) }
   }
 
   return <div className="page-scroll host-page">
@@ -1305,16 +1323,19 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
       <div><h1>执行环境</h1><p>连接本机 Codex 或 OpenSSH 主机</p></div>
       <div className="host-actions"><button className="button secondary" onClick={onDemo}>离线演示</button><button className="button secondary" onClick={() => setEditing({ id: crypto.randomUUID(), name: '', alias: '', cwd: '' })}><Plus size={16} />手动添加</button></div>
     </div>
+    <div className="search-input"><Search size={15} /><input type="search" aria-label="筛选执行环境" placeholder="搜索名称、SSH 别名或目录…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+      {filter && <button type="button" className="icon-button" aria-label="清空环境筛选" onClick={() => setFilter('')}><X size={14} /></button>}</div>
     <div className="host-section-header"><h2>已保存</h2></div>
     <div className="host-list">
-      {hosts.map((host) => <article className="host-card" key={host.id}>
+      {!saved.length && filter && <p className="quiet host-empty">没有匹配的已保存环境</p>}
+      {saved.map((host) => <article className="host-card" key={host.id}>
         <span className="host-symbol">{host.alias ? <Terminal size={18} /> : <HardDrive size={18} />}</span>
         <div className="host-name"><strong>{host.name}</strong><span>{host.alias
           ? sshHosts.some(({ alias }) => alias.toLowerCase() === host.alias.toLowerCase()) ? 'SSH 配置 · ' + host.alias : 'SSH · ' + host.alias
           : 'Codex CLI'}</span></div>
         {host.cwd && <div className="host-path" title={host.cwd}><Folder size={15} /><span>{basename(host.cwd)}</span></div>}
         {status[host.id] && <span className={status[host.id].available ? 'check-ok' : 'check-error'} title={status[host.id].error}>{status[host.id].available ? status[host.id].version || '可连接' : status[host.id].error || '连接失败'}</span>}
-        <button className="button secondary compact" disabled={Boolean(checking)} onClick={() => void check(host)}>{checking === host.id ? '检测中…' : '检测'}</button>
+        <button className="button secondary compact" disabled={checking.has(host.id)} onClick={() => void check(host)}>{checking.has(host.id) ? '检测中…' : '检测'}</button>
         <button className="button secondary compact" onClick={() => setEditing(host)}>编辑</button>
         <button className="button secondary compact" disabled={activeHost === host.id} onClick={() => onSelect(host.id)}>{activeHost === host.id ? <><CircleCheck size={14} />当前连接</> : '切换'}</button>
       </article>)}
@@ -1324,14 +1345,14 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
       <button className="icon-button" onClick={onReload} disabled={loading} title="重新读取 SSH 配置" aria-label="重新读取 SSH 配置"><RefreshCw size={15} /></button>
     </div>
     <div className="host-list">
-      {unsavedSsh.map(({ alias }) => <article className="host-card" key={alias}>
+      {discovered.map(({ alias }) => <article className="host-card" key={alias}>
         <span className="host-symbol"><Terminal size={18} /></span>
         <div className="host-name"><strong>{alias}</strong></div>
         <button className="button secondary compact" disabled={Boolean(connecting)} onClick={() => onConnect(alias)} aria-label={'连接 ' + alias}>
           {connecting === alias ? '正在连接…' : '连接'}
         </button>
       </article>)}
-      {!unsavedSsh.length && <p className={sshError ? 'check-error host-empty' : 'quiet host-empty'}>{sshError || (loading ? '正在读取 SSH 配置…' : '暂无其他主机别名')}</p>}
+      {!discovered.length && <p className={sshError ? 'check-error host-empty' : 'quiet host-empty'}>{sshError || (loading ? '正在读取 SSH 配置…' : filter ? '没有匹配的 SSH 配置' : '暂无其他主机别名')}</p>}
     </div>
     {editing && <Dialog title={hosts.some((host) => host.id === editing.id) ? '编辑环境' : '添加 SSH 主机'} onClose={close}>
       <form className="form-stack" onSubmit={save}>
@@ -1343,9 +1364,10 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
           onChange={(event) => setEditing({ ...editing, maxConcurrent: event.target.value ? Number(event.target.value) : undefined })} /></label>
         <label className="check-label"><input type="checkbox" checked={editing.serializeDirectory === true}
           onChange={(event) => setEditing({ ...editing, serializeDirectory: event.target.checked || undefined })} />同目录任务串行</label>
+        {saveError && <p role="alert" className="check-error">{saveError}</p>}
         <div className="form-actions">
-          {editing.id !== 'local' && hosts.some((host) => host.id === editing.id) && <button className="button danger text-button push-left" type="button" onClick={() => { setRemoving(editing); close() }}>移除配置</button>}
-          <button className="button secondary" type="button" onClick={close}>取消</button><button className="button primary" type="submit">保存</button>
+          {editing.id !== 'local' && hosts.some((host) => host.id === editing.id) && <button className="button danger text-button push-left" type="button" disabled={saving} onClick={() => { setRemoving(editing); close() }}>移除配置</button>}
+          <button className="button secondary" type="button" disabled={saving} onClick={close}>取消</button><button className="button primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
         </div>
       </form>
     </Dialog>}

@@ -7,8 +7,11 @@ const actions = [
   { id: 'quick-chat', label: '打开看板快捷会话', defaultKey: 'Mod+Shift+M' },
 ] as const
 export type ShortcutAction = typeof actions[number]['id']
-const reserved = new Set(['Mod+N', 'Mod+W', 'Mod+Shift+W', 'Mod+,', 'Mod+\\', 'Mod+Alt+\\', 'Mod+[', 'Mod+]', 'Mod+Q', 'Mod+C', 'Mod+V', 'Mod+X', 'Mod+A', 'Mod+Z', 'Mod+Shift+Z', 'Mod+R', 'Mod+F', 'Mod+H', 'Mod+M', 'Mod+Tab', 'Alt+F4'])
 const isMac = navigator.platform.startsWith('Mac')
+const reserved = new Set(['Mod+N', 'Mod+W', 'Mod+Shift+W', 'Mod+,', 'Mod+\\', 'Mod+Alt+\\', 'Mod+[', 'Mod+]', 'Mod+Q', 'Mod+C', 'Mod+V', 'Mod+X', 'Mod+A', 'Mod+Z', 'Mod+Shift+Z', 'Mod+R', 'Mod+F', 'Mod+H', 'Mod+M', 'Mod+Tab', 'Alt+F4',
+  'Mod+0', 'Mod+-', 'Mod+=', 'Mod+Shift++', 'Mod+ArrowLeft', 'Mod+ArrowRight', 'Alt+ArrowLeft', 'Alt+ArrowRight',
+  ...(isMac ? ['Ctrl+W', 'Mod+Ctrl+F', 'Mod+Alt+H', 'Ctrl+ArrowLeft', 'Ctrl+ArrowRight'] : ['Mod+Y']),
+])
 
 function shortcut(event: KeyboardEvent) {
   if (event.isComposing || event.repeat || ['Alt', 'Shift', 'Meta', 'Control', 'Escape'].includes(event.key)) return ''
@@ -31,7 +34,26 @@ function load() {
 export function shortcutAction(event: KeyboardEvent): ShortcutAction | undefined {
   if (event.defaultPrevented || document.querySelector('[data-shortcut-recording]')) return
   const key = shortcut(event)
-  return actions.find(({ id }) => load()[id] === key)?.id
+  if (!key) return
+  const keys = load()
+  return actions.find(({ id }) => keys[id] === key)?.id
+}
+
+const label = (key: string) => key.replace('Mod+', isMac ? '⌘' : 'Ctrl+')
+
+export function useShortcutLabel(action: ShortcutAction) {
+  const [value, setValue] = useState(() => label(load()[action]))
+  useEffect(() => {
+    const update = () => setValue(label(load()[action]))
+    const storage = (event: StorageEvent) => { if (event.key === keyName || event.key === null) update() }
+    window.addEventListener('storage', storage)
+    window.addEventListener('pocket-shortcuts-changed', update)
+    return () => {
+      window.removeEventListener('storage', storage)
+      window.removeEventListener('pocket-shortcuts-changed', update)
+    }
+  }, [action])
+  return value
 }
 
 export function Shortcuts() {
@@ -39,16 +61,26 @@ export function Shortcuts() {
   const [query, setQuery] = useState('')
   const [recording, setRecording] = useState<ShortcutAction>()
   const [error, setError] = useState('')
-  const label = (key: string) => key.replace('Mod', isMac ? '⌘' : 'Ctrl')
+
+  useEffect(() => {
+    const refresh = (event: StorageEvent) => { if (event.key === keyName || event.key === null) setKeys(load()) }
+    window.addEventListener('storage', refresh)
+    return () => window.removeEventListener('storage', refresh)
+  }, [])
 
   function write(next: Record<ShortcutAction, string>) {
-    try { localStorage.setItem(keyName, JSON.stringify(next)); setKeys(next) }
-    catch { setError('无法保存快捷键。') }
+    try {
+      localStorage.setItem(keyName, JSON.stringify(next))
+      setKeys(next)
+      window.dispatchEvent(new Event('pocket-shortcuts-changed'))
+      return true
+    } catch { setError('无法保存快捷键。'); return false }
   }
 
   useEffect(() => {
     if (!recording) return
     function record(event: KeyboardEvent) {
+      if (event.isComposing || event.keyCode === 229 || event.repeat || ['Alt', 'Shift', 'Meta', 'Control'].includes(event.key)) return
       event.preventDefault()
       event.stopImmediatePropagation()
       if (event.key === 'Escape') { setRecording(undefined); return }
@@ -62,7 +94,7 @@ export function Shortcuts() {
         setError(conflict ? '已用于' + conflict.label + '。' : '此组合键已由系统或应用菜单使用。')
         return
       }
-      write({ ...keys, [recording!]: key })
+      if (!write({ ...keys, [recording!]: key })) return
       setRecording(undefined)
       setError('')
     }

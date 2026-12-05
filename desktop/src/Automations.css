@@ -221,6 +221,13 @@ button.automation-row.selected { box-shadow: inset 2px 0 var(--accent); backgrou
 .automation-run summary:hover { background: var(--hover); }
 .automation-run summary strong { color: var(--text); font-weight: 570; }
 .automation-run .automation-details { padding-inline: 10px; }
+.automation-run .automation-actions { padding: 0 10px 9px; }
+.automation-delivery-status { justify-self: end; white-space: nowrap; }
+.automation-delivery-payload { max-height: 210px; overflow: auto; margin: 0 10px 10px; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--background); white-space: pre-wrap; overflow-wrap: anywhere; }
+.automation-recent-run { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 7px;
+  padding: 4px 5px; border-radius: 5px; text-align: left; }
+.automation-recent-run:hover { background: var(--hover); }
 .automation-error {
   display: flex;
   align-items: baseline;

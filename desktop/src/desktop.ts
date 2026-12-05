@@ -6,6 +6,7 @@ export interface HostProfile {
   alias: string
   cwd: string
   maxConcurrent?: number
+  serializeDirectory?: boolean
 }
 
 export interface SshHost {
@@ -40,6 +41,7 @@ export interface WorkflowRun {
   hostAlias?: string
   directory?: string
   title: string
+  runner?: 'desktop' | 'ssh'
   startedAt: number
   finishedAt?: number
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'
@@ -214,18 +216,30 @@ export interface LocalProject {
   id: string; workspaceId: string; name: string; description: string; hostId: string; directory: string; color?: string
   goal?: string; defaultAgentId?: string; dueAt?: number; environments?: { hostId: string; directory: string }[]
   maxConcurrent?: number
+  status?: 'planned' | 'in_progress' | 'paused' | 'completed' | 'canceled'
+  priority?: WorkPriority
+  serializeDirectory?: boolean
+  stageHandoffs?: Partial<Record<WorkStage, ProjectStageRule>>
 }
-export interface TeamAgent { id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; ownerId?: string; projectId?: string }
-export interface TeamSquad { id: string; workspaceId: string; name: string; description: string; leadId: string; agentIds: string[] }
+export type SkillReference = { name: string; path: string }
+export type AgentStarter = { label: string; prompt: string }
+export interface TeamAgent { id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; effort?: string; tier?: string; starters?: AgentStarter[]; skills?: SkillReference[]; ownerId?: string; projectId?: string; chat?: { hostId: string; sessionId: string; directory?: string; startedAt: number } }
+export interface TeamSquad { id: string; workspaceId: string; name: string; description: string; leadId: string; agentIds: string[]; instructions?: string }
 export interface TeamMember { id: string; workspaceId: string; name: string; email?: string; role: 'owner' | 'admin' | 'member' }
+export interface CodexRunUsage { totalTokens: number; inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; reasoningOutputTokens?: number }
+export type CodexRateWindow = { usedPercent: number; windowDurationMins?: number; resetsAt?: number }
 export interface TeamRun {
   id: string
   workspaceId: string
   agentId: string
   hostId: string
   sessionId?: string
+  turnId?: string
   directory?: string
   squadId?: string
+  chat?: boolean
+  projectId?: string
+  usage?: CodexRunUsage
   workId?: string
   title?: string
   startedAt: number
@@ -246,12 +260,17 @@ export type TeamRecord = LocalWorkspace | LocalProject | TeamAgent | TeamSquad |
 export interface CodexSkill { name: string; description: string; path: string; scope?: string; enabled?: boolean }
 
 export type WorkStatus = 'backlog' | 'queued' | 'claimed' | 'running' | 'review' | 'blocked' | 'done' | 'failed' | 'canceled'
+export type WorkStage = Exclude<WorkStatus, 'claimed' | 'failed' | 'canceled'>
 export type WorkPriority = 'none' | 'low' | 'normal' | 'high' | 'urgent'
 export type WorkAssignee = { kind: 'member' | 'agent' | 'squad'; id: string }
+export type ProjectStageRule = { assignee?: WorkAssignee; instructions?: string; next?: WorkStage; returnTo?: WorkStage; autoDispatch?: boolean }
 export interface WorkAttempt {
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string
+  prompt?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
 }
+export interface WorkEvent { id: string; at: number; kind: string; text?: string; fromStatus?: WorkStatus; toStatus?: WorkStatus }
+export interface WorkDeliverable { path: string; label?: string; hostId?: string; directory?: string; sessionId?: string }
 export interface WorkItem {
   id: string
   workspaceId: string
@@ -291,12 +310,27 @@ export interface WorkItem {
   queueReason?: string
   tracking?: 'reconnecting' | 'monitoring'
   dispatchRequestedAt?: number
+  position?: number
+  events?: WorkEvent[]
+  deliverables?: WorkDeliverable[]
+  allowCanceledDependencies?: boolean
+  automationRunId?: string
+  stageHandoff?: ProjectStageRule & { stage: WorkStage }
   error?: string
 }
 export type WorkDraft = Pick<WorkItem, 'title' | 'workspaceId'> & Partial<Omit<WorkItem, 'title' | 'workspaceId' | 'dispatchRequestedAt'>> & {
   linkCurrentProject?: boolean
+  confirmStageDispatch?: boolean
 }
 export interface WorkData { items: WorkItem[]; errors?: { filename: string; message: string }[] }
+export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'dueAt' | 'labels' | 'status' | 'assignee'>>
+
+export interface KnowledgeScope { projectId: string; location: string }
+export interface KnowledgePath extends KnowledgeScope { relative: string }
+export interface KnowledgeDoc { relative: string; absolute: string; directory: string; hostId: string; host?: string; text: string; revision: string }
+export interface KnowledgeVersion { id: string; kind: 'app' | 'git'; at: number; label?: string }
+export interface KnowledgeNote { id: string; at: number; revision: string; quote: string; text: string }
+export interface KnowledgeCatalog { files: { relative: string; snippet?: string }[]; truncated: boolean }
 
 export type AutomationSchedule =
   | { type: 'manual' | 'webhook' }
@@ -307,6 +341,9 @@ export type AutomationSchedule =
   | { type: 'workflow-completion'; workflowId: string; status?: string }
   | { type: 'task-completion'; workflowId: string; taskId: string; status?: string }
   | { type: 'work-item-completion'; workId: string; status?: string }
+  | { type: 'work-field'; workId: string; field: 'status' | 'assignee' | 'priority'; value: string }
+  | { type: 'subtasks-completion'; workId: string }
+  | { type: 'work-due'; workId: string; offsetMinutes?: number }
 export type AutomationAction =
   | { type: 'codex'; hostId: string; sessionId?: string; cwd?: string; prompt: string }
   | { type: 'workflow'; workflowId: string; taskId?: string }
@@ -326,6 +363,8 @@ export interface AutomationDefinition {
   action: AutomationAction
   webhookToken?: string
   webhookUrl?: string
+  webhookFilter?: { event?: string; action?: string; jsonPath?: string; equals?: string }
+  repeatEvents?: boolean
   nextAt?: number | null
   nextRunAt?: number | null
   createdAt?: number
@@ -352,14 +391,21 @@ export interface AutomationRun {
   sourceRunId?: string
   sourceWorkflowId?: string
   sourceTaskId?: string
+  sourceWorkId?: string
   runner?: 'desktop' | 'ssh'
   hostId?: string
   directory?: string
   triggerDetail?: string
   triggerStatus?: string
+  deliveryId?: string
   error?: string
 }
-export interface AutomationState { automations: AutomationDefinition[]; runs: AutomationRun[] }
+export interface AutomationDelivery {
+  id: string; automationId: string; workspaceId: string; receivedAt: number; status: 'accepted' | 'ignored' | 'duplicate'
+  event?: string; action?: string; idempotencyKey?: string; runId?: string; replayOf?: string; payload?: unknown
+  reason?: string; originalDeliveryId?: string
+}
+export interface AutomationState { automations: AutomationDefinition[]; runs: AutomationRun[]; deliveries?: AutomationDelivery[] }
 
 export interface PocketAPI {
   loadTeam(): Promise<TeamData>
@@ -371,6 +417,9 @@ export interface PocketAPI {
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft): Promise<WorkItem>
   enqueueWorkItem(item: WorkDraft): Promise<WorkItem>
+  reorderWorkItems(args: { ids: string[] }): Promise<WorkData>
+  updateWorkItems(args: { ids: string[]; patch: WorkBulkPatch }): Promise<WorkData>
+  retryWorkAttempt(args: { id: string; attemptId: string }): Promise<WorkItem>
   withdrawWorkItem(id: string): Promise<WorkItem>
   handoffWorkItem(args: { id: string; agentId: string; note?: string }): Promise<WorkItem>
   stopWorkItem(id: string): Promise<boolean>
@@ -379,10 +428,18 @@ export interface PocketAPI {
   revealProject(id: string): Promise<void>
   exportProject(id: string): Promise<boolean>
   onWork(listener: (state: WorkData) => void): () => void
+  listKnowledge(args: KnowledgeScope & { query?: string }): Promise<KnowledgeCatalog>
+  readKnowledge(args: KnowledgePath): Promise<KnowledgeDoc>
+  saveKnowledge(args: KnowledgePath & { text: string; revision: string | null }): Promise<KnowledgeDoc>
+  listKnowledgeVersions(args: KnowledgePath): Promise<KnowledgeVersion[]>
+  readKnowledgeVersion(args: KnowledgePath & Pick<KnowledgeVersion, 'kind' | 'id'>): Promise<string>
+  listKnowledgeNotes(args: KnowledgePath): Promise<KnowledgeNote[]>
+  addKnowledgeNote(args: KnowledgePath & Pick<KnowledgeNote, 'text' | 'revision' | 'quote'>): Promise<KnowledgeNote>
   listAutomations(): Promise<AutomationState>
   saveAutomation(draft: AutomationDraft): Promise<AutomationState>
   removeAutomation(id: string): Promise<AutomationState>
   runAutomation(id: string): Promise<{ runId: string }>
+  replayAutomationDelivery(id: string): Promise<{ runId: string }>
   onAutomations(listener: (state: AutomationState) => void): () => void
   getWindowContext(): Promise<WindowContext>
   newWindow(launch?: WindowLaunch): Promise<WindowContext>
@@ -429,7 +486,7 @@ export interface PocketAPI {
   listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
   listModels(args?: HostArgs): Promise<CodexModel[]>
-  startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[] }): Promise<{ id: string }>
+  startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[] }): Promise<{ id: string }>
   cancelRun(id: string): Promise<boolean>
   respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>
   startGoal(args: HostArgs & { cwd: string; objective: string; model?: string; effort?: string; tier?: string }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
@@ -441,11 +498,15 @@ export interface PocketAPI {
   archiveThread(args: ThreadArgs): Promise<unknown>
   activeRuns(): Promise<ActiveCodexRun[]>
   updateThreadSettings(args: ThreadArgs & { model?: string; effort?: string; tier?: string }): Promise<CodexThreadSettings>
-  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; model?: string; effort?: string; tier?: string }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
+  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; model?: string; effort?: string; tier?: string; skills?: SkillReference[] }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
   promoteQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId?: string }): Promise<{ status: 'started' | 'steered' | 'uncertain'; turnId?: string; note?: string }>
-  listQueue(args: ThreadArgs & { limit?: number; cursor?: string }): Promise<{ items: { id: string; text: string; attachmentCount: number; uncertain?: boolean }[]; nextCursor?: string | null }>
+  listQueue(args: ThreadArgs & { limit?: number; cursor?: string }): Promise<{ items: { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }[]; nextCursor?: string | null }>
   cancelThread(args: ThreadArgs): Promise<boolean>
   deleteQueued(args: ThreadArgs & { queuedSubmissionId: string }): Promise<unknown>
+  editQueued(args: ThreadArgs & { queuedSubmissionId: string }): Promise<{ status: 'edited' | 'uncertain'; editId?: string; text?: string; images?: string[]; skills?: SkillReference[]; note?: string }>
+  ackQueuedEdit(args: ThreadArgs & { editId: string }): Promise<boolean>
+  readRunDetails(args: ThreadArgs & { turnId: string; cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null; status?: string }>
+  readRateLimits(args?: HostArgs): Promise<{ limits: { id: string; name?: string; primary?: CodexRateWindow; secondary?: CodexRateWindow }[] }>
   onCodexEvent(listener: (event: CodexEvent) => void): () => void
 }
 

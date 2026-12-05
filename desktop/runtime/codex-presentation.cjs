@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { validSkill } = require('./codex-extras.cjs');
 
 function describeThread(thread, host) {
   const rawStatus = thread.status;
@@ -150,7 +151,7 @@ function describeItem(item, envelope = {}) {
   };
 }
 
-function normalizeInputs(prompt, images) {
+function normalizeInputs(prompt, images, skills = []) {
   const input = [];
   if (typeof prompt === 'string' && prompt.trim()) {
     input.push({ type: 'text', text: prompt, text_elements: [] });
@@ -167,6 +168,8 @@ function normalizeInputs(prompt, images) {
       throw new Error('Image attachments must use an absolute path or image data.');
     }
   }
+  if (!Array.isArray(skills) || skills.length > 12 || !skills.every(validSkill)) throw new Error('Invalid Codex Skill selection.');
+  for (const { name, path: filename } of skills) input.push({ type: 'skill', name, path: filename });
   if (!input.length) throw new Error('Enter a message or attach an image.');
   return input;
 }

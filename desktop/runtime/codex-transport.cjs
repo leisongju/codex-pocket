@@ -82,10 +82,15 @@ async function sshTarget(host, config = {}) {
 async function runSshScript(host, script, argv = [], options = {}) {
   const target = await sshTarget(normalizeHost(host), options);
   const command = ['sh', '-c', script, 'codex-pocket', ...argv].map(shellWord).join(' ');
-  const { stdout } = await execFileAsync(target.command, [...target.args, command], {
-    timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, ...options,
+  const { input, ...settings } = options;
+  const args = [...target.args, command];
+  const config = { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, ...settings };
+  if (input === undefined) return (await execFileAsync(target.command, args, config)).stdout;
+  return new Promise((resolve, reject) => {
+    const child = execFile(target.command, args, config, (error, stdout) => error ? reject(error) : resolve(stdout));
+    child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') reject(error); });
+    child.stdin.end(input);
   });
-  return stdout;
 }
 
 const remoteFileGuard = [

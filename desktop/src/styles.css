@@ -160,6 +160,12 @@ kbd, code, time { font-family: "SF Mono", Menlo, Consolas, monospace; }
 .rail-home:hover .brand-mark { background: var(--hover); }
 .rail-group, .rail-bottom { display: grid; width: 100%; gap: 3px; }
 .rail-bottom { margin-top: auto; padding-top: 6px; border-top: 1px solid var(--border); }
+.rail-inbox { position: relative; }
+.rail-inbox i { position: absolute; top: 2px; right: 1px; min-width: 15px; height: 15px; padding: 0 3px; display: grid; place-items: center; border: 1px solid var(--chrome); border-radius: 12px; background: var(--accent); color: var(--primary-text); font-size: .68rem; font-style: normal; line-height: 1; }
+.search-section-label { padding: 7px 8px 3px; color: var(--subtle); font-size: .8rem; }
+.search-work-copy { display: grid; flex: 1; min-width: 0; }
+.search-work-copy strong { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-work-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail-button {
   position: relative;
   display: flex;

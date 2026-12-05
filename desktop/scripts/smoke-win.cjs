@@ -174,6 +174,25 @@ async function main() {
     assert.equal(task.sessionId, 'a1111111-1111-4111-8111-111111111111')
     assert.deepEqual(await browser.evaluate('window.smokeEvents.find(event => event.contextUsage)?.contextUsage'),
       { used: 1200, capacity: 4000 })
+    assert.ok(task.events.some((event) => event.kind === 'dispatch'))
+    assert.ok(task.events.some((event) => event.toStatus === 'done'))
+
+    const projectId = 'windows-smoke-project'
+    await browser.evaluate(`window.pocket.saveTeamRecord({
+      kind: 'project', record: { id: ${JSON.stringify(projectId)}, name: 'Windows fixture', workspaceId: 'personal',
+        hostId: 'local', directory: ${JSON.stringify(project)}, serializeDirectory: true }
+    })`)
+    const scope = { projectId, location: 'main', relative: 'Notes/交接.md' }
+    const savedKnowledge = await browser.evaluate(`window.pocket.saveKnowledge({
+      ...${JSON.stringify(scope)}, revision: null, text: '# 知识库 Windows fixture'
+    })`)
+    assert.equal(await readFile(path.join(project, 'Notes', '交接.md'), 'utf8'), '# 知识库 Windows fixture')
+    await browser.evaluate(`window.pocket.saveKnowledge({
+      ...${JSON.stringify(scope)}, revision: ${JSON.stringify(savedKnowledge.revision)}, text: '# 已更新'
+    })`)
+    assert.equal(await browser.evaluate(`window.pocket.readKnowledgeVersion({
+      ...${JSON.stringify(scope)}, id: ${JSON.stringify(savedKnowledge.revision)}, kind: 'app'
+    })`), '# 知识库 Windows fixture')
 
     assert.match(await browser.evaluate(`window.pocket.prepareArtifact({
       path: ${JSON.stringify(attachment)}, cwd: ${JSON.stringify(project)}, cacheHost: 'local', id: ${JSON.stringify(task.sessionId)}
@@ -215,7 +234,7 @@ async function main() {
     await until(async () => !(await pages()).some((page) => page.type === 'page'),
       'Ctrl+W did not close the empty Windows window.')
     assert.equal(app.exitCode, null, 'Window close should leave scheduling available in the Windows tray.')
-    console.log('Windows package, npm Codex discovery, native task and context IPC, local file cache, detached image window, and Ctrl+W passed.')
+    console.log('Windows package, Codex discovery, native task and context IPC, Markdown project history, local file cache, detached image window, and Ctrl+W passed.')
   } finally {
     picture?.close()
     browser?.close()

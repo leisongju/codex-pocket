@@ -53,6 +53,7 @@ function executionState(workflows, hosts) {
         signature: signature(workflow, task, hosts), status: task.status, attempts: task.attempts,
         runId: task.runId, sessionId: task.sessionId, error: task.error,
         executionHostId: task.executionHostId, executionDirectory: task.executionDirectory,
+        turnId: task.turnId, usage: task.usage,
         resultSummary: task.resultSummary, finishedAt: task.finishedAt, workflowRunId: task.workflowRunId,
       },
     ])),
@@ -135,7 +136,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     runs: stored?.runs || [],
     markdownErrors: loaded.errors,
   }
-  for (const run of workspace.runs.filter(({ status }) => status === 'running')) {
+  for (const run of workspace.runs.filter(({ status, runner }) => status === 'running' && runner !== 'ssh')) {
     run.status = 'interrupted'
     run.finishedAt = Date.now()
     run.tasks = interrupt(run.tasks)
@@ -221,6 +222,59 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return { host, cwd, agent }
   }
 
+  function remotePlan(id, taskId, workspaceId = 'personal') {
+    reload()
+    const workflow = workspace.workflows.find((item) => item.id === id && !item.template)
+    if (!workflow || (workflow.workspaceId || 'personal') !== workspaceId) throw new Error('请选择当前工作区的工作流。')
+    const [issue] = validateWorkflow(workflow.tasks)
+    if (issue) throw new Error(issue.message)
+    const byId = new Map(workflow.tasks.map((task) => [task.id, task]))
+    const targets = new Set()
+    const pending = taskId ? [taskId] : [...byId.keys()]
+    while (pending.length) {
+      const key = pending.pop()
+      if (targets.has(key)) continue
+      const task = byId.get(key)
+      if (!task) throw new Error('找不到要运行的工作流节点。')
+      targets.add(key)
+      pending.push(...task.dependencies)
+    }
+    if (!targets.size || targets.size > 20) throw new Error('SSH 常驻工作流需要 1 到 20 个节点。')
+    const context = contextFor(workspaceId)
+    const project = workflow.projectId && resolveProject(workflow.projectId)
+    let hostId
+    let hostAlias
+    const tasks = workflow.tasks.filter(({ id: key }) => targets.has(key)).map((task) => {
+      if (task.execution === 'manual') throw new Error('SSH 常驻工作流不能包含人工验收节点。')
+      const { host, cwd, agent } = taskTarget(workflow, task)
+      if (!host.alias || (hostId && host.id !== hostId)) throw new Error('SSH 常驻工作流的节点必须在同一台 SSH 主机上。')
+      if (!cwd.startsWith('/')) throw new Error('SSH 工作流节点应使用远端绝对路径。')
+      if (!task.prompt?.trim()) throw new Error('请填写节点「' + task.title + '」的 Codex 指令。')
+      if (agent?.skills?.length || (agent?.tier && agent.tier !== 'default')) {
+        throw new Error('节点「' + task.title + '」配置了只能由桌面调用的技能或服务档。')
+      }
+      hostId = host.id
+      hostAlias = host.alias
+      const prompt = [context && '工作区背景：\n' + context, project?.description && '项目背景：\n' + project.description,
+        agent?.instructions && '智能体指令：\n' + agent.instructions, task.prompt].filter(Boolean).join('\n\n')
+      return { id: task.id, title: task.title, prompt, dependencies: task.dependencies, cwd, model: task.model || agent?.model, effort: agent?.effort,
+        handoff: task.handoff, deliverables: task.deliverables }
+    })
+    return { workflowId: id, taskId, title: workflow.name, workspaceId, hostId, hostAlias, directory: tasks[0].cwd,
+      concurrency: workflow.concurrency, tasks }
+  }
+
+  function importRemoteRun(record) {
+    if (!record || record.runner !== 'ssh' || !record.id || !record.workflowId) return
+    const index = workspace.runs.findIndex(({ id }) => id === record.id)
+    if (index !== -1 && JSON.stringify(workspace.runs[index]) === JSON.stringify(record)) return
+    if (index === -1) workspace.runs.push(record)
+    else workspace.runs[index] = record
+    workspace.runs.sort((a, b) => b.startedAt - a.startedAt)
+    workspace.runs = workspace.runs.filter((item, position) => position < 60 || item.status === 'running')
+    publish()
+  }
+
   function saveWorkflow(workflow) {
     if (!workflow || typeof workflow.id !== 'string' || !workflow.name?.trim() || !Array.isArray(workflow.tasks)) {
       throw new Error('请填写有效的工作流名称。')
@@ -302,7 +356,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return workspace
   }
 
-  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream }) {
+  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext }) {
     reload()
     const workflow = workspace.workflows.find((item) => item.id === id)
     if (!workflow) throw new Error('找不到工作流。')
@@ -390,6 +444,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         project?.description && '项目背景：\n' + project.description,
         agent?.instructions && '智能体指令：\n' + agent.instructions,
         task.prompt,
+        triggerContext && String(triggerContext).slice(0, 16000),
         handoffs && '前置任务交付（来源主机可能与当前主机不同）：\n' + handoffs,
         task.deliverables?.length && '本任务预期交付路径：\n' + task.deliverables.join('\n'),
       ].filter(Boolean).join('\n\n')
@@ -399,7 +454,11 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         prompt,
         sessionId: onSameTarget ? task.sessionId : undefined,
         model: task.model || agent?.model,
+        effort: agent?.effort,
+        tier: agent?.tier,
+        skills: agent?.skills,
       }, (event) => {
+        if (event.turnId && event.type === 'status' && event.status === 'running') report({ turnId: event.turnId })
         if (event.sessionId && event.sessionId !== task.sessionId && event.type === 'thread') {
           report({ runId: event.runId, sessionId: event.sessionId })
         }
@@ -424,13 +483,18 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       if (signal.aborted) cancel()
       try {
         const result = await instance.completion
-        if (result.sessionId) report({ sessionId: result.sessionId })
+        const links = {
+          ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+          ...(result.turnId ? { turnId: result.turnId } : {}),
+          ...(result.usage ? { usage: result.usage } : {}),
+        }
+        if (Object.keys(links).length) report(links)
         const resultSummary = result.output || run.activity[task.id]?.findLast((entry) => entry.type === 'message')?.text
         if (result.status !== 'succeeded') {
           if (resultSummary) report({ resultSummary: String(resultSummary).slice(0, 10000) })
           throw new Error(result.error || 'Codex 会话未完成。')
         }
-        return { runId: instance.id, sessionId: result.sessionId,
+        return { runId: instance.id, ...links,
           ...(resultSummary ? { resultSummary: String(resultSummary).slice(0, 10000) } : {}) }
       } finally {
         signal.removeEventListener('abort', cancel)
@@ -463,6 +527,8 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
 
   return {
     load: () => workspace,
+    remotePlan,
+    importRemoteRun,
     waitRun: (id) => completions.get(id) || Promise.resolve(workspace.runs.find((entry) => entry.id === id)),
     markdownPath: (id) => progressPath(id),
     markdownExport(id) {

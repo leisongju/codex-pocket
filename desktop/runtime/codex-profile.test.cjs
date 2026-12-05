@@ -6,6 +6,86 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
+const { readRolloutProfile } = require('./codex-thread-profile.cjs');
+
+test('offline preflight is distinct from an unknown submission acknowledgement', async (context) => {
+  const host = 'fixture';
+  const id = 'native-thread';
+  const offline = createCodexRuntime({ connect: async () => { throw new Error('SSH connection timed out'); } });
+  context.after(() => offline.shutdown());
+  const failed = await offline.startRun({ host, cwd: '/remote/project', prompt: 'Fixture' }).completion;
+  assert.equal(failed.code, 'POCKET_OFFLINE_BEFORE_SUBMISSION');
+  assert.equal(failed.connectionLost, undefined);
+
+  const submitted = createCodexRuntime({ connect: async () => ({
+    mode: 'shared',
+    async request(method, params) {
+      if (method === 'thread/start') {
+        assert.equal(params.developerInstructions, 'Follow this role.');
+        return { thread: { id, cwd: '/remote/project' } };
+      }
+      if (method === 'turn/start') {
+        assert.ok(params.clientUserMessageId);
+        assert.deepEqual(params.input.at(-1), { type: 'skill', name: 'test', path: '/remote/project/SKILL.md' });
+        throw new Error('Codex request timed out: turn/start');
+      }
+      assert.fail('Unexpected method ' + method);
+    },
+    close() {},
+  }) });
+  context.after(() => submitted.shutdown());
+  const unknown = await submitted.startRun({ host, cwd: '/remote/project', prompt: 'Fixture', instructions: 'Follow this role.',
+    skills: [{ name: 'test', path: '/remote/project/SKILL.md' }] }).completion;
+  assert.equal(unknown.status, 'failed');
+  assert.equal(unknown.code, undefined);
+  assert.equal(unknown.connectionLost, true);
+  assert.equal(unknown.sessionId, id);
+});
+
+test('editing queued input preserves Skills and the confirmed backup until the draft is saved', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-queue-edit-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const args = { id: 'fixture-thread', host: 'fixture', queuedSubmissionId: 'queued-one' };
+  const skill = { name: 'fixtures', path: '/fixture/SKILL.md' };
+  const entry = { id: args.queuedSubmissionId, clientUserMessageId: 'message-one',
+    input: [{ type: 'text', text: 'Edit safely', text_elements: [] }, { type: 'skill', ...skill }] };
+  let native = [entry];
+  let deleted = 0;
+  const runtime = createCodexRuntime({ getConfig: () => ({ queueRecoveryDirectory: directory }), connect: async () => ({
+    mode: 'shared',
+    async request(method) {
+      if (method === 'thread/queue/list') return { data: native };
+      if (method === 'thread/items/list') return { data: [] };
+      if (method === 'thread/queue/delete') { deleted++; native = []; return { deleted: true }; }
+      assert.fail('Unexpected method ' + method);
+    },
+    close() {},
+  }) });
+  context.after(() => runtime.shutdown());
+  const result = await runtime.editQueued(args);
+  assert.deepEqual(result, { status: 'edited', editId: entry.id, text: 'Edit safely', images: [], skills: [skill] });
+  const held = (await runtime.listQueue(args)).items[0];
+  assert.equal(held.editable, true);
+  assert.equal(held.uncertain, true);
+  assert.deepEqual(await runtime.editQueued({ ...args, queuedSubmissionId: held.id }), result);
+  assert.equal(deleted, 1);
+  assert.equal(await runtime.ackQueuedEdit({ ...args, editId: result.editId }), true);
+  assert.deepEqual((await runtime.listQueue(args)).items, []);
+});
+
+test('rollout token accounting uses the full exact turn and omits truncated turns', () => {
+  const event = (type, payload) => JSON.stringify({ type: 'event_msg', payload: { type, ...payload } });
+  const token = (total, last) => event('token_count', { info: {
+    total_token_usage: { total_tokens: total, input_tokens: total - 5 },
+    last_token_usage: { total_tokens: last, input_tokens: last - 2 },
+  } });
+  const result = readRolloutProfile(Buffer.from([
+    token(40, 8), event('task_complete', { turn_id: 'truncated' }),
+    event('task_started', { turn_id: 'tracked' }), token(48, 8), token(61, 13), event('task_complete', { turn_id: 'tracked' }),
+  ].join('\n')));
+  assert.deepEqual(result.turnUsages.get('tracked'), { totalTokens: 21, inputTokens: 19 });
+  assert.equal(result.turnUsages.has('truncated'), false);
+});
 
 test('native profile uses rollout history on opening, then live units and settings', async (context) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-thread-profile-'));

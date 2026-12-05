@@ -7,16 +7,18 @@ import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type {
   CodexModel, CodexSkill, CodexStatus, HostProfile, LocalProject, LocalWorkspace,
-  TeamAgent, TeamData, TeamRun, TeamSquad, WorkData, WorkItem, Workspace,
+  CodexRateWindow, SkillReference, TeamAgent, TeamData, TeamRun, TeamSquad, WorkData, WorkItem, Workspace,
 } from './desktop'
 import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
+import { RunInspector, type RunInspectorTarget } from './RunInspector'
+import { Markdown } from './Sessions'
 import './TeamWorkspace.css'
 
 type Entity = TeamAgent | TeamSquad | LocalWorkspace
 type RecordKind = 'agent' | 'squad' | 'workspace'
 type TeamTab = 'agents' | 'squads' | 'skills' | 'runtimes' | 'stats'
 type SessionLink = { hostId: string; sessionId: string; directory?: string; title?: string }
-type RunLink = SessionLink & { id: string; running: boolean }
+type RunLink = SessionLink & RunInspectorTarget & { id: string; running: boolean }
 type Editor =
   | { type: 'edit'; kind: RecordKind; record?: Entity }
   | { type: 'remove'; kind: RecordKind; record: Entity }
@@ -30,6 +32,7 @@ export interface TeamWorkspaceProps {
   view: 'team' | 'workspace'
   onSelectWorkspace: (id: string) => void
   onLaunchAgent: (agent: TeamAgent, prompt: string, squadId?: string) => Promise<void>
+  onOpenAgentChat: (agent: TeamAgent) => void
   onOpenSession: (run: SessionLink) => void
   onOpenWork: (id: string) => void
   onOpenHosts: () => void
@@ -85,12 +88,14 @@ function runLink(run: TeamRun, agents: TeamAgent[], items: WorkItem[]): RunLink 
   const task = items.find((item) => item.id === run.workId || item.runId === run.id)
   if (!run.sessionId) return null
   const agent = agents.find((item) => item.id === run.agentId)
+  const attempt = task?.attempts?.find((item) => item.id === run.id)
   return { id: run.id, hostId: run.hostId, sessionId: run.sessionId,
     title: task?.title || run.title || agent?.name, directory: run.directory || task?.directory || agent?.directory,
-    running: run.status === 'running' }
+    running: run.status === 'running', turnId: attempt?.turnId || run.turnId, summary: attempt?.summary,
+    usage: attempt?.usage || run.usage, error: attempt?.error || run.error }
 }
 
-function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, launch, onAdd, onInspect, onOpenSession, onOpenWork }: {
+function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, launch, onAdd, onInspect, onOpenSession, onOpenWork, onOpenAgentChat }: {
   agents: TeamAgent[]
   projects: LocalProject[]
   squads: TeamSquad[]
@@ -103,6 +108,7 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, l
   onInspect: (link: RunLink) => void
   onOpenSession: (link: SessionLink) => void
   onOpenWork: (id: string) => void
+  onOpenAgentChat: (agent: TeamAgent) => void
 }) {
   const [projectId, setProjectId] = useState('')
   const [query, setQuery] = useState('')
@@ -152,6 +158,7 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, l
               </div>
               <footer>
                 {link && <button className="button secondary compact" type="button" onClick={() => onInspect(link)}><Activity size={13} /> 最近运行</button>}
+                <button className="button secondary compact" type="button" disabled={!host} onClick={() => onOpenAgentChat(agent)}><MessageSquare size={13} /> 会话</button>
                 <button className="button secondary compact" type="button" disabled={!host} onClick={() => launch(agent)}><Play size={13} /> 启动</button>
               </footer>
             </article>
@@ -187,6 +194,7 @@ function AgentQueue({ agents, squads, runs, items, onOpenSession, onOpenWork, on
     const hostId = item.sessionHostId || item.hostId || agents.find((agent) => agent.id === agentId)?.hostId
     const link = item.sessionId && hostId ? {
       id: item.id, hostId, sessionId: item.sessionId, title: item.title, directory: item.directory, running: item.status === 'running',
+      turnId: item.attempts?.find((attempt) => attempt.id === item.runId)?.turnId,
     } : null
     const status = item.status === 'running' ? '运行中' : item.status === 'claimed' ? '已领取'
       : item.dispatchRequestedAt ? '等待启动' : '待领取'
@@ -232,11 +240,15 @@ function RunMonitor({ link, hosts, close, onOpenSession }: {
   onOpenSession: (link: SessionLink) => void
 }) {
   const host = hosts.find((item) => item.id === link.hostId)
-  const { agents, error, loading, refresh } = useNativeAgents(host ? link.sessionId : undefined, host?.alias || undefined, link.running)
+  const [showLog, setShowLog] = useState(false)
+  const { agents, error, loading, refresh } = useNativeAgents(host && !showLog ? link.sessionId : undefined, host?.alias || undefined, link.running)
+  if (showLog) return <RunInspector target={link} hosts={hosts} onClose={close}
+    onOpenSession={(sessionId, hostId, directory) => onOpenSession({ sessionId, hostId, directory })} />
   return <Dialog title={link.title || 'Codex 运行'} onClose={close}>
     <div className="team-run-monitor">
       <div className="team-run-monitor-top">
         <span><Server size={14} /> {runtimeName(host)}</span>
+        <button type="button" className="button secondary compact" onClick={() => setShowLog(true)}><Activity size={14} /> 本轮日志</button>
         <button type="button" className="button secondary compact" disabled={!host} onClick={() => onOpenSession(link)}>
           <MessageSquare size={14} /> 打开会话
         </button>
@@ -290,6 +302,10 @@ function SquadList({ squads, agents, onEdit, onAdd, launch }: {
             <div className="team-squad-roles">
               {configured.map((agent) => <span className="team-badge" key={agent.id}>{agent.id === squad.leadId ? '队长 · ' : ''}{agent.name}</span>)}
             </div>
+            <details className="team-squad-preview"><summary>预览交接上下文</summary>
+              {squad.instructions && <p>{squad.instructions}</p>}
+              {configured.map((agent) => <p key={agent.id}>{[agent.name, agent.role, agent.description].filter(Boolean).join(' · ')}</p>)}
+            </details>
           </div>
           {lead && <button type="button" className="button secondary compact" onClick={() => launch(lead, squad)}><Play size={13} /> 由队长启动</button>}
           <EditButton label={'编辑 ' + squad.name} onClick={() => onEdit(squad)} />
@@ -307,9 +323,11 @@ function Skills({ hosts, projects, notify }: { hosts: HostProfile[]; projects: L
   const [recheck, setRecheck] = useState(0)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [preview, setPreview] = useState<{ name: string; path: string; text?: string; error?: string }>()
   const host = hosts.find((item) => item.id === hostId) || hosts[0]
   const scopeProjects = projects.filter((project) => project.hostId === host?.id)
   const cwd = scopeProjects.find((project) => project.id === projectId)?.directory || host?.cwd
+  useEffect(() => { setPreview(undefined) }, [host?.id, cwd])
   useEffect(() => {
     if (!host) return
     let current = true
@@ -330,6 +348,16 @@ function Skills({ hosts, projects, notify }: { hosts: HostProfile[]; projects: L
   async function copy(path: string) {
     try { await navigator.clipboard.writeText(path); notify?.('技能路径已复制。') }
     catch (failure) { setError(errorText(failure)) }
+  }
+  async function previewSkill(skill: CodexSkill) {
+    const selected = { name: skill.name, path: skill.path }
+    setPreview(selected)
+    try {
+      const result = await pocket.previewFile({ path: skill.path, cwd: cwd || '', host: host?.alias || undefined })
+      setPreview((current) => current === selected ? { ...selected, text: result.text || '' } : current)
+    } catch (failure) {
+      setPreview((current) => current === selected ? { ...selected, error: errorText(failure) } : current)
+    }
   }
   return <>
     <div className="team-toolbar">
@@ -358,22 +386,42 @@ function Skills({ hosts, projects, notify }: { hosts: HostProfile[]; projects: L
           </summary>
           <div>{skill.description && <p>{skill.description}</p>}
             {skill.path && <div className="team-skill-path"><code>{skill.path}</code>
+              <button className="button secondary compact" type="button" onClick={() => void previewSkill(skill)}>预览</button>
               <button className="icon-button" aria-label={'复制 ' + skill.name + ' 路径'} title="复制路径" type="button" onClick={() => void copy(skill.path)}><Copy size={14} /></button>
             </div>}
           </div>
         </details>)}
       </div> : !error && <Empty icon={<Layers3 size={23} />}>{match ? '没有匹配的 Skill' : host ? 'Codex 未返回可用的 Skills' : '请先添加执行环境'}</Empty>}
+    {preview && <Dialog title={preview.name} onClose={() => setPreview(undefined)}>
+      <div className="team-skill-preview"><small>{preview.path}</small>
+        {preview.error ? <p className="team-error" role="alert">{preview.error}</p> : preview.text === undefined
+          ? <p role="status"><LoaderCircle size={15} className="team-spin" /> 正在读取 Skill</p> : <Markdown text={preview.text} />}
+      </div>
+    </Dialog>}
   </>
 }
 
 function Runtimes({ hosts, agents, onOpenHosts }: { hosts: HostProfile[]; agents: TeamAgent[]; onOpenHosts: () => void }) {
   const [checks, setChecks] = useState<Record<string, CodexStatus | 'running'>>({})
+  const [lastOnline, setLastOnline] = useState<Record<string, number>>({})
+  const [limits, setLimits] = useState<RuntimesQuota>()
   async function check(host: HostProfile) {
     setChecks((previous) => ({ ...previous, [host.id]: 'running' }))
     let result: CodexStatus
     try { result = await pocket.status({ host: host.alias || undefined }) }
     catch (failure) { result = { available: false, error: errorText(failure) } }
+    if (result.available) setLastOnline((old) => ({ ...old, [host.id]: Date.now() }))
     setChecks((previous) => ({ ...previous, [host.id]: result }))
+  }
+  async function quota(host: HostProfile) {
+    const loading = { name: host.name, loading: true }
+    setLimits(loading)
+    try {
+      const result = await pocket.readRateLimits({ host: host.alias || undefined })
+      setLimits((current) => current === loading ? { name: host.name, limits: result.limits } : current)
+    } catch (error) {
+      setLimits((current) => current === loading ? { name: host.name, error: errorText(error) } : current)
+    }
   }
   return <section className="team-section">
     <header className="team-section-header">
@@ -394,17 +442,35 @@ function Runtimes({ hosts, agents, onOpenHosts }: { hosts: HostProfile[]; agents
             <div className="team-row-title"><strong>{host.name}</strong><span title={host.cwd}>{[host.alias ? 'SSH · ' + host.alias : '本机', host.cwd].filter(Boolean).join(' · ')}</span></div>
             <span className="team-badge">{attached} 位智能体</span>
             {result === 'running' ? <span className="team-badge"><LoaderCircle size={13} className="team-spin" /> 检查中</span> :
-              <span className={'team-badge' + (result ? result.available ? ' ok' : ' error' : '')}>{result ? result.available ? '可用' : '无法连接' : '未检测'}</span>}
+              <span className={'team-badge' + (result ? result.available ? ' ok' : ' error' : '')}>{result ? result.available ? '在线' : '离线或不可用' : '未检测'}</span>}
             <button type="button" className="button secondary compact" disabled={result === 'running'} onClick={() => void check(host)}>检测</button>
+            <button type="button" className="button secondary compact" onClick={() => void quota(host)}>账户限额</button>
           </div>
           {result && result !== 'running' && (result.error || result.version || result.path) &&
             <div className={result.error ? 'team-runtime-note team-error' : 'team-runtime-note'} role={result.error ? 'alert' : 'status'}>
-              {result.error || [result.version, result.mode, result.path].filter(Boolean).join(' · ')}
+              {result.error || [result.version, result.mode === 'shared' ? '共享 Codex' : result.mode === 'isolated' ? '隔离执行' : result.mode, result.path].filter(Boolean).join(' · ')}
+              {lastOnline[host.id] && <small> · 最近在线 {timeFormatter.format(lastOnline[host.id])}</small>}
             </div>}
         </div>
       })}
     </div> : <Empty icon={<Server size={23} />}>还没有执行环境</Empty>}
+    {limits && <Dialog title={limits.name + ' · Codex 账户限额'} onClose={() => setLimits(undefined)}>
+      <div className="team-skill-preview">{limits.loading ? <p role="status">正在读取限额…</p> : limits.error
+        ? <p role="alert" className="team-error">{limits.error}</p> : limits.limits?.length
+          ? limits.limits.map((entry) => <section className="team-quota" key={entry.id}><strong>{entry.name || entry.id}</strong>
+            {[entry.primary, entry.secondary].map((window, index) => window && <RateWindow key={index} window={window} />)}
+          </section>) : <p>此账户未返回限额数据。</p>}</div>
+    </Dialog>}
   </section>
+}
+
+type RuntimesQuota = { name: string; loading?: boolean; error?: string; limits?: Awaited<ReturnType<typeof pocket.readRateLimits>>['limits'] }
+function RateWindow({ window }: { window: CodexRateWindow }) {
+  const minutes = window.windowDurationMins
+  const reset = window.resetsAt ? timeFormatter.format(window.resetsAt < 1e12 ? window.resetsAt * 1000 : window.resetsAt) : ''
+  return <div className="team-quota-window"><span>{minutes ? minutes >= 60 ? `${minutes / 60} 小时` : `${minutes} 分钟` : '时间窗口'}</span>
+    <progress max={100} value={Math.min(100, Math.max(0, window.usedPercent))} aria-label="已用额度" />
+    <span>{window.usedPercent.toLocaleString('zh-CN', { maximumFractionDigits: 1 })}%{reset && ' · ' + reset + ' 重置'}</span></div>
 }
 
 function duration(run: TeamRun) {
@@ -413,23 +479,40 @@ function duration(run: TeamRun) {
   return seconds < 60 ? seconds + ' 秒' : Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
 }
 
-function Statistics({ runs, agents, hosts, items, onInspect }: {
-  runs: TeamRun[]; agents: TeamAgent[]; hosts: HostProfile[]; items: WorkItem[]; onInspect: (link: RunLink) => void
+function Statistics({ runs, agents, hosts, projects, items, onInspect }: {
+  runs: TeamRun[]; agents: TeamAgent[]; hosts: HostProfile[]; projects: LocalProject[]; items: WorkItem[]; onInspect: (link: RunLink) => void
 }) {
   const [agentId, setAgentId] = useState('')
-  const filtered = runs.filter((run) => !agentId || run.agentId === agentId).sort((a, b) => b.startedAt - a.startedAt)
+  const [projectId, setProjectId] = useState('')
+  const indexed = new Map(runs.map((run) => [run.id, run]))
+  for (const item of items) for (const attempt of item.attempts || []) {
+    const existing = indexed.get(attempt.id)
+    indexed.set(attempt.id, { id: attempt.id, agentId: attempt.agentId || existing?.agentId || '',
+      workspaceId: item.workspaceId, hostId: attempt.hostId || existing?.hostId || item.hostId || '',
+      ...existing, workId: item.id, projectId: existing?.projectId || item.projectId,
+      title: item.title, sessionId: attempt.sessionId || existing?.sessionId, directory: attempt.directory || existing?.directory,
+      turnId: attempt.turnId || existing?.turnId, status: attempt.status, usage: attempt.usage || existing?.usage,
+      startedAt: attempt.startedAt, finishedAt: attempt.finishedAt || existing?.finishedAt, error: attempt.error || existing?.error })
+  }
+  const filtered = [...indexed.values()].filter((run) => (!agentId || run.agentId === agentId) &&
+    (!projectId || run.projectId === projectId)).sort((a, b) => b.startedAt - a.startedAt)
+  const measured = filtered.filter((run) => !!run.usage)
+  const total = measured.reduce((sum, run) => sum + (run.usage?.totalTokens || 0), 0)
   const metrics = [
     ['总运行次数', filtered.length], ['运行中', filtered.filter((run) => run.status === 'running').length],
-    ['成功', filtered.filter((run) => run.status === 'succeeded').length], ['失败', filtered.filter((run) => run.status === 'failed').length],
+    ['成功', filtered.filter((run) => run.status === 'succeeded').length], ['已记录 Tokens', measured.length ? total : '—'],
   ] as const
   return <section className="team-section team-statistics">
-    <header className="team-section-header"><h2>运行统计</h2><label className="team-inline-field">智能体
+    <header className="team-section-header"><h2>运行统计</h2><div className="team-toolbar-actions"><label className="team-inline-field">智能体
       <select value={agentId} onChange={(event) => setAgentId(event.target.value)}>
         <option value="">全部</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
       </select>
-    </label></header>
+    </label><label className="team-inline-field">项目<select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
+      <option value="">全部</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+    </select></label></div></header>
     <div className="team-metrics">{metrics.map(([label, count]) => <div key={label}><span>{label}</span><strong>{count.toLocaleString('zh-CN')}</strong></div>)}</div>
-    <header className="team-section-header"><h2>运行记录</h2></header>
+    <header className="team-section-header"><h2>运行记录</h2>{filtered.length > 0 &&
+      <small className="quiet">{measured.length} / {filtered.length} 次有原生用量</small>}</header>
     {filtered.length ? <div className="team-list team-runs">
       {filtered.map((run) => {
         const link = runLink(run, agents, items)
@@ -439,6 +522,7 @@ function Statistics({ runs, agents, hosts, items, onInspect }: {
           <span className={'team-badge ' + (run.status === 'succeeded' ? 'ok' : run.status === 'failed' || run.status === 'interrupted' ? 'error' : '')}>{runLabels[run.status]}</span>
         </summary>
         <div><p>{runtimeName(hosts.find((host) => host.id === run.hostId))} · {duration(run)}</p>
+          {run.usage && <p>{run.usage.totalTokens.toLocaleString('zh-CN')} tokens</p>}
           {link && <button className="button secondary compact" type="button" onClick={() => onInspect(link)}><Activity size={14} /> 查看运行</button>}
           {run.error && <p className="team-error"><CircleAlert size={14} /> {run.error}</p>}
         </div>
@@ -468,9 +552,18 @@ function AgentFields({ record, hosts, projects, fail }: {
   const [hostId, setHostId] = useState(record?.hostId || hosts[0]?.id || '')
   const [directory, setDirectory] = useState(record?.directory || hosts.find((host) => host.id === (record?.hostId || hosts[0]?.id))?.cwd || '')
   const [model, setModel] = useState(record?.model || '')
+  const [effort, setEffort] = useState(record?.effort || '')
+  const [tier, setTier] = useState(record?.tier || '')
+  const [projectId, setProjectId] = useState(record?.projectId || '')
   const [models, setModels] = useState<CodexModel[]>([])
+  const [skills, setSkills] = useState<SkillReference[]>(record?.skills || [])
+  const [skillCatalog, setSkillCatalog] = useState<CodexSkill[]>([])
   const host = hosts.find((profile) => profile.id === hostId)
   const hostProjects = projects.filter((project) => project.hostId === hostId)
+  const selectedModel = models.find((item) => (item.model || item.id) === model) || models.find((item) => !model && item.isDefault)
+  const efforts = [...new Set([effort, ...(selectedModel?.supportedReasoningEfforts || []).map((entry) => entry.reasoningEffort)].filter(Boolean))]
+  const tiers = [...new Set([tier, ...(selectedModel?.serviceTiers || selectedModel?.supportedServiceTiers || [])
+    .map((entry) => typeof entry === 'string' ? entry : entry.id)].filter(Boolean))]
   useEffect(() => {
     if (!host) return
     let current = true
@@ -478,6 +571,15 @@ function AgentFields({ record, hosts, projects, fail }: {
     void pocket.listModels({ host: host.alias || undefined }).then((result) => { if (current) setModels(result) }, () => {})
     return () => { current = false }
   }, [host?.id, host?.alias])
+  useEffect(() => {
+    if (!host) return
+    let current = true
+    const timer = window.setTimeout(() => {
+      void pocket.listSkills({ host: host.alias || undefined, cwd: directory || host.cwd })
+        .then((result) => { if (current) setSkillCatalog(result) }, () => { if (current) setSkillCatalog([]) })
+    }, 250)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [host?.id, host?.alias, directory])
 
   async function pickDirectory() {
     try { const path = await pocket.chooseDirectory(); if (path) setDirectory(path) }
@@ -494,12 +596,13 @@ function AgentFields({ record, hosts, projects, fail }: {
       <label>执行环境<select name="hostId" required value={hostId} onChange={(event) => {
         const id = event.target.value
         setHostId(id); setDirectory(hosts.find((profile) => profile.id === id)?.cwd || ''); setModel('')
+        setProjectId(''); setEffort(''); setTier(''); setSkills([]); setSkillCatalog([])
       }}>
         {!host && <option value="">选择执行环境</option>}
         {hosts.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
       </select></label>
-      <label>项目<select value={hostProjects.find((project) => project.directory === directory)?.id || ''}
-        onChange={(event) => setDirectory(hostProjects.find((project) => project.id === event.target.value)?.directory || host?.cwd || '')}>
+      <label>项目<select name="projectId" value={projectId}
+        onChange={(event) => { setProjectId(event.target.value); setDirectory(hostProjects.find((project) => project.id === event.target.value)?.directory || host?.cwd || '') }}>
         <option value="">自选工作目录</option>
         {hostProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
       </select></label>
@@ -509,11 +612,35 @@ function AgentFields({ record, hosts, projects, fail }: {
       {host && !host.alias && <button type="button" className="button secondary compact" onClick={() => void pickDirectory()}><FolderOpen size={14} /> 选择</button>}
       <datalist id="team-agent-projects">{hostProjects.map((project) => <option key={project.id} value={project.directory}>{project.name}</option>)}</datalist>
     </div>
-    <label>模型<select name="model" value={model} onChange={(event) => setModel(event.target.value)}>
+    <label>模型<select name="model" value={model} onChange={(event) => { setModel(event.target.value); setEffort(''); setTier('') }}>
       <option value="">Codex 默认模型</option>
       {model && !models.some((item) => (item.model || item.id) === model) && <option value={model}>{model}</option>}
       {models.map((item) => <option key={item.id} value={item.model || item.id}>{item.displayName || item.model || item.id}</option>)}
     </select></label>
+    <div className="team-form-grid">
+      <label>推理强度<select name="effort" value={effort} onChange={(event) => setEffort(event.target.value)}>
+        <option value="">Codex 默认</option>{efforts.map((option) => <option key={option}>{option}</option>)}
+      </select></label>
+      <label>服务档位<select name="tier" value={tier} onChange={(event) => setTier(event.target.value)}>
+        <option value="">Codex 默认</option>{tiers.map((option) => <option key={option}>{option}</option>)}
+      </select></label>
+    </div>
+    <details className="team-agent-options"><summary>开场提示和常用 Skills</summary>
+      {[1, 2, 3].map((slot) => <div key={slot} className="team-form-grid">
+        <label>快捷名称<input name={'starter-label-' + slot} defaultValue={record?.starters?.[slot - 1]?.label} maxLength={80} /></label>
+        <label>提示内容<input name={'starter-prompt-' + slot} defaultValue={record?.starters?.[slot - 1]?.prompt} maxLength={4000} /></label>
+      </div>)}
+      <fieldset className="team-checks"><legend>常用 Skills</legend>
+        {[...new Map([...skillCatalog.filter((item) => item.enabled !== false), ...skills].map((item) => [item.path, item])).values()].map((item) => {
+          const selected = skills.some((skill) => skill.path === item.path)
+          return <label key={item.path}><input type="checkbox" checked={selected} disabled={!selected && skills.length >= 12}
+            onChange={() => setSkills((old) => selected ? old.filter((skill) => skill.path !== item.path)
+              : [...old, { name: item.name, path: item.path }])} /> {item.name}</label>
+        })}
+        {!skillCatalog.length && !skills.length && <p>此目录没有可用的 Skills。</p>}
+        {skills.map((item) => <input key={item.path} type="hidden" name="agentSkill" value={JSON.stringify(item)} />)}
+      </fieldset>
+    </details>
   </>
 }
 
@@ -521,6 +648,8 @@ function SquadFields({ record, agents }: { record?: TeamSquad; agents: TeamAgent
   return <>
     <label>小队名称<input name="name" defaultValue={record?.name} required maxLength={100} /></label>
     <label>说明<textarea name="description" defaultValue={record?.description} rows={2} /></label>
+    <label>小队指令<textarea name="instructions" defaultValue={record?.instructions} rows={4}
+      placeholder="小队共同使用的工作约定和交接要求" /></label>
     <label>队长<select name="leadId" defaultValue={record?.leadId || ''} required>
       <option value="">选择智能体</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
     </select></label>
@@ -533,7 +662,7 @@ function SquadFields({ record, agents }: { record?: TeamSquad; agents: TeamAgent
 
 export function TeamWorkspace({
   team, workspace, work, workspaceId, view, onSelectWorkspace, onLaunchAgent, onOpenSession, onOpenWork,
-  onOpenHosts, onTeamChange, notify,
+  onOpenAgentChat, onOpenHosts, onTeamChange, notify,
 }: TeamWorkspaceProps) {
   const active = team.workspaces.find((item) => item.id === workspaceId) ?? team.workspaces[0]
   const id = active?.id || workspaceId
@@ -573,10 +702,15 @@ export function TeamWorkspace({
       if (!host) throw new Error('请选择 Codex 执行环境。')
       next = { ...common, workspaceId: id, description, role: field(values, 'role'), instructions: field(values, 'instructions'), hostId,
         directory: field(values, 'directory') || host.cwd,
-        ownerId: (record as TeamAgent | undefined)?.ownerId, model: field(values, 'model') || undefined }
+        projectId: field(values, 'projectId') || undefined, ownerId: (record as TeamAgent | undefined)?.ownerId, model: field(values, 'model') || undefined,
+        effort: field(values, 'effort') || undefined, tier: field(values, 'tier') || undefined,
+        starters: [1, 2, 3].map((slot) => ({ label: field(values, 'starter-label-' + slot), prompt: field(values, 'starter-prompt-' + slot) }))
+          .filter((entry) => entry.label && entry.prompt),
+        skills: values.getAll('agentSkill').map((entry) => JSON.parse(String(entry)) as SkillReference) }
     } else {
       const leadId = field(values, 'leadId')
-      next = { ...common, workspaceId: id, description, leadId, agentIds: [...new Set([leadId, ...values.getAll('agentIds').map(String)].filter(Boolean))] }
+      next = { ...common, workspaceId: id, description, leadId, instructions: field(values, 'instructions'),
+        agentIds: [...new Set([leadId, ...values.getAll('agentIds').map(String)].filter(Boolean))] }
     }
     const data = await pocket.saveTeamRecord({ kind, record: next })
     onTeamChange?.(data)
@@ -621,8 +755,11 @@ export function TeamWorkspace({
   const remove = editable && editor.record
   const inspectedRun = inspected && lists.runs.find((run) => run.id === inspected.id)
   const inspectedWork = inspected && lists.items.find((item) => item.id === inspected.id)
+  const inspectedAttempt = inspectedWork?.attempts?.find((entry) => entry.id === inspectedWork.runId)
   const observed = inspected && { ...inspected,
-    running: inspectedRun ? inspectedRun.status === 'running' : inspectedWork ? inspectedWork.status === 'running' : inspected.running }
+    running: inspectedRun ? inspectedRun.status === 'running' : inspectedWork ? inspectedWork.status === 'running' : inspected.running,
+    turnId: inspectedRun?.turnId || inspectedAttempt?.turnId || inspected.turnId,
+    summary: inspectedAttempt?.summary || inspected.summary, usage: inspectedRun?.usage || inspectedAttempt?.usage || inspected.usage }
 
   return <section className="team-workspace" aria-label={view === 'team' ? '智能体工作台' : '工作区设置'}>
     <header className="team-header">
@@ -638,7 +775,7 @@ export function TeamWorkspace({
     <div className="team-content" key={id}>
       {view === 'team' && tab === 'agents' && <AgentList {...lists} workspace={workspace}
         onEdit={(record) => begin({ type: 'edit', kind: 'agent', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'agent' })}
-        onInspect={setInspected} onOpenSession={onOpenSession} onOpenWork={onOpenWork} />}
+        onInspect={setInspected} onOpenSession={onOpenSession} onOpenWork={onOpenWork} onOpenAgentChat={onOpenAgentChat} />}
       {view === 'team' && tab === 'squads' && <SquadList {...lists}
         onEdit={(record) => begin({ type: 'edit', kind: 'squad', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'squad' })} />}
       {view === 'team' && tab === 'skills' && <Skills hosts={workspace.hosts} projects={lists.projects} notify={notify} />}

@@ -14,6 +14,7 @@ const { createAutomationScheduler } = require('./automation.cjs')
 const { createRemoteScheduler } = require('./remote-scheduler.cjs')
 const { createAutomationWebhook } = require('./automation-webhook.cjs')
 const { createLocalTeam } = require('./local-team.cjs')
+const { createKnowledge } = require('./knowledge.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems, workStatusLabels } = require('./work-items.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
@@ -47,6 +48,7 @@ let downloads
 let artifacts
 let imageWindows
 let team
+let knowledge
 let work
 let workDispatcher
 let workTrackingTimer
@@ -515,6 +517,9 @@ function registerHandlers() {
     'work:load': work.load,
     'work:save': (draft) => work.save(draft),
     'work:enqueue': work.enqueue,
+    'work:reorder': work.reorder,
+    'work:update-many': work.updateMany,
+    'work:retry-attempt': ({ id, attemptId }) => execution.retryAttempt({ id, attemptId }),
     'work:withdraw': work.withdraw,
     'work:handoff': work.handoff,
     'work:stop': execution.stopWork,
@@ -522,10 +527,18 @@ function registerHandlers() {
     'work:reveal': (id) => shell.showItemInFolder(work.filename(id)),
     'project:reveal': (id) => shell.showItemInFolder(team.projectPath(id)),
     'project:export': (id, record) => exportProject(id, record.window),
+    'knowledge:list': knowledge.list,
+    'knowledge:read': knowledge.read,
+    'knowledge:save': knowledge.save,
+    'knowledge:history': knowledge.history,
+    'knowledge:version': knowledge.version,
+    'knowledge:notes': knowledge.notes,
+    'knowledge:add-note': knowledge.addNote,
     'automation:list': () => webhook.snapshot(automations.load()),
-    'automation:save': (draft) => webhook.snapshot(automations.save(draft)),
-    'automation:remove': (id) => webhook.snapshot(automations.remove(id)),
+    'automation:save': async (draft) => webhook.snapshot(await automations.save(draft)),
+    'automation:remove': async (id) => webhook.snapshot(await automations.remove(id)),
     'automation:run': automations.runNow,
+    'automation:webhook-replay': (id) => automations.replayWebhook(id),
     'cache:read': (args) => cache.read(scopedCacheArgs(args)),
     'cache:write': (args) => cache.write(scopedCacheArgs(args)),
     'cache:stats': cacheStats,
@@ -594,7 +607,7 @@ function registerHandlers() {
       return shell.openExternal(url.href)
     },
     'codex:start-run': (options) => {
-      const run = runtimeFor(options).startRun(options)
+      const run = options?.agentId ? execution.launchAgentChat(options) : runtimeFor(options).startRun(options)
       return { id: run.id }
     },
     'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
@@ -617,6 +630,10 @@ function registerHandlers() {
     'codex:archive-thread': 'archiveThread',
     'codex:enqueue-turn': 'enqueueTurn',
     'codex:list-queue': 'listQueue',
+    'codex:edit-queued': 'editQueued',
+    'codex:ack-queued-edit': 'ackQueuedEdit',
+    'codex:read-run-details': 'readRunDetails',
+    'codex:read-rate-limits': 'readRateLimits',
     'codex:promote-queued': 'promoteQueued',
     'codex:cancel-thread': 'cancelThread',
     'codex:delete-queued': 'deleteQueued',
@@ -697,6 +714,8 @@ if (!app.requestSingleInstanceLock()) {
         || automations?.load().automations.some((rule) => kind === 'project' ? rule.projectId === id : kind === 'agent' && rule.agentId === id)
         || workspace.load().workflows.some((flow) => kind === 'project' ? flow.projectId === id : kind === 'agent' && flow.tasks.some((task) => task.agentId === id)),
     })
+    knowledge = createKnowledge({ directory: path.join(userData, 'knowledge'), getTeam: team.load,
+      getHosts: () => workspace.load().hosts })
     work = createWorkItems({
       directory: path.join(userData, 'work'),
       getTeam: team.load,
@@ -717,13 +736,17 @@ if (!app.requestSingleInstanceLock()) {
     void execution.refreshTracking()
     webhook = createAutomationWebhook({
       filename: path.join(userData, 'webhook-port'),
-      trigger: (id, token) => automations.triggerWebhook(id, token),
+      trigger: (id, token, delivery) => automations.triggerWebhook(id, token, delivery),
       changed: () => broadcast('automation:changed', webhook.snapshot(automations.load())),
     })
     automations = createAutomationScheduler({
       filename: path.join(userData, 'automations.json'),
       launch: execution.launchAutomation,
-      remoteScheduler: createRemoteScheduler({ resolveHost: (id) => workspace.load().hosts.find((host) => host.id === id) }),
+      remoteScheduler: createRemoteScheduler({
+        resolveHost: (id) => workspace.load().hosts.find((host) => host.id === id),
+        resolveWorkflow: (rule) => workspace.remotePlan(rule.action.workflowId, rule.action.taskId, rule.workspaceId),
+      }),
+      importRemoteWorkflow: (record) => workspace.importRemoteRun(record),
       currentWorkspace: workspace.load,
       emit: (state) => broadcast('automation:changed', webhook.snapshot(state)),
     })

@@ -1,0 +1,86 @@
+import { ArrowUpRight, CircleAlert, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Dialog, errorText } from './components'
+import { pocket } from './desktop'
+import type { CodexMessage, CodexRunUsage, HostProfile } from './desktop'
+import { Markdown } from './Sessions'
+
+export type RunInspectorTarget = {
+  hostId: string; sessionId: string; turnId?: string; directory?: string; title?: string; running?: boolean
+  summary?: string; error?: string; usage?: CodexRunUsage
+}
+
+export function RunInspector({ target, hosts, onClose, onOpenSession }: {
+  target: RunInspectorTarget
+  hosts: HostProfile[]
+  onClose: () => void
+  onOpenSession: (id: string, hostId: string, directory: string) => void
+}) {
+  const host = hosts.find((item) => item.id === target.hostId)
+  const [messages, setMessages] = useState<CodexMessage[]>([])
+  const [cursor, setCursor] = useState<string | null>()
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState('')
+  const generation = useRef(0)
+  const pending = useRef(false)
+  const olderLoaded = useRef(false)
+
+  const load = useCallback((older?: string, background = false) => {
+    if (!host || !target.turnId || pending.current) return
+    pending.current = true
+    const active = generation.current
+    if (!background) { setBusy(true); setFailure('') }
+    void pocket.readRunDetails({ id: target.sessionId, turnId: target.turnId, host: host.alias || undefined, cursor: older }).then((page) => {
+      if (active !== generation.current) return
+      if (older || !olderLoaded.current) setCursor(page.nextCursor || null)
+      if (older) olderLoaded.current = true
+      setMessages((previous) => [...new Map((older ? [...page.messages, ...previous] : [...previous, ...page.messages])
+        .map((message) => [message.id, message])).values()])
+    }, (error) => { if (active === generation.current && !background) setFailure(errorText(error)) }).finally(() => {
+      if (active === generation.current) { setBusy(false); pending.current = false }
+    })
+  }, [host?.id, host?.alias, target.sessionId, target.turnId])
+
+  useEffect(() => {
+    generation.current++
+    pending.current = false
+    olderLoaded.current = false
+    setMessages([])
+    setCursor(undefined)
+    setBusy(false)
+    setFailure('')
+    load()
+    return () => { generation.current++ }
+  }, [load])
+
+  useEffect(() => {
+    if (!target.running) { load(); return }
+    const timer = window.setInterval(() => { if (!document.hidden) load(undefined, true) }, 5_000)
+    return () => window.clearInterval(timer)
+  }, [load, target.running])
+
+  return <Dialog title={target.title || '本次执行'} onClose={onClose}>
+    <div className="run-inspector">
+      <div className="run-inspector-toolbar">
+        <span title={target.directory}><Terminal size={14} /> {host?.name || '执行环境已移除'}</span>
+        <button className="button secondary compact" type="button" disabled={!host}
+          onClick={() => onOpenSession(target.sessionId, target.hostId, target.directory || '')}>打开原会话 <ArrowUpRight size={13} /></button>
+        {target.turnId && <button className="icon-button" type="button" aria-label="刷新本次执行" title="刷新本次执行"
+          disabled={busy || !host} onClick={() => load()}><RefreshCw size={14} /></button>}
+      </div>
+      {target.usage && <small>{target.usage.totalTokens.toLocaleString('zh-CN')} tokens</small>}
+      {(target.error || failure) && <p role="alert" className="run-inspector-error"><CircleAlert size={15} /> {failure || target.error}</p>}
+      {cursor && <button className="button secondary compact" type="button" disabled={busy} onClick={() => load(cursor)}>加载本轮更早记录</button>}
+      {messages.map((message) => <article key={message.id} className="run-inspector-event">
+        <small>{message.role === 'user' ? '任务输入' : message.role === 'assistant' ? 'Codex' : message.kind === 'commandExecution' ? '命令' : '活动'}</small>
+        {message.role === 'activity' ? <pre>{[message.text, (message as CodexMessage & { detail?: string }).detail].filter(Boolean).join('\n\n')}</pre>
+          : <div className="session-message-body"><Markdown text={message.text} /></div>}
+      </article>)}
+      {!messages.length && target.summary && <article className="run-inspector-event"><small>已记录的结论</small>
+        <div className="session-message-body"><Markdown text={target.summary} /></div>
+      </article>}
+      {busy && !messages.length && <p role="status"><LoaderCircle className="session-spin" size={15} /> 正在读取本次执行</p>}
+      {!busy && !failure && !messages.length && <p>{target.turnId ? '本轮暂无可显示的记录。' : '此历史执行未记录原生轮次。'}</p>}
+    </div>
+  </Dialog>
+}

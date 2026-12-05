@@ -1,6 +1,6 @@
 import {
   ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
-  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, ListPlus, LoaderCircle, MessageSquare,
+  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, LoaderCircle, MessageSquare,
   ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Plus, Search, ShieldCheck, Square, Target, Terminal, X, Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent } from 'react'
@@ -10,7 +10,8 @@ import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import type { Processor } from 'unified'
-import { pocket, type ArtifactSource, type HostProfile } from './desktop'
+import { pocket, type ArtifactSource, type CodexSkill, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
+import { Dialog } from './components'
 import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSettings } from './desktop'
 import { useResizableSidebar } from './ResizableSidebar'
 import { artifactDirectory, isInlineArtifactReference, localReferencePath } from './artifactPaths'
@@ -53,6 +54,9 @@ type Question = { id: string; header?: string; question: string; isOther?: boole
 type SessionSelection = { id: string; directory: string; title?: string }
 type SessionsProps = {
   host: HostProfile
+  agent?: TeamAgent
+  externalDraft?: { id: string; text: string }
+  onExternalDraftApplied?: (id: string) => void
   initialDirectory?: string
   openThreadId?: string | null
   openRequestId?: string | number
@@ -73,7 +77,7 @@ type SessionsProps = {
   onCreateWorkflow?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
 }
 type NativeModel = Awaited<ReturnType<typeof pocket.listModels>>[number]
-type QueueItem = { id: string; text: string; attachmentCount: number; uncertain?: boolean }
+type QueueItem = { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }
 type SessionDetails = { id: string; contextUsage?: ContextUsage | null; settings?: ModelSettings }
 type HistorySnapshot = { thread: Thread; messages: Message[]; nextCursor?: string | null }
 type HistoryAnchor = {
@@ -201,16 +205,22 @@ function sessionScope(host: HostProfile, paneId?: string) {
   return JSON.stringify(paneId ? [host.id, host.alias || '', paneId] : [host.id, host.alias || ''])
 }
 
-function storageKey(scope: string, name: 'drafts' | 'selection' | 'directory') {
+type SessionPreference = 'drafts' | 'selection' | 'directory' | 'draft-inputs'
+
+function storageKey(scope: string, name: SessionPreference) {
   return 'codex-pocket.desktop.' + name + '.' + scope
 }
 
-function readPreference(scope: string, name: 'drafts' | 'selection' | 'directory') {
+function readPreference(scope: string, name: SessionPreference) {
   try { return window.localStorage.getItem(storageKey(scope, name)) || '' } catch { return '' }
 }
 
-function writePreference(scope: string, name: 'drafts' | 'selection' | 'directory', value: string) {
-  try { window.localStorage.setItem(storageKey(scope, name), value) } catch { /* Keep the in-memory value. */ }
+function writePreference(scope: string, name: SessionPreference, value: string) {
+  try { window.localStorage.setItem(storageKey(scope, name), value); return true } catch { return false }
+}
+
+function savedDraftInputs(scope: string): { attachments?: Record<string, Attachment[]>; skills?: Record<string, SkillReference[]> } {
+  try { return JSON.parse(readPreference(scope, 'draft-inputs') || '{}') || {} } catch { return {} }
 }
 
 function readDrafts(scope: string) {
@@ -611,7 +621,7 @@ export default function Sessions(props: SessionsProps) {
 }
 
 function HostSessions({
-  host, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
+  host, agent, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
@@ -631,14 +641,21 @@ function HostSessions({
   const [directory, setDirectory] = useState(() => (!openThreadId ? readPreference(scope, 'directory') : '') || initialDirectory || host.cwd || '')
   const [filterProject, setFilterProject] = useState(false)
   const [models, setModels] = useState<NativeModel[]>([])
-  const [draftModel, setDraftModel] = useState('')
-  const [draftEffort, setDraftEffort] = useState('')
-  const [draftTier, setDraftTier] = useState('')
+  const [draftModel, setDraftModel] = useState(agent?.model || '')
+  const [draftEffort, setDraftEffort] = useState(agent?.effort || '')
+  const [draftTier, setDraftTier] = useState(agent?.tier || '')
   const [nativeDetails, setNativeDetails] = useState<SessionDetails>()
   const [settingsPending, setSettingsPending] = useState<string>()
   const [compacting, setCompacting] = useState<string>()
   const [drafts, setDrafts] = useState(() => readDrafts(scope))
-  const [attachments, setAttachments] = useState<Record<string, Attachment[]>>({})
+  const [attachments, setAttachments] = useState<Record<string, Attachment[]>>(() => savedDraftInputs(scope).attachments || {})
+  const [draftSkills, setDraftSkills] = useState<Record<string, SkillReference[]>>(() =>
+    savedDraftInputs(scope).skills || { new: agent?.skills || [] })
+  const [skillOpen, setSkillOpen] = useState(false)
+  const [skillCatalog, setSkillCatalog] = useState<CodexSkill[]>([])
+  const [skillQuery, setSkillQuery] = useState('')
+  const [skillError, setSkillError] = useState('')
+  const [skillLoading, setSkillLoading] = useState(false)
   const [attachMenu, setAttachMenu] = useState(false)
   const [history, setHistory] = useState<Message[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
@@ -698,6 +715,9 @@ function HostSessions({
   const cacheGeneration = useRef(0)
   const dictationDraft = useRef('')
   const downloadId = useRef('')
+  const appliedExternal = useRef('')
+  const pendingEdits = useRef(new Map<string, { id: string; key: string }>())
+  const draftStored = useRef(false)
 
   const thread = selectedThread?.id === selectedId ? selectedThread : threads.find(item => item.id === selectedId)
   const cwd = thread?.cwd || directory
@@ -705,6 +725,7 @@ function HostSessions({
   const draft = drafts[draftKey] || ''
   const attached = attachments[draftKey] || []
   const images = attached.map(item => item.source)
+  const skills = draftSkills[draftKey] || []
   const observed = nativeDetails?.id === selectedId ? nativeDetails : undefined
   const profile: ModelSettings = { model: thread?.model, effort: thread?.effort, tier: thread?.tier, ...observed?.settings }
   const contextUsage = observed && 'contextUsage' in observed ? observed.contextUsage : thread?.contextUsage
@@ -729,8 +750,8 @@ function HostSessions({
   const canTune = canControl && !busy && !updatingSettings && !compactBusy
   const canCompact = !!selectedId && canTune
   const canSubmit = thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
-    (!busy || !!selectedId) && (!queueOnly || !images.length)
-  const hasDraft = !!draft.trim() || !!images.length
+    (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length)
+  const hasDraft = !!draft.trim() || !!images.length || !!skills.length
   const offersQueue = !!selectedId && (busy || queueOnly)
   const requests = [...new Map([
     ...nativeRequests.filter(event => (event.host || undefined) === alias && event.sessionId === selectedId && event.id && event.method)
@@ -974,8 +995,37 @@ function HostSessions({
   }, [alias])
 
   useEffect(() => {
-    writePreference(scope, 'drafts', JSON.stringify(drafts))
+    draftStored.current = writePreference(scope, 'drafts', JSON.stringify(drafts))
   }, [drafts, scope])
+
+  useEffect(() => {
+    if (!externalDraft?.text.trim() || appliedExternal.current === externalDraft.id) return
+    const target = openThreadId || draftKey
+    appliedExternal.current = externalDraft.id
+    setDrafts((old) => ({ ...old, [target]: [old[target], externalDraft.text].filter(Boolean).join('\n\n') }))
+    onExternalDraftApplied?.(externalDraft.id)
+    composer.current?.focus()
+  }, [externalDraft, draftKey, onExternalDraftApplied, openThreadId])
+
+  useEffect(() => {
+    if (!skillOpen) return
+    let current = true
+    setSkillLoading(true)
+    setSkillError('')
+    void pocket.listSkills({ host: alias, cwd }).then((items) => { if (current) setSkillCatalog(items) },
+      (error) => { if (current) { setSkillCatalog([]); setSkillError(errorText(error)) } })
+      .finally(() => { if (current) setSkillLoading(false) })
+    return () => { current = false }
+  }, [alias, cwd, skillOpen])
+
+  useEffect(() => {
+    const saved = writePreference(scope, 'draft-inputs', JSON.stringify({ attachments, skills: draftSkills }))
+    if (!saved || !draftStored.current || !pendingEdits.current.size) return
+    for (const [editId, entry] of pendingEdits.current) {
+      pendingEdits.current.delete(editId)
+      void pocket.ackQueuedEdit({ id: entry.id, host: alias, editId }).catch(() => {})
+    }
+  }, [alias, attachments, draftSkills, scope])
 
   useEffect(() => {
     const unsubscribe = voice.onDictation?.(event => {
@@ -1231,10 +1281,16 @@ function HostSessions({
     const clearSubmitted = () => {
       setDrafts(old => ({ ...old, [draftKey]: old[draftKey] === draft ? '' : old[draftKey] || '' }))
       setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(item => !images.includes(item.source)) }))
+      setDraftSkills(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => !skills.some((skill) => skill.path === item.path)) }))
+      for (const [editId, entry] of pendingEdits.current) {
+        if (entry.key !== draftKey) continue
+        pendingEdits.current.delete(editId)
+        void pocket.ackQueuedEdit({ id: entry.id, host: alias, editId }).catch(() => {})
+      }
     }
     try {
       if ((busy || queueOnly) && idOnStart) {
-        const result = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, mode: queueOnly ? 'queue' : mode })
+        const result = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode })
         const notices = { queued: '消息已加入 Codex 队列。', steered: '消息已发送到当前轮次。', started: 'Codex 已开始处理消息。' }
         setNotice(notices[result.status])
         clearSubmitted()
@@ -1243,7 +1299,7 @@ function HostSessions({
         return
       }
       const nextSettings = idOnStart ? {} : { model: model || undefined, effort: effort || undefined, tier: tier || undefined }
-      const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images })
+      const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images, skills, agentId: agent?.id })
       const known = runBook.current[result.id]
       const initial: Run = {
         ...(known || { id: result.id, status: 'running', messages: [], requests: [] }), threadId: known?.threadId || idOnStart || undefined,
@@ -1531,6 +1587,32 @@ function HostSessions({
     const result = running ? pocket.cancelRun(running.id) : selectedId && externalActive ? pocket.cancelThread({ id: selectedId, host: alias }) : null
     if (result) void result.catch(error => setChatError(errorText(error)))
   }
+  async function editQueueItem(item: QueueItem) {
+    if (!selectedId || queuePending || item.uncertain && !item.editable) return
+    const id = selectedId
+    setQueuePending(item.id)
+    try {
+      const result = await pocket.editQueued({ id, host: alias, queuedSubmissionId: item.id })
+      if (result.status === 'uncertain') {
+        if (selection.current === id) setNotice(result.note || '撤回结果待核对。')
+        return
+      }
+      if (!result.editId || pendingEdits.current.has(result.editId)) return
+      pendingEdits.current.set(result.editId, { id, key: id })
+      setDrafts((old) => ({ ...old, [id]: [old[id], result.text].filter(Boolean).join('\n\n') }))
+      setAttachments((old) => ({ ...old, [id]: [...new Map([...(old[id] || []),
+        ...(result.images || []).map((source, index) => ({ source, name: source.startsWith('data:') ? '排队图片 ' + (index + 1) : shortPath(source) })),
+      ].map((image) => [image.source, image])).values()] }))
+      setDraftSkills((old) => ({ ...old, [id]: [...new Map([...(old[id] || []), ...(result.skills || [])]
+        .map((skill) => [skill.path, skill])).values()] }))
+      if (selection.current === id) { setNotice('已取回排队消息，可在输入框修改。'); composer.current?.focus() }
+    } catch (error) {
+      if (selection.current === id) setChatError(errorText(error))
+    } finally {
+      if (selection.current === id) void refreshQueue(id)
+      setQueuePending((current) => current === item.id ? undefined : current)
+    }
+  }
   const updateQueued = async (item: QueueItem, promote = false) => {
     if (!selectedId || queuePending || (promote && (!canControl || item.uncertain || updatingSettings || compactBusy))) return
     const id = selectedId
@@ -1715,10 +1797,12 @@ function HostSessions({
           <div>{queue.map(item => <div key={item.id} className="session-queue-row">
             <span title={item.text}>{item.text || `${item.attachmentCount} 张图片`}</span>
             <div className="session-queue-actions">
-              {item.uncertain ? <small role="status">发送待核对</small> : canControl && <button type="button" className="session-inline-link"
+              {item.uncertain && !item.editable ? <small role="status">发送待核对</small> : !item.uncertain && canControl && <button type="button" className="session-inline-link"
                 disabled={!!queuePending || updatingSettings || compactBusy} onClick={() => void updateQueued(item, true)}>
                 {busy ? '立即引导' : '立即开始'}
               </button>}
+              {(item.editable || !item.uncertain && canControl) && <button type="button" className="session-inline-link"
+                disabled={!!queuePending} onClick={() => void editQueueItem(item)}>{item.editable ? '恢复草稿' : '编辑'}</button>}
               <button className="session-icon-button" type="button" disabled={!!queuePending}
                 aria-label={item.uncertain ? '移除待核对记录' : '移除排队消息'} onClick={() => void updateQueued(item)}><X size={13} /></button>
             </div>
@@ -1742,10 +1826,17 @@ function HostSessions({
           </div>
         </div>}
         <form className="session-composer" onSubmit={event => void submit(event)}>
+          {!selectedId && !!agent?.starters?.length && <div className="session-agent-starters" aria-label="会话开场白">
+            {agent.starters.map((starter) => <button className="session-quiet" type="button" key={starter.label}
+              title={starter.prompt} onClick={() => { setDraft([draft, starter.prompt].filter(Boolean).join('\n\n')); composer.current?.focus() }}>{starter.label}</button>)}
+          </div>}
+          {!!skills.length && <div className="session-attachments">{skills.map((skill) => <span key={skill.path} title={skill.path}>
+            <FileText size={13} /> {skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
+              onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => item.path !== skill.path) }))}><X size={13} /></button></span>)}</div>}
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          <textarea aria-label="消息" ref={composer} rows={2} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : '给 Codex 发消息…'}
+          <textarea aria-label="消息" ref={composer} rows={2} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : agent ? '给 ' + agent.name + ' 发消息…' : '给 Codex 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
@@ -1759,6 +1850,8 @@ function HostSessions({
                 <button type="button" onClick={() => { setAttachMenu(false); openDialog('image', '') }}>输入远程图片路径</button>
               </div>}
             </div>
+            <button type="button" className="session-icon-button" title="添加 Skill" aria-label="添加 Skill"
+              disabled={queueOnly || !canControl} onClick={() => { setSkillQuery(''); setSkillOpen(true) }}><Layers3 size={16} /></button>
             <button type="button" className={`session-icon-button ${dictation ? 'session-recording' : ''}`} title="听写" aria-label="听写" disabled={!!dictation} onClick={() => void startVoice()}><Mic size={17} /></button>
             <button type="button" className={`session-goal-button ${goal?.status === 'active' ? 'active' : ''}`}
               title="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /> Goal</button>
@@ -1805,6 +1898,27 @@ function HostSessions({
             </div>
           </div>
         </form>
+        {skillOpen && <Dialog title="添加 Codex Skill" onClose={() => setSkillOpen(false)}>
+          <div className="form-stack session-skill-picker">
+            <input type="search" autoFocus placeholder="搜索 Skill" aria-label="搜索 Skill" value={skillQuery}
+              onChange={(event) => setSkillQuery(event.target.value)} />
+            {skillLoading && <p role="status">正在读取 Skills</p>}
+            {skillError && <p role="alert">{skillError}</p>}
+            {skillCatalog.filter((item) => item.enabled !== false && [item.name, item.description].some((value) =>
+              value?.toLocaleLowerCase().includes(skillQuery.trim().toLocaleLowerCase()))).map((item) => {
+              const selected = skills.some((skill) => skill.path === item.path)
+              return <button className="session-skill-choice" key={item.path} type="button" aria-pressed={selected}
+                disabled={!selected && skills.length >= 12}
+                onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: selected
+                  ? (old[draftKey] || []).filter((skill) => skill.path !== item.path)
+                  : [...(old[draftKey] || []), { name: item.name, path: item.path }] }))}>
+                <span><strong>{item.name}</strong><small>{item.description}</small></span>{selected && <Check size={15} />}
+              </button>
+            })}
+            {!skillLoading && !skillError && !skillCatalog.length && <p>该目录没有可用的 Codex Skills。</p>}
+            <div className="form-actions"><button className="button primary" type="button" onClick={() => setSkillOpen(false)}>完成</button></div>
+          </div>
+        </Dialog>}
         <div className="session-composer-footer"><span><Terminal size={12} /> {host.id === 'demo' ? '离线演示' : alias ? 'SSH · Codex CLI' : '本机 · Codex CLI'}</span><span><Command size={11} /> Enter 发送，Shift + Enter 换行</span></div>
       </div>
     </main>

@@ -12,6 +12,46 @@ const { createWorkItems } = require('./work-items.cjs');
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+test('opt-in canonical directory serialization holds paths through aliases', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-canonical-queue-'));
+  const project = path.join(directory, 'project');
+  const alias = path.join(directory, 'same-project');
+  await fs.mkdir(project);
+  await fs.symlink(project, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const host = { id: 'local', cwd: project, serializeDirectory: true };
+  const data = { workspaces: [{ id: 'personal', taskPrefix: 'CP' }], projects: [], agents: [], squads: [], members: [], runs: [] };
+  const work = createWorkItems({ directory: path.join(directory, 'work'), getTeam: () => data, getHosts: () => [host], events: () => {} });
+  context.after(async () => { work.shutdown(); await fs.rm(directory, { recursive: true, force: true }); });
+  const launches = [];
+  const execution = createTeamExecution({ work, team: { load: () => data }, workspace: { load: () => ({ hosts: [host] }) },
+    codex: { startRun(options, emit) {
+      const id = 'run-' + launches.length;
+      let finish;
+      const completion = new Promise((resolve) => { finish = resolve; });
+      launches.push({ options, finish });
+      queueMicrotask(() => emit({ type: 'thread', runId: id, sessionId: 'session-' + id }));
+      return { id, completion };
+    } },
+  });
+  const first = work.save({ workspaceId: 'personal', title: 'Real path', hostId: host.id, directory: project });
+  const second = work.enqueue({ workspaceId: 'personal', title: 'Alias path', hostId: host.id, directory: alias });
+  const running = execution.launchWork(first.id);
+  await running.opened;
+  const deferred = await execution.launchWork(second.id).completion;
+  assert.equal(deferred.code, 'POCKET_DIRECTORY_BUSY');
+  assert.equal(work.get(second.id).status, 'queued');
+  assert.ok(work.get(second.id).dispatchRequestedAt);
+  assert.equal(launches.length, 1);
+  launches[0].finish({ status: 'succeeded' });
+  await running.completion;
+  const admitted = execution.launchWork(second.id);
+  await admitted.opened;
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].options.cwd, launches[0].options.cwd);
+  launches[1].finish({ status: 'succeeded' });
+  await admitted.completion;
+});
+
 test('only explicitly enqueued work dispatches to Codex, with restart recovery and withdrawal', async (context) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-work-queue-'));
   const team = {

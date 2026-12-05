@@ -223,3 +223,73 @@ test('SSH rules import durable history without executing their schedule on deskt
   await second.remove(rule.id);
   assert.equal(second.load().automations.length, 0);
 });
+
+test('work-backed automations keep one queued task and reconnect to its exact run after restart', async (context) => {
+  const directory = await directoryFor(context);
+  const filename = path.join(directory, 'automation.json');
+  const tasks = new Map();
+  let scheduler;
+  let launches = 0;
+  const start = () => createAutomationScheduler({ filename, launch: async (_action, run) => {
+    launches++;
+    const id = run.id;
+    tasks.set(id, { id, automationRunId: id, automationId: run.automationId, status: 'queued',
+      dispatchRequestedAt: Date.now(), workspaceId: 'personal' });
+    scheduler.observeWork([...tasks.values()]);
+    return { status: 'queued', workId: id };
+  } });
+  scheduler = start();
+  context.after(() => scheduler.shutdown());
+  scheduler.save({ id: 'work-rule', name: 'Create task', action: followup, schedule: { type: 'manual' }, execution: 'task' });
+  const { runId } = scheduler.runNow('work-rule');
+  await tick();
+  assert.equal(scheduler.load().runs[0].status, 'queued');
+  assert.equal(scheduler.load().runs[0].workId, runId);
+  assert.equal(launches, 1);
+  scheduler.shutdown();
+  scheduler = start();
+  scheduler.observeWork([...tasks.values()]);
+  await tick();
+  assert.equal(launches, 1);
+  const item = tasks.get(runId);
+  scheduler.observeWork([{ ...item, status: 'running', sessionId: 'codex-thread', dispatchRequestedAt: undefined, startedAt: Date.now() }]);
+  assert.equal(scheduler.load().runs[0].status, 'running');
+  scheduler.observeWork([{ ...item, status: 'review', sessionId: 'codex-thread' }]);
+  assert.equal(scheduler.load().runs[0].status, 'succeeded');
+  assert.equal(scheduler.load().runs[0].sessionId, 'codex-thread');
+});
+
+test('field, descendant closure, and due-date rules observe distinct work transitions', async (context) => {
+  const directory = await directoryFor(context);
+  let clock = 600_000;
+  let parent = { id: 'parent', title: 'Project goal', status: 'queued', priority: 'normal', dueAt: clock + 600_000 };
+  let child = { id: 'child', parentId: 'parent', status: 'done' };
+  let grandchild = { id: 'leaf', parentId: 'child', status: 'running' };
+  const triggers = [];
+  const scheduler = createAutomationScheduler({ filename: path.join(directory, 'automation.json'), now: () => clock,
+    launch: async (_action, run) => { triggers.push(run.trigger); return {}; } });
+  context.after(() => scheduler.shutdown());
+  function observe() { scheduler.observeWork([parent, child, grandchild]); }
+  observe();
+  scheduler.save({ name: 'Priority change', action: followup, repeatEvents: false,
+    schedule: { type: 'work-field', workId: parent.id, field: 'priority', value: 'high' } });
+  scheduler.save({ name: 'End stage', action: followup, schedule: { type: 'subtasks-completion', workId: parent.id } });
+  scheduler.save({ name: 'Before due', action: followup, schedule: { type: 'work-due', workId: parent.id, offsetMinutes: 1 } });
+  observe();
+  await tick();
+  assert.deepEqual(triggers, []);
+  clock++;
+  parent = { ...parent, priority: 'high', updatedAt: clock };
+  grandchild = { ...grandchild, status: 'canceled', updatedAt: clock };
+  observe();
+  observe();
+  await tick();
+  assert.deepEqual(triggers, ['work-field', 'subtasks-completion']);
+  parent = { ...parent, dueAt: clock + 180_000 };
+  observe();
+  clock += 120_000;
+  scheduler.refresh();
+  await tick();
+  assert.deepEqual(triggers, ['work-field', 'subtasks-completion', 'work-due']);
+  assert.equal(scheduler.load().automations.find(({ name }) => name === 'Before due').enabled, false);
+});

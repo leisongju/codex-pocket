@@ -4,12 +4,12 @@ const { parseArgs } = require('node:util')
 
 async function main() {
   const { packager } = await import('@electron/packager')
-  const { values } = parseArgs({ options: { 'electron-zip-dir': { type: 'string' } } })
+  const { values } = parseArgs({ options: { 'electron-zip-dir': { type: 'string' }, out: { type: 'string', default: 'release' } } })
   const packages = await packager({
     dir: '.',
     name: 'Codex Pocket',
     platform: 'darwin',
-    out: 'release',
+    out: values.out,
     overwrite: true,
     asar: { unpack: '**/electron/voice-helper' },
     extendInfo: 'electron/mac-voice-info.plist',

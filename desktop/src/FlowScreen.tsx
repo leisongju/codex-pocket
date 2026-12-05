@@ -13,6 +13,8 @@ import { connectTasks, copyWorkflowFromTemplate, disconnectTasks, getTaskReadine
 import type { TaskStatus, WorkflowTask } from './workflow'
 import { Dialog, errorText } from './components'
 import { RequestCard } from './Sessions'
+import { RunInspector } from './RunInspector'
+import type { RunInspectorTarget } from './RunInspector'
 import { artifactKey, artifactSources, createArtifactSource } from './sessionArtifacts'
 import './FlowScreen.css'
 
@@ -92,7 +94,7 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
   const [draft, setDraft] = useState<WorkflowTask>()
   const [busy, setBusy] = useState(false)
   const runs = workspace.runs.filter((run) => run.workflowId === flow.id)
-  const running = runs.find((run) => run.status === 'running')
+  const running = runs.find((run) => run.status === 'running' && run.runner !== 'ssh')
   const selectedRun = runs.find((run) => run.id === selectedRunId) ?? runs[0]
   const host = workspace.hosts.find((item) => item.id === flow.hostId) ?? workspace.hosts[0]
   const task = flow.tasks.find((item) => item.id === taskId) ?? flow.tasks[0]
@@ -515,11 +517,21 @@ function RunHistory({ runs, selected, directory, workspace, onSelect, onOpenThre
   runs: WorkflowRun[]; selected?: WorkflowRun; directory: string; workspace: Workspace;
   onSelect: (id: string) => void; onOpenThread: FlowProps['onOpenThread']; onOpenArtifact?: FlowProps['onOpenArtifact'];
 }) {
+  const [inspection, setInspection] = useState<{ runId: string; taskId: string }>()
   if (!selected) return <div className="center-state moderate"><History size={25} /><h2>尚无运行记录</h2><p>启动工作流后，任务结果和 Codex 会话会显示在这里。</p></div>
+  const inspectionRun = runs.find(({ id }) => id === inspection?.runId)
+  const inspectionTask = inspectionRun?.tasks.find(({ id }) => id === inspection?.taskId)
+  const target: RunInspectorTarget | undefined = inspectionRun && inspectionTask?.sessionId ? {
+    hostId: inspectionTask.executionHostId || inspectionRun.hostId,
+    directory: inspectionTask.executionDirectory || inspectionRun.directory || directory,
+    title: inspectionTask.title, sessionId: inspectionTask.sessionId, turnId: inspectionTask.turnId,
+    running: inspectionTask.status === 'running', summary: inspectionTask.resultSummary,
+    error: inspectionTask.error, usage: inspectionTask.usage,
+  } : undefined
   return <div className="run-layout">
     <div className="run-list" aria-label="历史运行">
       {runs.map((run) => <button key={run.id} className={selected.id === run.id ? 'run-entry selected' : 'run-entry'} onClick={() => onSelect(run.id)}>
-        <Activity size={16} /><span><strong>{shortDate.format(run.startedAt)}</strong><small>{recordStatus[run.status]}</small></span><ArrowRight size={13} />
+        <Activity size={16} /><span><strong>{shortDate.format(run.startedAt)}</strong><small>{recordStatus[run.status]}{run.runner === 'ssh' && ' · SSH'}</small></span><ArrowRight size={13} />
       </button>)}
     </div>
     <div className="run-details">
@@ -529,12 +541,15 @@ function RunHistory({ runs, selected, directory, workspace, onSelect, onOpenThre
         <summary><FileText size={15} /><strong>{task.title}</strong><Status state={visualStatus(task, selected.tasks)} /></summary>
         <div className="run-task-details">
           {task.error && <p className="inspector-error">{task.error}</p>}
-          {task.sessionId && <button className="button secondary compact" onClick={() => onOpenThread(task.sessionId!, task.executionHostId || selected.hostId, task.executionDirectory || selected.directory || directory)}><ArrowUpRight size={14} />打开 Codex 会话</button>}
+          {task.sessionId && <button className="button secondary compact" onClick={() => setInspection({ runId: selected.id, taskId: task.id })}>
+            <Activity size={14} />查看本次执行
+          </button>}
           <Deliverables task={task} hostId={selected.hostId} directory={selected.directory || directory} workspace={workspace} onOpen={onOpenArtifact} />
           {(selected.activity[task.id] || []).map((entry, index) => <div className="run-log" key={index}><time>{clock.format(entry.time)}</time><p>{entry.text}</p></div>)}
           {!task.sessionId && !selected.activity[task.id]?.length && <p className="quiet">暂无活动</p>}
         </div>
       </details>)}
     </div>
+    {target && <RunInspector target={target} hosts={workspace.hosts} onOpenSession={onOpenThread} onClose={() => setInspection(undefined)} />}
   </div>
 }

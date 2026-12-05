@@ -6,7 +6,7 @@ import {
 } from 'lucide-react'
 import { pocket } from './desktop'
 import type {
-  AutomationAction, AutomationDefinition, AutomationDraft, AutomationRun, AutomationSchedule, AutomationState,
+  AutomationAction, AutomationDefinition, AutomationDelivery, AutomationDraft, AutomationRun, AutomationSchedule, AutomationState,
   CodexThread, TeamData, WorkData, Workspace,
 } from './desktop'
 import { Dialog, errorText } from './components'
@@ -19,9 +19,11 @@ interface AutomationProps {
   work: WorkData
   tab?: 'all' | 'wakes'
   initialWorkId?: string
+  initialRunId?: string
   notify: (message: string) => void
   onOpenThread?: (id: string, hostId: string, directory: string) => void
   onOpenWorkflow?: (id: string, taskId?: string, runId?: string) => void
+  onOpenWork?: (id: string) => void
 }
 
 type Inputs = Pick<AutomationProps, 'workspace' | 'workspaceId' | 'team' | 'work'>
@@ -41,7 +43,14 @@ const triggerNames: Record<AutomationSchedule['type'], string> = {
   'workflow-completion': '工作流结束',
   'task-completion': '工作流任务结束',
   'work-item-completion': '工作台任务结束',
+  'work-field': '任务字段变为',
+  'subtasks-completion': '所有子任务关闭',
+  'work-due': '任务到期提醒',
 }
+const fields = { status: '状态', priority: '优先级', assignee: '负责人' } as const
+const fieldStatuses = { backlog: '待规划', queued: '待办', running: '进行中', review: '审核中', blocked: '已阻塞', done: '已完成', failed: '失败', canceled: '已取消' }
+const fieldPriorities = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
+const receiptStatus = { accepted: '已接收', ignored: '已忽略', duplicate: '重复' } as const
 const runStatus = {
   queued: '等待执行', running: '运行中', succeeded: '已完成', failed: '失败',
   interrupted: '已中断', canceled: '已取消', skipped: '已跳过',
@@ -84,6 +93,14 @@ function scheduleText(schedule: AutomationSchedule, inputs: Inputs) {
     }
     case 'work-item-completion':
       return workName(schedule.workId, inputs.work) + ' · ' + outcomeNames[schedule.status || 'done']
+    case 'work-field': {
+      const value = schedule.field === 'assignee'
+        ? [...inputs.team.agents, ...inputs.team.members, ...inputs.team.squads].find(({ id }) => id === schedule.value)?.name || (schedule.value === 'none' ? '未分配' : schedule.value)
+        : Object.entries(schedule.field === 'status' ? fieldStatuses : fieldPriorities).find(([id]) => id === schedule.value)?.[1] || schedule.value
+      return workName(schedule.workId, inputs.work) + ' · ' + fields[schedule.field] + ' → ' + value
+    }
+    case 'subtasks-completion': return workName(schedule.workId, inputs.work) + ' · 所有子任务关闭'
+    case 'work-due': return workName(schedule.workId, inputs.work) + ' · ' + (schedule.offsetMinutes ? '提前 ' + schedule.offsetMinutes + ' 分钟' : '截止时')
   }
 }
 
@@ -114,13 +131,14 @@ function Status({ status }: { status: AutomationRun['status'] }) {
   </span>
 }
 
-export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, onOpenWorkflow, ...inputs }: AutomationProps) {
+export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, onOpenThread, onOpenWorkflow, onOpenWork, ...inputs }: AutomationProps) {
   const [mode, setMode] = useState(tab)
   const kind: AutomationKind = mode === 'wakes' ? 'wake' : 'automation'
   const [state, setState] = useState<AutomationState>(emptyState)
   const [loading, setLoading] = useState(true)
   const [failure, setFailure] = useState('')
-  const [screen, setScreen] = useState<'definitions' | 'runs'>('definitions')
+  const [screen, setScreen] = useState<'definitions' | 'runs' | 'deliveries'>('definitions')
+  const [selectedRun, setSelectedRun] = useState<string>()
   const [selectedId, setSelectedId] = useState('')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
@@ -129,6 +147,7 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
   const [editor, setEditor] = useState<{ definition?: AutomationDefinition; workId?: string } | null>(null)
   const [removing, setRemoving] = useState<AutomationDefinition>()
   const initialWork = useRef<string | undefined>(undefined)
+  const routedRun = useRef<string | undefined>(undefined)
 
   useEffect(() => { setMode(tab) }, [tab])
 
@@ -160,6 +179,20 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
     setSelectedId('')
   }, [kind, inputs.workspaceId])
 
+  const routedKind = state.runs.find(({ id, workspaceId }) => id === initialRunId && (workspaceId || 'personal') === inputs.workspaceId)?.kind
+  useEffect(() => {
+    if (!initialRunId || !routedKind || routedRun.current === initialRunId) return
+    if ((routedKind === 'wake' ? 'wakes' : 'all') !== mode) {
+      setMode(routedKind === 'wake' ? 'wakes' : 'all')
+      return
+    }
+    routedRun.current = initialRunId
+    setSelectedRun(initialRunId)
+    setScreen('runs')
+    setQuery('')
+    setRunFilter('all')
+  }, [initialRunId, mode, routedKind])
+
   useEffect(() => {
     if (kind !== 'wake' || !initialWorkId || initialWork.current === initialWorkId) return
     initialWork.current = initialWorkId
@@ -181,6 +214,10 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
       (!term || [run.name, run.triggerDetail || ''].some((value) => value.toLocaleLowerCase().includes(term))))
   const selected = visible.find((rule) => rule.id === selectedId) ?? visible[0]
   const latest = selected ? runs.filter((run) => run.automationId === selected.id).slice(0, 4) : []
+  const [selectedDelivery, setSelectedDelivery] = useState<string>()
+  const deliveries = (state.deliveries || []).filter(({ workspaceId, event, action, automationId }) =>
+    workspaceId === inputs.workspaceId && (!term || [event, action, state.automations.find(({ id }) => id === automationId)?.name]
+      .some((value) => value?.toLocaleLowerCase().includes(term))))
   const createLabel = kind === 'wake' ? '新建唤醒' : '新建自动化'
 
   async function perform(action: () => Promise<void>) {
@@ -195,6 +232,18 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
       await pocket.runAutomation(definition.id)
       notify('已提交执行。')
     })
+  }
+
+  function openRun(id: string) {
+    const kind = state.runs.find((entry) => entry.id === id)?.kind
+    if (kind && (kind === 'wake' ? 'wakes' : 'all') !== mode) {
+      setMode(kind === 'wake' ? 'wakes' : 'all')
+      // Set the destination after the tab reset on mode change.
+      requestAnimationFrame(() => setScreen('runs'))
+    } else setScreen('runs')
+    setQuery('')
+    setRunFilter('all')
+    setSelectedRun(id)
   }
 
   async function save(value: Parameters<typeof pocket.saveAutomation>[0]) {
@@ -218,6 +267,8 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
           onClick={() => { setMode('wakes'); setScreen('definitions') }}>任务唤醒</button>
         <button type="button" className={screen === 'runs' ? 'active' : ''} aria-pressed={screen === 'runs'}
           onClick={() => setScreen('runs')}><History size={14} />运行记录</button>
+        <button type="button" className={screen === 'deliveries' ? 'active' : ''} aria-pressed={screen === 'deliveries'}
+          onClick={() => setScreen('deliveries')}><Webhook size={14} />Webhook 投递</button>
       </nav>
       <div className="automation-filters">
         <label className="automation-search"><Search size={14} /><input type="search" aria-label="搜索自动化" value={query}
@@ -233,7 +284,15 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
     </div>
     {failure && <p className="automation-error" role="alert"><CircleAlert size={15} />{failure}</p>}
     {loading ? <div className="center-state"><LoaderCircle size={23} className="automation-spinner" /><p>正在读取自动化</p></div> :
-      screen === 'runs' ? <RunHistory runs={visibleRuns} hosts={inputs.workspace.hosts} onOpenThread={onOpenThread} onOpenWorkflow={onOpenWorkflow} /> :
+      screen === 'runs' ? <RunHistory runs={visibleRuns} selectedRun={selectedRun} hosts={inputs.workspace.hosts}
+        onOpenThread={onOpenThread} onOpenWorkflow={onOpenWorkflow} onOpenWork={onOpenWork}
+        onOpenDelivery={(id) => { setSelectedDelivery(id); setQuery(''); setScreen('deliveries') }} /> :
+      screen === 'deliveries' ? <DeliveryHistory deliveries={deliveries} rules={state.automations} selectedId={selectedDelivery}
+        onOpenRun={openRun} busy={busy} onReplay={(id) => void perform(async () => {
+          const result = await pocket.replayAutomationDelivery(id)
+          notify('已重放投递。')
+          openRun(result.runId)
+        })} /> :
         visible.length === 0 ? <div className="center-state">
           {kind === 'wake' ? <BellRing size={24} /> : <CalendarDays size={24} />}
           <h2>{definitions.length ? '没有匹配的规则' : kind === 'wake' ? '还没有唤醒规则' : '还没有自动化'}</h2>
@@ -256,6 +315,7 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
             <dl className="automation-details">
               <div><dt>触发方式</dt><dd>{scheduleText(selected.schedule, inputs)}</dd></div>
               {'timezone' in selected.schedule && selected.schedule.timezone && <div><dt>时区</dt><dd>{selected.schedule.timezone}</dd></div>}
+              {isRepeatable(selected.schedule.type) && <div><dt>重复</dt><dd>{(selected.repeatEvents ?? selected.kind !== 'wake') ? '每次状态变化均触发' : '首次匹配后关闭规则'}</dd></div>}
               <div><dt>执行目标</dt><dd>{actionText(selected.action, inputs)}</dd></div>
               <div><dt>调度位置</dt><dd>{selected.runner === 'ssh' ? 'SSH 主机 · 常驻' : '桌面应用'}</dd></div>
               {selected.execution === 'task' && <div><dt>执行方式</dt><dd>创建任务后执行</dd></div>}
@@ -277,7 +337,7 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
             </div>
             <div className="automation-recent">
               <h3>最近运行</h3>
-              {latest.length ? latest.map((item) => <div key={item.id}><Status status={item.status} /><span>{date(item.startedAt || item.scheduledAt)}</span></div>) :
+              {latest.length ? latest.map((item) => <button type="button" className="automation-recent-run" key={item.id} onClick={() => openRun(item.id)}><Status status={item.status} /><span>{date(item.startedAt || item.scheduledAt)}</span><ArrowUpRight size={13} /></button>) :
                 <p>尚无运行记录</p>}
             </div>
           </aside>}
@@ -300,12 +360,15 @@ export function Automations({ tab = 'all', initialWorkId, notify, onOpenThread, 
   </div>
 }
 
-function RunHistory({ runs, hosts, onOpenThread, onOpenWorkflow }: {
-  runs: AutomationRun[]; hosts: Workspace['hosts']; onOpenThread?: AutomationProps['onOpenThread']; onOpenWorkflow?: AutomationProps['onOpenWorkflow'];
+function RunHistory({ runs, selectedRun, hosts, onOpenThread, onOpenWorkflow, onOpenWork, onOpenDelivery }: {
+  runs: AutomationRun[]; selectedRun?: string; hosts: Workspace['hosts']; onOpenThread?: AutomationProps['onOpenThread'];
+  onOpenWorkflow?: AutomationProps['onOpenWorkflow']; onOpenWork?: AutomationProps['onOpenWork']; onOpenDelivery: (id: string) => void;
 }) {
+  const selected = useRef<HTMLDetailsElement>(null)
+  useEffect(() => { if (selected.current) { selected.current.open = true; selected.current.scrollIntoView({ block: 'nearest' }) } }, [selectedRun, runs.some(({ id }) => id === selectedRun)])
   if (!runs.length) return <div className="center-state"><History size={25} /><h2>尚无运行记录</h2></div>
   return <div className="automation-run-list">
-    {runs.map((run) => <details className="automation-run" key={run.id}>
+    {runs.map((run) => <details className="automation-run" key={run.id} ref={run.id === selectedRun ? selected : undefined}>
       <summary>
         <ArrowDownRight size={14} /><strong>{run.name}</strong><span>{date(run.startedAt || run.scheduledAt)}</span><Status status={run.status} />
       </summary>
@@ -326,10 +389,45 @@ function RunHistory({ runs, hosts, onOpenThread, onOpenWorkflow }: {
           onClick={() => onOpenWorkflow(run.workflowId!, undefined, run.workflowRunId)}>打开工作流运行<ArrowUpRight size={13} /></button>}
         {run.sourceWorkflowId && onOpenWorkflow && <button className="button secondary compact"
           onClick={() => onOpenWorkflow(run.sourceWorkflowId!, run.sourceTaskId, run.sourceRunId)}>查看触发来源<ArrowUpRight size={13} /></button>}
+        {run.workId && onOpenWork && <button className="button secondary compact" onClick={() => onOpenWork(run.workId!)}>打开任务<ArrowUpRight size={13} /></button>}
+        {run.sourceWorkId && run.sourceWorkId !== run.workId && onOpenWork && <button className="button secondary compact" onClick={() => onOpenWork(run.sourceWorkId!)}>查看来源任务<ArrowUpRight size={13} /></button>}
+        {run.deliveryId && <button className="button secondary compact" onClick={() => onOpenDelivery(run.deliveryId!)}>查看投递<ArrowUpRight size={13} /></button>}
       </div>
     </details>)}
   </div>
 }
+
+function DeliveryHistory({ deliveries, rules, selectedId, onOpenRun, onReplay, busy }: {
+  deliveries: AutomationDelivery[]; rules: AutomationDefinition[]; selectedId?: string; busy: boolean;
+  onOpenRun: (id: string) => void; onReplay: (id: string) => void;
+}) {
+  const selected = useRef<HTMLDetailsElement>(null)
+  useEffect(() => { if (selected.current) { selected.current.open = true; selected.current.scrollIntoView({ block: 'nearest' }) } }, [selectedId, deliveries.some(({ id }) => id === selectedId)])
+  if (!deliveries.length) return <div className="center-state"><Webhook size={24} /><h2>尚无投递记录</h2></div>
+  return <div className="automation-run-list">
+    {deliveries.map((item) => {
+      const rule = rules.find(({ id }) => id === item.automationId)
+      return <details key={item.id} className="automation-run" ref={item.id === selectedId ? selected : undefined}>
+        <summary><ArrowDownRight size={14} /><strong>{rule?.name || '已移除的规则'}</strong><span>{date(item.receivedAt)}</span>
+          <span className="automation-delivery-status">{receiptStatus[item.status]}</span></summary>
+        <dl className="automation-details">
+          {item.event && <div><dt>事件</dt><dd>{item.event}</dd></div>}
+          {item.action && <div><dt>操作</dt><dd>{item.action}</dd></div>}
+          {item.idempotencyKey && <div><dt>幂等键</dt><dd>{item.idempotencyKey}</dd></div>}
+          {item.reason && <div><dt>处理说明</dt><dd>{item.reason}</dd></div>}
+          {item.replayOf && <div><dt>重放来源</dt><dd>{item.replayOf}</dd></div>}
+        </dl>
+        {item.payload !== undefined && <pre className="automation-delivery-payload">{JSON.stringify(item.payload, null, 2)}</pre>}
+        <div className="automation-actions">
+          {item.runId && <button type="button" className="button secondary compact" onClick={() => onOpenRun(item.runId!)}>查看运行<ArrowUpRight size={13} /></button>}
+          {item.status === 'accepted' && rule?.enabled && <button type="button" disabled={busy} className="button secondary compact" onClick={() => onReplay(item.id)}>重放投递</button>}
+        </div>
+      </details>
+    })}
+  </div>
+}
+
+const isRepeatable = (type: AutomationSchedule['type']) => type.endsWith('-completion') || type === 'work-field'
 
 interface FormValues {
   name: string
@@ -348,6 +446,14 @@ interface FormValues {
   triggerTask: string
   triggerWork: string
   outcome: string
+  repeatEvents: boolean
+  workField: keyof typeof fields
+  fieldValue: string
+  offsetMinutes: string
+  webhookEvent: string
+  webhookAction: string
+  webhookJsonPath: string
+  webhookEquals: string
   target: AutomationAction['type']
   flowId: string
   taskId: string
@@ -377,8 +483,16 @@ function initialValues(kind: AutomationKind, inputs: Inputs, rule?: AutomationDe
     once: localDateInput(trigger?.type === 'once' ? trigger.at : Date.now() + 3_600_000),
     triggerFlow: trigger && 'workflowId' in trigger ? trigger.workflowId : '',
     triggerTask: trigger?.type === 'task-completion' ? trigger.taskId : '',
-    triggerWork: trigger?.type === 'work-item-completion' ? trigger.workId : '',
+    triggerWork: trigger && 'workId' in trigger ? trigger.workId : '',
     outcome: trigger && 'status' in trigger ? trigger.status || '' : '',
+    repeatEvents: rule?.repeatEvents ?? kind !== 'wake',
+    workField: trigger?.type === 'work-field' ? trigger.field : 'status',
+    fieldValue: trigger?.type === 'work-field' ? trigger.value : 'done',
+    offsetMinutes: trigger?.type === 'work-due' ? String(trigger.offsetMinutes || 0) : '0',
+    webhookEvent: rule?.webhookFilter?.event || '',
+    webhookAction: rule?.webhookFilter?.action || '',
+    webhookJsonPath: rule?.webhookFilter?.jsonPath || '',
+    webhookEquals: rule?.webhookFilter?.equals || '',
     target: action?.type || (workId ? 'work' : kind === 'wake' ? 'codex' : 'workflow'),
     flowId: action?.type === 'workflow' ? action.workflowId : '',
     taskId: action?.type === 'workflow' ? action.taskId || '' : '',
@@ -405,6 +519,9 @@ function serializeSchedule(values: FormValues): AutomationSchedule {
     case 'workflow-completion': return { type, workflowId: values.triggerFlow, status }
     case 'task-completion': return { type, workflowId: values.triggerFlow, taskId: values.triggerTask, status }
     case 'work-item-completion': return { type, workId: values.triggerWork, status }
+    case 'work-field': return { type, workId: values.triggerWork, field: values.workField, value: values.fieldValue }
+    case 'subtasks-completion': return { type, workId: values.triggerWork }
+    case 'work-due': return { type, workId: values.triggerWork, offsetMinutes: Number(values.offsetMinutes) }
   }
 }
 
@@ -451,11 +568,15 @@ function AutomationEditor({
   const agents = inputs.team.agents.filter((agent) => agent.workspaceId === inputs.workspaceId)
   const triggerTasks = workflows.find((flow) => flow.id === values.triggerFlow)?.tasks ?? []
   const targetTasks = workflows.find((flow) => flow.id === values.flowId)?.tasks ?? []
-  const hasEvent = values.trigger.endsWith('-completion')
+  const hasOutcome = ['workflow-completion', 'task-completion', 'work-item-completion'].includes(values.trigger)
+  const workTrigger = ['work-item-completion', 'subtasks-completion', 'work-field', 'work-due'].includes(values.trigger)
+  const selectedWorkflow = workflows.find((flow) => flow.id === values.flowId)
   const scheduleTypes = Object.keys(triggerNames) as AutomationSchedule['type'][]
   const recurring = values.trigger === 'hourly' || values.trigger === 'daily' || values.trigger === 'weekly'
-  const canUseSshRunner = Boolean(host?.alias && (recurring || values.trigger === 'once') && values.target === 'codex' &&
-    values.execution === 'run' && !values.agentId && !values.projectId)
+  const canUseSshRunner = Boolean((recurring || values.trigger === 'once') && values.execution === 'run' && (
+    (values.target === 'codex' && host?.alias && !values.agentId && !values.projectId) ||
+    (values.target === 'workflow' && selectedWorkflow && inputs.workspace.hosts.some((entry) => entry.id === selectedWorkflow.hostId && entry.alias))
+  ))
   const installedInSsh = definition?.runner === 'ssh'
 
   useEffect(() => {
@@ -484,7 +605,7 @@ function AutomationEditor({
     const selectedSession = sessions.find((session) => session.id === values.sessionId)
     const action = serializeAction({ ...values, directory: values.directory || selectedSession?.cwd || '' })
     if (kind === 'wake' && action.type === 'codex' && !action.sessionId) { setFailure('请选择要唤醒的 Codex 会话。'); return }
-    if (values.runner === 'ssh' && !canUseSshRunner) { setFailure('SSH 常驻调度需要定时、远端主机和直接运行的 Codex 会话。'); return }
+    if (values.runner === 'ssh' && !canUseSshRunner) { setFailure('SSH 常驻调度需要定时规则和远端 Codex 会话或单主机工作流。'); return }
     setBusy(true)
     try {
       draftId.current ??= crypto.randomUUID()
@@ -492,7 +613,10 @@ function AutomationEditor({
         id: draftId.current, name: values.name.trim(), kind, enabled: values.enabled, workspaceId: inputs.workspaceId,
         execution: kind === 'wake' ? 'run' : values.execution, projectId: values.projectId || undefined,
         agentId: action.type === 'codex' ? values.agentId || undefined : undefined,
-        schedule, action, runner: values.runner,
+        schedule, action, runner: values.runner, repeatEvents: isRepeatable(values.trigger) ? values.repeatEvents : undefined,
+        webhookFilter: values.trigger === 'webhook' ? {
+          event: values.webhookEvent, action: values.webhookAction, jsonPath: values.webhookJsonPath, equals: values.webhookEquals,
+        } : undefined,
       })
     } catch (error) {
       setFailure(errorText(error))
@@ -565,15 +689,46 @@ function AutomationEditor({
         <option value="">选择任务</option>
         {triggerTasks.map((task) => <option key={task.id} value={task.id}>{task.title}</option>)}
       </select></label>}
-      {values.trigger === 'work-item-completion' && <label>来源任务<select required value={values.triggerWork} onChange={(event) => change('triggerWork', event.target.value)}>
+      {workTrigger && <label>{values.trigger === 'subtasks-completion' ? '父任务' : '来源任务'}<select required value={values.triggerWork} onChange={(event) => change('triggerWork', event.target.value)}>
         <option value="">选择工作台任务</option>
         {workItems.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
       </select></label>}
-      {hasEvent && <label>来源结果<select value={values.outcome} onChange={(event) => change('outcome', event.target.value)}>
+      {hasOutcome && <label>来源结果<select value={values.outcome} onChange={(event) => change('outcome', event.target.value)}>
         <option value="">成功</option>
         {eventOutcomes(values.trigger).slice(1).map((value) => <option key={value} value={value}>{outcomeNames[value]}</option>)}
       </select></label>}
-      {values.trigger === 'webhook' && <p>保存后可从规则详情复制本机 Webhook 地址。</p>}
+      {values.trigger === 'work-field' && <div className="automation-form-row">
+        <label>跟踪字段<select value={values.workField} onChange={(event) => {
+          const workField = event.target.value as FormValues['workField']
+          setValues((current) => ({ ...current, workField, fieldValue: workField === 'status' ? 'done' : workField === 'priority' ? 'high' : 'none' }))
+        }}>{Object.entries(fields).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+        <label>变为<select value={values.fieldValue} onChange={(event) => change('fieldValue', event.target.value)}>
+          {values.workField === 'assignee' ? <>
+            <option value="none">未分配</option>
+            {[...agents, ...inputs.team.members.filter(({ workspaceId }) => workspaceId === inputs.workspaceId),
+              ...inputs.team.squads.filter(({ workspaceId }) => workspaceId === inputs.workspaceId)].map(({ id, name }) =>
+              <option key={id} value={id}>{name}</option>)}
+          </> : Object.entries(values.workField === 'status' ? fieldStatuses : fieldPriorities).map(([id, label]) =>
+            <option key={id} value={id}>{label}</option>)}
+        </select></label>
+      </div>}
+      {values.trigger === 'subtasks-completion' && <p>所有层级的子任务均完成或取消后触发。</p>}
+      {values.trigger === 'work-due' && <label>截止前分钟数<input type="number" min={0} max={525600} required value={values.offsetMinutes}
+        onChange={(event) => change('offsetMinutes', event.target.value)} /></label>}
+      {isRepeatable(values.trigger) && <label className="automation-check"><input type="checkbox" checked={values.repeatEvents}
+        onChange={(event) => change('repeatEvents', event.target.checked)} />每次满足条件时触发</label>}
+      {values.trigger === 'webhook' && <>
+        <p>保存后可复制本机 Webhook 地址。发送方可用 Idempotency-Key 防止重试重复执行。</p>
+        <div className="automation-form-row">
+          <label>事件（可选）<input maxLength={200} value={values.webhookEvent} onChange={(event) => change('webhookEvent', event.target.value)} /></label>
+          <label>操作（可选）<input maxLength={200} value={values.webhookAction} onChange={(event) => change('webhookAction', event.target.value)} /></label>
+        </div>
+        <div className="automation-form-row">
+          <label>JSON 字段（可选）<input maxLength={200} placeholder="build.status" value={values.webhookJsonPath}
+            onChange={(event) => change('webhookJsonPath', event.target.value)} /></label>
+          <label>等于<input maxLength={200} placeholder="success" value={values.webhookEquals} onChange={(event) => change('webhookEquals', event.target.value)} /></label>
+        </div>
+      </>}
     </fieldset>
 
     <fieldset className="automation-fieldset">
@@ -639,7 +794,9 @@ function AutomationEditor({
       onChange={(event) => change('runner', event.target.value === 'ssh' ? 'ssh' : 'desktop')}>
       <option value="desktop">桌面应用</option>
       <option value="ssh" disabled={!canUseSshRunner}>SSH 主机常驻</option>
-    </select>{values.runner === 'ssh' && <small>使用已登录的远端 Codex CLI。主机需要 Linux、Python 3 和启用 linger 的 systemd 用户服务。</small>}</label>}
+    </select>{values.runner === 'ssh' && <small>使用已登录的远端 Codex CLI。主机需要 Linux、Python 3 和启用 linger 的 systemd 用户服务。
+      {values.target === 'workflow' && ' 所选节点须在同一主机执行且无需人工验收。'}
+    </small>}</label>}
 
     <label className="automation-check"><input type="checkbox" checked={values.enabled} onChange={(event) => change('enabled', event.target.checked)} />启用规则</label>
     {failure && <p className="automation-error" role="alert">{failure}</p>}

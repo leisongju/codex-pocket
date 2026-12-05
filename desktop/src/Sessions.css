@@ -749,3 +749,32 @@
 @media (prefers-reduced-motion: reduce) {
   .session-spin { animation: none; }
 }
+.session-agent-starters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 9px 10px 0;
+}
+.session-agent-starters .session-quiet { border: 1px solid var(--session-border); }
+.session-skill-picker { max-height: min(67vh, 580px); overflow: auto; }
+.session-skill-choice {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 8px;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-align: left;
+}
+.session-skill-choice[aria-pressed="true"] { color: var(--accent); background: var(--surface); }
+.session-skill-choice > span { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.session-skill-choice small { color: var(--muted); }
+.app-dialog:has(.run-inspector) { width: min(760px, 100%); }
+.run-inspector { display: grid; gap: 10px; padding: 13px; color: var(--body-text); }
+.run-inspector-toolbar { display: flex; gap: 7px; align-items: center; }
+.run-inspector-toolbar > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-inspector-error { color: var(--danger); }
+.run-inspector-event { padding: 9px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
+.run-inspector-event > small { display: block; color: var(--muted); margin-bottom: 5px; }
+.run-inspector-event pre { margin: 0; max-height: 280px; overflow: auto; white-space: pre-wrap; }

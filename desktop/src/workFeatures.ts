@@ -1,0 +1,109 @@
+import type { LocalProject, WorkItem, WorkPriority, WorkStatus } from './desktop'
+
+export const projectStates = { planned: '计划中', in_progress: '进行中', paused: '已暂停', completed: '已完成', canceled: '已取消' }
+
+export type ProjectState = keyof typeof projectStates
+export interface WorkFilters {
+  view: string
+  format: 'board' | 'list'
+  query: string
+  priority: string
+  assignee: string
+  status: string
+  label: string
+  due: string
+  sort: 'manual' | 'recent' | 'priority' | 'due'
+}
+export interface SavedWorkView extends WorkFilters { id: string; name: string }
+
+export const defaultWorkFilters: WorkFilters = {
+  view: 'all', format: 'board', query: '', priority: '', assignee: '', status: '', label: '', due: '', sort: 'manual',
+}
+
+export function loadLocalWork<T>(key: string, fallback: T): T {
+  try { return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback }
+  catch { return fallback }
+}
+
+export function saveLocalWork<T>(key: string, value: T) {
+  try { localStorage.setItem(key, JSON.stringify(value)) }
+  catch { /* The workspace remains usable with an in-memory preference. */ }
+}
+
+function normalizedText(value: string) { return value.normalize('NFKC').toLocaleLowerCase() }
+
+export function workSearchScore(query: string, fields: string[]) {
+  const terms = normalizedText(query).trim().split(/\s+/).filter(Boolean)
+  if (!terms.length) return 0
+  const normalized = fields.map(normalizedText)
+  let score = 0
+  for (const term of terms) {
+    const index = normalized.findIndex((value) => value.includes(term))
+    if (index === -1) return -1
+    const value = normalized[index]
+    score += (fields.length - index) * 10 + (value === term ? 7 : value.startsWith(term) ? 4 : 1)
+  }
+  return score
+}
+
+function searchSnippet(value: string, query: string) {
+  const compact = value.replace(/\s+/g, ' ').trim()
+  const term = normalizedText(query).trim().split(/\s+/).find((entry) => normalizedText(compact).includes(entry))
+  const start = term ? Math.max(0, normalizedText(compact).indexOf(term) - 22) : 0
+  return (start ? '…' : '') + compact.slice(start, start + 100) + (compact.length > start + 100 ? '…' : '')
+}
+
+export function searchWorkItems(items: readonly WorkItem[], prefix: string, query: string, options: {
+  projects?: readonly LocalProject[]; names?: ReadonlyMap<string, string>; limit?: number
+} = {}) {
+  const projects = new Map(options.projects?.map((project) => [project.id, project.name]))
+  return items.map((item) => {
+    const label = `${prefix}-${item.number}`
+    const project = projects.get(item.projectId || '') || ''
+    const assignee = options.names?.get(item.assignee?.id || '') || ''
+    const score = workSearchScore(query, [label, item.title, project, item.labels.join(' '), assignee, item.description, item.summary || ''])
+    const snippet = searchSnippet([item.description, item.summary].filter(Boolean).join(' '), query)
+    return { item, label, snippet, score, project }
+  }).filter(({ score }) => score >= 0)
+    .sort((a, b) => b.score - a.score || b.item.updatedAt - a.item.updatedAt || b.item.number - a.item.number)
+    .slice(0, options.limit)
+}
+
+export function workBoardLane(item: WorkItem, blocked?: boolean): WorkStatus {
+  if (item.status === 'failed' || (blocked && (item.status === 'queued' || item.status === 'claimed'))) return 'blocked'
+  return item.status === 'claimed' ? 'queued' : item.status
+}
+
+export function unresolvedWorkDependencies(item: WorkItem, itemsById: ReadonlyMap<string, WorkItem>) {
+  return (item.dependencies || []).filter((id) => {
+    const status = itemsById.get(id)?.status
+    return status !== 'done' && !(item.allowCanceledDependencies && status === 'canceled')
+  })
+}
+
+const priorityRank: Record<WorkPriority, number> = { urgent: 4, high: 3, normal: 2, low: 1, none: 0 }
+
+export function sortWorkItems(items: readonly WorkItem[], sort: WorkFilters['sort']) {
+  const recent = (a: WorkItem, b: WorkItem) => b.updatedAt - a.updatedAt || b.number - a.number
+  return [...items].sort((a, b) => {
+    if (sort === 'priority') return priorityRank[b.priority] - priorityRank[a.priority] || recent(a, b)
+    if (sort === 'due') return (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || recent(a, b)
+    if (sort === 'manual') return (a.position ?? Infinity) - (b.position ?? Infinity) || recent(a, b)
+    return recent(a, b)
+  })
+}
+
+export function reorderWorkLane(ids: readonly string[], id: string, target?: string, after = false) {
+  if (!ids.includes(id) || id === target || (target && !ids.includes(target))) return
+  const order = ids.filter((entry) => entry !== id)
+  const index = target ? order.indexOf(target) + Number(after) : order.length
+  order.splice(index, 0, id)
+  return order.some((entry, at) => entry !== ids[at]) ? order : undefined
+}
+
+export function dueFilterMatches(item: WorkItem, filter: string, now = Date.now()) {
+  if (filter === 'none') return !item.dueAt
+  if (filter === 'overdue') return !!item.dueAt && item.dueAt < now && item.status !== 'done' && item.status !== 'canceled'
+  if (filter === 'week') return !!item.dueAt && item.dueAt >= now && item.dueAt <= now + 7 * 86400000
+  return true
+}

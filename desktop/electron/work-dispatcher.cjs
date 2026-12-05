@@ -5,6 +5,7 @@ function createWorkDispatcher({ work, launchWork, dispatchBlock = () => undefine
   let scheduled = false;
   let closed = false;
   const priority = { urgent: 4, high: 3, normal: 2, low: 1, none: 0 };
+  const deferred = new Set(['POCKET_SESSION_BUSY', 'POCKET_OFFLINE_BEFORE_SUBMISSION', 'POCKET_DIRECTORY_BUSY']);
 
   function pending(item) {
     return item?.status === 'queued' &&
@@ -40,13 +41,13 @@ function createWorkDispatcher({ work, launchWork, dispatchBlock = () => undefine
           continue;
         }
         // If Codex previously reported an external active turn, retry on the next periodic check.
-        if (item.queueReason === '等待原会话空闲' && Date.now() < (item.retryAfter || 0)) {
+        if (Date.now() < (item.retryAfter || 0)) {
           active.delete(item.id);
           continue;
         }
         const run = launchWork(item.id);
         void Promise.resolve(run.completion).then(
-          (result) => { if (result?.code !== 'POCKET_SESSION_BUSY') fail(item, result?.error || 'Codex 未确认任务开始。'); },
+          (result) => { if (!deferred.has(result?.code)) fail(item, result?.error || 'Codex 未确认任务开始。'); },
           (error) => fail(item, error),
         ).finally(() => {
           active.delete(item.id);

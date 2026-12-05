@@ -1,3 +1,5 @@
+import type { CodexRunUsage } from './desktop'
+
 export type TaskStatus =
   | 'backlog'
   | 'ready'
@@ -11,6 +13,8 @@ export type TaskStatus =
 export interface TaskRun {
   runId?: string
   sessionId?: string
+  turnId?: string
+  usage?: CodexRunUsage
   executionHostId?: string
   executionDirectory?: string
   resultSummary?: string
@@ -132,6 +136,7 @@ export function resetWorkflowTask(task: WorkflowTask): WorkflowTask {
     error: undefined, runId: undefined, sessionId: undefined, attempts: undefined,
     resultSummary: undefined, finishedAt: undefined, workflowRunId: undefined,
     executionHostId: undefined, executionDirectory: undefined, awaitingApproval: undefined,
+    turnId: undefined, usage: undefined,
   }
 }
 
@@ -341,6 +346,8 @@ export async function runWorkflow(
       status: 'running',
       attempts: (task.attempts ?? 0) + 1,
       runId: undefined,
+      turnId: undefined,
+      usage: undefined,
       resultSummary: undefined,
       finishedAt: undefined,
       awaitingApproval: undefined,

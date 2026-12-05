@@ -4,6 +4,7 @@ const { constants } = require('node:fs');
 const { open, realpath } = require('node:fs/promises');
 const path = require('node:path');
 const { readRemoteRolloutTail } = require('./codex-transport.cjs');
+const { normalizeUsage, usageDifference } = require('./codex-extras.cjs');
 
 const tailLimit = 2 * 1024 * 1024;
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -55,16 +56,34 @@ function timestamp(value) {
 }
 
 function readRolloutProfile(data) {
-  const result = { settings: {}, contextUsage: null, turnTimes: new Map() };
+  const result = { settings: {}, contextUsage: null, turnTimes: new Map(), turnUsages: new Map() };
   if (!data?.length) return result;
   const lines = data.toString('utf8').split('\n');
   let foundSettings = false;
+  let turnUsage;
   for (let index = lines.length - 1; index >= 0; index--) {
     const line = lines[index];
     if (!/"(?:token_count|turn_context|task_started|task_complete|turn_started|turn_completed|turn_aborted)"/.test(line)) continue;
     let event;
     try { event = JSON.parse(line); } catch { continue; }
     const payload = event?.payload;
+    if (event?.type === 'event_msg' && payload) {
+      if (['task_complete', 'turn_completed', 'turn_aborted'].includes(payload.type)) {
+        turnUsage = typeof payload.turn_id === 'string' ? { id: payload.turn_id } : undefined;
+      } else if (payload.type === 'token_count' && turnUsage && (!payload.turn_id || payload.turn_id === turnUsage.id)) {
+        const total = normalizeUsage(payload.info?.total_token_usage);
+        if (total) {
+          turnUsage.end ??= total;
+          turnUsage.start = usageDifference(total, normalizeUsage(payload.info?.last_token_usage));
+        }
+      } else if (['task_started', 'turn_started'].includes(payload.type)) {
+        if (turnUsage && turnUsage.id === payload.turn_id) {
+          const usage = usageDifference(turnUsage.end, turnUsage.start);
+          if (usage) result.turnUsages.set(turnUsage.id, usage);
+        }
+        turnUsage = undefined;
+      }
+    }
     if (event?.type === 'turn_context' && !foundSettings && payload) {
       foundSettings = true;
       result.settings = normalizeThreadSettings({

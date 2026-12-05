@@ -12,6 +12,7 @@ const { describeThread, describeItem, describeTurnTimes, normalizeInputs } = req
 const { lookupRolloutProfile, normalizeContextUsage, normalizeThreadSettings, settingsPatch } =
   require('./codex-thread-profile.cjs');
 const { queueRecovery } = require('./codex-queue-recovery.cjs');
+const { connectionFailure, nativeRateLimits, normalizeUsage, queueDraft, usageDifference } = require('./codex-extras.cjs');
 const { artifactType } = require('./artifact-types.cjs');
 
 const requestMethods = new Set([
@@ -64,6 +65,7 @@ function queueCard(entry, uncertain = false) {
     text: input.filter((part) => part.type === 'text').map((part) => part.text).join('\n'),
     attachmentCount: input.filter((part) => part.type !== 'text').length,
     ...(uncertain ? { uncertain: true } : {}),
+    ...(entry.editState === 'removed' ? { editable: true } : {}),
   };
 }
 
@@ -175,7 +177,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       status,
       ...(run.connectionLost ? { connectionLost: true } : {}),
       error: error?.message ?? error ?? null,
-      ...(error?.code === 'POCKET_SESSION_BUSY' ? { code: error.code } : {}),
+      ...(typeof error?.code === 'string' && error.code.startsWith('POCKET_') ? { code: error.code } : {}),
+      ...(run.usage ? { usage: run.usage } : {}),
       output: run.finalOutput || run.lastOutput || '',
       itemId: run.finalItemId || run.lastItemId || null,
       turnId: run.turnId,
@@ -194,7 +197,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     for (const run of runs.values()) {
       if (run.connection === connection) {
         run.connectionLost = !!run.sessionId && !!(run.turnId || run.starting);
-        finish(run, 'failed', error);
+        finish(run, 'failed', host && !run.connectionLost ? offlineBeforeSubmission(error) : error);
       }
     }
     for (const [id, request] of pendingRequests) {
@@ -249,6 +252,14 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     if (threadId) {
       const profile = threadProfile(connection, threadId);
       if (method === 'thread/tokenUsage/updated') {
+        const total = normalizeUsage(params.tokenUsage?.total);
+        const previousTotal = profile.totalUsage;
+        if (total) profile.totalUsage = total;
+        if (run && params.turnId && (run.turnId === params.turnId || run.starting && !run.turnId && profile.activeTurnId === params.turnId)) {
+          const last = normalizeUsage(params.tokenUsage?.last);
+          run.usageBase ||= usageDifference(total, last) || previousTotal;
+          run.usage = usageDifference(total, run.usageBase) || run.usage;
+        }
         const contextUsage = normalizeContextUsage(params.tokenUsage);
         if (contextUsage) {
           profile.contextUsage = contextUsage;
@@ -560,6 +571,15 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return models;
   }
 
+  async function readRateLimits({ host: rawHost } = {}) {
+    const connection = await acquire(normalizeHost(rawHost));
+    return nativeRateLimits(await connection.request('account/rateLimits/read', {}));
+  }
+
+  function offlineBeforeSubmission(error) {
+    return connectionFailure(error) ? Object.assign(new Error(error.message), { code: 'POCKET_OFFLINE_BEFORE_SUBMISSION' }) : error;
+  }
+
   async function beginRun(run, input, options) {
     if (run.cancelRequested) return finish(run, 'canceled');
     const connection = await acquire(run.host);
@@ -592,12 +612,18 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     run.starting = true;
     const patch = settingsPatch(options);
     const formerSettings = threadProfile(connection, run.sessionId).settings;
-    const { turn } = await connection.request('turn/start', {
-      threadId: run.sessionId,
-      clientUserMessageId: run.id,
-      input,
-      ...patch,
-    });
+    let turn;
+    try {
+      ({ turn } = await connection.request('turn/start', {
+        threadId: run.sessionId,
+        clientUserMessageId: run.id,
+        input,
+        ...patch,
+      }));
+    } catch (error) {
+      if (connectionFailure(error) || /request timed out/i.test(error?.message || '')) run.connectionLost = true;
+      throw error;
+    }
     if (Object.keys(patch).length && threadProfile(connection, run.sessionId).settings === formerSettings) {
       publishSettings(connection, run.host, run.sessionId, patch);
     }
@@ -611,10 +637,10 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
-  function startRun({ prompt, cwd, sessionId, model, effort, tier, host: rawHost, images = [] } = {}, handler) {
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
-    const input = normalizeInputs(prompt, images);
+    const input = normalizeInputs(prompt, images, skills);
     const existingId = sessionId ? requireThreadId(sessionId) : null;
     if (findRun(host, existingId)) throw busySession();
     const directory = existingId && !cwd ? undefined : directoryPath(cwd, host);
@@ -628,8 +654,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     runs.set(id, run);
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
-      beginRun(run, input, { model, effort, tier }).catch((error) =>
-        finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed', error));
+      beginRun(run, input, { model, effort, tier, instructions }).catch((error) =>
+        finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
+          host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
     });
     return { id, completion };
   }
@@ -687,6 +714,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       ...(cwd ? { cwd } : {}),
       ...patch,
       ...(effort ? { config: { model_reasoning_effort: effort } } : {}),
+      ...(typeof options.instructions === 'string' && options.instructions.trim()
+        ? { developerInstructions: options.instructions.slice(0, 64000) } : {}),
     });
     const { thread } = response;
     (connection.ownedThreads ??= new Set()).add(thread.id);
@@ -778,12 +807,30 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return activeTurnId;
   }
 
-  async function inspectExecution({ id, host: rawHost, turnId } = {}) {
+  async function turnForExecution(connection, threadId, executionId) {
+    if (typeof executionId !== 'string' || !executionId) return undefined;
+    for (let page = 0, cursor; page < 5; page++) {
+      const { data, nextCursor } = await connection.request('thread/items/list', {
+        threadId, limit: 100, sortDirection: 'desc', ...(cursor ? { cursor } : {}),
+      });
+      const accepted = data?.find(({ item }) => item?.type === 'userMessage' &&
+        (item.clientId || item.clientUserMessageId) === executionId);
+      if (accepted?.turnId) return accepted.turnId;
+      if (!nextCursor || nextCursor === cursor) break;
+      cursor = nextCursor;
+    }
+  }
+
+  async function inspectExecution({ id, host: rawHost, turnId, executionId } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
     const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
     const metadata = describeThread(thread, host);
+    if (!turnId && executionId) {
+      turnId = await turnForExecution(connection, threadId, executionId).catch(() => undefined);
+      if (!turnId) return { status: 'unknown', cwd: metadata.cwd };
+    }
     if (!turnId) return { status: metadata.status === 'active' ? 'running' : 'unknown', cwd: metadata.cwd };
 
     let found;
@@ -827,18 +874,56 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         }
       }
     }
-    return { status, cwd: metadata.cwd, turnId, error: found?.error?.message, output };
+    let usage;
+    if (['succeeded', 'canceled', 'failed'].includes(status) && thread.path && connection.info?.codexHome) {
+      const profile = await lookupRolloutProfile({ thread, host, codexHome: connection.info.codexHome, config: await getConfig() });
+      usage = profile?.turnUsages.get(turnId);
+    }
+    return { status, cwd: metadata.cwd, turnId, error: found?.error?.message, output, usage };
   }
 
-  async function enqueueTurn({ id, host: rawHost, prompt, images = [], mode = 'queue', ...options } = {}) {
+  async function readRunDetails({ id, host: rawHost, turnId, cursor, limit = 80 } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
-    const input = normalizeInputs(prompt, images);
+    const exact = requireThreadId(turnId);
+    const connection = await acquire(host);
+    const size = pageSize(limit, 80, 160);
+    if (!String(cursor ?? '').startsWith('run-legacy:')) {
+      try {
+        const [{ thread }, result] = await Promise.all([
+          connection.request('thread/read', { threadId, includeTurns: false }),
+          connection.request('thread/items/list', {
+            threadId, turnId: exact, limit: size, sortDirection: 'desc', ...(cursor ? { cursor } : {}),
+          }),
+        ]);
+        const { data, nextCursor } = verifyPage(result, 'thread/items/list');
+        return { thread: describeConnectionThread(thread, host, connection),
+          messages: data.filter((entry) => entry.turnId === exact).reverse().map((entry) => describeItem(entry.item, entry)).filter(Boolean),
+          nextCursor: nextCursor && nextCursor !== cursor ? nextCursor : null };
+      } catch (error) {
+        if (!missingMethod(error) && !/paginated history|legacy history/i.test(error.message)) throw error;
+      }
+    }
+    const { thread } = await connection.request('thread/read', { threadId, includeTurns: true });
+    const turn = thread.turns?.find((item) => item.id === exact);
+    const items = turn?.items ?? [];
+    const offset = Number.parseInt(String(cursor ?? '').replace('run-legacy:', ''), 10) || 0;
+    const end = Math.max(0, items.length - Math.max(0, offset));
+    const start = Math.max(0, end - size);
+    return { thread: describeConnectionThread(thread, host, connection), status: turn?.status,
+      messages: items.slice(start, end).map((item) => describeItem(item, { turnId: exact, ...describeTurnTimes(turn) })).filter(Boolean),
+      nextCursor: start ? 'run-legacy:' + (items.length - start) : null };
+  }
+
+  async function enqueueTurn({ id, host: rawHost, prompt, images = [], skills = [], mode = 'queue', ...options } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const input = normalizeInputs(prompt, images, skills);
     const patch = settingsPatch(options);
     const hasSettings = Object.keys(patch).length > 0;
     const connection = await acquire(host);
     if (threadAccess(host, connection, threadId) === 'queueOnly') {
-      if (mode !== 'queue' || images.length || hasSettings) {
+      if (mode !== 'queue' || images.length || skills.length || hasSettings) {
         throw new Error('共享 Codex 服务未连接时，该会话仅支持排队发送文字。');
       }
       if (Buffer.byteLength(prompt) > 32_000) throw new Error('排队的文字消息不能超过 32 KB。');
@@ -1015,6 +1100,55 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return result;
   }
 
+  async function editQueued({ id, host: rawHost, queuedSubmissionId } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const submission = requireSubmissionId(queuedSubmissionId);
+    const submissionId = submission.startsWith('held:') ? requireSubmissionId(submission.slice(5)) : submission;
+    const key = JSON.stringify([host, threadId, submissionId]);
+    if (pendingPromotions.has(key)) throw new Error('正在处理这条排队消息。');
+    pendingPromotions.add(key);
+    try {
+      const recovery = await recoveryFor(host, threadId);
+      if (!recovery) throw new Error('无法保存排队消息草稿。');
+      if (submission !== submissionId) {
+        const held = (await recovery.list()).find((entry) => entry.id === submissionId && entry.editState === 'removed');
+        if (!held) throw new Error('撤回结果待确认。请先核对会话，避免重复发送。');
+        return { status: 'edited', editId: submissionId, ...queueDraft(held) };
+      }
+      const connection = await acquire(host);
+      requireControl(host, connection, threadId);
+      const entry = await findQueued(connection, threadId, submissionId);
+      if (!entry?.clientUserMessageId) throw new Error('消息已离开队列或无法确认其原始输入。');
+      const draft = queueDraft(entry);
+      await recovery.retain({ ...entry, editState: 'removing' });
+      const result = await connection.request('thread/queue/delete', { threadId, queuedSubmissionId: submissionId }).catch(() => null);
+      if (result?.deleted !== true) {
+        if (result?.deleted === false) {
+          await recovery.remove(submissionId);
+          throw new Error('这条消息已离开队列，未取回草稿。');
+        }
+        return { status: 'uncertain', note: '撤回结果待确认。原消息已保留，请刷新队列后核对。' };
+      }
+      await recovery.retain({ ...entry, editState: 'removed' });
+      return { status: 'edited', editId: submissionId, ...draft };
+    } finally {
+      pendingPromotions.delete(key);
+      publish({ type: 'sessionChanged', method: 'thread/queue/changed', sessionId: threadId, host });
+    }
+  }
+
+  async function ackQueuedEdit({ id, host: rawHost, editId } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const submissionId = requireSubmissionId(editId);
+    const recovery = await recoveryFor(host, threadId);
+    const entry = (await recovery?.list() ?? []).find((item) => item.id === submissionId && item.editState === 'removed');
+    if (entry) await recovery.remove(submissionId);
+    publish({ type: 'sessionChanged', method: 'thread/queue/changed', sessionId: threadId, host });
+    return !!entry;
+  }
+
   async function cancelThread({ id, host: rawHost, expectedTurnId } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
@@ -1103,7 +1237,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     listThreads,
     listSkills,
     readThread,
+    readRunDetails,
     inspectExecution,
+    readRateLimits,
     listModels,
     startRun,
     updateThreadSettings,
@@ -1113,6 +1249,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     listQueue,
     cancelThread,
     deleteQueued,
+    editQueued,
+    ackQueuedEdit,
     activeRuns,
     waitRun,
     respondToRequest,

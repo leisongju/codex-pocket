@@ -6,6 +6,9 @@ const collections = {
   workspace: 'workspaces', project: 'projects', agent: 'agents', squad: 'squads', member: 'members',
 }
 const roles = new Set(['owner', 'admin', 'member'])
+const projectStatuses = new Set(['planned', 'in_progress', 'paused', 'completed', 'canceled'])
+const priorities = new Set(['none', 'low', 'normal', 'high', 'urgent'])
+const stages = new Set(['backlog', 'queued', 'running', 'review', 'blocked', 'done'])
 const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 
 function label(value, length = 120) {
@@ -15,6 +18,15 @@ function label(value, length = 120) {
 function identifier(value) {
   if (typeof value !== 'string' || !safeId.test(value)) throw new Error('标识格式无效。')
   return value
+}
+
+function skillReferences(value, host) {
+  const isAbsolute = host.alias ? path.posix.isAbsolute : path.isAbsolute
+  return (Array.isArray(value) ? value : []).slice(0, 20).flatMap((entry) => {
+    const name = label(entry?.name, 128)
+    const filename = label(entry?.path, 3000)
+    return name && isAbsolute(filename) && !/[\r\n\0]/.test(filename) ? [{ name, path: filename }] : []
+  })
 }
 
 function workspaceOwner(workspaceId) {
@@ -153,9 +165,25 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           if (defaultAgentId && !data.agents.some((agent) => agent.id === defaultAgentId && agent.workspaceId === workspaceId)) {
             throw new Error('默认 Agent 必须属于当前工作区。')
           }
+          const stageHandoffs = {}
+          for (const stage of stages) {
+            const rule = record.stageHandoffs?.[stage]
+            if (!rule) continue
+            const assignee = rule.assignee
+            const assignees = { agent: data.agents, member: data.members, squad: data.squads }
+            if (assignee && (!Object.hasOwn(assignees, assignee.kind) || !assignees[assignee.kind].some((entry) =>
+              entry.id === assignee.id && entry.workspaceId === workspaceId))) throw new Error('阶段接手人必须属于当前工作区。')
+            stageHandoffs[stage] = { assignee, instructions: label(rule.instructions, 12000) || undefined,
+              next: stages.has(rule.next) ? rule.next : undefined, returnTo: stages.has(rule.returnTo) ? rule.returnTo : undefined,
+              autoDispatch: rule.autoDispatch === true && ['agent', 'squad'].includes(assignee?.kind) || undefined }
+          }
           result = { ...base, description, hostId, directory, color, defaultAgentId, goal: label(record.goal, 24000) || undefined,
             dueAt: Number.isSafeInteger(record.dueAt) && record.dueAt > 0 ? record.dueAt : undefined,
             maxConcurrent: Number.isSafeInteger(record.maxConcurrent) && record.maxConcurrent >= 1 && record.maxConcurrent <= 64 ? record.maxConcurrent : undefined,
+            status: projectStatuses.has(record.status) ? record.status : undefined,
+            priority: priorities.has(record.priority) ? record.priority : undefined,
+            stageHandoffs: Object.keys(stageHandoffs).length ? stageHandoffs : undefined,
+            serializeDirectory: record.serializeDirectory === true || undefined,
             environments: environments.length ? environments : undefined }
         } else {
           const ownerId = record.ownerId || prior?.ownerId || workspaceOwner(workspaceId).id
@@ -166,8 +194,14 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           if (projectId && !data.projects.some((project) => project.id === projectId && project.workspaceId === workspaceId)) {
             throw new Error('Agent 项目必须属于当前工作区。')
           }
+          const starters = (Array.isArray(record.starters) ? record.starters : []).slice(0, 16).map((entry) => ({
+            label: label(entry?.label, 80), prompt: label(entry?.prompt, 16000),
+          })).filter((entry) => entry.label && entry.prompt)
+          const skills = skillReferences(record.skills, host)
           result = { ...base, description, hostId, directory, role: label(record.role), instructions: label(record.instructions, 30000),
-            model: label(record.model) || undefined, ownerId, projectId }
+            model: label(record.model) || undefined, effort: label(record.effort, 40) || undefined, tier: label(record.tier, 40) || undefined,
+            starters: starters.length ? starters : undefined, skills: skills.length ? skills : undefined, ownerId, projectId,
+            chat: prior?.chat?.hostId === hostId ? prior.chat : undefined }
         }
       } else if (kind === 'squad') {
         const leadId = identifier(record.leadId)
@@ -175,7 +209,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
         if (!agentIds.every((agentId) => data.agents.some((agent) => agent.id === agentId && agent.workspaceId === workspaceId))) {
           throw new Error('小队成员必须属于此工作区。')
         }
-        result = { ...base, description, leadId, agentIds }
+        result = { ...base, description, leadId, agentIds, instructions: label(record.instructions, 30000) || undefined }
       } else {
         const role = id === workspaceOwner(workspaceId).id ? 'owner' : record.role
         if (!roles.has(role)) throw new Error('请选择有效的成员角色。')
@@ -223,6 +257,13 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     const index = data.runs.findIndex((item) => item.id === run.id)
     if (index >= 0) data.runs[index] = { ...data.runs[index], ...run }
     else data.runs.unshift(run)
+    const current = data.runs[Math.max(0, index)]
+    if (current.chat && current.sessionId && current.agentId && !current.workId && !current.squadId) {
+      const agent = data.agents.find((entry) => entry.id === current.agentId && entry.hostId === current.hostId)
+      if (agent && current.startedAt >= (agent.chat?.startedAt || 0)) {
+        agent.chat = { sessionId: current.sessionId, hostId: current.hostId, directory: current.directory, startedAt: current.startedAt }
+      }
+    }
     data.runs = data.runs.filter((item, i) => i < 250 || item.status === 'running')
     publish()
   }

@@ -321,3 +321,16 @@
 @media (prefers-reduced-motion: reduce) {
   .team-spin { animation: none; }
 }
+.team-agent-options > summary, .team-squad-preview > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: calc(12px * var(--font-scale, 1));
+}
+.team-agent-options > :is(div, fieldset) { margin-top: 8px; }
+.team-squad-preview { margin-top: 6px; color: var(--muted); }
+.team-squad-preview p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.team-skill-preview { display: grid; gap: 9px; padding: 13px; min-width: 0; overflow-wrap: anywhere; }
+.team-skill-preview > small { color: var(--muted); }
+.team-quota { padding: 8px; border: 1px solid var(--border); border-radius: 6px; }
+.team-quota-window { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--muted); }
+.team-quota-window progress { width: 100px; margin-left: auto; accent-color: var(--accent); }

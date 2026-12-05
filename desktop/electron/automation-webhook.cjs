@@ -14,16 +14,26 @@ function createAutomationWebhook({ filename, trigger, changed }) {
 
   function listen(preferredPort) {
     if (stopped) return
-    const instance = http.createServer((request, response) => {
-      request.resume()
-      if (request.method !== 'POST') return respond(response, 405, { error: 'POST required' })
+    const instance = http.createServer(async (request, response) => {
+      if (request.method !== 'POST') { request.resume(); return respond(response, 405, { error: 'POST required' }) }
       const match = /^\/automation\/([^/]+)\/([A-Za-z0-9_-]+)$/.exec(request.url)
-      if (!match) return respond(response, 404, { error: 'Webhook not found' })
+      if (!match) { request.resume(); return respond(response, 404, { error: 'Webhook not found' }) }
       try {
-        respond(response, 202, trigger(decodeURIComponent(match[1]), match[2]))
+        const bytes = await readPayload(request)
+        if (bytes === null) return respond(response, 413, { error: 'Payload exceeds 64 KiB' })
+        const payload = bytes.length ? JSON.parse(bytes.toString('utf8')) : undefined
+        if (bytes.length && (!payload || typeof payload !== 'object')) return respond(response, 400, { error: 'Expected a JSON object or array' })
+        const result = trigger(decodeURIComponent(match[1]), match[2], {
+          payload, key: request.headers['idempotency-key'] || request.headers['x-github-delivery'],
+          event: request.headers['x-pocket-event'] || request.headers['x-github-event'] || request.headers['x-gitlab-event'],
+          action: request.headers['x-pocket-action'],
+        })
+        respond(response, result.status === 'duplicate' ? 200 : 202, result)
       } catch (error) {
-        const status = error.code === 'DISABLED' ? 409 : error.code === 'UNAUTHORIZED' || error instanceof URIError ? 404 : 500
-        respond(response, status, { error: status === 409 ? 'Automation paused' : status === 404 ? 'Webhook not found' : 'Automation unavailable' })
+        const status = error.code === 'DISABLED' ? 409 : error.code === 'UNAUTHORIZED' || error instanceof URIError ? 404
+          : error instanceof SyntaxError ? 400 : 500
+        if (!response.destroyed) respond(response, status, { error: { 400: 'Invalid JSON', 404: 'Webhook not found',
+          409: 'Automation paused', 500: 'Automation unavailable' }[status] })
       }
     })
     instance.requestTimeout = 10000
@@ -59,6 +69,17 @@ function createAutomationWebhook({ filename, trigger, changed }) {
   }
 
   return { snapshot, shutdown() { stopped = true; server?.close(); server?.closeAllConnections() } }
+}
+
+async function readPayload(request) {
+  const maxBytes = 64 * 1024
+  const chunks = []
+  let length = 0
+  for await (const chunk of request) {
+    length += chunk.length
+    if (length <= maxBytes) chunks.push(chunk)
+  }
+  return length <= maxBytes ? Buffer.concat(chunks) : null
 }
 
 module.exports = { createAutomationWebhook }

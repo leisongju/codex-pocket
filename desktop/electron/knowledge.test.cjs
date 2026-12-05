@@ -1,0 +1,77 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const test = require('node:test')
+const { createKnowledge } = require('./knowledge.cjs')
+
+async function fixture(t, config = {}) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-knowledge-'))
+  t.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const root = path.join(directory, 'repo')
+  await fs.mkdir(root)
+  const knowledge = createKnowledge({ directory: path.join(directory, 'store'),
+    getTeam: () => ({ projects: [{ id: 'demo', hostId: 'engine', directory: root }] }),
+    getHosts: () => [{ id: 'engine', alias: config.remote ? 'test-ssh' : '' }], ssh: config.ssh })
+  return { directory, root, knowledge, args: { projectId: 'demo', location: 'main', relative: '说明/交接.md' } }
+}
+
+test('knowledge edits are revision-checked and prior Markdown and selected notes remain readable', async (t) => {
+  const { knowledge, root, args } = await fixture(t)
+  const first = await knowledge.save({ ...args, revision: null, text: '# 前情\n\n共享给 Agent' })
+  assert.equal(first.absolute, path.join(root, '说明', '交接.md'))
+  assert.deepEqual(await knowledge.list({ ...args, query: 'agent' }), { files: [{ relative: args.relative, snippet: '共享给 Agent' }], truncated: false })
+  await knowledge.addNote({ ...args, revision: first.revision, quote: '共享给 Agent', text: '请复核' })
+  const attempted = await Promise.allSettled([
+    knowledge.save({ ...args, revision: first.revision, text: '新版本 A' }),
+    knowledge.save({ ...args, revision: first.revision, text: '新版本 B' }),
+  ])
+  assert.equal(attempted.filter((value) => value.status === 'fulfilled').length, 1)
+  const old = (await knowledge.history(args)).find((version) => version.id === first.revision)
+  assert.equal(await knowledge.version({ ...args, ...old }), first.text)
+  assert.equal((await knowledge.notes(args))[0].quote, '共享给 Agent')
+  await fs.writeFile(first.absolute, '外部编辑')
+  await assert.rejects(knowledge.save({ ...args, revision: first.revision, text: '覆盖' }), /其他位置修改/)
+  await assert.rejects(knowledge.read({ ...args, relative: '../outside.md' }), /相对路径/)
+  if (process.platform !== 'win32') {
+    await fs.symlink(first.absolute, path.join(root, 'link.md'))
+    await assert.rejects(knowledge.read({ ...args, relative: 'link.md' }), /普通文件/)
+  }
+})
+
+test('knowledge reads tracked Git revisions from a project subdirectory', async (t) => {
+  if (spawnSync('git', ['--version']).status !== 0) return t.skip('git is unavailable')
+  const { directory, knowledge, args } = await fixture(t)
+  const git = (...cmd) => {
+    const result = spawnSync('git', cmd, { cwd: directory, encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+  }
+  git('init', '--quiet')
+  const file = { ...args, relative: 'doc.md' }
+  const original = await knowledge.save({ ...file, revision: null, text: '# Initial\n' })
+  git('add', '--', 'repo/' + file.relative)
+  git('-c', 'user.name=Pocket', '-c', 'user.email=pocket@example.test', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'Initial')
+  await knowledge.save({ ...file, revision: original.revision, text: '# Current\n' })
+  const commit = (await knowledge.history(file)).find((entry) => entry.kind === 'git')
+  assert.equal(commit.label, 'Initial')
+  assert.equal(await knowledge.version({ ...file, ...commit }), original.text)
+})
+
+test('SSH knowledge framing passes Markdown over stdin and round-trips the Python adapter', async (t) => {
+  if (process.platform === 'win32' || spawnSync('python3', ['--version']).status !== 0) return t.skip('SSH POSIX adapter test needs Python 3')
+  const calls = []
+  const { knowledge, args } = await fixture(t, { remote: true, ssh: async (host, shell, [script], { input }) => {
+    assert.equal(host, 'test-ssh')
+    assert.equal(shell, 'exec python3 -c "$1"')
+    calls.push(JSON.parse(input).operation)
+    const result = spawnSync('python3', ['-c', script], { input, encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout
+  } })
+  const saved = await knowledge.save({ ...args, revision: null, text: '\u4ea4\u63a5\n`$HOME`\n' })
+  assert.equal(saved.host, 'test-ssh')
+  assert.deepEqual(await knowledge.read(args), saved)
+  assert.equal((await knowledge.list({ ...args, query: '$home' })).files.length, 1)
+  assert.deepEqual(calls, ['read', 'save', 'read', 'list'])
+})

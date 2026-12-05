@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DragEvent, MouseEvent } from 'react'
-import { ArrowUpRight, Bell, BellOff, CalendarDays, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Download, FileText, Folder, GitBranch, History, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, UserRound, X, Zap } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Download, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, Zap } from 'lucide-react'
 import { pocket } from './desktop'
-import type { HostProfile, LocalProject, LocalWorkspace, TeamData, WorkData, WorkDraft, WorkItem, WorkPriority, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
+import type { ArtifactSource, HostProfile, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { Dialog, errorText } from './components'
+import { DocumentPane } from './DocumentPane'
 import { Markdown } from './Sessions'
 import { WorkOverview } from './WorkOverview'
+import { WorkInbox, type WorkInboxModel } from './WorkInbox'
+import { WorkDeliverables, WorkTimeline, useWorkArtifacts } from './WorkTaskExtras'
+import { RunInspector } from './RunInspector'
+import { artifactKind, localReferencePath } from './artifactPaths'
+import { createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
+import { defaultWorkFilters, dueFilterMatches, loadLocalWork, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
 import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
 import './WorkHub.css'
 
@@ -40,11 +47,6 @@ const runStatuses: Record<string, string> = {
 }
 const priorities: Record<WorkPriority, string> = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
 const itemMime = 'application/x-pocket-work'
-
-function boardLane(item: WorkItem, blocked?: boolean): WorkStatus {
-  if (item.status === 'failed' || (blocked && (item.status === 'queued' || item.status === 'claimed'))) return 'blocked'
-  return item.status === 'claimed' ? 'queued' : item.status
-}
 
 function WorkState({ item, waitingInput, blocked, inLane = false }: { item: WorkItem; waitingInput: boolean; blocked?: boolean; inLane?: boolean }) {
   if (waitingInput) return <span className="work-state state-dispatch">等待确认</span>
@@ -85,17 +87,26 @@ interface Props {
   workflowOptions?: WorkspaceWorkflow[]
   workflowRuns?: WorkflowRun[]
   selectedWorkId?: string
+  selectedProjectId?: string
+  selectionRevision?: number
+  openInboxRevision?: number
+  inbox?: WorkInboxModel
   sidebarHidden?: boolean
   notify: (text: string) => void
   onCreateTask: (status: WorkStatus, project?: LocalProject, parentId?: string) => void
   onOpenThread: (id: string, hostId: string, directory: string) => void
   onOpenWorkflow?: (id: string, runId?: string) => void
+  onOpenAutomation?: (id: string, runId: string) => void
+  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[]) => void
+  onOpenDocuments?: (projectId?: string) => void
+  onDraftPrompt?: (item: WorkItem, text: string) => void
   onSchedule: (id: string) => void
 }
 
 export function WorkHub({
   hosts, scope, team, work, activeHostId, approvalRunIds, sidebarHidden, notify, onCreateTask, onOpenThread, onSchedule,
-  workflowOptions = [], workflowRuns = [], selectedWorkId, onOpenWorkflow,
+  workflowOptions = [], workflowRuns = [], selectedWorkId, selectedProjectId, selectionRevision, openInboxRevision, inbox,
+  onOpenWorkflow, onOpenAutomation, onOpenArtifact, onOpenDocuments, onDraftPrompt,
 }: Props) {
   const [selectedView, setSelectedView] = useState('all')
   const [format, setFormat] = useState<'board' | 'list'>('board')
@@ -103,9 +114,25 @@ export function WorkHub({
   const [priorityFilter, setPriorityFilter] = useState('')
   const [assigneeFilter, setAssigneeFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
+  const [labelFilter, setLabelFilter] = useState('')
+  const [dueFilter, setDueFilter] = useState('')
+  const [sort, setSort] = useState<WorkFilters['sort']>('manual')
+  const viewKey = 'pocket.work.views.' + scope.id
+  const [savedViews, setSavedViews] = useState(() => loadLocalWork<SavedWorkView[]>(viewKey, []))
+  const [activeSavedView, setActiveSavedView] = useState('')
+  const [saveViewName, setSaveViewName] = useState<string>()
+  const [bulkMode, setBulkMode] = useState(false)
+  const [bulk, setBulk] = useState<Set<string>>(() => new Set())
+  const [bulkAction, setBulkAction] = useState('')
+  const [bulkValue, setBulkValue] = useState('')
+  const [bulkRunning, setBulkRunning] = useState(false)
+  const [insert, setInsert] = useState<{ id: string; after: boolean }>()
   const [editing, setEditing] = useState<WorkDraft>()
   const [projectEditor, setProjectEditor] = useState<LocalProject>()
   const [detailId, setDetailId] = useState(selectedWorkId)
+  const [artifact, setArtifact] = useState<ArtifactSource>()
+  const [inspectionId, setInspectionId] = useState<string>()
+  const [stageConfirm, setStageConfirm] = useState<{ item: WorkItem; patch: Partial<WorkDraft>; after?: () => void }>()
   const [handoff, setHandoff] = useState<{ agentId: string; note: string }>()
   const [workflowTarget, setWorkflowTarget] = useState<string>()
   const [movingTo, setMovingTo] = useState<string>()
@@ -113,12 +140,38 @@ export function WorkHub({
   const [launching, setLaunching] = useState<string>()
   const draftBase = useRef<WorkDraft | undefined>(undefined)
   const cardClick = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const previousInbox = useRef(openInboxRevision)
   useEffect(() => () => clearTimeout(cardClick.current), [])
   useEffect(() => {
     if (!selectedWorkId) return
     setSelectedView('all')
+    setActiveSavedView('')
+    setQuery('')
+    setStatusFilter('')
+    setPriorityFilter('')
+    setAssigneeFilter('')
+    setLabelFilter('')
+    setDueFilter('')
     setDetailId(selectedWorkId)
-  }, [selectedWorkId])
+    setArtifact(undefined)
+    setInspectionId(undefined)
+  }, [selectedWorkId, selectionRevision])
+  useEffect(() => {
+    if (!selectedProjectId) return
+    setSelectedView('project:' + selectedProjectId)
+    setActiveSavedView('')
+    setDetailId(undefined)
+  }, [selectedProjectId, selectionRevision])
+  useEffect(() => {
+    if (openInboxRevision) {
+      setSelectedView('inbox')
+      setDetailId(undefined)
+    } else if (previousInbox.current) {
+      setSelectedView((value) => value === 'inbox' ? 'all' : value)
+      if (!selectedWorkId) setDetailId(undefined)
+    }
+    previousInbox.current = openInboxRevision
+  }, [openInboxRevision, selectedWorkId])
 
   const projects = team.projects.filter(({ workspaceId }) => workspaceId === scope.id)
   const agents = team.agents.filter(({ workspaceId }) => workspaceId === scope.id)
@@ -133,13 +186,16 @@ export function WorkHub({
   const items = work.items.filter(({ workspaceId }) => workspaceId === scope.id)
   const itemsById = new Map(items.map((item) => [item.id, item]))
   const detail = items.find(({ id }) => id === detailId)
+  const detailProject = projectMap.get(detail?.projectId || '')
   const detailHost = hosts.find(({ id }) => id === (detail?.sessionHostId || detail?.hostId || projectMap.get(detail?.projectId || '')?.hostId || 'local'))
+  const deliverables = useWorkArtifacts(detail, detailProject, hosts)
   const workflow = workflowOptions.find(({ id }) => id === detail?.workflowId)
   const workflowRun = workflowRuns.find(({ id }) => id === detail?.workflowRunId)
   const overview = selectedView === 'overview'
-  const title = project?.name || views.find(({ id }) => id === selectedView)?.title || '全部任务'
-  const search = query.trim().toLowerCase()
-  const rows = items.filter((item) => {
+  const showingInbox = selectedView === 'inbox'
+  const title = showingInbox ? '待处理箱' : project?.name || views.find(({ id }) => id === selectedView)?.title || '全部任务'
+  const labels = [...new Set(items.flatMap((item) => item.labels))].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  const rows = sortWorkItems(items.filter((item) => {
     if (selectedView === 'mine') {
       const assignee = item.assignee
       if (!assignee || (assignee.id !== myId && !myAgents.has(assignee.id))) return false
@@ -151,17 +207,33 @@ export function WorkHub({
     if (priorityFilter && item.priority !== priorityFilter) return false
     if (assigneeFilter && item.assignee?.id !== assigneeFilter) return false
     if (statusFilter && (statusFilter === 'failed' ? item.status : boardLane(item, blocked(item))) !== statusFilter) return false
-    return !search || [item.title, taskNumber(item), ...item.labels, ownerMap.get(item.assignee?.id || '') || '']
-      .some((value) => value.toLowerCase().includes(search))
-  })
+    if (labelFilter && !item.labels.includes(labelFilter)) return false
+    if (!dueFilterMatches(item, dueFilter)) return false
+    return workSearchScore(query, [taskNumber(item), item.title, projectMap.get(item.projectId || '')?.name || '', item.labels.join(' '),
+      ownerMap.get(item.assignee?.id || '') || '', item.description, item.summary || '']) >= 0
+  }), sort)
   const detailPending = detail?.status === 'queued' && detail.dispatchRequestedAt !== undefined
   const detailRunning = detail?.status === 'running' && (!!detail.runId || workflowRun?.status === 'running')
   const children = detail ? items.filter(({ parentId }) => parentId === detail.id) : []
   const parent = detail?.parentId ? itemsById.get(detail.parentId) : undefined
+  const dependents = detail ? items.filter((item) => item.dependencies?.includes(detail.id)) : []
+  const detailIndex = rows.findIndex(({ id }) => id === detailId)
+  const inspected = detail?.attempts?.find(({ id }) => id === inspectionId)
+
+  useEffect(() => {
+    if (!detailId || editing || projectEditor || handoff || workflowTarget !== undefined || stageConfirm || saveViewName !== undefined || inspectionId) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"]')) return
+      if (artifact) setArtifact(undefined)
+      else setDetailId(undefined)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [detailId, artifact, editing, projectEditor, handoff, workflowTarget, stageConfirm, saveViewName, inspectionId])
 
   function taskNumber(item: WorkItem) { return scope.taskPrefix + '-' + item.number }
   function blocked(item: WorkItem) {
-    return item.dependencies?.some((id) => itemsById.get(id)?.status !== 'done')
+    return unresolvedWorkDependencies(item, itemsById).length > 0
   }
   function waitingInput(item: WorkItem) {
     return item.status === 'running' && !!item.runId && approvalRunIds.has(item.runId)
@@ -178,8 +250,50 @@ export function WorkHub({
 
   function showDetail(id: string) {
     setDetailId(id)
+    setArtifact(undefined)
+    setInspectionId(undefined)
     setHandoff(undefined)
     setWorkflowTarget(undefined)
+  }
+
+  function changeView(id: string) {
+    setSelectedView(id)
+    setActiveSavedView('')
+    setBulk(new Set())
+    if (id === 'inbox') { setDetailId(undefined); setArtifact(undefined) }
+  }
+
+  function applySaved(view: SavedWorkView) {
+    changeView(view.view)
+    setActiveSavedView(view.id)
+    setFormat(view.format)
+    setQuery(view.query)
+    setPriorityFilter(view.priority)
+    setAssigneeFilter(view.assignee)
+    setStatusFilter(view.status)
+    setLabelFilter(view.label)
+    setDueFilter(view.due)
+    setSort(view.sort)
+  }
+
+  function saveView(name: string) {
+    const current = savedViews.find((row) => row.id === activeSavedView && row.name === name)
+    const id = current?.id || crypto.randomUUID()
+    const next: SavedWorkView[] = [...savedViews.filter((row) => row.id !== id), {
+      id, name, view: selectedView, format, query, priority: priorityFilter, assignee: assigneeFilter,
+      status: statusFilter, label: labelFilter, due: dueFilter, sort,
+    }]
+    setSavedViews(next)
+    saveLocalWork(viewKey, next)
+    setActiveSavedView(id)
+    setSaveViewName(undefined)
+  }
+
+  function removeSavedView() {
+    const next = savedViews.filter(({ id }) => id !== activeSavedView)
+    setSavedViews(next)
+    saveLocalWork(viewKey, next)
+    setActiveSavedView('')
   }
 
   function clickTask(item: WorkItem, event: MouseEvent<HTMLButtonElement>) {
@@ -228,6 +342,16 @@ export function WorkHub({
     catch (error) { notify(errorText(error)) }
   }
 
+  function stageRule(item: WorkItem, status?: WorkStatus) {
+    return status ? projectMap.get(item.projectId || '')?.stageHandoffs?.[status as WorkStage] : undefined
+  }
+
+  function transition(item: WorkItem, patch: Partial<WorkDraft>, after?: () => void) {
+    if (patch.status !== item.status && stageRule(item, patch.status)?.autoDispatch) {
+      setStageConfirm({ item, patch, after })
+    } else void change(item, patch).then((saved) => { if (saved) after?.() })
+  }
+
   function withExecutionHost(draft: WorkDraft) {
     const followsAssignment = draft.assignee?.kind === 'agent' || draft.assignee?.kind === 'squad'
     if (draft.hostId || draft.projectId || followsAssignment) return draft
@@ -246,19 +370,72 @@ export function WorkHub({
     catch (error) { notify(errorText(error)) }
   }
 
-  function drop(event: DragEvent, status: WorkStatus) {
+  function laneIds(status: WorkStatus) {
+    return sortWorkItems(items.filter((item) => boardLane(item, blocked(item)) === status && (!project || item.projectId === project.id)), 'manual')
+      .map(({ id }) => id)
+  }
+
+  async function reorder(item: WorkItem, status: WorkStatus, target?: string, after = false) {
+    if (sort !== 'manual') return
+    const ids = reorderWorkLane(laneIds(status), item.id, target, after)
+    if (!ids) return
+    try { await pocket.reorderWorkItems({ ids }) }
+    catch (error) { notify(errorText(error)) }
+  }
+
+  function drop(event: DragEvent, status: WorkStatus, target?: string, after = false) {
     event.preventDefault()
+    event.stopPropagation()
     const source = event.dataTransfer.getData(itemMime)
     const item = items.find(({ id }) => id === source)
     setMovingTo(undefined)
     setDraggingId(undefined)
+    setInsert(undefined)
     if (!item) return
-    if (boardLane(item, blocked(item)) === status || (item.status === 'running' && (item.runId || item.workflowRunId))) return
+    if (boardLane(item, blocked(item)) === status) { void reorder(item, status, target, after); return }
+    if (item.status === 'running' && (item.runId || item.workflowRunId)) return
+    if (stageRule(item, status)?.autoDispatch) { transition(item, { status }); return }
     if (status === 'running' && item.assignee?.kind !== 'member') {
       void dispatch(item)
       return
     }
-    void change(item, { status })
+    transition(item, { status })
+  }
+
+  function toggleBulk(id: string) {
+    setBulk((before) => {
+      const next = new Set(before)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  async function applyBulk() {
+    if (!bulk.size || !bulkAction || bulkRunning) return
+    const patch: Partial<WorkDraft> = {}
+    if (bulkAction === 'status') patch.status = bulkValue as WorkStatus
+    if (bulkAction === 'priority') patch.priority = bulkValue as WorkPriority
+    if (bulkAction === 'projectId') patch.projectId = bulkValue || undefined
+    if (bulkAction === 'dueAt') patch.dueAt = taskDueAt(bulkValue)
+    if (bulkAction === 'labels') patch.labels = bulkValue.split(/[,，]/).map((label) => label.trim()).filter(Boolean)
+    if (bulkAction === 'assignee') {
+      const assignee = assigneeOptions.find((row) => row.id === bulkValue)
+      patch.assignee = assignee ? { kind: assignee.kind, id: assignee.id } : undefined
+    }
+    setBulkRunning(true)
+    try {
+      await pocket.updateWorkItems({ ids: [...bulk], patch })
+      notify(`已更新 ${bulk.size} 个任务。`)
+      setBulk(new Set())
+      setBulkMode(false)
+    } catch (error) { notify(errorText(error)) }
+    finally { setBulkRunning(false) }
+  }
+
+  function selectionButton(item: WorkItem) {
+    return bulkMode && <label className="work-select-item"><input type="checkbox" aria-label={'选择 ' + taskNumber(item)}
+      checked={bulk.has(item.id)} onChange={() => toggleBulk(item.id)} onClick={(event) => event.stopPropagation()} /></label>
   }
 
   function showCard(item: WorkItem) {
@@ -266,12 +443,23 @@ export function WorkHub({
     const owner = item.assignee && (ownerMap.get(item.assignee.id) || '成员')
     const overdue = item.dueAt && item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled'
     const priority = item.priority === 'urgent' || item.priority === 'high'
-    return <article key={item.id} className={'work-card' + (draggingId === item.id ? ' is-dragging' : '')} draggable={!(item.status === 'running' && (item.runId || item.workflowRunId))}
+    const lane = boardLane(item, blocked(item))
+    return <article key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)} data-insert={insert?.id === item.id ? (insert.after ? 'after' : 'before') : undefined}
+      className={'work-card' + (draggingId === item.id ? ' is-dragging' : '')} draggable={!bulkMode && !(item.status === 'running' && (item.runId || item.workflowRunId))}
       onDragStart={(event) => {
         event.dataTransfer.setData(itemMime, item.id)
         event.dataTransfer.effectAllowed = 'move'
         setDraggingId(item.id)
-      }} onDragEnd={() => { setMovingTo(undefined); setDraggingId(undefined) }}>
+      }} onDragEnd={() => { setMovingTo(undefined); setDraggingId(undefined); setInsert(undefined) }}
+      onDragOver={(event) => {
+        if (sort !== 'manual' || !draggingId || draggingId === item.id || !event.dataTransfer.types.includes(itemMime)) return
+        const dragged = itemsById.get(draggingId)
+        if (!dragged || boardLane(dragged, blocked(dragged)) !== lane) return
+        const box = event.currentTarget.getBoundingClientRect()
+        const after = event.clientY > box.top + box.height / 2
+        setInsert((previous) => previous?.id === item.id && previous.after === after ? previous : { id: item.id, after })
+      }} onDrop={(event) => drop(event, lane, item.id, insert?.id === item.id ? insert.after : false)}>
+      {selectionButton(item)}
       <button type="button" className="work-card-main" title={item.status === 'running' && item.sessionId ? '双击打开会话' : undefined}
         onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
         <span className="work-card-meta"><span>{taskNumber(item)}</span>
@@ -297,11 +485,14 @@ export function WorkHub({
     const base = draftBase.current
     const fields = Object.fromEntries(Object.entries(editing).filter(([key, value]) => base[key as keyof WorkDraft] !== value))
     const latest = itemsById.get(editing.id)
+    const patch = { ...fields, id: editing.id, workspaceId: editing.workspaceId, title: editing.title === base.title ? latest?.title || editing.title : editing.title }
+    if (latest && editing.status !== base.status && projectMap.get(editing.projectId || '')?.stageHandoffs?.[editing.status as WorkStage]?.autoDispatch) {
+      setStageConfirm({ item: latest, patch, after: () => { setEditing(undefined); setDetailId(latest.id) } })
+      return
+    }
     setLaunching(editing.id)
     try {
-      const item = await pocket.saveWorkItem({
-        ...fields, id: editing.id, workspaceId: editing.workspaceId, title: editing.title === base.title ? latest?.title || editing.title : editing.title,
-      })
+      const item = await pocket.saveWorkItem(patch)
       setEditing(undefined)
       setDetailId(item.id)
     } catch (error) { notify(errorText(error)) }
@@ -321,19 +512,57 @@ export function WorkHub({
     ...squads.map((row) => ({ ...row, kind: 'squad' as const })),
   ]
   const visibleColumns = statusFilter === 'canceled' ? [canceledColumn] : columns
+  const showingTasks = !overview && !showingInbox
+  const selectionRows = rows.filter((item) => format === 'list' || statusFilter === 'canceled' || item.status !== 'canceled')
+  function openDelivery(source: ArtifactSource, images = deliverables.map((item) => item.source).filter(({ kind }) => kind === 'image')) {
+    if (source.kind === 'image') onOpenArtifact?.(source, images.some((item) => item.path === source.path && item.cacheHost === source.cacheHost) ? images : [source, ...images])
+    else setArtifact(source)
+  }
+
+  function openTaskFile(path: string) {
+    if (!detail || !detailHost) return
+    const source = createArtifactSource(path, { host: detailHost.alias || undefined, cacheHost: detailHost.id, id: detail.sessionId,
+      cwd: detail.directory || detailProject?.directory || detailHost.cwd })
+    if (source) openDelivery(source)
+  }
+
+  async function addDelivery(path: string, label: string) {
+    if (!detail || !detailHost) { notify('此任务没有可用的执行环境。'); return false }
+    const directory = detail.directory || detailProject?.directory || detailHost.cwd
+    const reference = localReferencePath(path, directory, detailHost.alias || undefined)
+    if (!reference || !artifactKind(reference)) { notify('请输入支持预览的本地或 SSH 文件路径。'); return false }
+    const before = detail.deliverables || []
+    if (before.some((item) => item.path === reference && item.hostId === detailHost.id && item.directory === directory)) {
+      notify('这个文件引用已存在。')
+      return false
+    }
+    return !!await change(detail, { deliverables: [...before, { path: reference, label: label || undefined, hostId: detailHost.id, directory, sessionId: detail.sessionId }] })
+  }
+
+  async function resolveStage(confirmStageDispatch: boolean) {
+    if (!stageConfirm || launching) return
+    const { item, patch, after } = stageConfirm
+    const saved = await perform(item, async () => {
+      await pocket.saveWorkItem({ id: item.id, title: item.title, workspaceId: item.workspaceId, ...patch, confirmStageDispatch })
+    })
+    if (saved) { setStageConfirm(undefined); after?.() }
+  }
 
   return <div className="work-page">
     {!sidebarHidden && <aside className="work-sidebar" aria-label="工作侧栏">
       <header><h2>工作</h2><button className="icon-button" aria-label="新建任务" title="新建任务" onClick={() => createTask()}><Plus size={17} /></button></header>
       <nav aria-label="任务视图">
-        {views.map(({ id, title, icon: Icon }) => <button key={id} className={selectedView === id ? 'selected' : ''} onClick={() => setSelectedView(id)}>
+        {inbox && <button className={showingInbox ? 'selected' : ''} onClick={() => changeView('inbox')}><Inbox size={16} />待处理箱{!!inbox.unreadCount && <small>{inbox.unreadCount}</small>}</button>}
+        {views.map(({ id, title, icon: Icon }) => <button key={id} className={selectedView === id && !activeSavedView ? 'selected' : ''} onClick={() => changeView(id)}>
           <Icon size={16} />{title}{(id === 'running' || id === 'review') && !!items.filter((item) => item.status === id).length &&
             <small>{items.filter((item) => item.status === id).length}</small>}
         </button>)}
       </nav>
+      {!!savedViews.length && <><div className="work-project-heading"><h3>已保存视图</h3></div>
+        <nav aria-label="已保存视图">{savedViews.map((row) => <button key={row.id} className={activeSavedView === row.id ? 'selected' : ''} onClick={() => applySaved(row)}><Bookmark size={15} /><span>{row.name}</span></button>)}</nav></>}
       <div className="work-project-heading"><h3>项目</h3><button className="icon-button" aria-label="新建项目" onClick={createProject}><Plus size={15} /></button></div>
       <nav aria-label="项目列表">
-        {projects.map((row) => <button key={row.id} className={project?.id === row.id ? 'selected' : ''} onClick={() => setSelectedView('project:' + row.id)}>
+        {projects.map((row) => <button key={row.id} className={project?.id === row.id && !activeSavedView ? 'selected' : ''} onClick={() => changeView('project:' + row.id)}>
           <Folder size={16} style={{ color: row.color }} /><span>{row.name}</span>
         </button>)}
         <button onClick={createProject}><Plus size={15} />新建项目</button>
@@ -343,11 +572,12 @@ export function WorkHub({
       <header className="work-header">
         <div><h1>{title}</h1>{project && (project.goal || project.description) && <p>{project.goal || project.description}</p>}</div>
         <div className="work-header-actions">
+          {sidebarHidden && inbox && !showingInbox && <button className="button secondary compact" onClick={() => changeView('inbox')}><Inbox size={15} />待处理箱{!!inbox.unreadCount && ` ${inbox.unreadCount}`}</button>}
           {overview ? <>
             <button className="button secondary compact" onClick={createProject}><Folder size={15} />新建项目</button>
-            <button className="button secondary compact" onClick={() => setSelectedView('all')}><ListChecks size={15} />全部任务</button>
-          </> : <>
-            {sidebarHidden && <button className="button secondary compact" onClick={() => setSelectedView('overview')}><LayoutGrid size={15} />项目总览</button>}
+            <button className="button secondary compact" onClick={() => changeView('all')}><ListChecks size={15} />全部任务</button>
+          </> : showingInbox ? <button className="button secondary compact" onClick={() => changeView('all')}><ListChecks size={15} />全部任务</button> : <>
+            {sidebarHidden && <button className="button secondary compact" onClick={() => changeView('overview')}><LayoutGrid size={15} />项目总览</button>}
             <label className="work-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索任务…" aria-label="搜索任务" /></label>
             <div className="work-format" role="group" aria-label="任务显示">
             <button title="看板" aria-label="看板" aria-pressed={format === 'board'} onClick={() => setFormat('board')}><Columns3 size={16} /></button>
@@ -355,6 +585,7 @@ export function WorkHub({
             </div>
           </>}
           {project && <>
+            {onOpenDocuments && <button className="button secondary compact" onClick={() => onOpenDocuments(project.id)}><FileText size={15} />项目文档</button>}
             <button className="icon-button" title="定位项目 Markdown" aria-label="定位项目 Markdown" onClick={() => revealProject(project.id)}><FileText size={15} /></button>
             <button className="icon-button" title="导出项目进展" aria-label="导出项目进展" onClick={() => exportProject(project.id)}><Download size={15} /></button>
             <button className="button secondary compact" onClick={() => setProjectEditor(project)}>编辑项目</button>
@@ -366,13 +597,15 @@ export function WorkHub({
         {work.errors.length} 个 Markdown 任务文件无法读取
       </div>}
       {project && <div className="work-project-defaults">
+        <span>{projectStates[project.status || 'planned']}</span>
+        {project.priority && project.priority !== 'none' && <span><Zap size={13} />{priorities[project.priority]}优先级</span>}
         <span title={project.directory}><Folder size={14} />{hostName(project.hostId)}{project.directory && ' · ' + project.directory}</span>
         {project.defaultAgentId && <span><UserRound size={14} />{ownerMap.get(project.defaultAgentId) || '智能体'}</span>}
         {!!project.environments?.length && <span>{1 + project.environments.length} 个执行环境</span>}
         {project.maxConcurrent && <span>并发上限 {project.maxConcurrent}</span>}
         {project.dueAt && <span><CalendarDays size={14} />{workDate(project.dueAt)} 截止</span>}
       </div>}
-      {!overview && <div className="work-filters" aria-label="任务筛选">
+      {showingTasks && <div className="work-filters" aria-label="任务筛选">
         <SlidersHorizontal size={14} aria-hidden="true" />
         <select value={statusFilter} aria-label="按状态筛选" onChange={(event) => setStatusFilter(event.target.value)}>
           <option value="">所有状态</option>{editableStates.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}<option value="failed">失败</option>
@@ -383,12 +616,47 @@ export function WorkHub({
         {!!assigneeOptions.length && <select value={assigneeFilter} aria-label="按智能体筛选" onChange={(event) => setAssigneeFilter(event.target.value)}>
           <option value="">所有执行者</option>{assigneeOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>}
-        {(query || statusFilter || priorityFilter || assigneeFilter) && <button type="button" className="button secondary compact"
-          onClick={() => { setQuery(''); setStatusFilter(''); setPriorityFilter(''); setAssigneeFilter('') }}><X size={13} />清除筛选</button>}
-        <span className="work-filter-count" aria-live="polite">{rows.filter((item) => format === 'list' || statusFilter === 'canceled' || item.status !== 'canceled').length} 个任务</span>
+        {!!labels.length && <select value={labelFilter} aria-label="按标签筛选" onChange={(event) => setLabelFilter(event.target.value)}>
+          <option value="">所有标签</option>{labels.map((label) => <option key={label}>{label}</option>)}
+        </select>}
+        <select value={dueFilter} aria-label="按截止日期筛选" onChange={(event) => setDueFilter(event.target.value)}>
+          <option value="">所有截止日期</option><option value="overdue">已逾期</option><option value="week">未来七天</option><option value="none">无截止日期</option>
+        </select>
+        <select value={sort} aria-label="任务排序" onChange={(event) => setSort(event.target.value as WorkFilters['sort'])}>
+          <option value="manual">手动顺序</option><option value="recent">最近更新</option><option value="priority">按优先级</option><option value="due">按截止日期</option>
+        </select>
+        {(query || statusFilter || priorityFilter || assigneeFilter || labelFilter || dueFilter) && <button type="button" className="button secondary compact"
+          onClick={() => { const empty = defaultWorkFilters; setQuery(empty.query); setStatusFilter(empty.status); setPriorityFilter(empty.priority); setAssigneeFilter(empty.assignee); setLabelFilter(empty.label); setDueFilter(empty.due) }}><X size={13} />清除筛选</button>}
+        {sidebarHidden && !!savedViews.length && <select aria-label="已保存视图" value={activeSavedView} onChange={(event) => {
+          const chosen = savedViews.find(({ id }) => id === event.target.value)
+          if (chosen) applySaved(chosen)
+          else setActiveSavedView('')
+        }}><option value="">已保存视图</option>{savedViews.map((row) => <option value={row.id} key={row.id}>{row.name}</option>)}</select>}
+        <button type="button" className="button secondary compact" onClick={() => setSaveViewName(savedViews.find(({ id }) => id === activeSavedView)?.name || '')}><Bookmark size={13} />保存视图</button>
+        {activeSavedView && <button type="button" className="icon-button" title="移除已保存视图" aria-label="移除已保存视图" onClick={removeSavedView}><Trash2 size={14} /></button>}
+        <button type="button" className="button secondary compact" aria-pressed={bulkMode} onClick={() => { setBulkMode(!bulkMode); setBulk(new Set()) }}><ListChecks size={14} />{bulkMode ? '退出多选' : '多选'}</button>
+        <span className="work-filter-count" aria-live="polite">{selectionRows.length} 个任务</span>
       </div>}
-      {overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
-        onProject={(id) => setSelectedView('project:' + id)} onTask={showDetail} onReveal={revealProject} onExport={exportProject}
+      {showingTasks && bulkMode && <div className="work-bulk" aria-label="批量编辑">
+        <label><input type="checkbox" aria-label="选择所有可见任务" checked={!!selectionRows.length && selectionRows.every(({ id }) => bulk.has(id))} onChange={(event) => setBulk(event.target.checked ? new Set(selectionRows.map(({ id }) => id)) : new Set())} />已选 {bulk.size} 项</label>
+        <select aria-label="批量编辑项目" value={bulkAction} onChange={(event) => { setBulkAction(event.target.value); setBulkValue('') }}>
+          <option value="">选择操作</option><option value="status">改状态</option><option value="priority">改优先级</option><option value="assignee">改执行者</option><option value="projectId">移动项目</option><option value="dueAt">改截止日期</option><option value="labels">替换标签</option>
+        </select>
+        {bulkAction === 'status' && <select aria-label="目标状态" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">选择状态</option>{editableStates.filter(({ id }) => id !== 'running').map(({ id, label }) => <option key={id} value={id}>{label}</option>)}</select>}
+        {bulkAction === 'priority' && <select aria-label="目标优先级" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">选择优先级</option>{Object.entries(priorities).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>}
+        {bulkAction === 'assignee' && <select aria-label="目标执行者" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">默认 Codex</option>{assigneeOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>}
+        {bulkAction === 'projectId' && <select aria-label="目标项目" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">无项目</option>{projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>}
+        {bulkAction === 'dueAt' && <input type="date" aria-label="新截止日期（留空清除）" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)} />}
+        {bulkAction === 'labels' && <input type="text" aria-label="新标签（留空清除）" placeholder="逗号分隔" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)} />}
+        <button className="button secondary compact" disabled={!bulk.size || !bulkAction || bulkRunning || (['status', 'priority'].includes(bulkAction) && !bulkValue)} onClick={() => void applyBulk()}>批量应用</button>
+      </div>}
+      {showingInbox && inbox ? <WorkInbox inbox={inbox} onOpen={(target) => {
+        if (target.type === 'work') showDetail(target.id)
+        else if (target.type === 'workflow') onOpenWorkflow?.(target.id, target.runId)
+        else if (target.type === 'automation') onOpenAutomation?.(target.id, target.runId)
+        else if (target.type === 'chat') onOpenThread(target.id, target.hostId, target.directory || '')
+      }} /> : overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
+        onProject={(id) => changeView('project:' + id)} onTask={showDetail} onReveal={revealProject} onExport={exportProject}
         onCreateProject={createProject} /> : format === 'board' ? <div className="work-board" data-archive={statusFilter === 'canceled'} aria-label="任务看板" role="region" tabIndex={0}>
         {visibleColumns.map(({ id, label, icon: Icon }) => {
           const cards = rows.filter((item) => boardLane(item, blocked(item)) === id)
@@ -400,7 +668,7 @@ export function WorkHub({
                 setMovingTo(id)
               }
             }}
-            onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setMovingTo(undefined) }}
+            onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) { setMovingTo(undefined); setInsert(undefined) } }}
             onDrop={(event) => drop(event, id)}>
             <header><Icon size={14} aria-hidden="true" /><h2>{label}</h2><span>{cards.length}</span>
               {id !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(id)}><Plus size={14} /></button>}
@@ -411,7 +679,8 @@ export function WorkHub({
       </div> : <div className="work-rows">
         {rows.length > 0 && <div className="work-list-heading"><span>编号</span><span>任务</span><span>状态</span></div>}
         {!rows.length && <div className="center-state moderate"><Circle size={22} /><h2>暂无任务</h2></div>}
-        {rows.map((item) => <article className="work-list-item" key={item.id}>
+        {rows.map((item) => <article className="work-list-item" key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)}>
+          {selectionButton(item)}
           <button className="work-list-row" title={item.status === 'running' && item.sessionId ? '双击打开会话' : undefined}
             onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
             <small>{taskNumber(item)}</small><strong>{item.title}</strong><WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} /><ChevronRight size={15} />
@@ -421,8 +690,15 @@ export function WorkHub({
         </article>)}
       </div>}
     </section>
-    {detail && !editing && !handoff && workflowTarget === undefined && <Dialog title={taskNumber(detail)} onClose={() => setDetailId(undefined)}>
-      <div className="work-detail">
+    {detail && <aside className="work-inspector" aria-label="任务详情">
+      {artifact ? <DocumentPane source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
+      <header className="work-inspector-heading">
+        <span>{taskNumber(detail)}</span>
+        <button className="icon-button" aria-label="上一任务" title="上一任务" disabled={detailIndex < 1} onClick={() => showDetail(rows[detailIndex - 1].id)}><ChevronLeft size={15} /></button>
+        <button className="icon-button" aria-label="下一任务" title="下一任务" disabled={detailIndex < 0 || detailIndex >= rows.length - 1} onClick={() => showDetail(rows[detailIndex + 1].id)}><ChevronRight size={15} /></button>
+        <button className="icon-button" aria-label="关闭任务详情" title="关闭任务详情" onClick={() => setDetailId(undefined)}><X size={17} /></button>
+      </header>
+      <div className="work-inspector-scroll" key={detail.id}><div className="work-detail">
         <div className="work-detail-title"><h2>{detail.title}</h2><WorkState item={detail} waitingInput={waitingInput(detail)} blocked={blocked(detail)} /></div>
         <div className="work-detail-meta">
           {detail.projectId && <span><Folder size={14} />{projectMap.get(detail.projectId)?.name || '项目'}</span>}
@@ -433,35 +709,60 @@ export function WorkHub({
         </div>
         {detail.error && <p role="alert" className="check-error">{detail.error}</p>}
         {detail.queueReason && <p className="work-detail-note">{detail.queueReason}</p>}
-        {detail.description && <div className="session-message-body"><Markdown text={detail.description} /></div>}
+        <div className="work-quick-actions" aria-label="任务快捷操作">
+          <button className="button secondary compact" onClick={() => { draftBase.current = detail; setEditing(detail) }}>编辑</button>
+          {detail.sessionId && <button className={'button compact ' + (waitingInput(detail) ? 'primary' : 'secondary')} onClick={() => openTaskThread(detail)}><ArrowUpRight size={14} />打开会话</button>}
+          {!detailRunning && !detailPending && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
+            <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined} onClick={() => void dispatch(detail)}><Terminal size={14} />{detail.status === 'failed' ? '重试执行' : '交给 Codex'}</button>}
+          {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
+            <button className="button secondary compact" onClick={() => transition(detail, { status: detail.status === 'blocked' ? 'queued' : 'blocked' })}><CircleAlert size={14} />{detail.status === 'blocked' ? '恢复待办' : '标记阻塞'}</button>}
+          {detail.sessionId && onDraftPrompt && <select aria-label="任务快捷提示词" value="" onChange={(event) => { if (event.target.value) onDraftPrompt(detail, event.target.value) }}>
+            <option value="">快捷提示词</option>
+            <option value="请整理当前工作的进展、剩余事项和阻塞原因。">汇报进展</option>
+            <option value="请根据任务验收标准核对交付结果，逐项列出证据和待处理问题。">核对交付</option>
+            <option value="请总结本次任务的修改、验证结果及相关文件路径。">生成交付摘要</option>
+          </select>}
+        </div>
+        {detail.description && <div className="session-message-body"><Markdown text={detail.description} openFile={openTaskFile} /></div>}
         {(detail.acceptance || detail.reviewRequired || detail.status === 'review') && <section className="work-detail-section">
           <h3><ClipboardCheck size={15} /> 验收标准</h3>
-          {detail.acceptance ? <div className="session-message-body"><Markdown text={detail.acceptance} /></div> : <p>完成后由你验收。</p>}
+          {detail.acceptance ? <div className="session-message-body"><Markdown text={detail.acceptance} openFile={openTaskFile} /></div> : <p>完成后由你验收。</p>}
           {detail.status === 'review' && <div className="work-detail-actions">
             <button type="button" className="button primary compact" disabled={!!launching}
-              onClick={() => void change(detail, { status: 'done' })}><CircleCheck size={14} />验收通过</button>
-            <button type="button" className="button secondary compact" disabled={!!launching}
-              onClick={() => void dispatch(detail)}>退回继续执行</button>
+              onClick={() => transition(detail, { status: detail.stageHandoff?.next || 'done' })}><CircleCheck size={14} />验收通过</button>
+            <button type="button" className="button secondary compact" disabled={!!launching || blocked(detail)}
+              onClick={() => detail.stageHandoff?.returnTo ? transition(detail, { status: detail.stageHandoff.returnTo }) : void dispatch(detail)}>退回继续执行</button>
           </div>}
         </section>}
         {!!detail.summary && <section className="work-detail-section">
           <h3><FileText size={15} /> 交付摘要</h3>
-          <div className="session-message-body"><Markdown text={detail.summary} /></div>
+          <div className="session-message-body"><Markdown text={detail.summary} openFile={openTaskFile} /></div>
         </section>}
+        {detail.stageHandoff && <section className="work-detail-section">
+          <h3><Network size={15} /> 项目阶段 · {statuses[detail.stageHandoff.stage]}</h3>
+          {detail.stageHandoff.assignee && <p>阶段执行者 · {ownerMap.get(detail.stageHandoff.assignee.id) || 'Codex'}</p>}
+          {detail.stageHandoff.instructions && <div className="session-message-body"><Markdown text={detail.stageHandoff.instructions} /></div>}
+          {detail.status !== 'review' && !detailRunning && !detailPending && <div className="work-detail-actions">
+            {detail.stageHandoff.next && <button type="button" className="button secondary compact" onClick={() => transition(detail, { status: detail.stageHandoff?.next })}>推进到{statuses[detail.stageHandoff.next]}</button>}
+            {detail.stageHandoff.returnTo && <button type="button" className="button secondary compact" onClick={() => transition(detail, { status: detail.stageHandoff?.returnTo })}>退回{statuses[detail.stageHandoff.returnTo]}</button>}
+          </div>}
+        </section>}
+        <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onAdd={addDelivery}
+          onRemove={(reference) => void change(detail, { deliverables: detail.deliverables?.filter((item) => item !== reference) })} />
         <section className="work-detail-section">
           <div className="work-section-head">
             <h3><GitBranch size={15} /> 子任务与依赖</h3>
-            <button type="button" className="button secondary compact" onClick={() => {
-              setDetailId(undefined)
-              onCreateTask('queued', projectMap.get(detail.projectId || ''), detail.id)
-            }}>
+            <button type="button" className="button secondary compact" onClick={() => onCreateTask('queued', detailProject, detail.id)}>
               <Plus size={14} />新建子任务
             </button>
           </div>
           {!!parent && <div className="work-link-group"><small>父任务</small>{linkedTask(parent.id)}</div>}
           {!!detail.dependencies?.length && <div className="work-link-group"><small>前置任务</small>{detail.dependencies.map(linkedTask)}</div>}
+          {blocked(detail) && <div className="work-link-group"><small className="work-overdue">仍待完成 · {unresolvedWorkDependencies(detail, itemsById).length} 项</small>{unresolvedWorkDependencies(detail, itemsById).map(linkedTask)}</div>}
+          {detail.allowCanceledDependencies && <p>已取消的前置任务允许通过。</p>}
           {!!children.length && <div className="work-link-group"><small>子任务</small>{children.map(({ id }) => linkedTask(id))}</div>}
-          {!parent && !detail.dependencies?.length && !children.length && <p>尚无子任务或前置任务。</p>}
+          {!!dependents.length && <div className="work-link-group"><small>依赖此任务</small>{dependents.map(({ id }) => linkedTask(id))}</div>}
+          {!parent && !detail.dependencies?.length && !children.length && !dependents.length && <p>尚无子任务或前置任务。</p>}
         </section>
         {(workflow || workflowRun || workflowOptions.length > 0) && <section className="work-detail-section">
           <div className="work-section-head">
@@ -488,15 +789,21 @@ export function WorkHub({
               <div className="work-attempt-head">
                 <strong>{attemptWorkflow?.title || ownerMap.get(attempt.agentId || '') || 'Codex'} <small>· {hostName(attempt.hostId)}</small></strong>
                 <span className={'work-state state-' + attempt.status}>{runStatuses[attempt.status] || attempt.status}</span>
-                {attempt.sessionId && <button type="button" className="icon-button" title="打开执行会话" aria-label="打开执行会话"
-                  onClick={() => onOpenThread(attempt.sessionId!, attempt.hostId || detail.sessionHostId || detail.hostId || 'local', attempt.directory || detail.directory || '')}>
-                  <ArrowUpRight size={15} />
+                {attempt.sessionId && <button type="button" className="icon-button" title="查看本次执行" aria-label="查看本次执行"
+                  onClick={() => setInspectionId(attempt.id)}>
+                  <Terminal size={15} />
                 </button>}
                 {attemptWorkflow && <button type="button" className="icon-button" title="打开工作流运行" aria-label="打开工作流运行"
                   onClick={() => onOpenWorkflow?.(attemptWorkflow.workflowId, attemptWorkflow.id)}><ArrowUpRight size={15} /></button>}
               </div>
               <small>{workDate(attempt.startedAt, true)}{attempt.finishedAt && ' – ' + workDate(attempt.finishedAt, true)}</small>
               {attempt.error && <p className="work-overdue">{attempt.error}</p>}
+              {(attempt.status === 'failed' || attempt.status === 'interrupted' || attempt.status === 'canceled') && !attemptWorkflow && <div className="work-detail-actions">
+                <button className="button secondary compact" disabled={!!launching || detailRunning || detailPending || blocked(detail) || !attempt.prompt || !attempt.hostId || !attempt.directory}
+                  title={!attempt.prompt || !attempt.hostId || !attempt.directory ? '此执行没有保存原始输入或执行环境' : undefined}
+                  onClick={() => void perform(detail, () => pocket.retryWorkAttempt({ id: detail.id, attemptId: attempt.id })).then((ok) => { if (ok) notify('已按本次执行的输入加入 Codex 队列。') })}><RefreshCw size={13} />按本次输入重试</button>
+                {attempt.model && <small>{[attempt.model, attempt.effort].filter(Boolean).join(' · ')}</small>}
+              </div>}
               </li>
             })}
           </ol>}
@@ -515,17 +822,15 @@ export function WorkHub({
             </ol>
           </details>}
         </section>}
+        <WorkTimeline item={detail} statuses={statuses} onOpenThread={onOpenThread} />
         {detail.sessionId && detailHost && <TaskAgents item={detail} host={detailHost} onOpenThread={onOpenThread} />}
         <div className="work-detail-actions">
           <button className="button secondary compact" onClick={() => void change(detail, {
             subscribers: detail.subscribers.includes(myId) ? detail.subscribers.filter((id) => id !== myId) : [...detail.subscribers, myId],
           })}>{detail.subscribers.includes(myId) ? <><BellOff size={14} />取消订阅</> : <><Bell size={14} />订阅</>}</button>
           <button className="button secondary compact" onClick={() => void pocket.revealWorkItem(detail.id).catch((error) => notify(errorText(error)))}><FileText size={14} />Markdown</button>
-          {detail.status !== 'done' && detail.status !== 'canceled' && <button className="button secondary compact" onClick={() => { setDetailId(undefined); onSchedule(detail.id) }}>添加唤醒</button>}
-          {detail.sessionId && <button className={'button compact ' + (waitingInput(detail) ? 'primary' : 'secondary')}
-            onClick={() => openTaskThread(detail)}><ArrowUpRight size={14} />打开会话</button>}
+          {detail.status !== 'done' && detail.status !== 'canceled' && <button className="button secondary compact" onClick={() => onSchedule(detail.id)}>添加唤醒</button>}
           {detail.status === 'queued' && !detailPending && <button className="button secondary compact" onClick={() => void change(detail, { status: 'claimed', assignee: detail.assignee || { kind: 'member', id: myId } })}>领取</button>}
-          <button className="button secondary compact" onClick={() => { draftBase.current = detail; setEditing(detail) }}>编辑</button>
           {detailPending && <button className="button secondary compact" onClick={() => void withdraw(detail.id)}>撤回派发</button>}
           {detailRunning && <button className="button danger compact" disabled={!!launching} onClick={() => void perform(detail, () =>
             workflowRun?.status === 'running' && detail.workflowId ? pocket.stopWorkflow(detail.workflowId) : pocket.stopWorkItem(detail.id)
@@ -533,11 +838,34 @@ export function WorkHub({
           {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
             agents.some(({ id }) => detail.assignee?.kind !== 'agent' || detail.assignee.id !== id) &&
             <button className="button secondary compact" onClick={() => setHandoff({ agentId: '', note: '' })}><UserRound size={14} />交接给智能体</button>}
-          {!detailRunning && !detailPending && detail.status !== 'review' &&
-            <button className="button primary compact" disabled={!!launching} onClick={() => void dispatch(detail)}><Terminal size={14} />
-              {detail.status === 'failed' ? '重试执行' : '交给 Codex'}
-            </button>}
+          {format === 'board' && sort === 'manual' && (() => {
+            const lane = boardLane(detail, blocked(detail))
+            const ids = laneIds(lane)
+            const index = ids.indexOf(detail.id)
+            return <>
+              <button className="icon-button" aria-label="上移任务" title="上移任务" disabled={index < 1} onClick={() => void reorder(detail, lane, ids[index - 1])}><ArrowUp size={15} /></button>
+              <button className="icon-button" aria-label="下移任务" title="下移任务" disabled={index < 0 || index >= ids.length - 1} onClick={() => void reorder(detail, lane, ids[index + 1], true)}><ArrowDown size={15} /></button>
+            </>
+          })()}
         </div>
+      </div></div></>}
+    </aside>}
+    {detail && inspected?.sessionId && <RunInspector hosts={hosts}
+      target={{ hostId: inspected.hostId || detail.sessionHostId || detail.hostId || 'local', sessionId: inspected.sessionId,
+        turnId: inspected.turnId, directory: inspected.directory || detail.directory, title: taskNumber(detail) + ' · 本次执行',
+        running: inspected.status === 'running', summary: inspected.summary, error: inspected.error, usage: inspected.usage }}
+      onClose={() => setInspectionId(undefined)} onOpenSession={onOpenThread} />}
+    {saveViewName !== undefined && <Dialog title="保存当前视图" onClose={() => setSaveViewName(undefined)}>
+      <form className="form-stack" onSubmit={(event) => { event.preventDefault(); if (saveViewName.trim()) saveView(saveViewName.trim()) }}>
+        <label>视图名称<input autoFocus required maxLength={64} value={saveViewName} onChange={(event) => setSaveViewName(event.target.value)} /></label>
+        <div className="form-actions"><button type="button" className="button secondary" onClick={() => setSaveViewName(undefined)}>取消</button><button type="submit" className="button primary">保存</button></div>
+      </form>
+    </Dialog>}
+    {stageConfirm && <Dialog title={'进入' + statuses[stageConfirm.patch.status || 'queued']} onClose={() => { if (!launching) setStageConfirm(undefined) }}>
+      <div className="form-stack">
+        <p>此项目阶段配置了 Codex 派发。你可以确认派发，或仅改变任务阶段。</p>
+        <div className="form-actions"><button type="button" className="button secondary" disabled={!!launching} onClick={() => void resolveStage(false)}>仅改变阶段</button>
+          <button type="button" className="button primary" disabled={!!launching} onClick={() => void resolveStage(true)}>确认并派发</button></div>
       </div>
     </Dialog>}
     {detail && handoff && <Dialog title="交接给智能体" onClose={() => { if (!launching) setHandoff(undefined) }}>
@@ -573,7 +901,7 @@ export function WorkHub({
           <button type="submit" disabled={!workflowTarget || !!launching} className="button primary">运行工作流</button></div>
       </form>
     </Dialog>}
-    {editing && <Dialog title="编辑任务" onClose={() => setEditing(undefined)}>
+    {editing && !stageConfirm && <Dialog title="编辑任务" onClose={() => setEditing(undefined)}>
       <form className="form-stack work-edit-form" onSubmit={(event) => { event.preventDefault(); void saveTask() }}>
         <label>任务名称<input autoFocus required value={editing.title} onChange={(event) => setEditing({ ...editing, title: event.target.value })} /></label>
         <label>任务说明<textarea rows={5} placeholder="支持 Markdown" value={editing.description || ''} onChange={(event) => setEditing({ ...editing, description: event.target.value })} /></label>
@@ -629,6 +957,8 @@ export function WorkHub({
             <span>{taskNumber(item)} · {item.title}</span>
           </label>)}
         </fieldset>}
+        {!!editing.dependencies?.length && <label className="work-toggle"><input type="checkbox" checked={!!editing.allowCanceledDependencies} disabled={detailRunning}
+          onChange={(event) => setEditing({ ...editing, allowCanceledDependencies: event.target.checked })} />允许通过已取消的前置任务</label>}
         <label>标签<input value={editing.labels?.join(', ') || ''} placeholder="逗号分隔" onChange={(event) => setEditing({ ...editing, labels: event.target.value.split(/[,，]/) })} /></label>
         <div className="form-actions"><button type="button" className="button secondary" onClick={() => setEditing(undefined)}>取消</button>
           <button type="submit" className="button primary" disabled={!!launching}>保存</button></div>
@@ -646,6 +976,12 @@ export function WorkHub({
         <label>项目描述<textarea rows={3} value={projectEditor.description} onChange={(event) => setProjectEditor({ ...projectEditor, description: event.target.value })} /></label>
         <label>项目目标<textarea rows={2} maxLength={12000} value={projectEditor.goal || ''} onChange={(event) => setProjectEditor({ ...projectEditor, goal: event.target.value })} /></label>
         <div className="work-form-grid">
+          <label>项目状态<select value={projectEditor.status || 'planned'} onChange={(event) => setProjectEditor({ ...projectEditor, status: event.target.value as LocalProject['status'] })}>
+            {Object.entries(projectStates).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select></label>
+          <label>项目优先级<select value={projectEditor.priority || 'none'} onChange={(event) => setProjectEditor({ ...projectEditor, priority: event.target.value as WorkPriority })}>
+            {Object.entries(priorities).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select></label>
           <label>默认智能体<select value={projectEditor.defaultAgentId || ''} onChange={(event) => setProjectEditor({ ...projectEditor, defaultAgentId: event.target.value || undefined })}>
             <option value="">默认 Codex</option>{agents.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select></label>
@@ -681,6 +1017,37 @@ export function WorkHub({
             ...projectEditor,
             environments: [...(projectEditor.environments || []), { hostId: projectEditor.hostId, directory: '' }],
           })}><Plus size={14} />添加环境</button>
+        </fieldset>
+        <fieldset className="work-stage-fields">
+          <legend>项目阶段交接</legend>
+          {columns.map(({ id, label }) => {
+            const rule = projectEditor.stageHandoffs?.[id]
+            function update(patch?: ProjectStageRule) {
+              if (!projectEditor) return
+              const stageHandoffs = { ...projectEditor.stageHandoffs }
+              if (patch) stageHandoffs[id] = patch
+              else delete stageHandoffs[id]
+              setProjectEditor({ ...projectEditor, stageHandoffs })
+            }
+            return rule ? <details key={id} className="work-stage-rule">
+              <summary>{label}{rule.assignee && ' · ' + (ownerMap.get(rule.assignee.id) || 'Codex')}{rule.autoDispatch && ' · 确认可派发'}</summary>
+              <div className="work-form-grid">
+                <label>阶段执行者<select value={rule.assignee?.id || ''} onChange={(event) => {
+                  const choice = assigneeOptions.find(({ id: optionId }) => optionId === event.target.value)
+                  update({ ...rule, assignee: choice ? { kind: choice.kind, id: choice.id } : undefined })
+                }}><option value="">保留当前执行者</option>{assigneeOptions.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+                <label>通过后推进至<select value={rule.next || ''} onChange={(event) => update({ ...rule, next: (event.target.value || undefined) as WorkStage | undefined })}>
+                  <option value="">无</option>{columns.filter((row) => row.id !== id).map((row) => <option key={row.id} value={row.id}>{row.label}</option>)}
+                </select></label>
+                <label>退回至<select value={rule.returnTo || ''} onChange={(event) => update({ ...rule, returnTo: (event.target.value || undefined) as WorkStage | undefined })}>
+                  <option value="">无</option>{columns.filter((row) => row.id !== id).map((row) => <option key={row.id} value={row.id}>{row.label}</option>)}
+                </select></label>
+              </div>
+              <label>交接说明<textarea rows={2} maxLength={12000} value={rule.instructions || ''} onChange={(event) => update({ ...rule, instructions: event.target.value })} /></label>
+              <label className="work-toggle"><input type="checkbox" checked={!!rule.autoDispatch} onChange={(event) => update({ ...rule, autoDispatch: event.target.checked })} />进入此阶段时询问是否派发</label>
+              <button className="button secondary compact" type="button" onClick={() => update()}><Trash2 size={14} />移除此阶段规则</button>
+            </details> : <button className="button secondary compact" type="button" key={id} onClick={() => update({})}><Plus size={14} />配置{label}</button>
+          })}
         </fieldset>
         <div className="form-actions"><button type="button" className="button secondary" onClick={() => setProjectEditor(undefined)}>取消</button>
           <button type="submit" className="button primary">保存项目</button></div>

@@ -30,7 +30,7 @@ test('loopback webhook authenticates a scheduler run and preserves its address o
     scheduler = createAutomationScheduler({
       filename: schedulerFile,
       launch: async (action, details) => {
-        launches.push({ action, trigger: details.trigger });
+        launches.push({ action, trigger: details.trigger, payload: details.event?.webhookPayload });
         return { sessionId: 'fixture-session' };
       },
     });
@@ -38,7 +38,7 @@ test('loopback webhook authenticates a scheduler run and preserves its address o
     const listening = new Promise((resolve) => { ready = resolve; });
     webhook = createAutomationWebhook({
       filename: portFile,
-      trigger: (id, token) => scheduler.triggerWebhook(id, token),
+      trigger: (id, token, details) => scheduler.triggerWebhook(id, token, details),
       changed: ready,
     });
     return listening;
@@ -70,7 +70,7 @@ test('loopback webhook authenticates a scheduler run and preserves its address o
   await tick();
   assert.equal(scheduler.load().runs[0].id, firstRun.runId);
   assert.equal(scheduler.load().runs[0].status, 'succeeded');
-  assert.deepEqual(launches, [{ action, trigger: 'webhook' }]);
+  assert.deepEqual(launches, [{ action, trigger: 'webhook', payload: undefined }]);
 
   scheduler.save({ ...draft, enabled: false });
   assert.equal((await request(url, 'POST')).status, 409);
@@ -86,4 +86,27 @@ test('loopback webhook authenticates a scheduler run and preserves its address o
   assert.equal(scheduler.load().runs[0].status, 'succeeded');
   assert.equal((await request(url, 'POST')).status, 409);
   assert.equal(launches.length, 1);
+
+  scheduler.save({ ...draft, enabled: true, webhookFilter: { event: 'build', jsonPath: 'result.state', equals: 'passed' } });
+  const post = (key, state) => fetch(url, { method: 'POST', headers: {
+    Connection: 'close', 'Content-Type': 'application/json', 'Idempotency-Key': key, 'X-Pocket-Event': 'build',
+  }, body: JSON.stringify({ result: { state } }), signal: AbortSignal.timeout(2000) });
+  assert.equal((await (await post('ignored', 'failed')).json()).status, 'ignored');
+  const accepted = await (await post('same-delivery', 'passed')).json();
+  const duplicateResponse = await post('same-delivery', 'passed');
+  assert.equal(duplicateResponse.status, 200);
+  assert.equal((await duplicateResponse.json()).runId, accepted.runId);
+  const { runId: replay } = scheduler.replayWebhook(accepted.deliveryId);
+  assert.notEqual(replay, accepted.runId);
+  await tick();
+  assert.deepEqual(launches.slice(1).map(({ payload }) => payload), [{ result: { state: 'passed' } }, { result: { state: 'passed' } }]);
+  assert.equal(scheduler.load().deliveries.find(({ runId }) => runId === replay).replayOf, accepted.deliveryId);
+  webhook.shutdown();
+  scheduler.shutdown();
+  await tick();
+  const thirdListening = start();
+  webhook.snapshot(scheduler.load());
+  await thirdListening;
+  assert.equal((await post('same-delivery', 'passed')).status, 200);
+  assert.equal(launches.length, 3);
 });

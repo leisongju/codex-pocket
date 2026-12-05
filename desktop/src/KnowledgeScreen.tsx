@@ -1,0 +1,373 @@
+import { useEffect, useMemo, useState } from 'react'
+import { BookOpen, ChevronRight, ClipboardList, FileText, Folder, History, MessageSquare, Pencil, Plus, RefreshCw, Save, Search, X } from 'lucide-react'
+import { pocket } from './desktop'
+import type { ArtifactSource, KnowledgeCatalog, KnowledgeDoc, KnowledgeNote, KnowledgePath, KnowledgeVersion, LocalProject, WorkItem } from './desktop'
+import { Markdown } from './Sessions'
+import { Dialog, errorText } from './components'
+import { artifactDirectory } from './artifactPaths'
+import { artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
+import './KnowledgeScreen.css'
+
+interface Props {
+  projects: LocalProject[]
+  projectId?: string
+  workItems: WorkItem[]
+  onProject: (id: string) => void
+  onUseInChat: (doc: KnowledgeDoc) => void
+  onUseInTask: (doc: KnowledgeDoc, project: LocalProject) => void
+  onOpenFile: (source: ArtifactSource, gallery: ArtifactSource[]) => void
+}
+type Entry = KnowledgeCatalog['files'][number]
+interface Branch { name: string; files: Entry[]; children: Map<string, Branch> }
+const drafts = new Map<string, { text: string; revision: string }>()
+const emptyCatalog: KnowledgeCatalog = { files: [], truncated: false }
+
+function makeTree(entries: Entry[]) {
+  const root: Branch = { name: '', files: [], children: new Map() }
+  for (const file of entries) {
+    let target = root
+    for (const name of file.relative.split('/').slice(0, -1)) {
+      let branch = target.children.get(name)
+      if (!branch) {
+        branch = { name, files: [], children: new Map() }
+        target.children.set(name, branch)
+      }
+      target = branch
+    }
+    target.files.push(file)
+  }
+  return root
+}
+
+function FileTree({ branch, selected, onOpen }: { branch: Branch; selected?: string; onOpen: (relative: string) => void }) {
+  return <div className="knowledge-tree-list">
+    {[...branch.children.values()].map((child) => <details key={child.name} open>
+      <summary><ChevronRight size={12} /><Folder size={14} />{child.name}</summary>
+      <FileTree branch={child} selected={selected} onOpen={onOpen} />
+    </details>)}
+    {branch.files.map((entry) => <button key={entry.relative} aria-current={entry.relative === selected}
+      title={entry.relative} onClick={() => onOpen(entry.relative)}>
+      <FileText size={14} /><span>{entry.relative.split('/').at(-1)}{entry.snippet && <small>{entry.snippet}</small>}</span>
+    </button>)}
+  </div>
+}
+
+function VersionDiff({ old, current }: { old: string; current: string }) {
+  const before = old.split('\n')
+  const after = current.split('\n')
+  let start = 0
+  while (start < Math.min(before.length, after.length) && before[start] === after[start]) start++
+  if (start === before.length && start === after.length) return <p className="knowledge-note">与当前版本相同</p>
+  let tail = 0
+  while (tail < Math.min(before.length, after.length) - start && before[before.length - tail - 1] === after[after.length - tail - 1]) tail++
+  return <div className="knowledge-diff">
+    {([{ lines: before, label: '所选版本', kind: 'old' }, { lines: after, label: '当前版本', kind: 'new' }]).map(({ lines, label, kind }) => <section key={kind}>
+      <h4>{label}</h4>
+      <pre>{(() => {
+        const first = Math.max(0, start - 3)
+        const last = lines.length - Math.max(0, tail - 3)
+        const range = (from: number, to: number) => lines.slice(from, to).map((line, index) => {
+          const number = from + index
+          return <div key={number} className={number >= start && number < lines.length - tail ? kind : ''}><small>{number + 1}</small>{line || ' '}</div>
+        })
+        if (last - first <= 240) return range(first, last)
+        return <>{range(first, first + 120)}<div className="knowledge-note">… 省略 {last - first - 240} 行 …</div>{range(last - 120, last)}</>
+      })()}</pre>
+    </section>)}
+  </div>
+}
+
+export function KnowledgeScreen({ projects, projectId, workItems, onProject, onUseInChat, onUseInTask, onOpenFile }: Props) {
+  const project = projects.find(({ id }) => id === projectId) || projects[0]
+  const [location, setLocation] = useState('library')
+  const [query, setQuery] = useState('')
+  const [catalog, setCatalog] = useState(emptyCatalog)
+  const [relative, setRelative] = useState('')
+  const [doc, setDoc] = useState<KnowledgeDoc>()
+  const [draft, setDraft] = useState('')
+  const [mode, setMode] = useState<'read' | 'edit' | 'history'>('read')
+  const [error, setError] = useState('')
+  const [catalogError, setCatalogError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [newPath, setNewPath] = useState('')
+  const [createError, setCreateError] = useState('')
+  const [versions, setVersions] = useState<KnowledgeVersion[]>([])
+  const [version, setVersion] = useState<{ entry: KnowledgeVersion; text: string }>()
+  const [notes, setNotes] = useState<KnowledgeNote[]>([])
+  const [noteText, setNoteText] = useState('')
+  const [quote, setQuote] = useState('')
+  const [noting, setNoting] = useState(false)
+  const [taskTarget, setTaskTarget] = useState<string>()
+  const [taskError, setTaskError] = useState('')
+
+  const selectedLocation = location === 'main' && !project?.directory || location.startsWith('alt:') &&
+    !project?.environments?.[Number(location.slice(4))] ? 'library' : location
+  const scope = useMemo(() => ({ projectId: project?.id || '', location: selectedLocation }), [project?.id, selectedLocation])
+  const documentPath = useMemo<KnowledgePath>(() => ({ ...scope, relative }), [scope, relative])
+  const draftKey = JSON.stringify(documentPath)
+  const tree = useMemo(() => makeTree(catalog.files), [catalog])
+  const projectTasks = workItems.filter((item) => item.projectId === project?.id)
+  const changed = !!doc && draft !== doc.text
+  const sourceScope = useMemo(() => doc && ({ host: doc.host, cwd: artifactDirectory(doc.absolute, doc.host) || doc.directory, cacheHost: doc.hostId }), [doc])
+  const related = useMemo(() => doc && sourceScope ? artifactSources(doc.text, sourceScope) : [], [doc, sourceScope])
+
+  useEffect(() => {
+    if (!scope.projectId) return
+    let current = true
+    setCatalogError('')
+    const timer = window.setTimeout(() => {
+      void pocket.listKnowledge({ ...scope, query }).then((result) => { if (current) setCatalog(result) })
+        .catch((value) => { if (current) setCatalogError(errorText(value)) })
+    }, query.trim() ? 220 : 0)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [scope, query, refresh])
+
+  useEffect(() => {
+    setDoc(undefined)
+    setError('')
+    setVersions([])
+    setVersion(undefined)
+    setNotes([])
+    setQuote('')
+    setNoteText('')
+    if (!scope.projectId || !relative) return
+    let current = true
+    setLoading(true)
+    void pocket.readKnowledge(documentPath).then((result) => {
+      if (!current) return
+      setDoc(result)
+      setDraft(drafts.get(draftKey)?.text ?? result.text)
+      if (drafts.has(draftKey)) setMode('edit')
+    }).catch((value) => { if (current) setError(errorText(value)) })
+      .finally(() => { if (current) setLoading(false) })
+    void pocket.listKnowledgeNotes(documentPath).then((value) => { if (current) setNotes(value) })
+      .catch((value) => { if (current) setError(errorText(value)) })
+    return () => { current = false }
+  }, [scope, relative, documentPath, draftKey])
+
+  useEffect(() => {
+    if (mode !== 'history' || !doc) return
+    let current = true
+    const revision = doc.revision
+    void pocket.listKnowledgeVersions(documentPath).then((value) => {
+      if (current) setVersions(value.filter((entry) => entry.kind !== 'app' || entry.id !== revision))
+    }).catch((value) => { if (current) setError(errorText(value)) })
+    return () => { current = false }
+  }, [mode, documentPath, doc])
+
+  useEffect(() => { if (related.length) void prefetchArtifacts(related) }, [related])
+
+  function openDocument(path: string) {
+    setRelative(path)
+    setMode('read')
+    setNoting(false)
+  }
+
+  function changeScope(action: () => void) {
+    action()
+    setQuery('')
+    setCatalog(emptyCatalog)
+    setRelative('')
+    setMode('read')
+  }
+
+  function edit(text: string) {
+    setDraft(text)
+    if (text === doc?.text) drafts.delete(draftKey)
+    else if (doc) drafts.set(draftKey, { text, revision: drafts.get(draftKey)?.revision || doc.revision })
+  }
+
+  async function save() {
+    if (saving || !doc) return
+    setSaving(true)
+    setError('')
+    try {
+      const result = await pocket.saveKnowledge({ ...documentPath, text: draft, revision: drafts.get(draftKey)?.revision || doc.revision })
+      setDoc(result)
+      drafts.delete(draftKey)
+      setMode('read')
+    } catch (value) { setError(errorText(value)) }
+    finally { setSaving(false) }
+  }
+
+  async function reload() {
+    if (saving) return
+    setRefresh((value) => value + 1)
+    if (!relative || !project) return
+    setError('')
+    try {
+      const result = await pocket.readKnowledge(documentPath)
+      setDoc(result)
+      setDraft(drafts.get(draftKey)?.text ?? result.text)
+    } catch (value) { setError(errorText(value)) }
+  }
+
+  async function create() {
+    if (!newPath.trim() || saving) return
+    setSaving(true)
+    setCreateError('')
+    const next = newPath.trim()
+    try {
+      await pocket.saveKnowledge({ ...scope, relative: /\.(?:md|markdown)$/i.test(next) ? next : next + '.md', text: '', revision: null })
+      setCreating(false)
+      setRefresh((value) => value + 1)
+      openDocument(/\.(?:md|markdown)$/i.test(next) ? next : next + '.md')
+      setMode('edit')
+    } catch (value) { setCreateError(errorText(value)) }
+    finally { setSaving(false) }
+  }
+
+  async function compare(entry: KnowledgeVersion) {
+    setSaving(true)
+    setError('')
+    try { setVersion({ entry, text: await pocket.readKnowledgeVersion({ ...documentPath, ...entry }) }) }
+    catch (value) { setError(errorText(value)) }
+    finally { setSaving(false) }
+  }
+
+  async function addNote() {
+    if (!doc || !noteText.trim() || saving) return
+    setSaving(true)
+    setError('')
+    try {
+      const note = await pocket.addKnowledgeNote({ ...documentPath, revision: doc.revision, quote, text: noteText.trim() })
+      setNotes((prior) => [...prior, note])
+      setNoteText('')
+      setQuote('')
+      setNoting(false)
+    } catch (value) { setError(errorText(value)) }
+    finally { setSaving(false) }
+  }
+
+  async function attachToTask() {
+    if (!doc || !taskTarget || saving) return
+    setTaskError('')
+    setSaving(true)
+    try {
+      const current = (await pocket.loadWork()).items.find((item) => item.id === taskTarget && item.projectId === project?.id)
+      if (!current) throw new Error('找不到所选任务。')
+      const references = current.deliverables || []
+      if (!references.some((item) => item.path === doc.absolute && item.hostId === doc.hostId)) {
+        await pocket.saveWorkItem({ id: current.id, title: current.title, workspaceId: current.workspaceId, deliverables: [
+          ...references, { path: doc.absolute, hostId: doc.hostId, label: doc.relative, directory: doc.directory },
+        ] })
+      }
+      setTaskTarget(undefined)
+    } catch (value) { setTaskError(errorText(value)) }
+    finally { setSaving(false) }
+  }
+
+  if (!project) return <div className="center-state"><BookOpen size={24} /><h3>先创建一个项目</h3><p>在「工作」的项目列表中添加项目后即可保存资料。</p></div>
+  return <div className="knowledge-screen">
+    <header className="knowledge-header">
+      <BookOpen size={19} /><h2>项目资料</h2>
+      <select aria-label="资料所属项目" value={project.id} disabled={saving} onChange={(event) => changeScope(() => {
+        onProject(event.target.value)
+        setLocation('library')
+      })}>{projects.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
+      <select aria-label="资料位置" value={selectedLocation} disabled={saving} onChange={(event) => changeScope(() => setLocation(event.target.value))}>
+        <option value="library">本地资料库</option>
+        {project.directory && <option value="main">项目目录 · {project.directory}</option>}
+        {project.environments?.map((env, index) => <option key={env.hostId + ':' + env.directory} value={'alt:' + index}>{env.directory}</option>)}
+      </select>
+    </header>
+    <div className="knowledge-content">
+      <aside className="knowledge-nav" aria-label="资料目录">
+        <div className="knowledge-tools">
+          <label className="search-input"><Search size={14} /><input value={query} onChange={(event) => setQuery(event.target.value)}
+            aria-label="搜索资料" placeholder="搜索名称或正文" /></label>
+          <button className="icon-button" title="新建 Markdown" aria-label="新建 Markdown" disabled={saving}
+            onClick={() => { setNewPath(''); setCreateError(''); setCreating(true) }}><Plus size={17} /></button>
+          <button className="icon-button" title="刷新资料" aria-label="刷新资料" disabled={saving} onClick={() => void reload()}><RefreshCw size={15} /></button>
+        </div>
+        <div className="knowledge-tree">
+          {catalogError ? <p className="knowledge-error" role="alert">{catalogError}</p> : catalog.files.length ?
+            <FileTree branch={tree} selected={relative} onOpen={(path) => { if (!saving) openDocument(path) }} /> :
+            <p className="knowledge-note">{query ? '没有匹配资料' : '暂无 Markdown 文件'}</p>}
+          {catalog.truncated && <p className="knowledge-note">目录较大，当前仅索引部分文件</p>}
+        </div>
+      </aside>
+      <section className="knowledge-detail">
+        {relative && <header className="knowledge-title"><FileText size={17} /><h3 title={relative}>{relative}</h3>
+          {changed && <small>草稿</small>}
+          {doc && <div className="knowledge-actions">
+            <button className="icon-button" title="引用到会话" aria-label="引用到会话" onClick={() => onUseInChat(doc)}><MessageSquare size={16} /></button>
+            <button className="icon-button" title="引用到任务" aria-label="引用到任务" onClick={() => {
+              setTaskError('')
+              setTaskTarget('')
+            }}><ClipboardList size={16} /></button>
+            <button className="icon-button" title="版本历史" aria-label="版本历史" aria-pressed={mode === 'history'} disabled={saving}
+              onClick={() => { setMode(mode === 'history' ? 'read' : 'history'); setVersion(undefined) }}><History size={17} /></button>
+            <button className="icon-button" title={mode === 'edit' ? '预览 Markdown' : '编辑 Markdown'} aria-label={mode === 'edit' ? '预览 Markdown' : '编辑 Markdown'}
+              disabled={saving} onClick={() => setMode(mode === 'edit' ? 'read' : 'edit')}>{mode === 'edit' ? <BookOpen size={16} /> : <Pencil size={16} />}</button>
+            <button className="button primary compact" disabled={!changed || saving} onClick={() => void save()}><Save size={14} />保存</button>
+          </div>}
+        </header>}
+        {error && <p className="knowledge-error" role="alert">{error}</p>}
+        {doc && changed && drafts.get(draftKey)?.revision !== doc.revision && <div className="knowledge-conflict">
+          <p role="status">磁盘版本已更新，草稿仍在。可以对照两份内容后继续编辑。</p>
+          <VersionDiff old={draft} current={doc.text} />
+          <button className="button secondary compact" onClick={() => {
+            drafts.set(draftKey, { text: draft, revision: doc.revision })
+            setError('')
+            setMode('edit')
+          }}>用草稿继续编辑</button>
+          <button className="button secondary compact" onClick={() => { edit(doc.text); setError('') }}>采用磁盘版本</button>
+        </div>}
+        {!relative ? <div className="center-state"><BookOpen size={23} /><p>选择一个文件，或新建 Markdown</p></div> :
+          loading ? <div className="center-state">正在读取资料…</div> : !doc ? null : mode === 'history' ? <div className="knowledge-history">
+            <nav aria-label="历史版本">{versions.length ? versions.map((entry) => <button key={entry.kind + ':' + entry.id}
+              className={'nav-item' + (version?.entry.id === entry.id ? ' active-sub' : '')} disabled={saving} onClick={() => void compare(entry)}>
+              <History size={14} /><span>{entry.kind === 'git' ? 'Git · ' + entry.id.slice(0, 7) : '资料库版本'}<small>{entry.label || new Date(entry.at).toLocaleString()}</small></span>
+            </button>) : <p className="knowledge-note">暂无早期版本</p>}</nav>
+            <div>{version ? <><VersionDiff old={version.text} current={doc.text} />
+              <button className="button secondary compact" disabled={saving} onClick={() => { edit(version.text); setMode('edit') }}>载入旧版到编辑器</button></> :
+              <p className="knowledge-note">选择版本查看差异</p>}</div>
+          </div> : mode === 'edit' ? <textarea className="knowledge-editor" aria-label="Markdown 正文" value={draft} disabled={saving} onChange={(event) => edit(event.target.value)}
+            onSelect={(event) => { if (!changed) setQuote(doc.text.slice(event.currentTarget.selectionStart, event.currentTarget.selectionEnd).slice(0, 1000)) }}
+            onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (changed) void save() } }} /> :
+            <article className="knowledge-preview session-message-body" onMouseUp={() => {
+              if (!changed) setQuote(window.getSelection()?.toString().slice(0, 1000) || '')
+            }}>
+              <Markdown text={changed ? draft : doc.text} openFile={(reference) => {
+                const source = sourceScope && createArtifactSource(reference, sourceScope)
+                if (source) onOpenFile(source, related.filter((entry) => entry.kind === 'image'))
+              }} />
+            </article>}
+        {doc && mode !== 'history' && <details className="knowledge-notes" open={noting || undefined}>
+          <summary>批注 {notes.length || ''}</summary>
+          {[...notes].sort((a, b) => b.at - a.at).map((note) => <div key={note.id}><small>{new Date(note.at).toLocaleString()}{note.revision !== doc.revision ? ' · 旧版本' : ''}</small>
+            {note.quote && <blockquote>{note.quote}</blockquote>}<p>{note.text}</p></div>)}
+          {!noting ? <button className="button secondary compact" disabled={saving || changed} onClick={() => setNoting(true)}><Plus size={14} />新建批注</button> :
+            <form onSubmit={(event) => { event.preventDefault(); void addNote() }}>
+              {quote && <blockquote>{quote} <button type="button" className="icon-button" aria-label="清除选段" onClick={() => setQuote('')}><X size={13} /></button></blockquote>}
+              <textarea aria-label="批注内容" value={noteText} onChange={(event) => setNoteText(event.target.value)} rows={2} autoFocus />
+              <div className="form-actions"><button type="button" className="button secondary compact" onClick={() => setNoting(false)}>取消</button>
+                <button className="button primary compact" disabled={saving || !noteText.trim()}>保存批注</button></div>
+            </form>}
+        </details>}
+      </section>
+    </div>
+    {creating && <Dialog title="新建 Markdown" onClose={() => { if (!saving) setCreating(false) }}><form className="form"
+      onSubmit={(event) => { event.preventDefault(); void create() }}>
+      <label>资料路径<input value={newPath} onChange={(event) => setNewPath(event.target.value)} placeholder="例如 交接/上下文.md" autoFocus required /></label>
+      {createError && <p className="knowledge-error" role="alert">{createError}</p>}
+      <div className="form-actions"><button className="button primary" disabled={saving || !newPath.trim()}>创建</button></div>
+    </form></Dialog>}
+    {taskTarget !== undefined && doc && <Dialog title="引用到任务" onClose={() => { if (!saving) setTaskTarget(undefined) }}><form className="form"
+      onSubmit={(event) => { event.preventDefault(); void attachToTask() }}>
+      <label>已有任务<select value={taskTarget} onChange={(event) => setTaskTarget(event.target.value)} disabled={!projectTasks.length}>
+        <option value="">{projectTasks.length ? '选择任务…' : '此项目暂无任务'}</option>
+        {projectTasks.map((item) => <option key={item.id} value={item.id}>#{item.number} · {item.title}</option>)}
+      </select></label>
+      {taskError && <p className="knowledge-error" role="alert">{taskError}</p>}
+      <div className="form-actions">
+        <button type="button" className="button secondary" disabled={saving} onClick={() => { setTaskTarget(undefined); onUseInTask(doc, project) }}>新建任务</button>
+        <button className="button primary" disabled={saving || !taskTarget}>添加引用</button>
+      </div>
+    </form></Dialog>}
+  </div>
+}

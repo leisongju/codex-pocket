@@ -157,6 +157,16 @@ async function main() {
     assert.equal(await browser.evaluate('window.pocket.getWindowContext().then(value => value.platform)'), 'win32')
     assert.equal(await browser.evaluate('window.pocket.getWindowContext().then(value => value.appVersion)'), require('../package.json').version)
     assert.equal(await browser.evaluate(`window.pocket.updateAppearance({ theme: 'light', color: '#46345e' }).then(value => value.color)`), '#46345e')
+    await until(() => browser.evaluate('document.documentElement.dataset.theme === "light"'), 'Windows renderer did not follow the selected theme.')
+    assert.equal(await browser.evaluate(`(async () => {
+      const faces = await document.fonts.load('13px "Geist Mono Variable"', 'Codex')
+      return faces.some(face => face.status === 'loaded')
+    })()`), true, 'Bundled code font did not load in the packaged renderer.')
+    assert.equal(await browser.evaluate(`(() => {
+      const search = document.querySelector('.titlebar-search').getBoundingClientRect()
+      const tools = document.querySelector('.titlebar-tools').getBoundingClientRect()
+      return search.right <= tools.left && tools.right <= innerWidth - 140
+    })()`), true, 'Title bar controls overlap one another or the Windows caption buttons.')
     assert.equal(await browser.evaluate('window.pocket.status({}).then(value => value.version)'), 'codex-cli 0.172.0-pocket-smoke')
     assert.equal(await browser.evaluate("window.pocket.listSshHosts().then(hosts => hosts.find(host => host.alias === 'wgc')?.hostname)"), 'windows-smoke.invalid')
 

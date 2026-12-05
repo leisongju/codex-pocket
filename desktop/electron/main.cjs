@@ -103,7 +103,7 @@ function windowContext(record) {
 }
 
 function appearanceBackground(theme) {
-  return effectiveTheme(theme) === 'dark' ? '#111214' : '#f0f1f3'
+  return effectiveTheme(theme) === 'dark' ? '#151517' : '#f0eff2'
 }
 
 function effectiveTheme(theme) {
@@ -112,7 +112,7 @@ function effectiveTheme(theme) {
 
 function windowsOverlay(theme, tint) {
   const isDark = effectiveTheme(theme) === 'dark'
-  const chrome = isDark ? '#111214' : '#f0f1f3'
+  const chrome = appearanceBackground(theme)
   let color = chrome
   if (tint) {
     color = '#' + [1, 3, 5].map((index) => {
@@ -121,7 +121,7 @@ function windowsOverlay(theme, tint) {
       return Math.round(base * .63 + accent * .37).toString(16).padStart(2, '0')
     }).join('')
   }
-  return { color, symbolColor: isDark ? '#e8e7ec' : '#24242a', height: 43 }
+  return { color, symbolColor: isDark ? '#eeedf0' : '#25242b', height: 43 }
 }
 
 function refreshWindowTheme(record) {

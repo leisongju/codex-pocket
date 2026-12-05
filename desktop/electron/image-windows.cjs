@@ -5,7 +5,7 @@ const { artifactScheme } = require('./artifact-store.cjs')
 const inlineHost = 'viewer-inline'
 const inlineImage = /^data:(image\/(?:png|jpeg|webp|gif|bmp));base64,/i
 const maxInlineLength = 16 * 1024 * 1024
-const backgrounds = { dark: '#101012', light: '#f6f6f8' }
+const backgrounds = { dark: '#1b1b1e', light: '#f6f5f7' }
 
 function createImageWindows({ BrowserWindow, ipcMain, screen, preview, getTheme, sendOwner, icon }) {
   const viewers = new Map()

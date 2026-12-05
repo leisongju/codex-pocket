@@ -21,10 +21,10 @@
 .editor-group-header {
   display: flex;
   flex: 0 0 auto;
-  min-height: 37px;
+  min-height: 36px;
   align-items: stretch;
   border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--background) 65%, var(--panel));
+  background: var(--sidebar-fill, var(--panel));
 }
 
 .editor-tab-strip {
@@ -32,8 +32,8 @@
   flex: 1;
   min-width: 0;
   align-items: center;
-  gap: 3px;
-  padding: 3px 6px;
+  gap: 4px;
+  padding: 4px 7px;
   overflow: auto hidden;
   scrollbar-width: none;
 }
@@ -48,25 +48,28 @@
   max-width: 188px;
   min-width: 67px;
   align-items: center;
-  min-height: 28px;
+  min-height: 27px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--radius-control, 7px);
   color: var(--muted);
 }
 
 .editor-tab:hover { background: var(--hover); color: var(--text); }
-.editor-tab-active { background: var(--surface); color: var(--text); }
-.editor-group-active .editor-tab-active { border-color: var(--border); }
+.editor-tab-active { border-color: var(--border); background: var(--raised, var(--surface)); color: var(--text); }
+.editor-group-active .editor-tab-active {
+  background: var(--background);
+  box-shadow: 0 1px 2px var(--surface-shadow);
+}
 .editor-tab-drop-before { box-shadow: inset 2px 0 var(--accent); }
 
 .editor-tab-select {
   min-width: 0;
-  min-height: 26px;
+  min-height: 25px;
   overflow: hidden;
   border-radius: 0;
   padding: 0 5px 0 10px;
   color: inherit;
-  font-size: calc(12px * var(--font-scale, 1));
+  font-size: var(--text-caption, 12px);
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -86,7 +89,8 @@
   color: var(--subtle);
 }
 
-.editor-tab-close { width: 21px; height: 22px; margin-right: 3px; }
+.editor-tab-close { width: 20px; height: 20px; margin-right: 3px; opacity: .25; }
+.editor-tab:is(.editor-tab-active, :hover, :focus-within) .editor-tab-close { opacity: 1; }
 .editor-tab-close:hover,
 .editor-group-actions button:hover { background: var(--surface); color: var(--text); }
 
@@ -94,8 +98,8 @@
   display: flex;
   flex: 0 0 auto;
   align-items: center;
-  gap: 1px;
-  padding-inline: 3px;
+  gap: 2px;
+  padding-inline: 5px;
 }
 
 .editor-group-content,
@@ -129,7 +133,7 @@
 .editor-divider {
   position: absolute;
   z-index: 2;
-  background: var(--panel);
+  background: var(--sidebar-fill, var(--panel));
   touch-action: none;
   -webkit-app-region: no-drag;
 }
@@ -156,7 +160,7 @@
   z-index: 5;
   inset: 4px;
   border: 1px solid var(--accent);
-  border-radius: 6px;
+  border-radius: var(--radius-panel, 9px);
   background: color-mix(in srgb, var(--accent), transparent 88%);
   pointer-events: none;
 }

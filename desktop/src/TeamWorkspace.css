@@ -15,51 +15,43 @@
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  min-height: 76px;
-  padding: 14px 26px;
-  background: var(--panel);
+  min-height: 58px;
+  padding: 10px 20px;
+  background: var(--background);
 }
 
 .team-header > div:first-child { min-width: 0; }
-.team-header h1 { font-size: calc(22px * var(--font-scale, 1)); font-weight: 640; letter-spacing: -.022em; }
-.team-header p { margin-top: 4px; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-header h1 { font-size: var(--text-heading, 1.28rem); font-weight: 600; letter-spacing: -.025em; line-height: 1.35; }
+.team-header p { margin-top: 3px; color: var(--muted); font-size: var(--text-caption, .86rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .team-tabs {
   display: flex;
   flex: 0 0 auto;
-  gap: 19px;
-  padding: 0 26px;
+  align-items: center;
+  gap: 5px;
+  min-height: 40px;
+  padding: 4px 20px;
   border-bottom: 1px solid var(--border);
-  background: var(--panel);
+  background: var(--background);
   overflow-x: auto;
 }
 
 .team-tabs button {
-  position: relative;
   flex: 0 0 auto;
-  min-height: 39px;
-  padding: 0 2px;
+  min-height: 29px;
+  padding: 0 8px;
+  border-radius: var(--radius-control, 6px);
   color: var(--muted);
   white-space: nowrap;
-  font-size: calc(13px * var(--font-scale, 1));
+  font-size: var(--text-caption, .86rem);
 }
 
-.team-tabs button:hover, .team-tabs button[aria-current] { color: var(--text); }
-.team-tabs button[aria-current] { font-weight: 610; }
-.team-tabs button[aria-current]::after {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
-  background: var(--accent);
-  content: '';
-}
+.team-tabs button:hover { background: var(--hover); color: var(--text); }
+.team-tabs button[aria-current] { background: var(--selected); color: var(--text); font-weight: 550; }
 
 .team-content {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 20px 26px 36px;
+  padding: 18px 20px 34px;
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -72,24 +64,24 @@
 }
 
 .team-toolbar, .team-section-header { justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.team-toolbar { margin-bottom: 15px; }
+.team-toolbar { margin-bottom: 14px; }
 .team-toolbar-actions { flex-wrap: wrap; }
 .team-toolbar-actions > button { white-space: nowrap; }
 .team-search {
   display: flex;
   width: min(230px, 100%);
-  min-height: 34px;
+  min-height: 31px;
   gap: 7px;
   align-items: center;
   padding: 0 9px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-control, 6px);
   background: var(--panel);
   color: var(--subtle);
 }
 
 .team-search:focus-within { border-color: color-mix(in srgb, var(--accent), var(--border) 40%); }
-.team-search input { min-width: 0; width: 100%; padding: 5px 0; outline: none; border: 0; color: var(--text); background: transparent; }
+.team-search input { min-width: 0; width: 100%; padding: 5px 0; outline: none; border: 0; color: var(--text); background: transparent; font-size: var(--text-label, .93rem); }
 .team-search input::placeholder { color: var(--subtle); }
 .team-field-pair select, .team-inline-field select {
   min-width: 0;
@@ -97,12 +89,12 @@
   min-height: 34px;
   padding: 4px 8px;
   border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface);
+  border-radius: var(--radius-control, 6px);
+  background: var(--panel);
   color: var(--text);
 }
 
-.team-field-pair label, .team-inline-field { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); }
+.team-field-pair label, .team-inline-field { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--text-caption, .86rem); }
 .team-field-pair select, .team-inline-field select { max-width: 190px; }
 
 .team-workbench { container-type: inline-size; }
@@ -123,11 +115,12 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  min-height: 150px;
-  padding: 13px;
+  min-height: 146px;
+  padding: 12px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: var(--radius-panel, 10px);
   background: var(--panel);
+  box-shadow: var(--panel-shadow, none);
 }
 
 .team-agent-card header, .team-agent-card footer, .team-row, .team-skill summary,
@@ -143,15 +136,15 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: calc(14px * var(--font-scale, 1));
-  font-weight: 620;
+  font-size: var(--text-label, .93rem);
+  font-weight: 580;
 }
 
 .team-agent-card header p, .team-row-title > span {
   display: block;
   margin-top: 4px;
   color: var(--muted);
-  font-size: calc(12px * var(--font-scale, 1));
+  font-size: var(--text-caption, .86rem);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -170,7 +163,7 @@
   font-weight: 620;
 }
 
-.team-avatar.agent { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.team-avatar.agent { color: var(--accent); background: var(--selected); }
 .team-agent-description {
   display: -webkit-box;
   margin: 12px 0 0;
@@ -181,7 +174,7 @@
   -webkit-box-orient: vertical;
 }
 
-.team-agent-details { display: flex; flex-wrap: wrap; gap: 4px 10px; min-height: 22px; margin-top: 11px; color: var(--subtle); font-size: calc(11px * var(--font-scale, 1)); }
+.team-agent-details { display: flex; flex-wrap: wrap; gap: 4px 10px; min-height: 22px; margin-top: 10px; color: var(--muted); font-size: var(--text-micro, .79rem); }
 .team-agent-details span { display: inline-flex; align-items: center; gap: 4px; overflow-wrap: anywhere; }
 .team-agent-card footer { margin-top: auto; padding-top: 10px; justify-content: space-between; flex-wrap: wrap; }
 .team-agent-card footer button:last-child { margin-inline-start: auto; }
@@ -190,17 +183,17 @@
 .team-badge.active, .team-queue-dot.active { color: var(--accent); }
 .team-badge.pending, .team-queue-dot.pending { color: var(--muted); }
 
-.team-queue { min-width: 0; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); }
+.team-queue { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-panel, 10px); background: var(--sidebar-fill, var(--panel)); }
 .team-queue > header {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 46px;
+  min-height: 42px;
   padding: 10px 13px;
   border-bottom: 1px solid var(--border);
 }
-.team-queue > header svg { color: var(--accent); }
-.team-queue h2 { font-size: calc(14px * var(--font-scale, 1)); font-weight: 620; }
+.team-queue > header svg { color: var(--muted); }
+.team-queue h2 { font-size: var(--text-label, .93rem); font-weight: 580; }
 .team-queue section { padding: 9px; }
 .team-queue section + section { border-top: 1px solid var(--border); }
 .team-queue h3 {
@@ -241,8 +234,8 @@
 .team-section + .team-section { margin-top: 22px; }
 .team-section-header { min-height: 38px; margin-bottom: 9px; }
 .team-section-header h2 { font-size: calc(15px * var(--font-scale, 1)); font-weight: 620; }
-.team-list { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
-.team-row { min-height: 56px; padding: 8px 11px; }
+.team-list { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-panel, 10px); background: var(--panel); }
+.team-row { min-height: 50px; padding: 7px 11px; }
 .team-row + .team-row, .team-runtime + .team-runtime, .team-skill + .team-skill { border-top: 1px solid var(--border); }
 .team-row .button { flex: 0 0 auto; }
 .team-row-title strong { font-size: calc(13px * var(--font-scale, 1)); }
@@ -261,7 +254,7 @@
 }
 
 .team-badge.emphasis { color: var(--accent); }
-.team-badge.ok { color: color-mix(in srgb, #378260 60%, var(--text)); }
+.team-badge.ok { color: var(--success); }
 .team-badge.error, .team-error { color: var(--danger); }
 .team-error { margin: 8px 0; align-items: flex-start; overflow-wrap: anywhere; line-height: 1.55; }
 .team-error svg { margin-top: 2px; }

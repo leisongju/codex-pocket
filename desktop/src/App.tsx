@@ -608,6 +608,9 @@ export default function App() {
         onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setModal('window-name') }}>
         Codex Pocket{windowName && <span className="titlebar-project"><span aria-hidden="true">—</span> {windowName}</span>}
       </button>
+      <button className="titlebar-search" onClick={() => setModal('search')} aria-label="搜索工作台" title={isWindows ? '搜索工作台 Ctrl+K' : '搜索工作台 ⌘K'}>
+        <Search size={15} /><span>搜索工作台</span><kbd>{isWindows ? 'Ctrl+' : <Command size={10} />}K</kbd>
+      </button>
       <div className="titlebar-tools">
         {scope && <div className="titlebar-scope" title="切换工作区"><Layers3 size={14} aria-hidden="true" />
           <select aria-label="切换工作区" value={scope.id} onChange={(event) => {
@@ -618,12 +621,13 @@ export default function App() {
             <option value="__settings__">工作区设置…</option>
           </select>
         </div>}
-        <button className="icon-button" onClick={() => setSidebarHidden((value) => !value)}
-          aria-label={sidebarHidden ? '展开侧栏' : '收起侧栏'} title={sidebarHidden ? '展开侧栏' : '收起侧栏'}><PanelLeft size={16} /></button>
-        <button className="icon-button" onClick={() => splitChat('right')} aria-label="向右拆分会话" title="向右拆分会话"><Columns2 size={16} /></button>
-        <button className="icon-button" onClick={() => splitChat('bottom')} aria-label="向下拆分会话" title="向下拆分会话"><Rows2 size={16} /></button>
-        <button className="icon-button" onClick={() => openWindow()} aria-label="新建窗口" title={isWindows ? '新建窗口 Ctrl+N' : '新建窗口 ⌘N'}><SquarePlus size={16} /></button>
-        <button className="titlebar-search" onClick={() => setModal('search')} aria-label="搜索工作台" title={isWindows ? '搜索工作台 Ctrl+K' : '搜索工作台 ⌘K'}><Search size={15} /><span>搜索</span><kbd>{isWindows ? 'Ctrl+' : <Command size={10} />}K</kbd></button>
+        <div className="titlebar-layout" role="group" aria-label="窗口布局">
+          <button className="icon-button" onClick={() => setSidebarHidden((value) => !value)}
+            aria-label={sidebarHidden ? '展开侧栏' : '收起侧栏'} aria-pressed={Boolean(sidebarHidden)} title={sidebarHidden ? '展开侧栏' : '收起侧栏'}><PanelLeft size={16} /></button>
+          <button className="icon-button" onClick={() => splitChat('right')} aria-label="向右拆分会话" title="向右拆分会话"><Columns2 size={16} /></button>
+          <button className="icon-button" onClick={() => splitChat('bottom')} aria-label="向下拆分会话" title="向下拆分会话"><Rows2 size={16} /></button>
+          <button className="icon-button" onClick={() => openWindow()} aria-label="新建窗口" title={isWindows ? '新建窗口 Ctrl+N' : '新建窗口 ⌘N'}><SquarePlus size={16} /></button>
+        </div>
         <span className="titlebar-separator" aria-hidden="true" />
         <button className="titlebar-runtime" onClick={() => setModal('connection')} aria-label="切换 Codex 连接" title={health?.error || health?.version || '切换连接'}>
           <span className={health?.available ? 'live-dot' : 'live-dot offline'} />
@@ -634,6 +638,7 @@ export default function App() {
     <div className="app-body">
       <aside className="rail" aria-label="主导航">
         <button className="rail-home" onClick={() => navigate('sessions')} aria-label="Codex Pocket 工作台"><Logo /></button>
+        <button className="icon-button rail-create" onClick={() => { void openWorkComposer() }} aria-label="快速新建任务" title="快速新建任务"><Plus size={18} strokeWidth={1.8} /></button>
         <div className="rail-group">
           {mainNavigation.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'rail-button active' : 'rail-button'} onClick={() => navigate(id)} title={label} aria-label={label} aria-current={view === id ? 'page' : undefined}><Icon size={18} strokeWidth={1.8} /><span>{label}</span></button>)}
         </div>

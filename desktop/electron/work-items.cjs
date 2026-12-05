@@ -1,4 +1,4 @@
-const { randomUUID } = require('node:crypto')
+const { createHash, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -13,11 +13,21 @@ const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, m
 const persistedFields = ['workspaceId', 'status', 'priority', 'projectId', 'hostId', 'directory', 'assignee', 'subscribers', 'labels',
   'sourceSessionId', 'sourceHostId', 'sourceDirectory', 'reuseSourceSession', 'parentId', 'dependencies', 'acceptance', 'summary',
   'reviewRequired', 'isolate', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies']
-const editableFields = ['title', 'description', ...persistedFields]
+const editableFields = ['title', 'description', 'workerRole', ...persistedFields]
 const bulkFields = ['projectId', 'priority', 'dueAt', 'labels', 'status', 'assignee']
 const baseLane = (status) => ({ claimed: 'queued', failed: 'blocked' })[status] || status
 const stages = new Set(['backlog', 'queued', 'running', 'review', 'blocked', 'done'])
 const validDispatchTime = (value) => Number.isSafeInteger(value) && value > 0
+const isActive = (item) => !item.archivedAt && !item.trashedAt
+const checksum = (source) => createHash('sha256').update(source).digest('hex')
+
+function replaceFile(destination, content) {
+  const temp = destination + '.' + randomUUID() + '.tmp'
+  try {
+    fs.writeFileSync(temp, content, { flag: 'wx', mode: 0o600 })
+    fs.renameSync(temp, destination)
+  } finally { fs.rmSync(temp, { force: true }) }
+}
 
 function safeId(id) {
   if (typeof id !== 'string' || !validId.test(id)) throw new Error('任务标识不正确。')
@@ -28,7 +38,11 @@ function serialize(item, prefix) {
   const { title, description, ...state } = item
   const taskNumber = prefix + '-' + item.number
   const notes = [item.acceptance && '## 验收要求\n\n' + item.acceptance, item.summary && '## 结论与交付\n\n' + item.summary]
+  if (item.trashedAt || item.archivedAt) notes.unshift(item.trashedAt ? '此任务在回收站中。' : '此任务已归档。')
   if (item.workerRole && !item.assignee) notes.push('执行角色 · ' + item.workerRole)
+  if (item.comments?.length) notes.push('## 任务讨论\n\n' + item.comments.map((entry) =>
+    '### ' + (entry.kind === 'changes_requested' ? '退回意见' : '留言') + ' · ' + new Date(entry.at).toISOString() +
+    '\n\n' + entry.body).join('\n\n'))
   if (item.parentId) notes.push(`上级任务：[${item.parentId}](./${item.parentId}.md)`)
   if (item.dependencies?.length) notes.push('前置任务：' + item.dependencies.map((id) => `[${id}](./${id}.md)`).join(' · '))
   if (item.handoffs?.length) notes.push('## 交接\n\n' + item.handoffs.map((handoff) =>
@@ -55,6 +69,10 @@ function parse(source, id) {
   if (format !== 'codex-pocket-task/v1' || state.id !== id || typeof state.workspaceId !== 'string' || !validId.test(state.workspaceId) ||
       !Object.hasOwn(workStatusLabels, state.status) || !Number.isSafeInteger(state.number) || state.number < 1 ||
       !Number.isFinite(state.createdAt) || !Number.isFinite(state.updatedAt) ||
+      (state.comments !== undefined && (!Array.isArray(state.comments) || state.comments.some((entry) =>
+        !entry || !validId.test(entry.id) || !Number.isSafeInteger(entry.at) || entry.at < 0 || entry.at > 8.64e15 ||
+        entry.author !== 'user' || !['comment', 'changes_requested'].includes(entry.kind) || typeof entry.body !== 'string'))) ||
+      [state.archivedAt, state.trashedAt].some((stamp) => stamp !== undefined && !validDispatchTime(stamp)) ||
       (state.labels !== undefined && (!Array.isArray(state.labels) || state.labels.some((value) => typeof value !== 'string'))) ||
       (state.subscribers !== undefined && (!Array.isArray(state.subscribers) || state.subscribers.some((value) => typeof value !== 'string'))) ||
       (state.events !== undefined && (!Array.isArray(state.events) || state.events.some((event) =>
@@ -67,18 +85,38 @@ function parse(source, id) {
   if (!title) throw new Error('缺少任务标题。')
   const firstNewline = body.indexOf('\n')
   const description = firstNewline < 0 ? '' : body.slice(firstNewline + 1).replace(/^\s*<!-- [^\n]* -->\s*/, '')
-    .split('\n<!-- codex-pocket-task-details -->')[0].trim()
-  if (state.status !== 'queued' || !validDispatchTime(state.dispatchRequestedAt)) delete state.dispatchRequestedAt
+    .split(/^<!-- codex-pocket-task-details -->$/m)[0].trim()
+  if (!isActive(state) || state.status !== 'queued' || !validDispatchTime(state.dispatchRequestedAt)) delete state.dispatchRequestedAt
   return { ...state, title, description, labels: state.labels || [], subscribers: state.subscribers || [] }
 }
 
-function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, events }) {
+function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, automationReference, events }) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
   let data = { items: [], errors: [] }
   let closing = false
   let timer
   let lastDispatchTime = 0
   let diskFiles = new Map()
+  const retirementFile = path.join(directory, '.retired-task-ids')
+  let retired = new Map()
+  let projectedData
+  let projection
+
+  function snapshot() {
+    if (projectedData !== data) {
+      projectedData = data
+      projection = { items: data.items.filter(isActive), archived: data.items.filter((item) => item.archivedAt && !item.trashedAt),
+        trash: data.items.filter((item) => item.trashedAt), errors: data.errors }
+    }
+    return projection
+  }
+
+  function getDependency(id) { return data.items.find((item) => item.id === id && !item.trashedAt) }
+
+  function latestNumber(workspaceId) {
+    return Math.max(0, ...data.items.filter((item) => item.workspaceId === workspaceId).map((item) => item.number),
+      ...[...retired.values()].filter((item) => item.workspaceId === workspaceId).map((item) => item.number))
+  }
 
   function filename(id) { return path.join(directory, safeId(id) + '.md') }
 
@@ -87,11 +125,20 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     const items = []
     const errors = []
     const files = new Map()
+    // Commit permanent deletion before unlinking Markdown, so a crash cannot resurrect a card or replay its plan.
+    try { retired = new Map(JSON.parse(fs.readFileSync(retirementFile, 'utf8'))) }
+    catch (error) { if (error.code !== 'ENOENT') throw error }
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.md')) continue
       const id = entry.name.slice(0, -3)
       try {
         const source = fs.readFileSync(filename(id), 'utf8')
+        const receipt = retired.get(id)
+        if (receipt) {
+          if (receipt.checksum !== checksum(source)) throw new Error('这个编号已永久删除，已保留外部修改过的文件。')
+          fs.unlinkSync(filename(id))
+          continue
+        }
         items.push(parse(source, id))
         files.set(id, source)
       } catch (error) { errors.push({ filename: entry.name, message: error.message }) }
@@ -99,7 +146,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     items.sort((a, b) => b.updatedAt - a.updatedAt || b.number - a.number)
     data = { items, errors }
     diskFiles = files
-    if (notify && JSON.stringify(previous) !== JSON.stringify(data)) events(data)
+    if (notify && JSON.stringify(previous) !== JSON.stringify(data)) events(snapshot())
   }
 
   function write(item, notify = true) {
@@ -108,6 +155,11 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     const timestamp = item.updatedAt
     function note(kind, text, details) { additions.push({ id: randomUUID(), at: timestamp, kind, text, ...details }) }
     if (!prior) note('created', '创建任务')
+    if ((item.comments?.length || 0) > (prior?.comments?.length || 0) && item.comments.at(-1).kind === 'changes_requested') {
+      note('review', '提交退回意见')
+    }
+    if (prior && prior.trashedAt !== item.trashedAt) note(item.trashedAt ? 'trash' : 'restore', item.trashedAt ? '移入回收站' : '从回收站恢复')
+    if (prior && prior.archivedAt !== item.archivedAt) note(item.archivedAt ? 'archive' : 'restore', item.archivedAt ? '归档任务' : '从归档恢复')
     if (prior && prior.status !== item.status) note('status', undefined, { fromStatus: prior.status, toStatus: item.status })
     if (prior?.assignee?.id !== item.assignee?.id || prior?.assignee?.kind !== item.assignee?.kind) {
       const collection = { member: 'members', agent: 'agents', squad: 'squads' }[item.assignee?.kind]
@@ -129,23 +181,19 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     }
     if (additions.length) item = { ...item, events: [...(prior?.events || []), ...additions] }
     const destination = filename(item.id)
-    const temporary = destination + '.' + randomUUID() + '.tmp'
     const prefix = getTeam().workspaces.find((workspace) => workspace.id === item.workspaceId)?.taskPrefix || 'CP'
     let current
     try { current = fs.readFileSync(destination, 'utf8') }
     catch (error) { if (error.code !== 'ENOENT') throw error }
     if (current !== diskFiles.get(item.id)) throw new Error('任务 Markdown 已在外部修改，请重新打开后再保存。')
     const source = serialize(item, prefix)
-    try {
-      fs.writeFileSync(temporary, source, { mode: 0o600, flag: 'wx' })
-      fs.renameSync(temporary, destination)
-    } finally { fs.rmSync(temporary, { force: true }) }
+    replaceFile(destination, source)
     diskFiles.set(item.id, source)
     const items = data.items.filter((entry) => entry.id !== item.id)
     items.unshift(item)
     items.sort((a, b) => b.updatedAt - a.updatedAt || b.number - a.number)
     data = { ...data, items }
-    if (notify) events(data)
+    if (notify) events(snapshot())
     return item
   }
 
@@ -153,9 +201,16 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     if (!draft || typeof draft !== 'object') throw new Error('任务数据无效。')
     const id = draft.id ? safeId(draft.id) : randomUUID()
     const before = data.items.find((item) => item.id === id)
+    if (retired.has(id)) throw new Error('此任务已永久删除。')
+    if (before && !isActive(before)) throw new Error('请先从归档或回收站恢复此任务。')
     if (!before && fs.existsSync(filename(id))) throw new Error('已有同名任务文件，请先检查文件格式。')
     const edited = internal ? draft : Object.fromEntries(editableFields.filter((name) => Object.hasOwn(draft, name)).map((name) => [name, draft[name]]))
     const input = { ...before, ...edited }
+    if (!internal && before?.status === 'running' && before.runId &&
+        (input.assignee?.id !== before.assignee?.id || input.assignee?.kind !== before.assignee?.kind ||
+          ['hostId', 'directory', 'projectId', 'isolate', 'workerRole'].some((key) => (input[key] || undefined) !== (before[key] || undefined)))) {
+      throw new Error('请先停止当前执行，或等待执行结束后更换负责人、角色或执行环境。')
+    }
     const team = getTeam()
     const workspaceId = safeId(input.workspaceId)
     if (!team.workspaces.some((item) => item.id === workspaceId) || (before && before.workspaceId !== workspaceId)) {
@@ -199,7 +254,9 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     const dependencies = Array.isArray(input.dependencies) ? [...new Set(input.dependencies.map(safeId))] : []
     if (!internal) {
       const siblings = new Map(data.items.filter((item) => item.workspaceId === workspaceId).map((item) => [item.id, item]))
-      if ([...(parentId ? [safeId(parentId)] : []), ...dependencies].some((key) => key === id || !siblings.has(key))) {
+      const invalidLink = (key, existing) => key === id || !siblings.has(key) || (siblings.get(key).trashedAt && !existing)
+      if ((parentId && invalidLink(safeId(parentId), before?.parentId === parentId)) ||
+          dependencies.some((key) => invalidLink(key, before?.dependencies?.includes(key)))) {
         throw new Error('父任务和前置任务必须是当前工作区内的其他任务。')
       }
       function reachesTask(key, relationship, visited = new Set()) {
@@ -214,7 +271,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
       }
     }
     const now = Date.now()
-    const number = before?.number || 1 + Math.max(0, ...data.items.filter((item) => item.workspaceId === workspaceId).map((item) => item.number))
+    const number = before?.number || 1 + latestNumber(workspaceId)
     const completedAt = status === 'done' ? input.completedAt || now : undefined
     const manualTransition = !internal && before?.status !== status
     const deliverables = (Array.isArray(input.deliverables) ? input.deliverables : []).slice(0, 60).map((entry) => {
@@ -240,6 +297,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
       ...(!internal && (requestDispatch || dispatchStage) ? { automationRunId: undefined, automationId: undefined,
         automationChain: undefined, dispatchPrompt: undefined, retryAfter: undefined, retryAttemptId: undefined } : {}),
       priority: priorities.includes(input.priority) ? input.priority : 'normal',
+      workerRole: text(input.workerRole, 120) || undefined,
       projectId, hostId: input.hostId || undefined, directory: directory || undefined,
       sourceSessionId: text(input.sourceSessionId, 128) || undefined, sourceHostId: text(input.sourceHostId, 128) || undefined,
       sourceDirectory: text(input.sourceDirectory, 3000) || undefined, reuseSourceSession: input.reuseSourceSession === true || undefined,
@@ -270,7 +328,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
   function createPlannedItems(drafts, { dispatch = false } = {}) {
     if (!Array.isArray(drafts) || !drafts.length || drafts.length > 12) throw new Error('任务计划必须包含 1 至 12 个任务。')
     const workspaceId = drafts[0]?.workspaceId
-    const existing = new Map(data.items.filter((item) => item.workspaceId === workspaceId).map((item) => [item.id, item]))
+    const existing = new Map(snapshot().items.filter((item) => item.workspaceId === workspaceId).map((item) => [item.id, item]))
     const seen = new Set(existing.keys())
     const pending = drafts.map((draft) => {
       const id = safeId(draft?.id)
@@ -280,7 +338,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
       seen.add(id)
       return save({ ...draft, status: dispatch ? 'queued' : 'backlog' }, true, false, true)
     })
-    let number = Math.max(0, ...[...existing.values()].map((item) => item.number))
+    let number = latestNumber(workspaceId)
     const written = []
     try {
       for (const item of pending) {
@@ -296,16 +354,17 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
         } catch { /* Preserve files changed or held by another process. */ }
       }
       reload(false)
-      events(data)
+      events(snapshot())
       throw error
     }
-    events(data)
+    events(snapshot())
     return written
   }
 
   function enqueueAutomation(draft, metadata) {
     const runId = safeId(metadata.automationRunId)
     const previous = data.items.find((item) => item.id === draft.id)
+    if (previous && !isActive(previous)) throw new Error('请先从归档或回收站恢复此任务。')
     if (previous?.automationRunId === runId) return previous
     if (previous?.status === 'running' || previous?.dispatchRequestedAt) throw new Error('此任务已在执行或排队。')
     return save({ ...draft, status: 'queued', automationRunId: runId, automationId: safeId(metadata.automationId),
@@ -326,17 +385,90 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     }, true, true)
   }
 
-  function selectItems(ids) {
+  function selectItems(ids, includeHidden = false) {
     if (!Array.isArray(ids) || !ids.length || ids.length > 3000 || new Set(ids).size !== ids.length) throw new Error('任务列表无效。')
-    const byId = new Map(data.items.map((entry) => [entry.id, entry]))
+    const byId = new Map((includeHidden ? data.items : snapshot().items).map((entry) => [entry.id, entry]))
     const items = ids.map((id) => byId.get(safeId(id)))
     if (items.some((item) => !item || item.workspaceId !== items[0]?.workspaceId)) throw new Error('只能更改同一工作区内的任务。')
     return items
   }
 
+  function manage({ workspaceId, ids, action, from } = {}) {
+    safeId(workspaceId)
+    if (!['archive', 'trash', 'restore', 'purge'].includes(action)) throw new Error('未知的任务操作。')
+    const selected = selectItems(ids, true)
+    const selectedIds = new Set(ids)
+    const beforeFiles = new Map()
+    for (const item of selected) {
+      if (item.workspaceId !== workspaceId) throw new Error('只能更改当前工作区的任务。')
+      if (item.status === 'running' && item.runId) throw new Error('请先停止正在执行的任务，或等待执行结束。')
+      if ((action === 'archive' && !isActive(item)) || (action === 'trash' && item.trashedAt) ||
+          (action === 'purge' && !item.trashedAt) || (action === 'restore' && (isActive(item) ||
+            (from && from !== (item.trashedAt ? 'trash' : 'archive'))))) throw new Error('任务所在位置已改变，请刷新后再操作。')
+      const source = diskFiles.get(item.id)
+      if (fs.readFileSync(filename(item.id), 'utf8') !== source) throw new Error('任务 Markdown 已在外部修改，请重新打开后再操作。')
+      beforeFiles.set(item.id, source)
+    }
+    if (action === 'purge') {
+      // Include externally edited links and other hidden cards in the reference check.
+      reload()
+      const referring = data.items.find((item) => !selectedIds.has(item.id) &&
+        (selectedIds.has(item.parentId) || item.dependencies?.some((id) => selectedIds.has(id))))
+      if (referring) throw new Error('任务「' + referring.title + '」仍引用选中的卡片，请先解除父任务或前置任务关联。')
+      const rule = automationReference?.(selectedIds)
+      if (rule) throw new Error('自动化「' + rule + '」仍引用选中的卡片，请先修改或移除该自动化。')
+      const next = new Map(retired)
+      for (const item of selected) {
+        if (diskFiles.get(item.id) !== beforeFiles.get(item.id)) throw new Error('任务 Markdown 已在外部修改，请重新打开后再操作。')
+        next.set(item.id, { workspaceId, number: item.number, planRequestId: item.planRequest?.id, checksum: checksum(beforeFiles.get(item.id)) })
+      }
+      replaceFile(retirementFile, JSON.stringify([...next]))
+      reload(false)
+      events(snapshot())
+      const failed = data.errors.find((entry) => selectedIds.has(entry.filename.slice(0, -3)))
+      if (failed) throw new Error('已移出回收站，磁盘文件待处理：' + failed.message)
+      return snapshot()
+    }
+    const now = Date.now()
+    const changed = []
+    try {
+      for (const item of selected) {
+        const changes = action === 'trash' ? { trashedAt: now } : action === 'archive' ? { archivedAt: now }
+          : item.trashedAt ? { trashedAt: undefined } : { archivedAt: undefined }
+        write({ ...item, ...changes, dispatchRequestedAt: undefined, queueReason: undefined, retryAfter: undefined,
+          updatedAt: now }, false)
+        changed.push(item.id)
+      }
+    } catch (error) {
+      const conflicts = []
+      for (const id of changed) {
+        try {
+          const target = filename(id)
+          if (fs.readFileSync(target, 'utf8') !== diskFiles.get(id)) conflicts.push(id)
+          else replaceFile(target, beforeFiles.get(id))
+        } catch { conflicts.push(id) }
+      }
+      if (conflicts.length) throw new Error('批量操作未完成，请检查这些任务的 Markdown 文件：' + conflicts.join('、'), { cause: error })
+      throw error
+    } finally {
+      if (changed.length !== selected.length) reload(false)
+      events(snapshot())
+    }
+    return snapshot()
+  }
+
+  function planItems(workspaceId, requestId) {
+    if ([...retired.values()].some((item) => item.workspaceId === workspaceId && item.planRequestId === requestId)) {
+      throw new Error('此计划包含已永久删除的任务，不能重复创建。')
+    }
+    const items = data.items.filter((item) => item.workspaceId === workspaceId && item.planRequest?.id === requestId)
+    if (items.some((item) => !isActive(item))) throw new Error('此计划已有任务归档或移入回收站，可从看板恢复。')
+    return items
+  }
+
   function reorder({ ids } = {}) {
     const items = selectItems(ids)
-    const statuses = new Map(data.items.map((item) => [item.id, item.status]))
+    const statuses = new Map(data.items.filter((item) => !item.trashedAt).map((item) => [item.id, item.status]))
     function lane(item) {
       if (baseLane(item.status) !== 'queued') return baseLane(item.status)
       return item.dependencies?.some((id) => statuses.get(id) !== 'done' &&
@@ -346,25 +478,25 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     if (items.some((item) => lane(item) !== selectedLane)) throw new Error('只能在同一列内排序。')
     const requested = new Set(ids)
     let next = 0
-    const ordered = data.items.filter((entry) => entry.workspaceId === items[0].workspaceId && lane(entry) === selectedLane)
+    const ordered = snapshot().items.filter((entry) => entry.workspaceId === items[0].workspaceId && lane(entry) === selectedLane)
       .sort((a, b) => (a.position ?? Infinity) - (b.position ?? Infinity) || b.updatedAt - a.updatedAt || b.number - a.number)
       .map((entry) => requested.has(entry.id) ? items[next++] : entry)
     try {
       for (const [position, item] of ordered.entries()) {
         if (item.position !== position) write({ ...item, position }, false)
       }
-    } finally { events(data) }
-    return data
+    } finally { events(snapshot()) }
+    return snapshot()
   }
 
   function updateMany({ ids, patch } = {}) {
     const edits = Object.fromEntries(bulkFields.filter((field) => Object.hasOwn(patch || {}, field)).map((field) => [field, patch[field]]))
-    if (!Object.keys(edits).length) return data
+    if (!Object.keys(edits).length) return snapshot()
     const updates = selectItems(ids).map((item) => save({ ...edits, id: item.id }, false, false, true))
     try {
       for (const item of updates) write(item, false)
-    } finally { events(data) }
-    return data
+    } finally { events(snapshot()) }
+    return snapshot()
   }
 
   function handoff({ id, agentId, note } = {}) {
@@ -380,10 +512,39 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     }, true, true)
   }
 
+  function discuss({ workspaceId, id, entryId, action, body, expectedBody } = {}) {
+    const item = data.items.find((entry) => entry.id === safeId(id) && isActive(entry))
+    if (!item || item.workspaceId !== workspaceId) throw new Error('请打开当前工作区中的活动任务。')
+    safeId(entryId)
+    if (!['comment', 'changes_requested', 'edit', 'remove'].includes(action)) throw new Error('无效的讨论操作。')
+    const content = typeof body === 'string' ? body.trim() : ''
+    if (action !== 'remove' && (!content || content.includes('\0') || content.length > 12000)) throw new Error('请输入 1 至 12,000 字的内容。')
+    const comments = item.comments || []
+    const existing = comments.find((entry) => entry.id === entryId)
+    const now = Date.now()
+    if (action === 'edit' || action === 'remove') {
+      if (existing?.kind !== 'comment') throw new Error('此条留言已移除或属于审核记录。')
+      if (existing.body !== expectedBody) throw new Error('这条留言已更新，请重新打开后编辑。')
+      const next = action === 'remove' ? comments.filter((entry) => entry !== existing)
+        : comments.map((entry) => entry === existing ? { ...entry, body: content, editedAt: now } : entry)
+      return write({ ...item, comments: next, updatedAt: now })
+    }
+    if (existing) {
+      if (existing.kind === action && existing.body === content) return item
+      throw new Error('这条留言已经提交。')
+    }
+    const next = [...comments, { id: entryId, at: now, author: 'user', kind: action, body: content }]
+    if (action === 'comment') return write({ ...item, comments: next, updatedAt: now })
+    if (item.status !== 'review') throw new Error('任务已离开审核阶段，请刷新后查看。')
+    const target = item.stageHandoff?.returnTo || 'queued'
+    const updated = save({ id, status: target, reviewRequired: true, confirmStageDispatch: true }, false, target === 'queued', true)
+    return write({ ...updated, comments: next })
+  }
+
   function withdraw(id) {
     const key = safeId(id)
     const item = data.items.find((entry) => entry.id === key)
-    if (!item) throw new Error('找不到此任务。')
+    if (!item || !isActive(item)) throw new Error('找不到此任务。')
     if (item.status !== 'queued') throw new Error('任务已离开队列，不能撤回。')
     if (!validDispatchTime(item.dispatchRequestedAt)) return item
     return write({ ...item, dispatchRequestedAt: undefined, queueReason: undefined, updatedAt: Date.now() })
@@ -401,7 +562,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
   }
 
   reload(false)
-  for (const item of [...data.items]) {
+  for (const item of snapshot().items) {
     if (item.status === 'running' && item.runId) {
       const now = Date.now()
       const error = '应用退出时中断了对本次执行的跟踪，尚未收到会话标识。'
@@ -420,8 +581,12 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
   watcher.unref()
 
   return {
-    load: () => data,
-    get: (id) => data.items.find((item) => item.id === id),
+    load: snapshot,
+    allItems: () => data.items,
+    get: (id) => snapshot().items.find((item) => item.id === id),
+    getDependency,
+    planItems,
+    manage,
     save,
     enqueue,
     createPlannedItems,
@@ -430,6 +595,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     reorder,
     updateMany,
     handoff,
+    discuss,
     withdraw,
     failDispatch,
     filename,

@@ -436,7 +436,10 @@ function startLinkedWorkflow(options) {
   if (!item || !flow || item.workspaceId !== (flow.workspaceId || 'personal') ||
       (item.projectId && flow.projectId && item.projectId !== flow.projectId)) throw new Error('任务与工作流需要属于同一工作区和项目。')
   if (item.status === 'running' || item.dispatchRequestedAt) throw new Error('请先撤回或停止当前任务执行。')
-  if ((item.dependencies || []).some((id) => work.get(id)?.status !== 'done')) throw new Error('等待前置任务完成。')
+  if ((item.dependencies || []).some((id) => {
+    const status = work.getDependency(id)?.status
+    return status !== 'done' && !(item.allowCanceledDependencies && status === 'canceled')
+  })) throw new Error('等待前置任务完成。')
   const run = workspace.start({ ...options, repeat: !options.taskId && !options.resumeDownstream })
   try {
     work.save({ id: item.id, status: 'running', tracking: undefined, runId: run.id, workflowId: flow.id, workflowRunId: run.id,
@@ -531,9 +534,11 @@ function registerHandlers() {
     'work:enqueue': work.enqueue,
     'work:reorder': work.reorder,
     'work:update-many': work.updateMany,
+    'work:manage': work.manage,
     'work:retry-attempt': ({ id, attemptId }) => execution.retryAttempt({ id, attemptId }),
     'work:withdraw': work.withdraw,
     'work:handoff': work.handoff,
+    'work:discuss': work.discuss,
     'work:stop': execution.stopWork,
     'work:run': (id) => opened(execution.launchWork(id)),
     'work:reveal': (id) => shell.showItemInFolder(work.filename(id)),
@@ -744,7 +749,7 @@ if (!app.requestSingleInstanceLock()) {
       filename: path.join(userData, 'team.json'),
       hosts: () => workspace.load().hosts,
       emit: (state) => broadcast('team:changed', state),
-      references: (kind, id) => work?.load().items.some((item) => kind === 'project' ? item.projectId === id : item.assignee?.kind === kind && item.assignee.id === id)
+      references: (kind, id) => work?.allItems().some((item) => kind === 'project' ? item.projectId === id : item.assignee?.kind === kind && item.assignee.id === id)
         || automations?.load().automations.some((rule) => kind === 'project' ? rule.projectId === id : kind === 'agent' && rule.agentId === id)
         || workspace.load().workflows.some((flow) => kind === 'project' ? flow.projectId === id : kind === 'agent' && flow.tasks.some((task) => task.agentId === id)),
     })
@@ -755,6 +760,7 @@ if (!app.requestSingleInstanceLock()) {
       getTeam: team.load,
       getHosts: () => workspace.load().hosts,
       projectForDirectory: team.projectForDirectory,
+      automationReference: (ids) => automations?.load().automations.find((rule) => ids.has(rule.action?.workId) || ids.has(rule.schedule?.workId))?.name,
       events: (value) => {
         broadcast('work:changed', value)
         workDispatcher?.schedule()

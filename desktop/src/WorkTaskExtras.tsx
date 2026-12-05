@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowUpRight, ClipboardList, FileText, History, Image, Link, Plus, Trash2 } from 'lucide-react'
+import { ArrowUpRight, ClipboardList, Copy, FileText, History, Image, Link, Plus, Trash2 } from 'lucide-react'
 import type { ArtifactSource, HostProfile, LocalProject, WorkItem, WorkStatus } from './desktop'
 import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
 import { workDate } from './workDates'
+import { artifactFileName, deliveryDisplayPath } from './artifactPaths'
 
 interface TaskOpen {
   onOpenThread: (id: string, hostId: string, directory: string) => void
@@ -48,7 +49,7 @@ export function WorkTimeline({ item, statuses, onOpenThread }: TaskOpen & { item
 }
 
 type Delivery = NonNullable<WorkItem['deliverables']>[number]
-export interface WorkArtifact { label: string; source: ArtifactSource; reference?: Delivery }
+export interface WorkArtifact { key: string; label: string; path: string; source?: ArtifactSource; reference?: Delivery }
 
 export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProject | undefined, hosts: readonly HostProfile[]) {
   const list = useMemo(() => {
@@ -62,12 +63,18 @@ export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProje
     }
     function add(source: ArtifactSource, label?: string, reference?: Delivery) {
       const key = artifactKey(source)
-      if (!byKey.has(key)) byKey.set(key, { label: label || artifactName(source), source, reference })
+      if (!byKey.has(key)) byKey.set(key, { key, label: label || artifactName(source), path: source.path, source, reference })
     }
     for (const reference of item.deliverables || []) {
       const target = scope(reference.hostId, reference.directory, reference.sessionId || item.sessionId)
       const source = target && createArtifactSource(reference.path, target)
       if (source) add(source, reference.label, reference)
+      else {
+        const cwd = reference.directory || target?.cwd || item.directory || project?.directory || ''
+        const path = deliveryDisplayPath(reference.path, cwd, target?.host)
+        const key = JSON.stringify([reference.hostId || item.hostId || 'local', path])
+        byKey.set(key, { key, path, reference, label: reference.label || artifactFileName(path, target?.host) })
+      }
     }
     const taskScope = scope(undefined, undefined, item.sessionId)
     if (taskScope && item.summary) for (const source of artifactSources(item.summary, taskScope)) add(source)
@@ -77,21 +84,23 @@ export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProje
     }
     return [...byKey.values()]
   }, [hosts, item, project])
-  const key = JSON.stringify(list.map(({ source }) => artifactKey(source)))
+  const sources = useMemo(() => list.flatMap(({ source }) => source ? [source] : []), [list])
+  const key = JSON.stringify(sources.map(artifactKey))
   useEffect(() => {
     let current = true
-    void prefetchArtifacts(list.map(({ source }) => source), () => current)
+    void prefetchArtifacts(sources, () => current)
     return () => { current = false }
   }, [key])
   return list
 }
 
-export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRemove }: {
+export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRemove, notify }: {
   artifacts: readonly WorkArtifact[]
   canOpenImages: boolean
   onOpen: (source: ArtifactSource) => void
-  onAdd: (path: string, label: string) => Promise<boolean>
-  onRemove: (reference: Delivery) => void
+  onAdd?: (path: string, label: string) => Promise<boolean>
+  onRemove?: (reference: Delivery) => void
+  notify: (message: string) => void
 }) {
   const [adding, setAdding] = useState(false)
   const [path, setPath] = useState('')
@@ -99,9 +108,9 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRe
   const [saving, setSaving] = useState(false)
   return <section className="work-detail-section">
     <div className="work-section-head"><h3><ClipboardList size={15} /> 交付文件</h3>
-      <button type="button" className="button secondary compact" onClick={() => setAdding(!adding)}>{adding ? '取消' : <><Plus size={14} />添加文件引用</>}</button>
+      {onAdd && <button type="button" className="button secondary compact" onClick={() => setAdding(!adding)}>{adding ? '取消' : <><Plus size={14} />添加文件引用</>}</button>}
     </div>
-    {adding && <form className="form-stack work-delivery-form" onSubmit={(event) => {
+    {adding && onAdd && <form className="form-stack work-delivery-form" onSubmit={(event) => {
       event.preventDefault()
       if (!path.trim() || saving) return
       setSaving(true)
@@ -113,11 +122,15 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRe
       <label>显示名称<input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="沿用文件名" /></label>
       <button className="button secondary compact" disabled={saving}><Link size={14} />保存引用</button>
     </form>}
-    {artifacts.length ? <div className="work-delivery-list">{artifacts.map(({ source, label: name, reference }) => <div key={artifactKey(source)}>
-      <button type="button" className="work-linked-task" disabled={source.kind === 'image' && !canOpenImages} title={source.path} onClick={() => onOpen(source)}>
+    {artifacts.length ? <div className="work-delivery-list">{artifacts.map(({ key, source, label: name, path, reference }) => <div key={key}>
+      {source ? <button type="button" className="work-linked-task" disabled={source.kind === 'image' && !canOpenImages} title={source.path} onClick={() => onOpen(source)}>
         {source.kind === 'image' ? <Image size={15} /> : <FileText size={15} />}<span>{name}</span><ArrowUpRight size={14} />
-      </button>
-      {reference && <button type="button" className="icon-button" title="移除引用" aria-label={'移除引用 ' + name} onClick={() => onRemove(reference)}><Trash2 size={14} /></button>}
+      </button> : <>
+        <div className="work-delivery-path"><FileText size={15} /><span>{name}<code>{path}</code></span></div>
+        <button type="button" className="icon-button" title="复制文件路径" aria-label={'复制文件路径 ' + name}
+          onClick={() => void navigator.clipboard.writeText(path).then(() => notify('已复制文件路径。')).catch(() => notify('复制失败，可直接选择文件路径复制。'))}><Copy size={14} /></button>
+      </>}
+      {reference && onRemove && <button type="button" className="icon-button" title="移除引用" aria-label={'移除引用 ' + name} onClick={() => onRemove(reference)}><Trash2 size={14} /></button>}
     </div>)}</div> : <p>暂无交付文件。</p>}
   </section>
 }

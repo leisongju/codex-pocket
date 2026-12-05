@@ -60,3 +60,20 @@ export function artifactDirectory(path: string, host?: string | null) {
 export function artifactFileName(path: string, host?: string | null) {
   return path.slice(finalSeparator(path, host) + 1)
 }
+
+export function deliveryReferencePath(reference: string, cwd: string, host?: string | null): string | undefined {
+  const value = reference.trim()
+  if (!value || /[\r\n\0]/.test(value)) return
+  // A registered deliverable is a literal filesystem path, including #, ?,
+  // and % in a filename. Decode only explicit file URLs.
+  if (fileUrl.test(value)) return localReferencePath(value, cwd, host)
+  if (urlScheme.test(value) && (host || !windowsDrive.test(value))) return
+  return value
+}
+
+export function deliveryDisplayPath(reference: string, cwd: string, host?: string | null) {
+  const path = deliveryReferencePath(reference, cwd, host) || reference
+  if (!cwd || isAbsoluteArtifactPath(path, host) || /^\\\\/.test(path) || /^[a-z][a-z\d+.-]*:/i.test(path)) return path
+  const separator = !host && (windowsDrive.test(cwd) || cwd.startsWith('\\\\')) ? '\\' : '/'
+  return cwd.endsWith(separator) ? cwd + path : cwd + separator + path
+}

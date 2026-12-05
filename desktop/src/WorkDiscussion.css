@@ -1,0 +1,8 @@
+.work-comment-form { display: grid; gap: 8px; flex: 1 0 100%; min-width: 0; }
+.work-comment-form label { display: grid; gap: 6px; }
+.work-comment-form textarea { box-sizing: border-box; width: 100%; resize: vertical; font: inherit; }
+.work-discussion article { padding: 8px 0; }
+.work-discussion article header { display: flex; align-items: center; gap: 8px; }
+.work-discussion article time { color: var(--muted); font-size: .85em; }
+.work-discussion article header span { margin-left: auto; display: flex; }
+.work-discussion article p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }

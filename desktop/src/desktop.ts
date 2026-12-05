@@ -270,6 +270,7 @@ export type WorkPriority = 'none' | 'low' | 'normal' | 'high' | 'urgent'
 export type WorkAssignee = { kind: 'member' | 'agent' | 'squad'; id: string }
 export type ProjectStageRule = { assignee?: WorkAssignee; instructions?: string; next?: WorkStage; returnTo?: WorkStage; autoDispatch?: boolean }
 export interface WorkAttempt {
+  squadPhase?: 'planning' | 'synthesis'
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string
   prompt?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
@@ -277,7 +278,10 @@ export interface WorkAttempt {
 export interface WorkEvent { id: string; at: number; kind: string; text?: string; fromStatus?: WorkStatus; toStatus?: WorkStatus }
 export interface WorkDeliverable { path: string; label?: string; hostId?: string; directory?: string; sessionId?: string }
 export interface WorkItem {
+  comments?: { id: string; at: number; editedAt?: number; author: 'user'; body: string; kind: 'comment' | 'changes_requested' }[]
   id: string
+  archivedAt?: number
+  trashedAt?: number
   workspaceId: string
   number: number
   title: string
@@ -329,7 +333,13 @@ export type WorkDraft = Pick<WorkItem, 'title' | 'workspaceId'> & Partial<Omit<W
   linkCurrentProject?: boolean
   confirmStageDispatch?: boolean
 }
-export interface WorkData { items: WorkItem[]; errors?: { filename: string; message: string }[] }
+export type WorkLifecycleAction = 'archive' | 'trash' | 'restore' | 'purge'
+export interface WorkData {
+  items: WorkItem[]
+  archived?: WorkItem[]
+  trash?: WorkItem[]
+  errors?: { filename: string; message: string }[]
+}
 export interface WorkPlanRequest {
   workspaceId: string
   agentId: string
@@ -445,8 +455,10 @@ export interface PocketAPI {
   planWork(request: WorkPlanRequest): Promise<WorkPlanResult>
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft): Promise<WorkItem>
+  discussWorkItem(args: { workspaceId: string; id: string; entryId: string; action: 'comment' | 'changes_requested' | 'edit' | 'remove'; body?: string; expectedBody?: string }): Promise<WorkItem>
   enqueueWorkItem(item: WorkDraft): Promise<WorkItem>
   reorderWorkItems(args: { ids: string[] }): Promise<WorkData>
+  manageWorkItems(args: { workspaceId: string; ids: string[]; action: WorkLifecycleAction; from?: 'archive' | 'trash' }): Promise<WorkData>
   updateWorkItems(args: { ids: string[]; patch: WorkBulkPatch }): Promise<WorkData>
   retryWorkAttempt(args: { id: string; attemptId: string }): Promise<WorkItem>
   withdrawWorkItem(id: string): Promise<WorkItem>

@@ -22,6 +22,30 @@ function fixture(t) {
   return { work, store, options, draft: { title: '准备结论', workspaceId: 'personal', projectId: 'demo', status: 'backlog' } }
 }
 
+test('review feedback is committed with its transition and survives replay, reload and competing comment edits', (t) => {
+  const { work, options, draft } = fixture(t)
+  const card = work.save({ ...draft, projectId: undefined, status: 'review' })
+  const key = { id: card.id, workspaceId: 'personal' }
+  const add = { ...key, entryId: 'remarks', action: 'comment', body: '交付时列出版本' }
+  work.discuss(add)
+  assert.equal(work.discuss(add).comments.length, 1)
+  work.discuss({ ...add, action: 'edit', expectedBody: add.body, body: '补充输入版本' })
+  assert.throws(() => work.discuss({ ...add, action: 'remove', expectedBody: add.body }), /已更新/)
+  const feedback = { ...key, entryId: 'review-1', action: 'changes_requested', body: '核对输入版本后重新提交' }
+  assert.throws(() => work.discuss({ ...feedback, workspaceId: 'foreign' }), /活动任务/)
+  const revision = work.discuss(feedback)
+  assert.equal(revision.status, 'queued')
+  assert.equal(revision.reviewRequired, true)
+  assert.ok(revision.dispatchRequestedAt)
+  assert.equal(work.discuss(feedback).dispatchRequestedAt, revision.dispatchRequestedAt)
+  assert.throws(() => work.discuss({ ...feedback, entryId: 'other-review' }), /离开审核/)
+  assert.throws(() => work.discuss({ ...feedback, action: 'remove', expectedBody: feedback.body }), /审核记录/)
+  const reread = createWorkItems(options)
+  t.after(reread.shutdown)
+  assert.equal(reread.get(card.id).comments.at(-1).body, feedback.body)
+  assert.match(fs.readFileSync(work.filename(card.id), 'utf8'), /## 任务讨论[\s\S]+核对输入版本后重新提交/)
+})
+
 test('stage rules add review context and require confirmation before dispatch', (t) => {
   const { work, store, draft } = fixture(t)
   const project = store.load().projects[0]

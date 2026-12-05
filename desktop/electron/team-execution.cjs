@@ -1,8 +1,11 @@
 const { realpath } = require('node:fs/promises')
 const { createHash, randomUUID } = require('node:crypto')
 const path = require('node:path')
+const { resolveReference } = require('./artifact-store.cjs')
 const { runSshScript } = require('../runtime/codex-transport.cjs')
 const { connectionFailure } = require('../runtime/codex-extras.cjs')
+const { squadTurnFor, memberPlan } = require('./squad-work.cjs')
+const { createWorkBriefing, publicDiscussion } = require('./work-briefing.cjs')
 const { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult } = require('./work-planning.cjs')
 
 const directoryBusy = '等待同一工作目录空闲'
@@ -29,9 +32,14 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
   }
 
   function delegationRoster({ workspaceId, hostId, projectId, agentId }) {
-    return team.load().agents.filter((agent) => agent.workspaceId === workspaceId && agent.hostId === hostId
-      && agent.id !== agentId && (!agent.projectId || agent.projectId === projectId))
-      .map(({ id, name, role, description }) => ({ id, name, role, description }))
+    const state = team.load()
+    const eligible = state.agents.filter((agent) => agent.workspaceId === workspaceId && agent.hostId === hostId
+      && (!agent.projectId || agent.projectId === projectId))
+    const ids = new Set(eligible.map((agent) => agent.id))
+    const squads = (state.squads || []).filter((squad) => squad.workspaceId === workspaceId && ids.has(squad.leadId)
+      && squad.agentIds.some((id) => id !== squad.leadId && ids.has(id)))
+    return [...eligible.filter((agent) => agent.id !== agentId).map(({ id, name, role, description }) => ({ id, name, role, description })),
+      ...squads.map(({ id, name, description }) => ({ id: 'squad:' + id, kind: 'squad', squadId: id, name, description }))]
   }
 
   function validatePlanKey(requestId) {
@@ -41,7 +49,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
   const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
   function completedPlan(workspaceId, requestId, fingerprint) {
-    const items = work.load().items.filter((item) => item.workspaceId === workspaceId && item.planRequest?.id === requestId)
+    const items = work.planItems(workspaceId, requestId)
     if (!items.length) return
     const request = items[0].planRequest
     if (request.fingerprint !== fingerprint) throw new Error('该规划请求标识已用于另一份计划。')
@@ -114,27 +122,102 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       : attempts.map((attempt, at) => at === index ? { ...attempt, ...patch } : attempt)
   }
 
+  function squadMembers(item, squad, hostId) {
+    const ids = new Set(squad.agentIds)
+    return delegationRoster({ workspaceId: item.workspaceId, projectId: item.projectId, hostId, agentId: squad.leadId })
+      .filter((agent) => ids.has(agent.id))
+  }
+
+  function acceptSquadPlan(item, attempt, result) {
+    const { squadId, agentId: leadId, hostId, directory } = attempt
+    const { squad } = lookupAgent(leadId, squadId)
+    if (item.assignee?.kind !== 'squad' || item.assignee.id !== squadId || squad.leadId !== leadId) {
+      throw new Error('规划期间小队或负责人已更换，请重新派发。')
+    }
+    const requestId = 'squad-' + digest([item.id, squadId])
+    const fingerprint = digest([requestId, item.workspaceId])
+    const sessionId = result.sessionId || item.sessionId
+    let created = completedPlan(item.workspaceId, requestId, fingerprint)
+    if (!created) {
+      const plan = memberPlan(result.output, squadMembers(item, squad, hostId), leadId)
+      created = savePlan(plan, {
+        workspaceId: item.workspaceId, projectId: item.projectId, parentId: item.id, hostId, directory,
+        sourceSessionId: sessionId, sourceHostId: hostId, sourceDirectory: directory,
+        isolate: item.isolate, automationChain: item.automationChain,
+      }, { id: requestId, fingerprint, squadId, agentId: leadId, hostId, directory, sessionId,
+        sourceTurnId: result.turnId || attempt.turnId, sourceRootTurnId: item.planRequest?.sourceRootTurnId || item.planRequest?.sourceTurnId }, true)
+    }
+    const members = created.items.map((card) => card.id)
+    work.save({ id: item.id, status: 'queued', runId: undefined, tracking: undefined,
+      retryAfter: undefined, retryAttemptId: undefined, retryNewSession: undefined, error: undefined,
+      dependencies: [...new Set([...(item.dependencies || []), ...members])],
+      squadCoordination: { squadId }, summary: created.summary,
+      queueReason: '等待小队成员交付', attempts: updateAttempt(item, attempt.id, {
+        status: 'succeeded', finishedAt: Date.now(), summary: created.summary,
+        turnId: result.turnId || attempt.turnId, usage: result.usage || attempt.usage,
+      }),
+    }, true, true)
+  }
+
+  function mergeReportedFiles(item, attempt, files) {
+    if (!files?.length || !attempt?.directory || !attempt.hostId) return item.deliverables
+    const host = workspace.load().hosts.find((row) => row.id === attempt.hostId)
+    if (!host) return item.deliverables
+    const windows = !host.alias && process.platform === 'win32'
+    function resolvedKey(file, directory) {
+      if (!windows && /^[a-z]:[/\\]/i.test(file)) return
+      try {
+        const absolute = resolveReference(file, directory, host.alias)
+        if (Buffer.byteLength(absolute) > 4096) return
+        // Preserve ".." across symlinks. "./" and repeated separators denote the same file.
+        const comparable = windows ? absolute.toLowerCase().replaceAll('\\', '/') : absolute
+        return comparable.split('/').filter((part) => part && part !== '.').join('/')
+      } catch { return undefined }
+    }
+    const merged = [...(item.deliverables || [])]
+    const known = new Set(merged.filter((ref) => (ref.hostId || item.sessionHostId || item.hostId || 'local') === host.id)
+      .map((ref) => resolvedKey(ref.path, ref.directory || item.directory)))
+    for (const file of files) {
+      if (merged.length >= 60) break
+      const key = resolvedKey(file.path, attempt.directory)
+      if (!key || known.has(key)) continue
+      merged.push({ ...file, hostId: attempt.hostId, directory: attempt.directory, sessionId: attempt.sessionId || item.sessionId })
+      known.add(key)
+    }
+    return merged
+  }
+
   function finishWork(item, result) {
-    const planned = item.planRequest?.separateWorkers
+    const attempt = item.attempts?.find((entry) => entry.id === item.runId)
+    if (attempt?.squadPhase === 'planning' && result.status === 'succeeded') {
+      try { acceptSquadPlan(item, attempt, result); return result }
+      catch (error) {
+        result = { ...result, status: 'failed', output: '', error: error.message }
+      }
+    }
+    const synthesis = attempt?.squadPhase === 'synthesis'
+    const planned = item.planRequest?.separateWorkers || synthesis
     const report = planned && result.status === 'succeeded' && parseWorkerResult(result.output)
     const checks = report?.checks?.map(({ criterion, evidence, passed }) => '- ' + (passed ? '通过' : '待解决') + ' · ' + criterion + ' · ' + evidence)
     const summary = (report ? [report.summary, checks.length && '### 核验记录\n\n' + checks.join('\n')].filter(Boolean).join('\n\n')
       : typeof result.output === 'string' ? result.output : '').trim().slice(0, 32000)
     const blocked = report && (report.outcome === 'blocked' || report.checks.some((check) => !check.passed))
-    const review = item.reviewRequired || (planned ? !report || item.acceptance && !checks.length : item.acceptance)
+    const review = synthesis || item.reviewRequired || (planned ? !report || item.acceptance && !checks.length : item.acceptance)
     const status = result.status === 'succeeded' ? (blocked ? 'blocked' : review ? 'review' : 'done')
       : result.status === 'canceled' ? 'canceled' : 'failed'
     const error = result.status === 'succeeded' ? undefined : result.error || 'Codex 执行未完成。'
     work.save({ id: item.id, status, error, tracking: undefined, queueReason: undefined,
       ...(summary ? { summary } : {}),
+      ...(report?.deliverables?.length ? { deliverables: mergeReportedFiles(item, attempt, report.deliverables) } : {}),
       attempts: updateAttempt(item, item.runId, { status: result.status, error, finishedAt: Date.now(),
         ...(result.usage ? { usage: result.usage } : {}),
         ...(result.turnId ? { turnId: result.turnId } : {}), ...(summary ? { summary } : {}) }),
     }, true)
+    return result
   }
 
-  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning, agent, squadId, workDelegation,
-    workId, projectId, directoryKey, chat, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId }) {
+  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning, agent, squadId, squadPhase, workDelegation, workScope,
+    workId, projectId, directoryKey, chat, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, replaceMissingWorkThread }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
@@ -144,7 +227,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     }
     const run = codex.startRun({
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning,
-      workDelegation, titleText, parentTurnId, rootTurnId,
+      workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread,
     }, (event) => {
       if (!event.sessionId || (event.type !== 'thread' && (event.type !== 'status' || event.status !== 'running' || !event.turnId))) return
       if (workId) {
@@ -163,7 +246,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
         error: undefined, tracking: undefined, queueReason: undefined, retryNewSession: undefined,
         retryAttemptId: undefined,
         sessionId, sessionHostId: sessionId ? host.id : undefined,
-        attempts: updateAttempt(work.get(workId), run.id, { status: 'running', agentId: agent?.id, startedAt, sessionId,
+        attempts: updateAttempt(work.get(workId), run.id, { status: 'running', agentId: agent?.id, ...(squadId ? { squadId, squadPhase } : {}), startedAt, sessionId, workScope,
           hostId: host.id, directory, directoryKey, prompt, instructions, model, effort, tier, skills }),
       }, true)
     } catch (error) {
@@ -173,13 +256,13 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
 
     const completion = run.completion.catch((error) => ({ status: 'failed', error: error.message })).then((result) => {
       const now = Date.now()
-      const error = result.status === 'succeeded' ? undefined : result.error || 'Codex 执行未完成。'
       const item = workId && work.get(workId)
       if (item?.runId === run.id) {
         const updated = result.sessionId && item.sessionId !== result.sessionId
-          ? work.save({ id: workId, sessionId: result.sessionId, sessionHostId: host.id }, true) : item
+          ? work.save({ id: workId, sessionId: result.sessionId, sessionHostId: host.id,
+              attempts: updateAttempt(item, run.id, { sessionId: result.sessionId }) }, true) : item
         if (result.connectionLost && updated.sessionId) {
-          work.save({ id: workId, tracking: 'reconnecting', error: result.turnId ? error : '已失去连接，提交结果待核对。',
+          work.save({ id: workId, tracking: 'reconnecting', error: result.turnId ? result.error : '已失去连接，提交结果待核对。',
             attempts: updateAttempt(updated, run.id, { ...(result.turnId ? { turnId: result.turnId } : {}), sessionId: updated.sessionId,
               ...(result.usage ? { usage: result.usage } : {}) }),
           }, true)
@@ -189,8 +272,9 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
             retryAfter: Date.now() + 12_000,
             attempts: (updated.attempts || []).filter((attempt) => attempt.id !== run.id),
           }, true)
-        } else finishWork(updated, result)
+        } else result = finishWork(updated, result)
       }
+      const error = result.status === 'succeeded' ? undefined : result.error || 'Codex 执行未完成。'
       if (!dispatchRequestedAt || !['POCKET_OFFLINE_BEFORE_SUBMISSION', 'POCKET_SESSION_BUSY'].includes(result.code)) {
         record(run.id, { finishedAt: now, status: result.connectionLost ? 'interrupted' : result.status,
           error, sessionId: result.sessionId || sessionId, ...(result.turnId ? { turnId: result.turnId } : {}),
@@ -212,10 +296,20 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const { agent } = selected
     const project = team.load().projects.find(({ id }) => id === agent.projectId)
     const host = hostById(hostId || agent.hostId || project?.hostId)
+    const cwd = directory || agent.directory || project?.directory || host.cwd
+    if (squadId) {
+      const card = work.enqueue({ workspaceId: agent.workspaceId, projectId: project?.id, linkCurrentProject: true,
+        hostId: host.id, directory: cwd, assignee: { kind: 'squad', id: squadId },
+        title: instruction.split('\n')[0].slice(0, 180), description: instruction,
+        sourceSessionId: sessionId, sourceHostId: sessionId && host.id, sourceDirectory: sessionId && cwd })
+      if (!dispatchBlock(card)) return launchWork(card.id)
+      const queued = { status: 'queued', workId: card.id, hostId: host.id, directory: cwd }
+      return { opened: Promise.resolve(queued), completion: Promise.resolve(queued) }
+    }
     return execute({
-      host, directory: directory || agent.directory || project?.directory || host.cwd, sessionId,
+      host, directory: cwd, sessionId,
       model: agent.model, effort: agent.effort, tier: agent.tier, skills: agent.skills, projectId: project?.id,
-      agent, squadId, prompt: contextPrompt(agent.workspaceId, selected, instruction),
+      agent, prompt: instruction, instructions: contextPrompt(agent.workspaceId, selected, ''),
     })
   }
 
@@ -300,9 +394,11 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
         '每张卡的说明要自足：目标、输入位置、范围、预期交付与需要继承的结论。验收写可核对的证据或复现步骤，尊重用户已有标准，缺少依据时勿虚构门槛或结果。',
         '用计划中的短 ID 表示前置依赖，尤其是会写同一产物或需要接收结果时。独立任务可并行。明确需要人工审核才把 reviewRequired 设为 true。',
         '根据名单的职责选择执行者。名单无合适人选时 agentId 为 null，workerRole 填该任务的具体执行角色。任务描述给执行者交付指令，规划者的固定提示只用于规划。',
+        '用户点名把工作交给一个小队时，使用名单里的 squad: 标识作为 agentId，把完整目标交给这支小队的队长，由队长分工。',
         '实际工作目录\n' + directory,
         project && ['项目', project.name, project.goal, project.description].filter(Boolean).join('\n'),
-        parent && ['父任务', parent.title, parent.description, parent.acceptance, parent.summary].filter(Boolean).join('\n').slice(0, 10000),
+        parent && ['父任务', parent.title, parent.description?.slice(0, 4000), parent.acceptance?.slice(0, 1500),
+          parent.summary?.slice(0, 1800), publicDiscussion(parent, 2400)].filter(Boolean).join('\n'),
         roster && '同一执行环境可用的 Agent（ID · 名称 · 角色 · 说明）\n' + roster.slice(0, 10000),
         priorWork && '已存在的任务和已记录结论（供参考，避免重复）\n' + priorWork.slice(0, 12000),
         excerpt && '用户提供的来源聊天摘录（历史线索，当前目标优先）\n' + excerpt,
@@ -334,8 +430,11 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
   }
 
   function retryAttempt({ id, attemptId } = {}) {
-    const attempt = work.get(id)?.attempts?.find((item) => item.id === attemptId)
+    const item = work.get(id)
+    const attempt = item?.attempts?.find((entry) => entry.id === attemptId)
     if (!attempt?.prompt || !attempt.hostId || !attempt.directory) throw new Error('该历史执行缺少原始参数，不能精确重试。')
+    if (attempt.squadPhase === 'planning' && item.squadCoordination?.squadId === attempt.squadId) throw new Error('这轮分工已建立子卡，请在对应子卡上重试或返工。')
+    if (attempt.squadId && (item.assignee?.id !== attempt.squadId || lookupAgent(undefined, attempt.squadId).agent.id !== attempt.agentId)) throw new Error('小队负责人已更换，请使用当前配置重新派发。')
     return work.retryAttempt(id, attemptId)
   }
 
@@ -345,27 +444,52 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
   }
 
   function targetFor(item) {
-    const project = team.load().projects.find(({ id }) => id === item.projectId)
+    const data = team.load()
+    const project = data.projects.find(({ id }) => id === item.projectId)
     const legacyPlannerAssignment = hasLegacyPlannerAssignment(item)
     const retry = !legacyPlannerAssignment && item.retryAttemptId && item.attempts?.find((attempt) => attempt.id === item.retryAttemptId)
-    const assignee = legacyPlannerAssignment ? undefined : retry ? retry.agentId && { kind: 'agent', id: retry.agentId }
-      : item.assignee || (!item.planRequest && project?.defaultAgentId ? { kind: 'agent', id: project.defaultAgentId } : undefined)
+    let assignee = item.assignee || (!item.planRequest && project?.defaultAgentId ? { kind: 'agent', id: project.defaultAgentId } : undefined)
+    if (retry) assignee = retry.squadId ? { kind: 'squad', id: retry.squadId } : retry.agentId && { kind: 'agent', id: retry.agentId }
+    if (legacyPlannerAssignment) assignee = undefined
     const selected = assignee?.kind === 'agent' ? lookupAgent(assignee.id)
       : assignee?.kind === 'squad' ? lookupAgent(undefined, assignee.id)
         : null
     const host = hostById(retry?.hostId || item.hostId || project?.hostId || selected?.agent.hostId || 'local')
     const directory = retry?.directory || item.directory || project?.directory || selected?.agent.directory || host.cwd
-    const sessionId = retry ? retry.sessionId : item.retryNewSession || legacyPlannerAssignment ? undefined : item.sessionHostId === host.id && item.sessionId
-      ? item.sessionId : item.reuseSourceSession && item.sourceHostId === host.id && !item.isolate ? item.sourceSessionId : undefined
-    return { selected, project, host, directory, sessionId, retry }
+    const paths = host.alias ? path.posix : path
+    const normalize = (value) => typeof value === 'string' ? paths.resolve(value) : ''
+    const workScope = retry?.workScope || digest([item.workspaceId, project?.id, host.id, host.alias, normalize(directory),
+      !!item.isolate, selected?.agent.id, selected?.squad?.id, !selected && item.workerRole])
+    const attempts = item.attempts || []
+    const foreignSessions = new Set(attempts.filter((attempt) => attempt.hostId === host.id &&
+      (attempt.agentId !== selected?.agent.id || attempt.workScope && attempt.workScope !== workScope)).map((attempt) => attempt.sessionId))
+    const previous = attempts.findLast((attempt) => {
+      if (!attempt.sessionId || attempt.hostId !== host.id || foreignSessions.has(attempt.sessionId)) return false
+      if (attempt.workScope) return attempt.workScope === workScope
+      // Old attempts have no scope. A named worker's TeamRun supplies the
+      // project/squad identity. Never opt a different worker into a legacy thread.
+      if (normalize(attempt.directory) !== normalize(directory) || item.isolate) return false
+      const run = data.runs.find((entry) => entry.id === attempt.id)
+      return run ? run.projectId === project?.id && run.squadId === selected?.squad?.id && run.workId === item.id
+        : !selected && !item.projectId && !item.workerRole && attempt.sessionId === item.sessionId
+    })
+    const source = !attempts.length && !item.retryNewSession && item.reuseSourceSession && item.sourceHostId === host.id && !item.isolate
+      ? item.sourceSessionId : undefined
+    const sessionId = retry ? retry.sessionId : legacyPlannerAssignment ? undefined : previous?.sessionId || source
+    return { selected, project, host, directory, sessionId, workScope, retry }
+  }
+
+  function waitingOnPrerequisites(item) {
+    return (item.dependencies || []).some((id) => {
+      const status = work.getDependency(id)?.status
+      return status !== 'done' && !(item.allowCanceledDependencies && status === 'canceled')
+    })
   }
 
   function dispatchBlock(item) {
     const { host, sessionId, selected, project } = targetFor(item)
-    if ((item.dependencies || []).some((id) => {
-      const status = work.get(id)?.status
-      return status !== 'done' && !(item.allowCanceledDependencies && status === 'canceled')
-    })) return '等待前置任务完成'
+    if (waitingOnPrerequisites(item)) return selected?.squad && item.squadCoordination?.squadId === selected.squad.id
+      ? '等待小队成员交付' : '等待前置任务完成'
     const agentId = selected?.agent.id
     const active = codex.activeRuns?.() || []
     const followed = work.load().items.filter((row) => row.id !== item.id && row.status === 'running' && row.tracking)
@@ -399,41 +523,20 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     if (blocked) throw new Error(blocked)
     if (hasLegacyPlannerAssignment(item)) item = work.save({ id, assignee: undefined, workerRole: '执行 Agent',
       sessionId: undefined, sessionHostId: undefined, reuseSourceSession: undefined, retryAttemptId: undefined }, true)
-    const { selected, project, host, directory, sessionId, retry } = targetFor(item)
-    const title = item.description.startsWith(item.title.replace(/…$/, '')) ? '' : item.title
-    const handoff = item.retryNewSession && item.handoffs?.at(-1)
-    const knownHosts = workspace.load().hosts
-    const hostLabel = (id) => {
-      const profile = knownHosts.find((entry) => entry.id === id)
-      return profile?.alias || profile?.name || id
-    }
-    const sessionLink = (sessionId, hostId, directory) => sessionId && [
-      'Codex 会话 ' + sessionId, hostId && '环境 ' + hostLabel(hostId), directory && '目录 ' + directory,
-    ].filter(Boolean).join(' · ')
-    const files = (task) => (task.deliverables || []).map((entry) => {
-      const origin = entry.hostId || task.sessionHostId || task.hostId
-      return [entry.label, entry.path, origin && '环境 ' + hostLabel(origin),
-        (entry.directory || task.directory) && '目录 ' + (entry.directory || task.directory)].filter(Boolean).join(' · ')
-    }).join('\n')
-    const upstream = (item.dependencies || []).map((key) => work.get(key)).filter(Boolean)
-      .map((task) => [`### ${task.title}`, task.status === 'canceled' ? '已取消。' : task.summary || '已完成。',
-        sessionLink(task.sessionId, task.sessionHostId || task.hostId, task.directory), files(task)].filter(Boolean).join('\n'))
-      .join('\n\n').slice(0, 36000)
-    const origin = sessionLink(item.sourceSessionId, item.sourceHostId, item.sourceDirectory)
-    const planned = item.planRequest?.sessionId && sessionLink(item.planRequest.sessionId, item.planRequest.hostId, item.planRequest.directory)
-    const handoffSource = handoff && sessionLink(handoff.sessionId, handoff.hostId)
+    const { selected, project, host, directory, sessionId, workScope, retry } = targetFor(item)
+    const teamData = team.load()
     const role = selected ? [selected.agent.name, selected.agent.role].filter(Boolean).join(' · ') : item.workerRole
-    const attachedFiles = files(item)
-    const prompt = [title, item.description, item.acceptance && '验收要求\n' + item.acceptance,
-      project?.description && '项目说明\n' + project.description, project?.goal && '项目目标\n' + project.goal,
-      item.planRequest?.summary && '整体目标与分工\n' + item.planRequest.summary,
-      origin && '原始会话\n' + origin, planned && planned !== origin && '规划会话\n' + planned,
-      item.stageHandoff?.instructions && '阶段交接\n' + item.stageHandoff.instructions,
-      attachedFiles && '资料与交付文件\n' + attachedFiles,
-      handoff && ['交接', handoff.note, handoff.summary, handoffSource].filter(Boolean).join('\n\n'),
-      upstream && '前置任务交付\n' + upstream, extraPrompt || item.dispatchPrompt].filter(Boolean).join('\n\n')
+    const squadBrief = item.planRequest?.squadId && teamData.squads.find((entry) =>
+      entry.id === item.planRequest.squadId && entry.workspaceId === item.workspaceId)?.instructions
+    const related = (key) => {
+      const task = key && work.getDependency(key)
+      return task?.workspaceId === item.workspaceId ? task : undefined
+    }
+    const prompt = createWorkBriefing({ item, project, parent: related(item.parentId), extraPrompt,
+      prerequisites: (item.dependencies || []).map(related).filter(Boolean), hosts: workspace.load().hosts, agents: teamData.agents })
     const workInstructions = contextPrompt(item.workspaceId, selected, [
       role && '当前执行角色\n' + role,
+      squadBrief && '小队协作约定\n' + squadBrief,
       item.planRequest?.separateWorkers && '你负责本卡片的实际交付。先确认项目约定、输入与前置交付，完成适用的检查并记录证据。使用最终结构化报告给出实际结论。关键验收仍失败或无法继续时报告 blocked，说明阻塞和已尝试的恢复。任务完成时汇报改动或产物位置及可复核的结果。',
     ].filter(Boolean).join('\n\n'))
     const execution = { hostId: host.id, agentId: selected?.agent.id, projectId: project?.id }
@@ -444,15 +547,18 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     }
     function start(cwd) {
       const profile = retry || selected?.agent
+      const coordination = selected?.squad && squadTurnFor(item, selected, squadMembers(item, selected.squad, host.id))
       const sourceTurnId = !sessionId && !retry && item.planRequest?.sourceTurnId || undefined
-      const run = execute({ host, directory: cwd, workId: id, agent: selected?.agent, squadId: selected?.squad?.id,
+      const run = execute({ host, directory: cwd, workId: id, workScope, agent: selected?.agent, squadId: selected?.squad?.id,
         automationId: automationId || item.automationId, automationChain: automationChain || item.automationChain,
         projectId: project?.id, directoryKey: execution.directoryKey, titleText: item.title,
-        sessionId, dispatchRequestedAt: item.dispatchRequestedAt, retryAttemptId: item.retryAttemptId,
+        sessionId, replaceMissingWorkThread: !!sessionId && !retry && !!item.attempts?.length,
+        dispatchRequestedAt: item.dispatchRequestedAt, retryAttemptId: item.retryAttemptId,
         parentTurnId: sourceTurnId, rootTurnId: sourceTurnId && (item.planRequest.sourceRootTurnId || sourceTurnId),
         model: profile?.model, effort: profile?.effort, tier: profile?.tier, skills: profile?.skills,
-        instructions: retry ? retry.instructions : workInstructions,
-        outputSchema: item.planRequest?.separateWorkers ? workerResultSchema : undefined,
+        instructions: retry ? retry.instructions : [workInstructions, coordination?.directive].filter(Boolean).join('\n\n'),
+        planning: !!coordination, squadPhase: coordination?.phase,
+        outputSchema: coordination?.schema || (item.planRequest?.separateWorkers ? workerResultSchema : undefined),
         prompt: retry?.prompt || prompt })
       execution.nativeId = run.id
       void run.completion.then(release, release)
@@ -473,6 +579,11 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       if (signal.aborted || current?.dispatchRequestedAt !== item.dispatchRequestedAt || current?.status !== item.status) {
         throw new Error('任务已撤回。')
       }
+      if (targetFor(current).workScope !== workScope || waitingOnPrerequisites(current) ||
+          current.updatedAt !== item.updatedAt || current.events?.at(-1)?.id !== item.events?.at(-1)?.id ||
+          current.comments?.length !== item.comments?.length || current.dependencies?.join() !== item.dependencies?.join()) {
+        throw Object.assign(new Error('任务在准备目录期间已更新，按最新任务重新派发。'), { code: 'POCKET_WORK_CHANGED' })
+      }
       if (serialize) {
         const key = JSON.stringify([host.id, host.alias || process.platform !== 'win32' ? cwd : cwd.toLowerCase()])
         const busy = [...workRunning.values()].some((other) => other !== execution && other.directoryKey === key) ||
@@ -484,10 +595,10 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       return start(cwd)
     })
     const errorResult = (error) => {
-      const code = error.code === 'POCKET_DIRECTORY_BUSY' ? error.code : host.alias && connectionFailure(error)
+      const code = ['POCKET_DIRECTORY_BUSY', 'POCKET_WORK_CHANGED'].includes(error.code) ? error.code : host.alias && connectionFailure(error)
         ? 'POCKET_OFFLINE_BEFORE_SUBMISSION' : undefined
       const current = work.get(id)
-      if (code && item.dispatchRequestedAt && current?.dispatchRequestedAt === item.dispatchRequestedAt) {
+      if (code && code !== 'POCKET_WORK_CHANGED' && item.dispatchRequestedAt && current?.dispatchRequestedAt === item.dispatchRequestedAt) {
         const reason = code === 'POCKET_DIRECTORY_BUSY' ? directoryBusy : hostOffline
         if (current.queueReason !== reason || code !== 'POCKET_DIRECTORY_BUSY') work.save({ id, queueReason: reason,
           ...(code === 'POCKET_OFFLINE_BEFORE_SUBMISSION' ? { retryAfter: Date.now() + 12_000 } : {}) }, true)
@@ -525,12 +636,12 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       await Promise.allSettled(candidates.map(async (item) => {
         const attempt = item.attempts?.find((entry) => entry.id === item.runId)
         const host = hostById(item.sessionHostId || item.hostId || 'local')
-        const result = await codex.inspectExecution({ id: item.sessionId, host: host.alias || undefined, turnId: attempt?.turnId, executionId: item.runId })
+        let result = await codex.inspectExecution({ id: item.sessionId, host: host.alias || undefined, turnId: attempt?.turnId, executionId: item.runId })
           .catch(() => ({ status: 'offline' }))
         const current = work.get(item.id)
         if (current?.runId !== item.runId || !current?.tracking) return
         if (['succeeded', 'canceled', 'failed'].includes(result.status)) {
-          finishWork(current, result)
+          result = finishWork(current, result)
           if (attempt?.agentId && team.load().runs.some((run) => run.id === item.runId)) {
             team.recordRun({ id: item.runId, status: result.status, finishedAt: Date.now(), error: result.error,
               ...(result.usage ? { usage: result.usage } : {}) })

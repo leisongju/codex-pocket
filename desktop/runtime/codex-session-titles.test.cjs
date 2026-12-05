@@ -97,3 +97,63 @@ test('native session actions use scoped archive, restore and delete RPCs', async
     assert.equal(actions[3].params.archived, true);
   } finally { runtime.shutdown(); }
 });
+
+test('only board continuity replaces an archived or missing worker thread before native turn submission', async () => {
+  const calls = [];
+  let receive;
+  let mode = 'archived';
+  const thread = { id: 'prior', cwd: '/workspace', name: 'Work', status: { type: 'idle' } };
+  const connection = {
+    mode: 'shared',
+    async request(method, params) {
+      calls.push({ method, params });
+      if (method === 'thread/read') {
+        if (mode === 'deleted') throw new Error('no rollout found for thread id prior');
+        if (mode === 'cold' || mode === 'cold-deleted') throw new Error('thread not loaded: prior');
+        if (mode === 'read-offline') throw new Error('Connection closed');
+        return { thread: { ...thread, archived: mode === 'archived', status: { type: mode === 'busy' ? 'active' : 'idle' } } };
+      }
+      if (method === 'thread/resume') {
+        if (mode === 'cold-deleted') throw new Error('no rollout found for thread id prior');
+        return { thread };
+      }
+      if (method === 'thread/start') return { thread: { ...thread, id: 'fresh' } };
+      if (method === 'turn/start') {
+        if (mode === 'lost-ack') throw new Error('Connection closed');
+        const turn = { id: 'completed-turn', status: 'completed' };
+        setImmediate(() => receive({ method: 'turn/completed', params: { threadId: params.threadId, turn } }, connection));
+        return { turn };
+      }
+      throw new Error('Unexpected ' + method);
+    },
+    close() {},
+  };
+  const runtime = createCodexRuntime({ async connect(_, callback) { receive = callback; return connection; } });
+  const options = { host: 'fixture', cwd: '/workspace', prompt: 'Current shared briefing', instructions: 'Only my role', sessionId: 'prior' };
+  try {
+    for (mode of ['archived', 'deleted']) {
+      calls.length = 0;
+      const result = await runtime.startRun({ ...options, replaceMissingWorkThread: true }).completion;
+      assert.equal(result.sessionId, 'fresh');
+      assert.equal(result.status, 'succeeded');
+      assert.deepEqual(calls.map(({ method }) => method), ['thread/read', 'thread/start', 'turn/start']);
+      assert.equal(calls[1].params.developerInstructions, options.instructions);
+      assert.equal(calls[2].params.input[0].text, options.prompt);
+    }
+    for (mode of ['busy', 'read-offline', 'lost-ack', 'deleted']) {
+      calls.length = 0;
+      const result = await runtime.startRun({ ...options, replaceMissingWorkThread: mode !== 'deleted' }).completion;
+      assert.equal(result.status, 'failed');
+      assert.ok(calls.every(({ method }) => method !== 'thread/start'));
+      assert.equal(calls.filter(({ method }) => method === 'turn/start').length, mode === 'lost-ack' ? 1 : 0);
+    }
+    for (mode of ['cold', 'cold-deleted']) {
+      calls.length = 0;
+      const result = await runtime.startRun({ ...options, replaceMissingWorkThread: true }).completion;
+      assert.equal(result.status, 'succeeded');
+      assert.equal(result.sessionId, mode === 'cold' ? 'prior' : 'fresh');
+      assert.equal(calls[1].method, 'thread/resume');
+      assert.equal(calls.filter(({ method }) => method === 'turn/start').length, 1);
+    }
+  } finally { runtime.shutdown(); }
+});

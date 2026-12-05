@@ -289,9 +289,11 @@ function RunMonitor({ link, hosts, close, onOpenSession }: {
   </Dialog>
 }
 
-function SquadList({ squads, agents, onEdit, onAdd, launch }: {
+function SquadList({ squads, agents, items, onOpenWork, onEdit, onAdd, launch }: {
   squads: TeamSquad[]
   agents: TeamAgent[]
+  items: WorkItem[]
+  onOpenWork: TeamWorkspaceProps['onOpenWork']
   onEdit: (squad: TeamSquad) => void
   onAdd: () => void
   launch: (agent: TeamAgent, squad: TeamSquad) => void
@@ -302,6 +304,9 @@ function SquadList({ squads, agents, onEdit, onAdd, launch }: {
       {squads.map((squad) => {
         const lead = agents.find((agent) => agent.id === squad.leadId)
         const configured = squad.agentIds.map((id) => agents.find((agent) => agent.id === id)).filter((agent) => !!agent)
+        const canDispatch = configured.some((agent) => agent.id !== lead?.id && agent.hostId === lead?.hostId)
+        const assigned = items.filter((item) => item.assignee?.kind === 'squad' && item.assignee.id === squad.id &&
+          item.status !== 'done' && item.status !== 'canceled')
         return <div className="team-row" key={squad.id}>
           <span className="team-avatar agent" aria-hidden="true"><GitBranch size={16} /></span>
           <div className="team-row-title"><strong>{squad.name}</strong>
@@ -313,8 +318,13 @@ function SquadList({ squads, agents, onEdit, onAdd, launch }: {
               {squad.instructions && <p>{squad.instructions}</p>}
               {configured.map((agent) => <p key={agent.id}>{[agent.name, agent.role, agent.description].filter(Boolean).join(' · ')}</p>)}
             </details>
+            {assigned.length > 0 && <details className="team-squad-preview"><summary>跟进任务（{assigned.length}）</summary>
+              {assigned.map((item) => <button key={item.id} type="button" className="button secondary compact"
+                onClick={() => onOpenWork(item.id)}>{item.title}<ArrowUpRight size={13} /></button>)}
+            </details>}
+            {!canDispatch && <small>添加与队长执行环境相同的成员即可派工。</small>}
           </div>
-          {lead && <button type="button" className="button secondary compact" onClick={() => launch(lead, squad)}><Play size={13} /> 由队长启动</button>}
+          {lead && <button type="button" className="button secondary compact" disabled={!canDispatch} onClick={() => launch(lead, squad)}><Play size={13} /> 由队长启动</button>}
           <EditButton label={'编辑 ' + squad.name} onClick={() => onEdit(squad)} />
         </div>
       })}
@@ -803,7 +813,7 @@ export function TeamWorkspace({
       {view === 'team' && tab === 'agents' && <AgentList {...lists} workspace={workspace}
         onEdit={(record) => begin({ type: 'edit', kind: 'agent', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'agent' })}
         onInspect={setInspected} onOpenSession={onOpenSession} onOpenWork={onOpenWork} onOpenAgentChat={onOpenAgentChat} onPlanWork={onPlanWork} />}
-      {view === 'team' && tab === 'squads' && <SquadList {...lists}
+      {view === 'team' && tab === 'squads' && <SquadList {...lists} onOpenWork={onOpenWork}
         onEdit={(record) => begin({ type: 'edit', kind: 'squad', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'squad' })} />}
       {view === 'team' && tab === 'skills' && <Skills hosts={workspace.hosts} projects={lists.projects} notify={notify} />}
       {view === 'team' && tab === 'runtimes' && <Runtimes hosts={workspace.hosts} agents={lists.agents} onOpenHosts={onOpenHosts} />}

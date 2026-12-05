@@ -110,6 +110,23 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.equal(work.load().items.length, previous)
 })
 
+test('a named squad in chat becomes the parent card assignee and cannot be fabricated across workspaces', (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  team.save({ kind: 'squad', record: { id: 'audit', name: '复核小队', workspaceId: 'personal',
+    leadId: 'author', agentIds: ['reviewer'] } })
+  const execution = createTeamExecution({ codex: {}, team, workspace, work })
+  const scope = { workspaceId: 'personal', agentId: 'author', hostId: host.id, directory: host.cwd }
+  assert.ok(execution.delegationRoster(scope).some((entry) => entry.id === 'squad:audit'))
+  const task = { id: 'goal', title: '核对结论', description: '由复核小队负责', acceptance: '确认验证依据', dependencies: [], agentId: 'squad:audit' }
+  const args = { ...scope, plan: { title: '整体核对', summary: '', tasks: [task] }, requestId: 'chat-squad', sourceSessionId: 'chat', sourceTurnId: 'turn' }
+  const { items } = execution.delegateFromChat(args)
+  assert.deepEqual(items[0].assignee, { id: 'audit', kind: 'squad' })
+  assert.ok(items[0].dispatchRequestedAt)
+  assert.throws(() => execution.delegateFromChat({ ...args, requestId: 'unknown', plan: { ...args.plan, tasks: [{ ...task, agentId: 'squad:unknown' }] } }), /不可用/)
+})
+
 test('the scoped planner resumes native history after restart and replaces only a missing planner thread', async (context) => {
   const { openTeam, openWork, team, workspace, host, remove } = fixture()
   const work = openWork()
@@ -316,7 +333,7 @@ test('review preserves every attempt and a handoff opens a fresh native session 
   assert.equal(calls[1].options.sessionId, undefined)
   assert.equal(opened.sessionId, 'session-run-2')
   assert.match(calls[1].options.instructions, /复核角色指令/)
-  assert.match(calls[1].options.prompt, /交接\n\n独立检查差异。\n\n基线准确率 90%。/)
+  assert.match(calls[1].options.prompt, /交接记录\n编写 → 复核\n独立检查差异。\n基线准确率 90%。/)
   calls[1].finish({ status: 'succeeded', sessionId: opened.sessionId, turnId: calls[1].turnId, output: '复核通过。' })
   await second.completion
   const updated = work.get(task.id)
@@ -335,6 +352,80 @@ test('review preserves every attempt and a handoff opens a fresh native session 
   assert.deepEqual(work.get(task.id).attempts, JSON.parse(JSON.stringify(updated.attempts)))
   assert.deepEqual(work.get(task.id).handoffs, updated.handoffs)
   assert.equal(work.get(task.id).status, 'done')
+})
+
+test('reassignment keeps private threads per worker and project, sharing evidence, files and review decisions', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const project = team.save({ kind: 'project', record: {
+    id: 'project-a', name: '项目 A', workspaceId: 'personal', hostId: host.id, directory: host.cwd,
+  } })
+  assert.ok(project)
+  const parent = work.save({ workspaceId: 'personal', projectId: 'project-a', title: '总目标', description: '父任务范围' })
+  const prereqs = []
+  for (let i = 0; i < 3; i++) {
+    prereqs.push(work.save({ workspaceId: 'personal', title: '上游 ' + i, status: 'done',
+      summary: '上游证据 ' + i + '。' + '详细记录'.repeat(9000),
+      deliverables: [{ label: '核对表', path: 'artifacts/source-' + i + '.md', hostId: host.id, directory: host.cwd }],
+    }))
+  }
+  const item = work.save({ workspaceId: 'personal', title: '对照审阅', parentId: parent.id, projectId: 'project-a',
+    sourceSessionId: 'original', sourceHostId: host.id, reuseSourceSession: true, hostId: host.id,
+    dependencies: prereqs.map((entry) => entry.id), assignee: { kind: 'agent', id: 'author' } })
+  const calls = []
+  const execution = createTeamExecution({ team, workspace, work, codex: { startRun(options) {
+    const id = 'work-run-' + (calls.length + 1)
+    const sessionId = options.sessionId || 'thread-' + id
+    calls.push(options)
+    return { id, completion: Promise.resolve({ status: 'succeeded', sessionId, output: '公用证据 ' + id }) }
+  } } })
+  await execution.launchWork(item.id).completion
+  assert.equal(calls[0].sessionId, 'original')
+  work.save({ id: item.id, assignee: { kind: 'agent', id: 'reviewer' } })
+  work.save({ id: item.id, comments: [{ id: 'note', at: 100, author: 'user', kind: 'changes_requested', body: '请覆盖异常输入。' }] }, true)
+  await execution.launchWork(item.id).completion
+  assert.equal(calls[1].sessionId, undefined)
+  assert.match(calls[1].instructions, /复核角色指令/)
+  assert.doesNotMatch(calls[1].prompt + calls[1].instructions, /编写角色指令/)
+  for (const needle of ['父任务范围', '请覆盖异常输入。', '公用证据 work-run-1', ...prereqs.flatMap((_, i) => ['上游证据 ' + i, 'source-' + i + '.md'])]) {
+    assert.ok(calls[1].prompt.includes(needle), needle)
+  }
+  // A bulk edit returns this card to its author. The author resumes their own
+  // thread and reads the reviewer's public finding from the issue briefing.
+  work.updateMany({ ids: [item.id], patch: { assignee: { kind: 'agent', id: 'author' } } })
+  await execution.launchWork(item.id).completion
+  assert.equal(calls[2].sessionId, 'original')
+  assert.match(calls[2].prompt, /公用证据 work-run-2/)
+  work.save({ id: item.id, directory: '/remote/elsewhere' })
+  await execution.launchWork(item.id).completion
+  assert.equal(calls[3].sessionId, undefined)
+  work.save({ id: item.id, directory: host.cwd, projectId: undefined })
+  await execution.launchWork(item.id).completion
+  assert.equal(calls[4].sessionId, undefined)
+})
+
+test('an old card with a thread previously shared across worker identities starts a clean thread', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const item = work.save({ workspaceId: 'personal', title: '已换过执行者的旧任务', hostId: host.id,
+    assignee: { kind: 'agent', id: 'reviewer' } })
+  const attempts = ['author', 'reviewer'].map((agentId, i) => ({
+    id: 'old-' + i, status: 'succeeded', agentId, hostId: host.id, directory: host.cwd,
+    sessionId: 'shared-by-mistake', startedAt: i + 1, summary: '历史公开结论 ' + i, instructions: '私有历史指令',
+  }))
+  work.save({ id: item.id, attempts, sessionId: 'shared-by-mistake', sessionHostId: host.id }, true)
+  for (const attempt of attempts) team.recordRun({ ...attempt, workId: item.id, workspaceId: 'personal' })
+  let options
+  const execution = createTeamExecution({ team, workspace, work, codex: { startRun(params) {
+    options = params
+    return { id: 'clean', completion: Promise.resolve({ status: 'succeeded', sessionId: 'new-session' }) }
+  } } })
+  await execution.launchWork(item.id).completion
+  assert.equal(options.sessionId, undefined)
+  assert.match(options.prompt, /历史公开结论 0[\s\S]*历史公开结论 1/)
+  assert.doesNotMatch(options.prompt, /私有历史指令/)
 })
 
 test('restart reattaches the exact saved Codex turn and leaves unrelated active turns alone', async (context) => {

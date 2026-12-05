@@ -36,8 +36,11 @@ const workerResultSchema = {
     checks: { type: 'array', items: { type: 'object', properties: {
       criterion: string, evidence: string, passed: { type: 'boolean' },
     }, required: ['criterion', 'evidence', 'passed'], additionalProperties: false } },
+    deliverables: { type: 'array', description: '本次实际产出或核验的文件，使用当前执行环境的绝对路径或相对工作目录的路径。没有文件时填写空数组。',
+      items: { type: 'object', properties: { path: string, label: { type: ['string', 'null'] } },
+        required: ['path', 'label'], additionalProperties: false } },
   },
-  required: ['outcome', 'summary', 'checks'],
+  required: ['outcome', 'summary', 'checks', 'deliverables'],
   additionalProperties: false,
 };
 
@@ -48,7 +51,20 @@ function parseWorkerResult(output) {
         value.checks.length > 40 || value.checks.some((check) => typeof check?.criterion !== 'string' ||
           !check.criterion.trim() || typeof check.evidence !== 'string' || typeof check.passed !== 'boolean' ||
           (check.passed && !check.evidence.trim()))) return;
-    return value;
+    const deliverables = [];
+    if (Array.isArray(value.deliverables)) {
+      for (const entry of value.deliverables.slice(0, 60)) {
+        const file = typeof entry?.path === 'string' && entry.path.trim();
+        if (!file || file.length > 3000 || /[\u0000-\u001f\u007f]/.test(entry.path) ||
+            file.startsWith('#') || /^(?:~(?:[^/\\]*)[/\\]|[/\\]{2})/.test(file) ||
+            /^[^/\\\s@]+@[^/\\\s:]+:/.test(file) ||
+            (/^[a-z][a-z\d+.-]*:/i.test(file) && !/^[a-z]:[/\\]/i.test(file)) ||
+            /(?:^|[/\\])\.{1,2}$|[/\\]$/.test(file)) continue;
+        const label = typeof entry.label === 'string' ? entry.label.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 250) : '';
+        deliverables.push({ path: file, label: label || undefined });
+      }
+    }
+    return { outcome: value.outcome, summary: value.summary, checks: value.checks, deliverables };
   } catch { /* Old runtimes can return ordinary text. */ }
 }
 
@@ -78,7 +94,7 @@ function parseWorkPlan(output, assignees, plannerId) {
   if (!Array.isArray(plan?.tasks) || !plan.tasks.length || plan.tasks.length > maxTasks) {
     throw new Error('任务计划必须包含 1 至 12 个任务。');
   }
-  const allowed = new Set(assignees.map(({ id }) => id));
+  const allowed = new Map(assignees.map((entry) => [entry.id, entry]));
   const definitions = new Map();
   for (const item of plan.tasks) {
     if (typeof item?.id !== 'string' || !keyFormat.test(item.id) || definitions.has(item.id) ||
@@ -86,16 +102,19 @@ function parseWorkPlan(output, assignees, plannerId) {
         item.dependencies.some((key) => typeof key !== 'string' || !keyFormat.test(key))) {
       throw new Error('Codex 任务计划包含重复标识或无效的依赖。');
     }
-    const agentId = item.agentId === plannerId ? undefined : item.agentId ?? undefined;
-    if (agentId !== undefined && !allowed.has(agentId)) throw new Error('任务计划指定了当前环境中不可用的 Agent。');
-    const role = !agentId && planText(item.workerRole, 120, '执行角色名称', false);
+    const targetId = item.agentId === plannerId ? undefined : item.agentId ?? undefined;
+    if (targetId !== undefined && !allowed.has(targetId)) throw new Error('任务计划指定了当前环境中不可用的 Agent。');
+    const target = allowed.get(targetId);
+    const squadId = target?.kind === 'squad' ? target.squadId : undefined;
+    const agentId = squadId ? undefined : targetId;
+    const role = !targetId && planText(item.workerRole, 120, '执行角色名称', false);
     if (role && /[\r\n]/.test(role)) throw new Error('执行角色名称必须是一行。');
     if (item.reviewRequired !== undefined && typeof item.reviewRequired !== 'boolean') throw new Error('人工审核标志无效。');
     definitions.set(item.id, {
       title: labelText(item.title, '任务名称'), description: planText(item.description, 20000, '任务说明'),
       acceptance: planText(item.acceptance, 6000, '验收要求', false),
       priority: priorityNames.includes(item.priority) ? item.priority : 'normal',
-      agentId, workerRole: agentId ? undefined : role || '执行 Agent',
+      agentId, squadId, workerRole: targetId ? undefined : role || '执行 Agent',
       reviewRequired: item.reviewRequired === true, dependencies: [...new Set(item.dependencies)],
     });
   }
@@ -119,9 +138,9 @@ function parseWorkPlan(output, assignees, plannerId) {
 
 function plannedDrafts(plan, fields, metadata) {
   const ids = new Map(plan.tasks.map(({ id }) => [id, randomUUID()]));
-  return plan.tasks.map(({ id, agentId, workerRole, reviewRequired, dependencies, title, description, acceptance, priority }, index) => ({
+  return plan.tasks.map(({ id, agentId, squadId, workerRole, reviewRequired, dependencies, title, description, acceptance, priority }, index) => ({
     ...fields, id: ids.get(id), title, description, acceptance, priority,
-    assignee: agentId ? { kind: 'agent', id: agentId } : undefined,
+    assignee: squadId ? { kind: 'squad', id: squadId } : agentId ? { kind: 'agent', id: agentId } : undefined,
     workerRole, reviewRequired,
     dependencies: dependencies.map((key) => ids.get(key)),
     planRequest: { ...metadata, separateWorkers: true, title: plan.title, summary: plan.summary, index, count: plan.tasks.length },

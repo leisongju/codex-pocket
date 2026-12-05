@@ -51,6 +51,7 @@ function createChatDelegation({ options, team, workspace, execution, publish }) 
     '当本轮用户明确要求拆分工作并交给 Agent，直接建立任务卡并安排负责人和依赖。普通问答、建议或只要求列草案时照常聊天。',
     '先使用会话中的目标、现有决策和证据。每张卡写清工作边界、交付物、可验证的验收标准和必要的执行提醒。只为真实阻塞关系设依赖。',
     '从可用执行 Agent 中按职责选人。找不到合适 Agent 时为该任务指定独立的执行角色。规划者的身份和固定指令只属于规划者，请勿把它们写入任务描述或转给执行者。',
+    '用户点名某支小队负责时，把完整目标交给名单中这支小队的 squad: 标识，写入 agentId。队长会负责成员分工和最终复核。',
     '用户要求执行时将 dispatch 设为 true。明确只要求保存任务卡时设为 false。成功后按工具返回的编号报告结果。',
     roster.length && '可用执行 Agent（仅供选择角色）\n' + JSON.stringify(roster).slice(0, 13000),
   ].filter(Boolean).join('\n\n')
@@ -70,7 +71,8 @@ function createChatDelegation({ options, team, workspace, execution, publish }) 
         requestId, plan, dispatch,
       })
       const items = result.items.map(({ id, number, title, status, assignee, workerRole }) =>
-        ({ id, number, title, status, agentId: assignee?.id, workerRole }))
+        ({ id, number, title, status, agentId: assignee?.kind === 'squad' ? undefined : assignee?.id,
+          squadId: assignee?.kind === 'squad' ? assignee.id : undefined, workerRole }))
       publish({ type: 'workDelegated', sessionId, host: alias, workspaceId, items, dispatch })
       return { title: result.title, items }
     },

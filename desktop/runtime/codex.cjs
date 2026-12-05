@@ -722,22 +722,40 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     }
     if (run.cancelRequested) return finish(run, 'canceled');
 
-    const newThread = !run.sessionId;
+    let newThread = !run.sessionId;
     let thread;
     if (run.sessionId) {
       requireControl(run.host, connection, run.sessionId);
-      const params = { threadId: run.sessionId };
-      ({ thread } = await connection.request('thread/read', { ...params, includeTurns: false }));
-      if (options.planning && (thread.archived === true || thread.path?.split(/[\\/]/).includes('archived_sessions'))) {
-        throw Object.assign(new Error('Codex planning thread is archived.'), { code: 'POCKET_THREAD_MISSING' });
+      try {
+        const known = await connection.request('thread/read', { threadId: run.sessionId, includeTurns: false }).catch((error) => {
+          // A cold thread can still have a persisted rollout. Let resume read
+          // that rollout before classifying the work session as missing.
+          if (options.replaceMissingWorkThread && /^thread not loaded: [\w:-]+$/i.test(error.message || '')) return;
+          throw error;
+        });
+        const archived = (value) => value?.archived === true || value?.path?.split(/[\\/]/).includes('archived_sessions');
+        if ((options.planning || options.replaceMissingWorkThread) && archived(known?.thread)) {
+          throw Object.assign(new Error('Codex thread is archived.'), { code: 'POCKET_THREAD_MISSING' });
+        }
+        const metadata = known && describeThread(known.thread, run.host);
+        if (metadata?.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
+        if (metadata?.status === 'active') throw busySession();
+        if (run.cancelRequested) return finish(run, 'canceled');
+        thread = await resumeThread(connection, run.sessionId, options);
+        if (!known && archived(thread)) throw Object.assign(new Error('Codex thread is archived.'), { code: 'POCKET_THREAD_MISSING' });
+        if (describeThread(thread, run.host).status === 'active') throw busySession();
+      } catch (error) {
+        // This scope ends before turn/start. A lost submission acknowledgement
+        // must never start a second turn, even for an ordinary board rerun.
+        const missing = error.code === 'POCKET_THREAD_MISSING' ||
+          /^(?:no rollout found\b|(?:thread|session)\b.{0,140}\bnot found\b)/i.test(error.message || '');
+        if (!options.replaceMissingWorkThread || !missing) throw error;
+        run.sessionId = null;
+        newThread = true;
       }
-      const metadata = describeThread(thread, run.host);
-      if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
-      if (metadata.status === 'active') throw busySession();
+    }
+    if (newThread) {
       if (run.cancelRequested) return finish(run, 'canceled');
-      thread = await resumeThread(connection, run.sessionId, options);
-      if (describeThread(thread, run.host).status === 'active') throw busySession();
-    } else {
       thread = await startThread(connection, run.cwd, options, run.delegation);
     }
     run.sessionId = thread.id;
@@ -782,7 +800,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
-  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, titleText, workDelegation,
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, titleText, workDelegation, replaceMissingWorkThread,
     parentTurnId, rootTurnId, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
@@ -803,7 +821,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     runs.set(id, run);
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
-      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, titleText, parentTurnId: parent, rootTurnId: root }).catch((error) =>
+      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, titleText, replaceMissingWorkThread, parentTurnId: parent, rootTurnId: root }).catch((error) =>
         finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
           host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
     });

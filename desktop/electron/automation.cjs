@@ -264,6 +264,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   const jobs = new Map();
   const active = new Set();
   const workItems = new Map();
+  let hiddenWork = new Map();
   const observedWork = new Map(state.workStatuses || []);
   const observedSubtasks = new Map(state.subtaskStatuses || []);
   const remoteBusy = new Set();
@@ -332,10 +333,11 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
         const { run, automation, event } = job;
         if (active.has(run.automationId)) continue;
         jobs.delete(id);
-        if (run.trigger !== 'manual' && terminalTarget(automation)) {
+        const hiddenTarget = hiddenWork.has(automation.action.workId);
+        if (hiddenTarget || (run.trigger !== 'manual' && terminalTarget(automation))) {
           run.status = 'skipped';
           run.finishedAt = now();
-          run.error = '唤醒前任务已经结束。';
+          run.error = hiddenTarget ? '关联任务已归档或移入回收站。' : '唤醒前任务已经结束。';
           delete run.pendingWork;
           publish();
           continue;
@@ -560,6 +562,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   function observeWork(snapshot) {
     if (closed) return;
     const list = Array.isArray(snapshot) ? snapshot : snapshot?.items || [];
+    hiddenWork = new Map([...(snapshot?.archived || []), ...(snapshot?.trash || [])].map((item) => [item.id, item]));
     workItems.clear();
     const events = [];
     let changed = false;
@@ -583,7 +586,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
           key: 'work-field:' + item.id + ':' + field + ':' + revision });
       }
     }
-    if (observeSubtasks(list, events)) changed = true;
+    if (observeSubtasks([...list, ...hiddenWork.values()], events)) changed = true;
     for (const rule of state.automations) {
       if (rule.enabled && rule.schedule.type === 'work-due' && updateDue(rule)) changed = true;
     }
@@ -630,7 +633,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       let source = parent;
       while (stack.length && closed) {
         const child = stack.pop();
-        if (visited.has(child.id) || child.workspaceId !== parent.workspaceId || !['done', 'canceled'].includes(normalizeWorkStatus(child.status))) {
+        if (child.trashedAt || visited.has(child.id) || child.workspaceId !== parent.workspaceId || !['done', 'canceled'].includes(normalizeWorkStatus(child.status))) {
           closed = false;
           break;
         }
@@ -763,7 +766,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     }
     if (existing) state.automations.splice(state.automations.indexOf(existing), 1, automation);
     else state.automations.push(automation);
-    if (schedule.type === 'subtasks-completion') observeSubtasks([...workItems.values()], []);
+    if (schedule.type === 'subtasks-completion') observeSubtasks([...workItems.values(), ...hiddenWork.values()], []);
     publish();
     refresh();
     return load();

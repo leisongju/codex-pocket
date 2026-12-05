@@ -278,6 +278,11 @@ test('field, descendant closure, and due-date rules observe distinct work transi
   observe();
   await tick();
   assert.deepEqual(triggers, []);
+  // Hiding the only unfinished descendant cannot raise the team's completion signal.
+  scheduler.observeWork({ items: [parent, child], trash: [{ ...grandchild, trashedAt: clock }] });
+  scheduler.observeWork({ items: [parent, child], archived: [{ ...grandchild, archivedAt: clock }] });
+  await tick();
+  assert.deepEqual(triggers, []);
   clock++;
   parent = { ...parent, priority: 'high', updatedAt: clock };
   grandchild = { ...grandchild, status: 'canceled', updatedAt: clock };

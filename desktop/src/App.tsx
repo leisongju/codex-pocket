@@ -514,7 +514,7 @@ export default function App() {
     const title = [...prompt.trim().split('\n')[0]].slice(0, 170).join('')
     if (!title) throw new Error('请输入任务。')
     const project = team?.projects.find((entry) => entry.id === agent.projectId)
-    await pocket.enqueueWorkItem({ workspaceId, title, description: prompt, projectId: project?.id,
+    await pocket.enqueueWorkItem({ workspaceId, title, description: prompt, projectId: project?.id, linkCurrentProject: true,
       hostId: agent.hostId, directory: agent.directory || project?.directory,
       assignee: squadId ? { kind: 'squad', id: squadId } : { kind: 'agent', id: agent.id },
     })

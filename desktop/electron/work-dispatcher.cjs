@@ -5,7 +5,7 @@ function createWorkDispatcher({ work, launchWork, dispatchBlock = () => undefine
   let scheduled = false;
   let closed = false;
   const priority = { urgent: 4, high: 3, normal: 2, low: 1, none: 0 };
-  const deferred = new Set(['POCKET_SESSION_BUSY', 'POCKET_OFFLINE_BEFORE_SUBMISSION', 'POCKET_DIRECTORY_BUSY']);
+  const deferred = new Set(['POCKET_SESSION_BUSY', 'POCKET_OFFLINE_BEFORE_SUBMISSION', 'POCKET_DIRECTORY_BUSY', 'POCKET_WORK_CHANGED']);
 
   function pending(item) {
     return item?.status === 'queued' &&

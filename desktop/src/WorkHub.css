@@ -1,6 +1,6 @@
 .work-page {
-  --work-lane: color-mix(in oklab, var(--background) 58%, var(--panel));
-  --work-card: var(--raised, var(--surface));
+  --work-lane: color-mix(in srgb, var(--work-lane-fill, var(--hover)) 40%, var(--background));
+  --work-card: var(--panel);
   --work-hairline: var(--border);
   --work-active: var(--accent);
   --work-review: var(--warning, #d7af73);
@@ -8,7 +8,7 @@
   --work-blocked: var(--danger);
   position: relative; display: flex; flex: 1; min-width: 0; min-height: 0;
 }
-[data-theme='light'] .work-page { --work-review: var(--warning, #8c5d22); }
+[data-theme='light'] .work-page { --work-lane-fill: var(--surface); --work-review: var(--warning, #8c5d22); }
 .work-sidebar { flex: 0 0 192px; min-width: 0; padding: 0 8px 14px; border-right: 1px solid var(--border); background: var(--sidebar-fill, var(--panel)); overflow-y: auto; }
 .work-sidebar > header { display: flex; align-items: center; justify-content: space-between; min-height: 55px; padding: 0 8px; }
 .work-sidebar h2 { font-size: var(--text-label, .93rem); font-weight: 600; }

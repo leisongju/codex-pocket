@@ -103,7 +103,7 @@ function windowContext(record) {
 }
 
 function appearanceBackground(theme) {
-  return effectiveTheme(theme) === 'dark' ? '#151517' : '#f0eff2'
+  return effectiveTheme(theme) === 'dark' ? '#0c0c0e' : '#f3f3f4'
 }
 
 function effectiveTheme(theme) {

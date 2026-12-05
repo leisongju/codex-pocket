@@ -114,6 +114,36 @@ async function connect(url) {
   return { request, evaluate, close: () => socket.close() }
 }
 
+function inspectTitlebarPalette() {
+  const style = (selector) => getComputedStyle(document.querySelector(selector))
+  function parseColor(value) {
+    const srgb = value.match(/^color\(srgb\s+(.+)\)$/)
+    const components = srgb || value.match(/^rgba?\((.+)\)$/)
+    if (!components) throw new Error('Unexpected computed color: ' + value)
+    const [r, g, b, opacity = 1] = components[1].trim().split(/[\s,/]+/).map(Number)
+    const scale = srgb ? 255 : 1
+    return { rgb: [r * scale, g * scale, b * scale], opacity }
+  }
+  function composite(layer, under) {
+    return layer.rgb.map((component, index) => component * layer.opacity + under[index] * (1 - layer.opacity))
+  }
+  function luminance(rgb) {
+    return [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
+      const component = rgb[index] / 255
+      return sum + weight * (component <= 0.04045 ? component / 12.92 : ((component + 0.055) / 1.055) ** 2.4)
+    }, 0)
+  }
+  const titlebar = parseColor(style('.titlebar').backgroundColor)
+  const search = style('.titlebar-search')
+  const searchFill = composite(parseColor(search.backgroundColor), titlebar.rgb)
+  const ink = luminance(composite(parseColor(search.color), searchFill))
+  const fill = luminance(searchFill)
+  return {
+    contrast: (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05),
+    sharedCanvas: style('.session-list').backgroundColor === style('.main-pane').backgroundColor,
+  }
+}
+
 async function main() {
   if (process.platform !== 'win32') throw new Error('This smoke test requires native Windows.')
   const executable = path.resolve(process.argv[2])
@@ -172,27 +202,9 @@ async function main() {
       await until(() => browser.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(theme)} &&
         document.querySelector('.app-shell').style.getPropertyValue('--window-color') === ${JSON.stringify(color)}`),
         'Renderer did not apply the custom window tint.')
-      const contrast = await browser.evaluate(`(() => {
-        const titlebar = getComputedStyle(document.querySelector('.titlebar'))
-        const search = getComputedStyle(document.querySelector('.titlebar-search'))
-        const context = document.createElement('canvas').getContext('2d')
-        const luminance = (...colors) => {
-          context.clearRect(0, 0, 1, 1)
-          for (const color of colors) {
-            context.fillStyle = color
-            context.fillRect(0, 0, 1, 1)
-          }
-          const pixel = context.getImageData(0, 0, 1, 1).data
-          return [0.2126, 0.7152, 0.0722].reduce((total, weight, index) => {
-            const value = pixel[index] / 255
-            return total + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
-          }, 0)
-        }
-        const ink = luminance(search.color)
-        const fill = luminance(titlebar.backgroundColor, search.backgroundColor)
-        return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05)
-      })()`)
+      const { contrast, sharedCanvas } = await browser.evaluate(`(${inspectTitlebarPalette})()`)
       assert.ok(contrast >= 4.5, `Title bar text contrast under the ${theme} custom tint was ${contrast}.`)
+      assert.equal(sharedCanvas, true, 'The conversation list and page canvas should have the same background.')
     }
     assert.equal(await browser.evaluate('window.pocket.status({}).then(value => value.version)'), 'codex-cli 0.172.0-pocket-smoke')
     assert.equal(await browser.evaluate("window.pocket.listSshHosts().then(hosts => hosts.find(host => host.alias === 'wgc')?.hostname)"), 'windows-smoke.invalid')

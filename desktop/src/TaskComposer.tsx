@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { ChevronRight, Folder, LoaderCircle, Server, SlidersHorizontal, Terminal } from 'lucide-react'
+import { Bot, ChevronRight, Folder, LoaderCircle, Server, SlidersHorizontal, Terminal } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { basename } from './desktop'
 import type { HostProfile, LocalProject, TeamData, WorkAssignee, WorkDraft, WorkPriority, WorkStatus } from './desktop'
@@ -25,6 +25,7 @@ interface TaskComposerProps {
   workspaceId: string
   onClose: () => void
   onSubmit: (draft: WorkDraft, dispatch: boolean) => Promise<void>
+  onPlan?: (seed: { prompt: string; hostId?: string; directory?: string; projectId?: string; parentId?: string; agentId?: string }) => void
 }
 
 interface TaskLocation {
@@ -59,7 +60,7 @@ function assignmentKey(assignee: WorkAssignee) {
   return assignee.kind + ':' + assignee.id
 }
 
-export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit }: TaskComposerProps) {
+export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit, onPlan }: TaskComposerProps) {
   const projects = team.projects.filter((project) => project.workspaceId === workspaceId)
   const agents = team.agents.filter((agent) => agent.workspaceId === workspaceId)
   const squads = team.squads.filter((squad) => squad.workspaceId === workspaceId)
@@ -270,6 +271,10 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
       </details>
       {error && <div className="task-composer-error" role="alert">{error}</div>}
       <div className="task-composer-actions">
+        {onPlan && <button className="button secondary" type="button" disabled={!!busy} onClick={() => onPlan({
+          prompt: text, hostId: host?.id, directory, projectId: project?.id, parentId: seed.parentId,
+          agentId: assignee?.kind === 'agent' ? assignee.id : undefined,
+        })}><Bot size={15} />让 Agent 规划</button>}
         {canDispatch && <button className="button secondary" type="button" disabled={!!busy || !inferredTitle} onClick={() => void submit(false)}>
           {busy === 'save' && <LoaderCircle className="task-composer-spinner" size={15} />}
           保存待领取

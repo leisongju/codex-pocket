@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
-import type { DragEvent, MouseEvent } from 'react'
-import { ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Download, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, Zap } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
+import { ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Download, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, Zap } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactSource, HostProfile, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { Dialog, errorText } from './components'
@@ -46,6 +46,63 @@ const runStatuses: Record<string, string> = {
   failed: '失败', canceled: '取消', interrupted: '中断',
 }
 const priorities: Record<WorkPriority, string> = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
+
+function WorkBoard({ archived, children }: PropsWithChildren<{ archived: boolean }>) {
+  const gesture = useRef<{ board: HTMLDivElement; pointerId: number; lastX: number; panning: boolean } | undefined>(undefined)
+
+  const finishPan = useCallback((pointerId?: number) => {
+    const drag = gesture.current
+    if (!drag || (pointerId !== undefined && pointerId !== drag.pointerId)) return
+    gesture.current = undefined
+    drag.board.removeAttribute('data-panning')
+    if (drag.board.hasPointerCapture(drag.pointerId)) drag.board.releasePointerCapture(drag.pointerId)
+  }, [])
+
+  useEffect(() => {
+    const onBlur = () => finishPan()
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      finishPan()
+    }
+  }, [finishPan])
+
+  function beginPan(event: PointerEvent<HTMLDivElement>) {
+    const board = event.currentTarget
+    if (gesture.current || event.pointerType !== 'mouse' || event.button !== 0 || event.ctrlKey || board.scrollWidth <= board.clientWidth) return
+    const target = event.target
+    if (!(target instanceof Element) || target.closest('.work-card, button, input, select, textarea, label, a, [contenteditable]')) return
+
+    // Let Chromium handle scrollbars, including a lane's vertical scrollbar.
+    const scroller = target.closest<HTMLElement>('.work-column-rows') || board
+    const bounds = scroller.getBoundingClientRect()
+    if (event.clientX >= bounds.left + scroller.clientLeft + scroller.clientWidth ||
+        event.clientY >= bounds.top + scroller.clientTop + scroller.clientHeight) return
+    try { board.setPointerCapture(event.pointerId) } catch { return }
+    gesture.current = { board, pointerId: event.pointerId, lastX: event.clientX, panning: false }
+    event.preventDefault()
+  }
+
+  function movePan(event: PointerEvent<HTMLDivElement>) {
+    const drag = gesture.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    if (!(event.buttons & 1)) { finishPan(event.pointerId); return }
+    const distance = event.clientX - drag.lastX
+    if (!drag.panning) {
+      if (Math.abs(distance) < 4) return
+      drag.panning = true
+      drag.board.dataset.panning = 'true'
+    }
+    drag.board.scrollLeft -= distance
+    drag.lastX = event.clientX
+  }
+
+  const endPan = (event: PointerEvent<HTMLDivElement>) => finishPan(event.pointerId)
+  return <div className="work-board" data-archive={archived} aria-label="任务看板" role="region" tabIndex={0}
+    onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
+    {children}
+  </div>
+}
 const itemMime = 'application/x-pocket-work'
 
 function WorkState({ item, waitingInput, blocked, inLane = false }: { item: WorkItem; waitingInput: boolean; blocked?: boolean; inLane?: boolean }) {
@@ -77,6 +134,12 @@ function TaskAgents({ item, host, onOpenThread }: { item: WorkItem; host: HostPr
   </details>
 }
 
+export interface WorkHubLocation {
+  view: string
+  detailId?: string
+  format: 'board' | 'list'
+}
+
 interface Props {
   hosts: HostProfile[]
   scope: LocalWorkspace
@@ -86,10 +149,9 @@ interface Props {
   approvalRunIds: Set<string>
   workflowOptions?: WorkspaceWorkflow[]
   workflowRuns?: WorkflowRun[]
-  selectedWorkId?: string
-  selectedProjectId?: string
+  location: WorkHubLocation
+  onLocationChange: Dispatch<SetStateAction<WorkHubLocation>>
   selectionRevision?: number
-  openInboxRevision?: number
   inbox?: WorkInboxModel
   sidebarHidden?: boolean
   notify: (text: string) => void
@@ -100,16 +162,19 @@ interface Props {
   onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[]) => void
   onOpenDocuments?: (projectId?: string) => void
   onDraftPrompt?: (item: WorkItem, text: string) => void
+  onPlanWork: (project?: LocalProject, parent?: WorkItem) => void
   onSchedule: (id: string) => void
 }
 
 export function WorkHub({
   hosts, scope, team, work, activeHostId, approvalRunIds, sidebarHidden, notify, onCreateTask, onOpenThread, onSchedule,
-  workflowOptions = [], workflowRuns = [], selectedWorkId, selectedProjectId, selectionRevision, openInboxRevision, inbox,
-  onOpenWorkflow, onOpenAutomation, onOpenArtifact, onOpenDocuments, onDraftPrompt,
+  workflowOptions = [], workflowRuns = [], location, onLocationChange, selectionRevision, inbox,
+  onOpenWorkflow, onOpenAutomation, onOpenArtifact, onOpenDocuments, onDraftPrompt, onPlanWork,
 }: Props) {
-  const [selectedView, setSelectedView] = useState('all')
-  const [format, setFormat] = useState<'board' | 'list'>('board')
+  const { view: selectedView, detailId, format } = location
+  const setSelectedView = (view: string) => onLocationChange((current) => current.view === view ? current : { ...current, view })
+  const setFormat = (format: WorkHubLocation['format']) => onLocationChange((current) => current.format === format ? current : { ...current, format })
+  const setDetailId = useCallback((detailId?: string) => onLocationChange((current) => current.detailId === detailId ? current : { ...current, detailId }), [onLocationChange])
   const [query, setQuery] = useState('')
   const [priorityFilter, setPriorityFilter] = useState('')
   const [assigneeFilter, setAssigneeFilter] = useState('')
@@ -129,7 +194,6 @@ export function WorkHub({
   const [insert, setInsert] = useState<{ id: string; after: boolean }>()
   const [editing, setEditing] = useState<WorkDraft>()
   const [projectEditor, setProjectEditor] = useState<LocalProject>()
-  const [detailId, setDetailId] = useState(selectedWorkId)
   const [artifact, setArtifact] = useState<ArtifactSource>()
   const [inspectionId, setInspectionId] = useState<string>()
   const [stageConfirm, setStageConfirm] = useState<{ item: WorkItem; patch: Partial<WorkDraft>; after?: () => void }>()
@@ -140,11 +204,9 @@ export function WorkHub({
   const [launching, setLaunching] = useState<string>()
   const draftBase = useRef<WorkDraft | undefined>(undefined)
   const cardClick = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const previousInbox = useRef(openInboxRevision)
   useEffect(() => () => clearTimeout(cardClick.current), [])
   useEffect(() => {
-    if (!selectedWorkId) return
-    setSelectedView('all')
+    if (!selectionRevision) return
     setActiveSavedView('')
     setQuery('')
     setStatusFilter('')
@@ -152,26 +214,13 @@ export function WorkHub({
     setAssigneeFilter('')
     setLabelFilter('')
     setDueFilter('')
-    setDetailId(selectedWorkId)
+  }, [selectionRevision])
+  useEffect(() => {
     setArtifact(undefined)
     setInspectionId(undefined)
-  }, [selectedWorkId, selectionRevision])
-  useEffect(() => {
-    if (!selectedProjectId) return
-    setSelectedView('project:' + selectedProjectId)
-    setActiveSavedView('')
-    setDetailId(undefined)
-  }, [selectedProjectId, selectionRevision])
-  useEffect(() => {
-    if (openInboxRevision) {
-      setSelectedView('inbox')
-      setDetailId(undefined)
-    } else if (previousInbox.current) {
-      setSelectedView((value) => value === 'inbox' ? 'all' : value)
-      if (!selectedWorkId) setDetailId(undefined)
-    }
-    previousInbox.current = openInboxRevision
-  }, [openInboxRevision, selectedWorkId])
+    setHandoff(undefined)
+    setWorkflowTarget(undefined)
+  }, [detailId])
 
   const projects = team.projects.filter(({ workspaceId }) => workspaceId === scope.id)
   const agents = team.agents.filter(({ workspaceId }) => workspaceId === scope.id)
@@ -590,6 +639,7 @@ export function WorkHub({
             <button className="icon-button" title="导出项目进展" aria-label="导出项目进展" onClick={() => exportProject(project.id)}><Download size={15} /></button>
             <button className="button secondary compact" onClick={() => setProjectEditor(project)}>编辑项目</button>
           </>}
+          <button className="button secondary compact" onClick={() => onPlanWork(project)}><Bot size={15} />Agent 规划</button>
           <button className="button primary compact" onClick={() => createTask()}><Plus size={15} />新建任务</button>
         </div>
       </header>
@@ -657,7 +707,7 @@ export function WorkHub({
         else if (target.type === 'chat') onOpenThread(target.id, target.hostId, target.directory || '')
       }} /> : overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
         onProject={(id) => changeView('project:' + id)} onTask={showDetail} onReveal={revealProject} onExport={exportProject}
-        onCreateProject={createProject} /> : format === 'board' ? <div className="work-board" data-archive={statusFilter === 'canceled'} aria-label="任务看板" role="region" tabIndex={0}>
+        onCreateProject={createProject} /> : format === 'board' ? <WorkBoard archived={statusFilter === 'canceled'}>
         {visibleColumns.map(({ id, label, icon: Icon }) => {
           const cards = rows.filter((item) => boardLane(item, blocked(item)) === id)
           return <section key={id} aria-label={label} data-lane={id} className={'work-column' + (movingTo === id ? ' work-drop-target' : '')}
@@ -676,7 +726,7 @@ export function WorkHub({
             <div className="work-column-rows">{cards.map(showCard)}</div>
           </section>
         })}
-      </div> : <div className="work-rows">
+      </WorkBoard> : <div className="work-rows">
         {rows.length > 0 && <div className="work-list-heading"><span>编号</span><span>任务</span><span>状态</span></div>}
         {!rows.length && <div className="center-state moderate"><Circle size={22} /><h2>暂无任务</h2></div>}
         {rows.map((item) => <article className="work-list-item" key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)}>
@@ -752,9 +802,12 @@ export function WorkHub({
         <section className="work-detail-section">
           <div className="work-section-head">
             <h3><GitBranch size={15} /> 子任务与依赖</h3>
-            <button type="button" className="button secondary compact" onClick={() => onCreateTask('queued', detailProject, detail.id)}>
-              <Plus size={14} />新建子任务
-            </button>
+            <div className="work-detail-actions">
+              <button type="button" className="button secondary compact" onClick={() => onPlanWork(detailProject, detail)}><Bot size={14} />Agent 规划</button>
+              <button type="button" className="button secondary compact" onClick={() => onCreateTask('queued', detailProject, detail.id)}>
+                <Plus size={14} />新建子任务
+              </button>
+            </div>
           </div>
           {!!parent && <div className="work-link-group"><small>父任务</small>{linkedTask(parent.id)}</div>}
           {!!detail.dependencies?.length && <div className="work-link-group"><small>前置任务</small>{detail.dependencies.map(linkedTask)}</div>}
@@ -776,11 +829,17 @@ export function WorkHub({
             <ArrowUpRight size={14} />
           </button> : <p>{workflowRun?.title || '没有关联的工作流。'}</p>}
         </section>}
-        {(detail.sourceSessionId || !!detail.attempts?.length || !!detail.handoffs?.length) && <section className="work-detail-section">
+        {(detail.sourceSessionId || detail.planRequest?.sessionId || !!detail.attempts?.length || !!detail.handoffs?.length) && <section className="work-detail-section">
           <h3><History size={15} /> 执行记录</h3>
           {detail.sourceSessionId && <button type="button" className="button secondary compact work-source-link"
             onClick={() => onOpenThread(detail.sourceSessionId!, detail.sourceHostId || detail.hostId || 'local', detail.sourceDirectory || '')}>
             <ArrowUpRight size={14} />来源会话
+          </button>}
+          {detail.planRequest?.sessionId && <button type="button" className="button secondary compact work-source-link" title={detail.planRequest.title}
+            onClick={() => {
+              const plan = detail.planRequest
+              if (plan?.sessionId) onOpenThread(plan.sessionId, plan.hostId || detail.hostId || 'local', plan.directory || detail.directory || '')
+            }}><ArrowUpRight size={14} />规划会话{ownerMap.has(detail.planRequest.agentId) && ' · ' + ownerMap.get(detail.planRequest.agentId)}
           </button>}
           {!!detail.attempts?.length && <ol className="work-attempts">
             {[...detail.attempts].sort((a, b) => b.startedAt - a.startedAt).map((attempt) => {

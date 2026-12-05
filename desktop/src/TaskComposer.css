@@ -113,9 +113,32 @@
 
 .task-composer-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 8px;
+}
+
+.task-planner-items {
+  display: grid;
+  gap: 5px;
+}
+
+.task-planner-items > .button {
+  justify-content: space-between;
+  min-width: 0;
+  gap: 10px;
+  text-align: left;
+  white-space: normal;
+}
+
+.task-planner-items > .button span {
+  overflow-wrap: anywhere;
+}
+
+.task-planner-items > .button svg {
+  flex: none;
+  color: var(--muted);
 }
 
 .task-composer-error {

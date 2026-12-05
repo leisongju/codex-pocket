@@ -89,6 +89,11 @@ time { font-variant-numeric: tabular-nums; }
   -webkit-app-region: drag;
 }
 .app-shell[data-platform="win32"] .titlebar { padding-left: 15px; padding-right: 148px; }
+.titlebar-leading { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.titlebar-navigation { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; -webkit-app-region: no-drag; }
+.titlebar-navigation .icon-button { width: 26px; height: 27px; color: var(--titlebar-ink); }
+.titlebar-navigation .icon-button:hover:enabled { color: var(--text); background: var(--navigation-hover); }
+.titlebar-navigation .icon-button:disabled { opacity: .38; }
 .titlebar-brand {
   display: inline-flex;
   justify-self: start;
@@ -96,6 +101,7 @@ time { font-variant-numeric: tabular-nums; }
   gap: 7px;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
   padding: 3px 0;
   color: var(--body-text);
   font-size: var(--text-label);
@@ -399,6 +405,7 @@ time { font-variant-numeric: tabular-nums; }
   .titlebar { grid-template-columns: minmax(95px, 1fr) minmax(44px, 128px) auto; gap: 5px; }
   .titlebar-tools { gap: 3px; }
   .titlebar-scope select { max-width: 82px; }
+  .titlebar-leading { gap: 5px; }
   .titlebar-search kbd { display: none; }
   .titlebar-runtime { max-width: 88px; }
 }

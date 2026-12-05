@@ -6,6 +6,7 @@ const requests = {
   saveTeamRecord: 'team:save',
   removeTeamRecord: 'team:remove',
   launchAgent: 'team:launch',
+  planWork: 'work:plan',
   loadWork: 'work:load',
   saveWorkItem: 'work:save',
   enqueueWorkItem: 'work:enqueue',

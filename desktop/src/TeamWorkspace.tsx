@@ -32,12 +32,17 @@ export interface TeamWorkspaceProps {
   view: 'team' | 'workspace'
   onSelectWorkspace: (id: string) => void
   onLaunchAgent: (agent: TeamAgent, prompt: string, squadId?: string) => Promise<void>
+  onPlanWork: (agent: TeamAgent) => void
   onOpenAgentChat: (agent: TeamAgent) => void
   onOpenSession: (run: SessionLink) => void
   onOpenWork: (id: string) => void
   onOpenHosts: () => void
   onTeamChange?: (data: TeamData) => void
   notify?: (message: string) => void
+  preferredHostId?: string
+  setupAgent?: { hostId?: string; projectId?: string }
+  onAgentSetupOpened: () => void
+  onPlannerAgentSaved: (agent: TeamAgent) => void
 }
 
 const teamTabs = [
@@ -95,7 +100,7 @@ function runLink(run: TeamRun, agents: TeamAgent[], items: WorkItem[]): RunLink 
     usage: attempt?.usage || run.usage, error: attempt?.error || run.error }
 }
 
-function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, launch, onAdd, onInspect, onOpenSession, onOpenWork, onOpenAgentChat }: {
+function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, launch, onAdd, onInspect, onOpenSession, onOpenWork, onOpenAgentChat, onPlanWork }: {
   agents: TeamAgent[]
   projects: LocalProject[]
   squads: TeamSquad[]
@@ -109,6 +114,7 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, l
   onOpenSession: (link: SessionLink) => void
   onOpenWork: (id: string) => void
   onOpenAgentChat: (agent: TeamAgent) => void
+  onPlanWork: (agent: TeamAgent) => void
 }) {
   const [projectId, setProjectId] = useState('')
   const [query, setQuery] = useState('')
@@ -159,6 +165,7 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, l
               <footer>
                 {link && <button className="button secondary compact" type="button" onClick={() => onInspect(link)}><Activity size={13} /> 最近运行</button>}
                 <button className="button secondary compact" type="button" disabled={!host} onClick={() => onOpenAgentChat(agent)}><MessageSquare size={13} /> 会话</button>
+                <button className="button secondary compact" type="button" disabled={!host} onClick={() => onPlanWork(agent)}><ListTodo size={13} /> 规划</button>
                 <button className="button secondary compact" type="button" disabled={!host} onClick={() => launch(agent)}><Play size={13} /> 启动</button>
               </footer>
             </article>
@@ -543,18 +550,23 @@ function WorkspaceFields({ record }: { record?: LocalWorkspace }) {
   </>
 }
 
-function AgentFields({ record, hosts, projects, fail }: {
+function AgentFields({ record, hosts, projects, preferredHostId, preferredProjectId, fail }: {
   record?: TeamAgent
   hosts: HostProfile[]
   projects: LocalProject[]
+  preferredHostId?: string
+  preferredProjectId?: string
   fail: (message: string) => void
 }) {
-  const [hostId, setHostId] = useState(record?.hostId || hosts[0]?.id || '')
-  const [directory, setDirectory] = useState(record?.directory || hosts.find((host) => host.id === (record?.hostId || hosts[0]?.id))?.cwd || '')
+  const preferredProject = projects.find(({ id }) => id === preferredProjectId)
+  const initialHost = hosts.find(({ id }) => id === (record?.hostId || preferredHostId || preferredProject?.hostId)) || hosts[0]
+  const projectForHost = preferredProject?.hostId === initialHost?.id ? preferredProject : undefined
+  const [hostId, setHostId] = useState(record?.hostId || initialHost?.id || '')
+  const [directory, setDirectory] = useState(record?.directory || projectForHost?.directory || initialHost?.cwd || '')
   const [model, setModel] = useState(record?.model || '')
   const [effort, setEffort] = useState(record?.effort || '')
   const [tier, setTier] = useState(record?.tier || '')
-  const [projectId, setProjectId] = useState(record?.projectId || '')
+  const [projectId, setProjectId] = useState(record ? record.projectId || '' : projectForHost?.id || '')
   const [models, setModels] = useState<CodexModel[]>([])
   const [skills, setSkills] = useState<SkillReference[]>(record?.skills || [])
   const [skillCatalog, setSkillCatalog] = useState<CodexSkill[]>([])
@@ -591,7 +603,10 @@ function AgentFields({ record, hosts, projects, fail }: {
       <label>角色<input name="role" defaultValue={record?.role} maxLength={100} placeholder="例如：研究工程师" /></label>
     </div>
     <label>说明<textarea name="description" defaultValue={record?.description} rows={2} /></label>
-    <label>工作指令<textarea name="instructions" defaultValue={record?.instructions} rows={4} placeholder="Codex 在执行这个角色的任务时应遵循的要求" /></label>
+    <label>固定 Prompt<textarea name="instructions" defaultValue={record?.instructions} rows={5} maxLength={64000}
+      placeholder="这个 Agent 长期负责什么，工作时要遵循哪些原则，完成后应交付什么？" />
+      <small className="quiet">用于该 Agent 的会话、任务规划和执行。</small>
+    </label>
     <div className="team-form-grid">
       <label>执行环境<select name="hostId" required value={hostId} onChange={(event) => {
         const id = event.target.value
@@ -662,7 +677,7 @@ function SquadFields({ record, agents }: { record?: TeamSquad; agents: TeamAgent
 
 export function TeamWorkspace({
   team, workspace, work, workspaceId, view, onSelectWorkspace, onLaunchAgent, onOpenSession, onOpenWork,
-  onOpenAgentChat, onOpenHosts, onTeamChange, notify,
+  onOpenAgentChat, onOpenHosts, onTeamChange, notify, onPlanWork, preferredHostId, setupAgent, onAgentSetupOpened, onPlannerAgentSaved,
 }: TeamWorkspaceProps) {
   const active = team.workspaces.find((item) => item.id === workspaceId) ?? team.workspaces[0]
   const id = active?.id || workspaceId
@@ -675,14 +690,22 @@ export function TeamWorkspace({
   }), [team, work, id])
   const [tab, setTab] = useState<TeamTab>('agents')
   const [editor, setEditor] = useState<Editor>()
+  const [agentDefaults, setAgentDefaults] = useState<TeamWorkspaceProps['setupAgent']>()
   const [inspected, setInspected] = useState<RunLink>()
   const [saving, setSaving] = useState(false)
   const [failure, setFailure] = useState('')
   const [generalError, setGeneralError] = useState('')
 
   useEffect(() => { setEditor(undefined); setInspected(undefined); setFailure(''); setGeneralError('') }, [id, view])
+  useEffect(() => {
+    if (!setupAgent || view !== 'team') return
+    setTab('agents')
+    setAgentDefaults(setupAgent)
+    setEditor({ type: 'edit', kind: 'agent' })
+    onAgentSetupOpened()
+  }, [setupAgent, view, onAgentSetupOpened])
 
-  function begin(next: Editor) { setFailure(''); setEditor(next) }
+  function begin(next: Editor) { setAgentDefaults(undefined); setFailure(''); setEditor(next) }
   function close() { if (!saving) setEditor(undefined) }
   function launch(agent: TeamAgent, squad?: TeamSquad) { begin({ type: 'launch', agent, squad }) }
 
@@ -715,6 +738,10 @@ export function TeamWorkspace({
     const data = await pocket.saveTeamRecord({ kind, record: next })
     onTeamChange?.(data)
     if (kind === 'workspace' && !record) onSelectWorkspace(nextId)
+    if (kind === 'agent' && !record && agentDefaults) {
+      const savedAgent = data.agents.find((agent) => agent.id === nextId)
+      if (savedAgent) onPlannerAgentSaved(savedAgent)
+    }
     notify?.(names[kind] + '已保存。')
   }
 
@@ -775,7 +802,7 @@ export function TeamWorkspace({
     <div className="team-content" key={id}>
       {view === 'team' && tab === 'agents' && <AgentList {...lists} workspace={workspace}
         onEdit={(record) => begin({ type: 'edit', kind: 'agent', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'agent' })}
-        onInspect={setInspected} onOpenSession={onOpenSession} onOpenWork={onOpenWork} onOpenAgentChat={onOpenAgentChat} />}
+        onInspect={setInspected} onOpenSession={onOpenSession} onOpenWork={onOpenWork} onOpenAgentChat={onOpenAgentChat} onPlanWork={onPlanWork} />}
       {view === 'team' && tab === 'squads' && <SquadList {...lists}
         onEdit={(record) => begin({ type: 'edit', kind: 'squad', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'squad' })} />}
       {view === 'team' && tab === 'skills' && <Skills hosts={workspace.hosts} projects={lists.projects} notify={notify} />}
@@ -799,7 +826,8 @@ export function TeamWorkspace({
         {editor.type === 'remove' && <p>确定删除「{editor.record.name}」{names[editor.kind]}？</p>}
         {editable && editor.kind === 'workspace' && <WorkspaceFields record={editor.record as LocalWorkspace | undefined} />}
         {editable && editor.kind === 'agent' && <AgentFields record={editor.record as TeamAgent | undefined}
-          hosts={workspace.hosts} projects={lists.projects} fail={setFailure} />}
+          hosts={workspace.hosts} projects={lists.projects} preferredHostId={agentDefaults?.hostId || preferredHostId}
+          preferredProjectId={agentDefaults?.projectId} fail={setFailure} />}
         {editable && editor.kind === 'squad' && <SquadFields record={editor.record as TeamSquad | undefined} agents={lists.agents} />}
         {failure && <p className="team-error" role="alert"><CircleAlert size={15} /> {failure}</p>}
         <div className="team-form-footer">

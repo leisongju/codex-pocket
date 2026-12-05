@@ -599,7 +599,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
       if (metadata.status === 'active') throw busySession();
       if (run.cancelRequested) return finish(run, 'canceled');
-      thread = await resumeThread(connection, run.sessionId);
+      thread = await resumeThread(connection, run.sessionId, options.instructions);
       if (describeThread(thread, run.host).status === 'active') throw busySession();
     } else {
       thread = await startThread(connection, run.cwd, options);
@@ -619,6 +619,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         clientUserMessageId: run.id,
         input,
         ...patch,
+        ...(options.outputSchema ? { outputSchema: options.outputSchema } : {}),
       }));
     } catch (error) {
       if (connectionFailure(error) || /request timed out/i.test(error?.message || '')) run.connectionLost = true;
@@ -637,7 +638,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
-  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, host: rawHost, images = [], skills = [] } = {}, handler) {
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
     const input = normalizeInputs(prompt, images, skills);
@@ -654,7 +655,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     runs.set(id, run);
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
-      beginRun(run, input, { model, effort, tier, instructions }).catch((error) =>
+      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning }).catch((error) =>
         finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
           host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
     });
@@ -702,8 +703,12 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return connection.request(method, { threadId, ...extras });
   }
 
-  async function resumeThread(connection, threadId) {
-    const response = await connection.request('thread/resume', { threadId, excludeTurns: true });
+  function nativeInstructions(value) {
+    return typeof value === 'string' && value.trim() ? { developerInstructions: value.slice(0, 64000) } : {};
+  }
+
+  async function resumeThread(connection, threadId, instructions) {
+    const response = await connection.request('thread/resume', { threadId, excludeTurns: true, ...nativeInstructions(instructions) });
     rememberSettings(connection, threadId, response);
     return response.thread;
   }
@@ -714,8 +719,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       ...(cwd ? { cwd } : {}),
       ...patch,
       ...(effort ? { config: { model_reasoning_effort: effort } } : {}),
-      ...(typeof options.instructions === 'string' && options.instructions.trim()
-        ? { developerInstructions: options.instructions.slice(0, 64000) } : {}),
+      ...nativeInstructions(options.instructions),
+      ...(options.planning === true ? { sandbox: 'read-only' } : {}),
     });
     const { thread } = response;
     (connection.ownedThreads ??= new Set()).add(thread.id);

@@ -516,6 +516,7 @@ function registerHandlers() {
       return team.remove(options)
     },
     'team:launch': (options) => opened(execution.launchAgent(options)),
+    'work:plan': execution.planWork,
     'work:load': work.load,
     'work:save': (draft) => work.save(draft),
     'work:enqueue': work.enqueue,

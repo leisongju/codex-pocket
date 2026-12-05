@@ -8,6 +8,46 @@ const test = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
 const { readRolloutProfile } = require('./codex-thread-profile.cjs');
 
+test('native planning requests a read-only structured response and only named resumption updates instructions', async (context) => {
+  const reads = [];
+  let notify;
+  const host = 'fixture';
+  const cwd = '/project';
+  const thread = (id) => ({ id, cwd, status: { type: 'idle' } });
+  const connection = {
+    mode: 'shared',
+    async request(method, params) {
+      reads.push({ method, params });
+      if (method === 'thread/start') return { thread: thread('plan-thread') };
+      if (method === 'thread/read' || method === 'thread/resume') return { thread: thread(params.threadId) };
+      if (method === 'turn/start') {
+        const turn = { id: 'turn-' + params.threadId, status: 'inProgress', items: [] };
+        setImmediate(() => {
+          notify({ method: 'turn/started', params: { threadId: params.threadId, turn } }, connection);
+          notify({ method: 'turn/completed', params: { threadId: params.threadId, turn: { ...turn, status: 'completed' } } }, connection);
+        });
+        return { turn };
+      }
+      assert.fail('Unexpected method ' + method);
+    },
+    close() {},
+  };
+  const runtime = createCodexRuntime({ connect: async (_host, listener) => { notify = listener; return connection; } });
+  context.after(() => runtime.shutdown());
+  const outputSchema = { type: 'object', required: ['title'], properties: { title: { type: 'string' } }, additionalProperties: false };
+  await runtime.startRun({ host, cwd, prompt: 'Make a plan', planning: true, instructions: 'Planning role.', outputSchema }).completion;
+  await runtime.startRun({ host, cwd, prompt: 'Continue', sessionId: 'named-thread', instructions: 'Updated role.' }).completion;
+  await runtime.startRun({ host, cwd, prompt: 'Continue', sessionId: 'ordinary-thread' }).completion;
+  const start = reads.find(({ method }) => method === 'thread/start').params;
+  assert.equal(start.sandbox, 'read-only');
+  assert.equal(start.developerInstructions, 'Planning role.');
+  assert.deepEqual(reads.find(({ method }) => method === 'turn/start').params.outputSchema, outputSchema);
+  assert.deepEqual(reads.filter(({ method }) => method === 'thread/resume').map(({ params }) => params), [
+    { threadId: 'named-thread', excludeTurns: true, developerInstructions: 'Updated role.' },
+    { threadId: 'ordinary-thread', excludeTurns: true },
+  ]);
+});
+
 test('offline preflight is distinct from an unknown submission acknowledgement', async (context) => {
   const host = 'fixture';
   const id = 'native-thread';

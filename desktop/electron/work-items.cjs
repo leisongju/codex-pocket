@@ -266,6 +266,42 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     return save({ ...draft, status: 'queued' }, false, true)
   }
 
+  function createPlannedItems(drafts, { dispatch = false } = {}) {
+    if (!Array.isArray(drafts) || !drafts.length || drafts.length > 12) throw new Error('任务计划必须包含 1 至 12 个任务。')
+    const workspaceId = drafts[0]?.workspaceId
+    const existing = new Map(data.items.filter((item) => item.workspaceId === workspaceId).map((item) => [item.id, item]))
+    const seen = new Set(existing.keys())
+    const pending = drafts.map((draft) => {
+      const id = safeId(draft?.id)
+      if (draft.workspaceId !== workspaceId || seen.has(id) || fs.existsSync(filename(id))) throw new Error('任务计划存在重复标识或工作区不一致。')
+      if (draft.parentId && !existing.has(safeId(draft.parentId))) throw new Error('计划的父任务必须属于当前工作区。')
+      if ((draft.dependencies || []).some((key) => !seen.has(safeId(key)))) throw new Error('任务计划存在未定义的依赖，或依赖顺序不正确。')
+      seen.add(id)
+      return save({ ...draft, status: dispatch ? 'queued' : 'backlog' }, true, false, true)
+    })
+    let number = Math.max(0, ...[...existing.values()].map((item) => item.number))
+    const written = []
+    try {
+      for (const item of pending) {
+        const dispatchRequestedAt = dispatch ? Math.max(Date.now(), lastDispatchTime + 1) : undefined
+        if (dispatchRequestedAt) lastDispatchTime = dispatchRequestedAt
+        written.push(write({ ...item, number: ++number, dispatchRequestedAt }, false))
+      }
+    } catch (error) {
+      for (const item of written.reverse()) {
+        const file = filename(item.id)
+        try {
+          if (fs.readFileSync(file, 'utf8') === diskFiles.get(item.id)) fs.rmSync(file)
+        } catch { /* Preserve files changed or held by another process. */ }
+      }
+      reload(false)
+      events(data)
+      throw error
+    }
+    events(data)
+    return written
+  }
+
   function enqueueAutomation(draft, metadata) {
     const runId = safeId(metadata.automationRunId)
     const previous = data.items.find((item) => item.id === draft.id)
@@ -387,6 +423,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     get: (id) => data.items.find((item) => item.id === id),
     save,
     enqueue,
+    createPlannedItems,
     enqueueAutomation,
     retryAttempt,
     reorder,

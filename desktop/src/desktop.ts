@@ -295,6 +295,7 @@ export interface WorkItem {
   sourceSessionId?: string
   sourceHostId?: string
   sourceDirectory?: string
+  planRequest?: { id: string; agentId: string; sessionId?: string; hostId?: string; directory?: string; title: string }
   reuseSourceSession?: boolean
   parentId?: string
   dependencies?: string[]
@@ -323,6 +324,27 @@ export type WorkDraft = Pick<WorkItem, 'title' | 'workspaceId'> & Partial<Omit<W
   confirmStageDispatch?: boolean
 }
 export interface WorkData { items: WorkItem[]; errors?: { filename: string; message: string }[] }
+export interface WorkPlanRequest {
+  workspaceId: string
+  agentId: string
+  prompt: string
+  requestId: string
+  projectId?: string
+  hostId?: string
+  directory?: string
+  parentId?: string
+  source?: { hostId: string; sessionId: string; directory?: string }
+  dispatch?: boolean
+}
+export interface WorkPlanResult {
+  title: string
+  summary: string
+  hostId: string
+  directory: string
+  sessionId?: string
+  items: WorkItem[]
+  sourceContext?: 'included' | 'different-host' | 'unavailable'
+}
 export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'dueAt' | 'labels' | 'status' | 'assignee'>>
 
 export interface KnowledgeScope { projectId: string; location: string }
@@ -414,6 +436,7 @@ export interface PocketAPI {
   onTeam(listener: (state: TeamData) => void): () => void
   listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>
   launchAgent(args: { agentId: string; prompt: string; squadId?: string }): Promise<{ hostId: string; sessionId?: string; directory: string }>
+  planWork(request: WorkPlanRequest): Promise<WorkPlanResult>
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft): Promise<WorkItem>
   enqueueWorkItem(item: WorkDraft): Promise<WorkItem>

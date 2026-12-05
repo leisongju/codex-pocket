@@ -6,6 +6,8 @@ import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes,
 import { basename, pocket } from './desktop'
 import type { AppearancePatch, ArtifactSource, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
 import type { TaskComposerSeed } from './TaskComposer'
+import type { TaskPlannerSeed } from './TaskPlanner'
+import type { WorkHubLocation } from './WorkHub'
 import Sessions from './Sessions'
 import { Dialog, errorText } from './components'
 import { Appearance } from './Appearance'
@@ -17,10 +19,12 @@ import { artifactKey, artifactName } from './sessionArtifacts'
 import { copyWorkflowFromTemplate, draftWorkflowFromChat } from './workflow'
 import { loadLocalWork, saveLocalWork, searchWorkItems } from './workFeatures'
 import { useWorkInbox } from './WorkInbox'
+import { useWindowNavigation } from './useWindowNavigation'
 
 const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
 const WorkHub = lazy(() => import('./WorkHub').then(({ WorkHub }) => ({ default: WorkHub })))
 const TaskComposer = lazy(() => import('./TaskComposer').then(({ TaskComposer }) => ({ default: TaskComposer })))
+const TaskPlanner = lazy(() => import('./TaskPlanner').then(({ TaskPlanner }) => ({ default: TaskPlanner })))
 const Automations = lazy(() => import('./Automations').then(({ Automations }) => ({ default: Automations })))
 const TeamWorkspace = lazy(() => import('./TeamWorkspace').then(({ TeamWorkspace }) => ({ default: TeamWorkspace })))
 const KnowledgeScreen = lazy(() => import('./KnowledgeScreen').then(({ KnowledgeScreen }) => ({ default: KnowledgeScreen })))
@@ -30,10 +34,16 @@ type SessionSelection = { id: string; directory: string; title?: string }
 type ChatTab = { id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; restore?: boolean; agentId?: string; externalDraft?: { id: string; text: string } }
 type DocumentTab = { id: string; title: string; kind: 'document'; source: ArtifactSource }
 type WorkspaceTab = ChatTab | DocumentTab
+type AppLocation = { view: View; workspaceId: string; work?: WorkHubLocation; knowledgeProject?: string;
+  flow?: { id?: string; taskId?: string; runId?: string };
+  automation?: { workId?: string; runId?: string };
+  editor?: { groupId: string; hostId: string; tab?: WorkspaceTab };
+}
 type WorkComposerRequest = { workspaceId: string; seed: TaskComposerSeed; linkDirectory: boolean; deliverables?: WorkDeliverable[]; source?: { threadId: string; hostId: string; directory?: string }; resolve: (saved: boolean) => void }
 
 const starterChat: ChatTab = { id: 'primary-chat', title: '新建会话', kind: 'chat', restore: true }
 const noWork: WorkItem[] = []
+const defaultWorkLocation: WorkHubLocation = { view: 'all', format: 'board' }
 
 function projectDirectory(directory: string) {
   return directory.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
@@ -87,6 +97,9 @@ export default function App() {
   const [team, setTeam] = useState<TeamData>()
   const [work, setWork] = useState<WorkData>()
   const [workComposer, setWorkComposer] = useState<WorkComposerRequest>()
+  const [taskPlanner, setTaskPlanner] = useState<TaskPlannerSeed>()
+  const [agentSetup, setAgentSetup] = useState<{ hostId?: string; projectId?: string }>()
+  const plannerAfterSetup = useRef<TaskPlannerSeed | undefined>(undefined)
   const workComposerRef = useRef<WorkComposerRequest | undefined>(undefined)
   const chatDirectory = useRef(new Map<string, string>())
   const [scopeId, setScopeId] = useState(() => window.localStorage.getItem('pocket.workspaceScope') || 'personal')
@@ -106,9 +119,8 @@ export default function App() {
   const [hostId, setHostId] = useState('local')
   const [selectedTask, setSelectedTask] = useState<string>()
   const [selectedFlowRun, setSelectedFlowRun] = useState<string>()
-  const [selectedWorkId, setSelectedWorkId] = useState<string>()
+  const [workLocation, setWorkLocation] = useState(defaultWorkLocation)
   const [workSelectionRevision, setWorkSelectionRevision] = useState(0)
-  const [openInboxRevision, setOpenInboxRevision] = useState(0)
   const [knowledgeProject, setKnowledgeProject] = useState<string>()
   const [automationState, setAutomationState] = useState<AutomationState>()
   const [modal, setModal] = useState<Modal>(null)
@@ -277,6 +289,63 @@ export default function App() {
 
   const scope = team?.workspaces.find(({ id }) => id === scopeId) ?? team?.workspaces[0]
   const workspaceId = scope?.id ?? 'personal'
+  const destination = (() => {
+    if (!workspace || !windowContext) return
+    const value: AppLocation = { view, workspaceId: scope?.id ?? scopeId }
+    let detail: unknown
+    if (view === 'sessions') {
+      const tab = editor.activeTab
+      const editorHost = tab?.kind === 'chat' && tab.hostId || hostId
+      value.editor = { groupId: editor.activeGroupId, hostId: editorHost,
+        tab: tab?.kind === 'chat' ? { ...tab, externalDraft: undefined } : tab }
+      detail = [editorHost, editor.activeGroupId, tab?.id]
+    } else if (view === 'tasks') {
+      value.work = workLocation
+      detail = [workLocation.view, workLocation.detailId]
+    } else if (view === 'flows') {
+      const available = workspace.workflows.filter((item) => !item.template && (item.workspaceId || 'personal') === workspaceId)
+      const id = (available.find((item) => item.id === flowId) || available[0])?.id
+      value.flow = { id, taskId: selectedTask, runId: selectedFlowRun }
+      detail = [id, selectedTask, selectedFlowRun]
+    } else if (view === 'automations') {
+      value.automation = { workId: wakeWorkId, runId: automationRun }
+      detail = [wakeWorkId, automationRun]
+    } else if (view === 'knowledge') {
+      const available = team?.projects.filter((item) => item.workspaceId === workspaceId)
+      value.knowledgeProject = (available?.find((item) => item.id === knowledgeProject) || available?.[0])?.id
+      detail = value.knowledgeProject
+    }
+    return { key: JSON.stringify([view, value.workspaceId, detail]), value }
+  })()
+
+  const history = useWindowNavigation(destination, (location) => {
+    setView(location.view)
+    if (location.workspaceId !== scopeId && team?.workspaces.some((entry) => entry.id === location.workspaceId)) {
+      setScopeId(location.workspaceId)
+      window.localStorage.setItem('pocket.workspaceScope', location.workspaceId)
+    }
+    if (location.work) setWorkLocation(location.work)
+    if (location.flow) {
+      setFlowId(location.flow.id || '')
+      setSelectedTask(location.flow.taskId)
+      setSelectedFlowRun(location.flow.runId)
+    }
+    if (location.automation) {
+      setWakeWorkId(location.automation.workId)
+      setAutomationRun(location.automation.runId)
+    }
+    if (location.view === 'knowledge') setKnowledgeProject(location.knowledgeProject)
+    if (location.editor) {
+      const { tab, groupId, hostId: previousHost } = location.editor
+      if (previousHost === demoHost.id || workspace?.hosts.some((entry) => entry.id === previousHost)) setHostId(previousHost)
+      if (!tab) return
+      const formerGroup = editor.groups.find((group) => group.id === groupId)
+      const openGroup = formerGroup?.tabs.some((item) => item.id === tab.id) ? formerGroup
+        : editor.groups.find((group) => group.tabs.some((item) => item.id === tab.id))
+      if (openGroup) editor.activateTab(openGroup.id, tab.id)
+      else editor.openTab(tab.kind === 'chat' ? { ...tab, restore: false, request: crypto.randomUUID() } : tab, { groupId: formerGroup?.id })
+    }
+  })
   const approvalIds = useMemo(() => {
     const map = new Map<string, string[]>()
     for (const request of nativeRequests) {
@@ -337,7 +406,7 @@ export default function App() {
 
   function navigate(next: View) {
     if (next === 'automations') { setWakeWorkId(undefined); setAutomationRun(undefined) }
-    if (next === 'tasks') { setSelectedWorkId(undefined); setOpenInboxRevision(0) }
+    if (next === 'tasks') setWorkLocation((current) => ({ view: 'all', format: current.format }))
     if (next === 'knowledge') { openKnowledge(); return }
     setView(next)
   }
@@ -380,6 +449,39 @@ export default function App() {
     setWorkComposer(undefined)
   }
 
+  function openTaskPlanner(options: Omit<TaskPlannerSeed, 'workspaceId'> = {}) {
+    if (!team || !workspace) {
+      notify(managementError || '工作区正在打开，请稍后再试。')
+      return
+    }
+    const current = activeChat?.hostId || host.id
+    const matchHost = options.hostId || current
+    const paneDirectory = activeChat && chatDirectory.current.get(current + ':' + activeChat.id)
+    const matchDirectory = options.directory || paneDirectory || activeChat?.directory
+    const project = team.projects.find(({ id }) => id === options.projectId)
+      || (!options.parentId && (!options.agentId || options.source) && matchDirectory
+        && chatProject(team.projects, workspaceId, matchHost, matchDirectory)) || undefined
+    const scopedHost = options.hostId || project?.hostId
+    setTaskPlanner({
+      ...options, workspaceId, projectId: project?.id, preferredHostId: current,
+      hostId: scopedHost === demoHost.id ? undefined : scopedHost,
+      directory: options.directory || project?.directory,
+    })
+  }
+
+  function planWorkForBoard(project?: LocalProject, item?: WorkItem) {
+    const assignee = item?.assignee
+    const agentId = assignee?.kind === 'agent' ? assignee.id
+      : assignee?.kind === 'squad' ? team?.squads.find(({ id }) => id === assignee.id)?.leadId : undefined
+    const source = item?.sessionId && item.sessionHostId
+      ? { hostId: item.sessionHostId, sessionId: item.sessionId, directory: item.directory } : undefined
+    openTaskPlanner({
+      projectId: project?.id, agentId, parentId: item?.id, source,
+      hostId: item?.hostId || project?.hostId || item?.sessionHostId, directory: item?.directory || project?.directory,
+      prompt: item ? ['将任务「' + item.title + '」拆成可执行的子任务。', item.description].filter(Boolean).join('\n\n').slice(0, 24000) : undefined,
+    })
+  }
+
   async function submitWork(draft: WorkDraft, dispatch: boolean) {
     const request = workComposerRef.current
     if (!request) return
@@ -398,7 +500,7 @@ export default function App() {
   function selectWorkspace(id: string) {
     setScopeId(id)
     setSelectedTask(undefined)
-    setSelectedWorkId(undefined)
+    setWorkLocation(defaultWorkLocation)
     setWakeWorkId(undefined)
     setKnowledgeProject(undefined)
     window.localStorage.setItem('pocket.workspaceScope', id)
@@ -454,8 +556,7 @@ export default function App() {
   function openWork(id: string) {
     const recent = loadLocalWork<string[]>(recentWorkKey, [])
     saveLocalWork(recentWorkKey, [id, ...recent.filter((entry) => entry !== id)].slice(0, 15))
-    setSelectedWorkId(id)
-    setOpenInboxRevision(0)
+    setWorkLocation((current) => ({ view: 'all', detailId: id, format: current.format }))
     setWorkSelectionRevision((value) => value + 1)
     setView('tasks')
     closeModal()
@@ -603,11 +704,22 @@ export default function App() {
   const isWindows = windowContext.platform === 'win32'
   return <div className="app-shell" data-platform={windowContext.platform} style={{ '--window-color': windowContext.color ?? 'var(--chrome)' } as CSSProperties}>
     <header className="titlebar">
-      <button type="button" className="titlebar-brand" title="双击重命名窗口" aria-label={windowName ? '重命名窗口 ' + windowName : '重命名窗口'}
-        onDoubleClick={() => setModal('window-name')}
-        onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setModal('window-name') }}>
-        Codex Pocket{windowName && <span className="titlebar-project"><span aria-hidden="true">—</span> {windowName}</span>}
-      </button>
+      <div className="titlebar-leading">
+        <div className="titlebar-navigation" role="group" aria-label="窗口导航">
+          <button type="button" className="icon-button" onClick={() => setSidebarHidden((value) => !value)}
+            aria-label={sidebarHidden ? '展开侧栏' : '收起侧栏'} aria-expanded={!sidebarHidden}
+            title={sidebarHidden ? '展开侧栏' : '收起侧栏'}><PanelLeft size={16} strokeWidth={1.8} /></button>
+          <button type="button" className="icon-button" disabled={!history.back} onClick={() => history.step(-1)}
+            aria-label="后退" title={isWindows ? '后退 Alt+←' : '后退 ⌘←'}><ArrowLeft size={16} strokeWidth={1.8} /></button>
+          <button type="button" className="icon-button" disabled={!history.forward} onClick={() => history.step(1)}
+            aria-label="前进" title={isWindows ? '前进 Alt+→' : '前进 ⌘→'}><ArrowRight size={16} strokeWidth={1.8} /></button>
+        </div>
+        <button type="button" className="titlebar-brand" title="双击重命名窗口" aria-label={windowName ? '重命名窗口 ' + windowName : '重命名窗口'}
+          onDoubleClick={() => setModal('window-name')}
+          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setModal('window-name') }}>
+          Codex Pocket{windowName && <span className="titlebar-project"><span aria-hidden="true">—</span> {windowName}</span>}
+        </button>
+      </div>
       <button className="titlebar-search" onClick={() => setModal('search')} aria-label="搜索工作台" title={isWindows ? '搜索工作台 Ctrl+K' : '搜索工作台 ⌘K'}>
         <Search size={15} /><span>搜索工作台</span><kbd>{isWindows ? 'Ctrl+' : <Command size={10} />}K</kbd>
       </button>
@@ -622,8 +734,6 @@ export default function App() {
           </select>
         </div>}
         <div className="titlebar-layout" role="group" aria-label="窗口布局">
-          <button className="icon-button" onClick={() => setSidebarHidden((value) => !value)}
-            aria-label={sidebarHidden ? '展开侧栏' : '收起侧栏'} aria-pressed={Boolean(sidebarHidden)} title={sidebarHidden ? '展开侧栏' : '收起侧栏'}><PanelLeft size={16} /></button>
           <button className="icon-button" onClick={() => splitChat('right')} aria-label="向右拆分会话" title="向右拆分会话"><Columns2 size={16} /></button>
           <button className="icon-button" onClick={() => splitChat('bottom')} aria-label="向下拆分会话" title="向下拆分会话"><Rows2 size={16} /></button>
           <button className="icon-button" onClick={() => openWindow()} aria-label="新建窗口" title={isWindows ? '新建窗口 Ctrl+N' : '新建窗口 ⌘N'}><SquarePlus size={16} /></button>
@@ -643,7 +753,7 @@ export default function App() {
           {mainNavigation.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'rail-button active' : 'rail-button'} onClick={() => navigate(id)} title={label} aria-label={label} aria-current={view === id ? 'page' : undefined}><Icon size={18} strokeWidth={1.8} /><span>{label}</span></button>)}
         </div>
         <div className="rail-bottom">
-          <button className="rail-button rail-inbox" onClick={() => { setSelectedWorkId(undefined); setView('tasks'); setOpenInboxRevision((value) => value + 1) }}
+          <button className="rail-button rail-inbox" onClick={() => { setWorkLocation((current) => ({ view: 'inbox', format: current.format })); setView('tasks') }}
             title={inbox.unreadCount ? `待处理 · ${inbox.unreadCount} 条未读` : '待处理'} aria-label="待处理">
             <Bell size={18} strokeWidth={1.8} />{inbox.unreadCount > 0 && <i aria-hidden="true">{Math.min(inbox.unreadCount, 99)}</i>}
           </button>
@@ -676,13 +786,14 @@ export default function App() {
           : <div className="center-state"><span className="page-icon"><GitBranch size={26} /></span><h2>创建第一个工作流</h2><p>添加 Codex 任务，再用连线指定执行顺序。</p><button className="button primary" onClick={() => setModal('new-flow')}><Plus size={15} />新建工作流</button></div>)}
         {view === 'tasks' && (scope && team && work
           ? <WorkHub key={workspaceId} hosts={workspace.hosts} scope={scope} team={team} work={work} activeHostId={host.id} sidebarHidden={sidebarHidden} notify={notify}
-              approvalRunIds={approvalRunIds} inbox={inbox} openInboxRevision={openInboxRevision} selectionRevision={workSelectionRevision}
-              workflowOptions={scopedWorkspace.workflows} workflowRuns={scopedWorkspace.runs} selectedWorkId={selectedWorkId}
+              approvalRunIds={approvalRunIds} inbox={inbox} location={workLocation} onLocationChange={setWorkLocation} selectionRevision={workSelectionRevision}
+              workflowOptions={scopedWorkspace.workflows} workflowRuns={scopedWorkspace.runs}
               onOpenWorkflow={(id, runId) => openFlow(id, undefined, runId)}
               onOpenDocuments={openKnowledge} onDraftPrompt={draftTaskPrompt}
               onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }}
               onOpenAutomation={(_id, runId) => { setWakeWorkId(undefined); setAutomationRun(runId); setView('automations') }}
               onCreateTask={(status, project, parentId) => { void openWorkComposer({ status, project, parentId }) }}
+              onPlanWork={planWorkForBoard}
               onOpenThread={openThread} onSchedule={(id) => { setAutomationRun(undefined); setWakeWorkId(id); setView('automations') }} />
           : <div className="center-state">{managementError || '正在读取任务…'}</div>)}
         {view === 'automations' && (team && work
@@ -693,6 +804,15 @@ export default function App() {
         {(view === 'team' || view === 'workspace') && (team && work
           ? <TeamWorkspace view={view} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} onSelectWorkspace={selectWorkspace}
               onOpenSession={(run) => openThread(run.sessionId, run.hostId, run.directory || '')} onOpenWork={openWork}
+              preferredHostId={host.id} setupAgent={agentSetup} onAgentSetupOpened={() => setAgentSetup(undefined)}
+              onPlannerAgentSaved={(agent) => {
+                const seed = plannerAfterSetup.current
+                plannerAfterSetup.current = undefined
+                if (seed?.workspaceId === agent.workspaceId) setTaskPlanner({
+                  ...seed, agentId: agent.id, hostId: agent.hostId, directory: seed.hostId === agent.hostId ? seed.directory : undefined,
+                })
+              }}
+              onPlanWork={(agent) => openTaskPlanner({ agentId: agent.id, projectId: agent.projectId, hostId: agent.hostId, directory: agent.directory })}
               onLaunchAgent={launchAgent} onOpenAgentChat={openAgentChat} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
           : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
         {view === 'knowledge' && <KnowledgeScreen key={workspaceId} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork} onProject={setKnowledgeProject}
@@ -721,6 +841,10 @@ export default function App() {
                   nativeRequests={nativeRequests} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
                   onCatalogOpen={(selection) => openChat(selection, groupId, paneHost.id)} onCatalogNew={() => editor.openTab(newChat(undefined, paneHost.id), { groupId })}
                   onCreateWork={({ text, directory, threadId }) => openWorkComposer({ text, directory, threadId, hostId: paneHost.id })}
+                  onPlanWork={({ text, directory, threadId }) => openTaskPlanner({
+                    prompt: text, agentId: tab.agentId, directory, hostId: paneHost.id === demoHost.id ? undefined : paneHost.id,
+                    source: threadId && paneHost.id !== demoHost.id ? { sessionId: threadId, hostId: paneHost.id, directory } : undefined,
+                  })}
                   onCreateWorkflow={(request) => createWorkflowDraft({ ...request, paneHost })}
                   onDirectoryChange={(directory) => { chatDirectory.current.set(paneHost.id + ':' + tab.id, directory) }}
                   onToggleSidebar={active && groupActive ? () => setSidebarHidden((value) => !value) : undefined}
@@ -749,7 +873,21 @@ export default function App() {
 
     {workComposer && team && <Suspense fallback={null}>
       <TaskComposer seed={workComposer.seed} workspaceId={workComposer.workspaceId} hosts={workspace.hosts} team={team}
-        onClose={() => finishWorkComposer(false)} onSubmit={submitWork} />
+        onClose={() => finishWorkComposer(false)} onSubmit={submitWork}
+        onPlan={(seed) => {
+          const source = workComposer.source
+          finishWorkComposer(false)
+          openTaskPlanner({ ...seed, source: source && { sessionId: source.threadId, hostId: source.hostId, directory: source.directory } })
+        }} />
+    </Suspense>}
+    {taskPlanner && team && <Suspense fallback={null}>
+      <TaskPlanner seed={taskPlanner} hosts={workspace.hosts} team={team} onReport={notify}
+        onClose={() => setTaskPlanner(undefined)} onOpenTask={openWork} onOpenThread={openThread}
+        onCreateAgent={(seed) => {
+          plannerAfterSetup.current = seed
+          setAgentSetup({ hostId: seed.hostId || seed.preferredHostId, projectId: seed.projectId })
+          navigate('team')
+        }} />
     </Suspense>}
     {modal === 'window-name' && <Dialog title="重命名窗口" onClose={closeModal}>
       <form className="form-stack" onSubmit={(event) => {

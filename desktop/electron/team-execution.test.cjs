@@ -26,6 +26,87 @@ function fixture() {
   return { openWork, host, team, workspace, remove }
 }
 
+test('Codex planning saves dependency-ordered Markdown cards without replacing the source or Agent chat', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  team.save({ kind: 'project', record: {
+    id: 'research', workspaceId: 'personal', hostId: host.id, name: '研究项目', directory: host.cwd,
+    goal: '查明模型差异', description: '保持评测版本可复现',
+  } })
+  const parent = work.save({ workspaceId: 'personal', projectId: 'research', title: '完成对照评测' })
+  team.recordRun({ id: 'agent-chat', workspaceId: 'personal', agentId: 'author', hostId: host.id,
+    sessionId: 'named-agent-chat', startedAt: Date.now(), status: 'succeeded', chat: true })
+  const plan = { title: '对照评测', summary: '先产出基线，再核对报告。', tasks: [
+    { id: 'review', title: '核对报告', description: '按相同数据核对。', acceptance: '列出指标差异。', agentId: 'reviewer', dependencies: ['baseline'] },
+    { id: 'baseline', title: '记录基线', description: '生成可复现的记录。', acceptance: '', dependencies: [] },
+  ] }
+  let result = plan
+  const starts = []
+  const reads = []
+  const codex = {
+    async readThread(args) {
+      reads.push(args)
+      return { thread: { id: args.id, cwd: '/remote/source' },
+        messages: [{ role: 'user', text: '来源研究讨论' }, { role: 'activity', text: '不应纳入的命令输出' }] }
+    },
+    startRun(options) {
+      starts.push(options)
+      const id = 'plan-run-' + starts.length
+      return { id, completion: Promise.resolve({
+        status: 'succeeded', sessionId: 'session-' + id, cwd: '/resolved/project', output: JSON.stringify(result),
+      }) }
+    },
+  }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const args = { requestId: 'plan-request', workspaceId: 'personal', agentId: 'author', parentId: parent.id,
+    hostId: host.id, projectId: 'research', prompt: '拆出执行步骤。',
+    source: { hostId: host.id, sessionId: 'source-chat', directory: '/should-not-be-project' } }
+  const [first, duplicate] = await Promise.all([execution.planWork(args), execution.planWork(args)])
+  assert.equal(starts.length, 1)
+  assert.deepEqual(duplicate, first)
+  assert.deepEqual(reads, [{ id: 'source-chat', host: host.alias, limit: 20 }])
+  assert.equal(starts[0].host, host.alias)
+  assert.equal(starts[0].cwd, host.cwd)
+  assert.equal(starts[0].sessionId, undefined)
+  assert.equal(starts[0].planning, true)
+  assert.equal(starts[0].outputSchema.type, 'object')
+  assert.match(starts[0].instructions, /编写角色指令/)
+  assert.match(starts[0].prompt, /查明模型差异[\s\S]+来源研究讨论/)
+  assert.doesNotMatch(starts[0].prompt, /不应纳入的命令输出/)
+  assert.equal(first.sourceContext, 'included')
+  assert.equal(first.sessionId, 'session-plan-run-1')
+  const [baseline, review] = first.items
+  assert.equal(baseline.title, '记录基线')
+  assert.equal(review.assignee.id, 'reviewer')
+  assert.equal(baseline.assignee.id, 'author')
+  assert.equal(review.status, 'backlog')
+  assert.equal(review.dispatchRequestedAt, undefined)
+  assert.deepEqual(review.dependencies, [baseline.id])
+  assert.equal(review.parentId, parent.id)
+  assert.equal(review.sourceDirectory, '/remote/source')
+  assert.equal(review.planRequest.sessionId, first.sessionId)
+  assert.equal(review.planRequest.directory, '/resolved/project')
+  assert.equal(review.planRequest.hostId, host.id)
+  assert.match(fs.readFileSync(work.filename(review.id), 'utf8'), new RegExp(baseline.id + '\\.md'))
+  assert.equal(team.load().agents.find((item) => item.id === 'author').chat.sessionId, 'named-agent-chat')
+  assert.deepEqual((await execution.planWork(args)).items.map(({ id }) => id), first.items.map(({ id }) => id))
+  assert.equal(starts.length, 1)
+  await assert.rejects(execution.planWork({ ...args, prompt: '用同一请求创建不同任务' }), /另一份计划/)
+
+  const deferred = await execution.planWork({ ...args, requestId: 'explicit-dispatch', dispatch: true,
+    source: { hostId: 'another-host', sessionId: 'other-chat' } })
+  assert.equal(reads.length, 1)
+  assert.equal(deferred.sourceContext, 'different-host')
+  assert.ok(deferred.items.every((item) => item.status === 'queued' && item.dispatchRequestedAt && !item.sourceSessionId))
+  assert.equal(execution.dispatchBlock(deferred.items[1]), '等待前置任务完成')
+
+  result = { ...plan, tasks: plan.tasks.map((entry) => entry.id === 'baseline' ? { ...entry, dependencies: ['review'] } : entry) }
+  const previous = work.load().items.length
+  await assert.rejects(execution.planWork({ ...args, requestId: 'invalid-cycle' }), /循环依赖/)
+  assert.equal(work.load().items.length, previous)
+})
+
 test('Markdown tasks follow native Codex state and preserve links and workspace assignments', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-team-test-'))
   const host = { id: 'wgc-test', name: 'SSH 测试', alias: 'wgc-test', cwd: '/remote/project' }

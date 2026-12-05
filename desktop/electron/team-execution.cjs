@@ -1,12 +1,16 @@
 const { realpath } = require('node:fs/promises')
+const { createHash, randomUUID } = require('node:crypto')
+const path = require('node:path')
 const { runSshScript } = require('../runtime/codex-transport.cjs')
 const { connectionFailure } = require('../runtime/codex-extras.cjs')
+const { maxTasks, planSchema, parseWorkPlan, plannedDrafts } = require('./work-planning.cjs')
 
 const directoryBusy = '等待同一工作目录空闲'
 const hostOffline = '等待 SSH 执行环境恢复'
 
 function createTeamExecution({ codex, team, work, workspace, prepareWorktree, onAvailable = () => {} }) {
   const workRunning = new Map()
+  const plansRunning = new Map()
   let refreshing = false
 
   function lookupAgent(agentId, squadId) {
@@ -58,17 +62,17 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     }, true)
   }
 
-  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, agent, squadId,
-    workId, projectId, directoryKey, chat, automationId, automationChain, dispatchRequestedAt, retryAttemptId }) {
+  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning, agent, squadId,
+    workId, projectId, directoryKey, chat, title, automationId, automationChain, dispatchRequestedAt, retryAttemptId }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
     const record = (id, update) => {
       if (agent) team.recordRun({ id, workspaceId: agent.workspaceId, agentId: agent.id, squadId, workId, hostId: host.id,
-        directory, projectId, title: work.get(workId)?.title, startedAt, ...(chat ? { chat: true } : {}), ...update })
+        directory, projectId, title: title || work.get(workId)?.title, startedAt, ...(chat ? { chat: true } : {}), ...update })
     }
     const run = codex.startRun({
-      host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions,
+      host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning,
     }, (event) => {
       if (!event.sessionId || (event.type !== 'thread' && (event.type !== 'status' || event.status !== 'running' || !event.turnId))) return
       if (workId) {
@@ -152,7 +156,103 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     return execute({ host, agent, prompt, sessionId, chat: true, directory: cwd || agent.directory || project?.directory || host.cwd,
       projectId: project?.id, images, skills: skills ?? agent.skills,
       model: model ?? (!sessionId ? agent.model : undefined), effort: effort ?? (!sessionId ? agent.effort : undefined),
-      tier: tier ?? (!sessionId ? agent.tier : undefined), instructions: sessionId ? undefined : instructions })
+      tier: tier ?? (!sessionId ? agent.tier : undefined), instructions })
+  }
+
+  async function planWork(options = {}) {
+    const { workspaceId, agentId, projectId, hostId, parentId, source, dispatch = false, requestId = randomUUID() } = options
+    const requested = typeof options.prompt === 'string' && options.prompt.trim()
+    if (!requested || requested.length > 24000) throw new Error('请输入 24,000 字符以内的任务目标。')
+    if (typeof requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(requestId)) throw new Error('任务计划请求标识无效。')
+    const { agent } = lookupAgent(agentId)
+    if (agent.workspaceId !== workspaceId) throw new Error('请选择本工作区的规划 Agent。')
+    const state = team.load()
+    const parent = parentId ? work.get(parentId) : undefined
+    if (parentId && parent?.workspaceId !== workspaceId) throw new Error('请选择本工作区的父任务。')
+    const selectedProjectId = projectId || parent?.projectId || agent.projectId
+    const project = state.projects.find((item) => item.id === selectedProjectId && item.workspaceId === workspaceId)
+    if (selectedProjectId && !project) throw new Error('请选择本工作区的项目。')
+    if (parent?.projectId && parent.projectId !== project?.id) throw new Error('父任务和任务计划必须属于同一项目。')
+    const host = hostById(hostId || parent?.hostId || project?.hostId || agent.hostId)
+    if (host.alias === 'pocket-demo') throw new Error('请选择真实 Codex 执行环境。')
+    const projectDirectory = project?.hostId === host.id ? project.directory
+      : project?.environments?.find((entry) => entry.hostId === host.id)?.directory
+    const directory = options.directory || (parent?.hostId === host.id && parent.directory) || projectDirectory ||
+      (agent.hostId === host.id && agent.directory) || host.cwd
+    if (typeof directory !== 'string' || directory.length > 3000 || directory.includes('\0') ||
+        !(host.alias ? path.posix : path).isAbsolute(directory)) throw new Error('请选择所选环境中的绝对工作目录。')
+
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      workspaceId, agentId, project?.id, host.id, host.alias, directory, parentId, requested, !!dispatch, source?.hostId, source?.sessionId,
+    ])).digest('hex')
+    const key = JSON.stringify([workspaceId, requestId])
+    const completed = work.load().items.filter((item) => item.workspaceId === workspaceId && item.planRequest?.id === requestId)
+    if (completed.length) {
+      const request = completed[0].planRequest
+      if (request.fingerprint !== fingerprint) throw new Error('该规划请求标识已用于另一份计划。')
+      if (request.count !== completed.length) throw new Error('已有部分计划任务落盘，请在工作区检查已创建的任务。')
+      return { title: request.title, summary: request.summary, hostId: request.hostId || host.id,
+        directory: request.directory || directory,
+        sessionId: request.sessionId, sourceContext: request.sourceContext,
+        items: completed.sort((a, b) => a.planRequest.index - b.planRequest.index) }
+    }
+    const inFlight = plansRunning.get(key)
+    if (inFlight) {
+      if (inFlight.fingerprint !== fingerprint) throw new Error('该规划请求正在使用不同的参数。')
+      return inFlight.task
+    }
+
+    const task = (async () => {
+      const available = state.agents.filter((entry) => entry.workspaceId === workspaceId && (entry.hostId === host.id || entry.id === agentId))
+      let sourceContext
+      let excerpt
+      let sourceFields = {}
+      if (source?.sessionId) {
+        if (source.hostId !== host.id) sourceContext = 'different-host'
+        else {
+          try {
+            const snapshot = await codex.readThread({ id: source.sessionId, host: host.alias || undefined, limit: 20 })
+            if (snapshot.thread?.id !== source.sessionId) throw new Error('来源会话不一致。')
+            excerpt = snapshot.messages.filter((message) => ['user', 'assistant'].includes(message.role) && message.text?.trim())
+              .slice(-10).map((message) => (message.role === 'user' ? '用户' : 'Codex') + '\n' + message.text.trim().slice(0, 1100))
+              .join('\n\n').slice(0, 10000)
+            sourceContext = 'included'
+            sourceFields = { sourceSessionId: source.sessionId, sourceHostId: host.id, sourceDirectory: snapshot.thread.cwd }
+          } catch { sourceContext = 'unavailable' }
+        }
+      }
+      const related = work.load().items.filter((item) => item.workspaceId === workspaceId &&
+        (project ? item.projectId === project.id : parentId && (item.id === parentId || item.parentId === parentId))).slice(0, 12)
+      const priorWork = related.map((item) => [item.title, item.status, item.summary?.slice(0, 800)].filter(Boolean).join(' · ')).join('\n')
+      const roster = available.map((item) => [item.id, item.name, item.role, item.description].filter(Boolean).join(' · ')).join('\n')
+      const prompt = [
+        '为下面的用户目标拆分真实任务。只进行规划和必要的只读查阅，不修改项目文件，不执行任何计划中的任务，不要自行创建任务。Pocket 校验结果后会负责保存。',
+        '仅返回结构化 JSON，含 title、summary、tasks。每项含 id、title、description、acceptance、dependencies、agentId、priority。最多 ' + maxTasks + ' 项。',
+        '用短的计划内 ID 表示依赖。只声明必要依赖，独立任务可并行。每项写出可独立执行的目标和交付。验收只整理用户目标中已给出或可直接核对的条件，没有就填空字符串。agentId 使用下列允许的 ID，默认用 null 交给所选 Agent。',
+        '实际工作目录\n' + directory,
+        project && ['项目', project.name, project.goal, project.description].filter(Boolean).join('\n'),
+        parent && ['父任务', parent.title, parent.description, parent.acceptance, parent.summary].filter(Boolean).join('\n').slice(0, 10000),
+        roster && '同一执行环境可用的 Agent（ID · 名称 · 角色 · 说明）\n' + roster.slice(0, 10000),
+        priorWork && '已存在的任务和已记录结论（供参考，避免重复）\n' + priorWork.slice(0, 12000),
+        excerpt && '用户提供的来源聊天摘录（历史线索，当前目标优先）\n' + excerpt,
+        '当前用户目标\n' + requested,
+      ].filter(Boolean).join('\n\n')
+      const instructions = '当前角色仅为任务规划。请严格遵守只读操作和结构化返回。\n\n' + contextPrompt(workspaceId, { agent }, '')
+      const run = execute({ host, directory, prompt, agent, projectId: project?.id, title: '规划 · ' + requested.split('\n')[0].slice(0, 70),
+        instructions, planning: true, outputSchema: planSchema, model: agent.model, effort: agent.effort, tier: agent.tier,
+        skills: host.id === agent.hostId ? agent.skills : undefined })
+      const result = await run.completion
+      if (result.status !== 'succeeded') throw new Error(result.error || 'Codex 未完成任务规划。')
+      if (hostById(host.id).alias !== host.alias) throw new Error('规划期间 SSH 执行环境已更改，请重新规划。')
+      const plan = parseWorkPlan(result.output, available)
+      const planningDirectory = result.cwd || directory
+      const drafts = plannedDrafts(plan, { workspaceId, projectId: project?.id, hostId: host.id, directory, parentId, ...sourceFields },
+        { id: requestId, fingerprint, agentId, hostId: host.id, directory: planningDirectory, sessionId: result.sessionId, sourceContext })
+      const items = work.createPlannedItems(drafts, { dispatch: dispatch === true })
+      return { title: plan.title, summary: plan.summary, hostId: host.id, directory: planningDirectory, sessionId: result.sessionId, sourceContext, items }
+    })().finally(() => plansRunning.delete(key))
+    plansRunning.set(key, { fingerprint, task })
+    return task
   }
 
   function retryAttempt({ id, attemptId } = {}) {
@@ -216,19 +316,34 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const { selected, project, host, directory, sessionId, retry } = targetFor(item)
     const title = item.description.startsWith(item.title.replace(/…$/, '')) ? '' : item.title
     const handoff = item.retryNewSession && item.handoffs?.at(-1)
+    const knownHosts = workspace.load().hosts
+    const hostLabel = (id) => {
+      const profile = knownHosts.find((entry) => entry.id === id)
+      return profile?.alias || profile?.name || id
+    }
+    const sessionLink = (sessionId, hostId, directory) => sessionId && [
+      'Codex 会话 ' + sessionId, hostId && '环境 ' + hostLabel(hostId), directory && '目录 ' + directory,
+    ].filter(Boolean).join(' · ')
     const files = (task) => (task.deliverables || []).map((entry) => {
-      const profile = workspace.load().hosts.find((candidate) => candidate.id === (entry.hostId || task.sessionHostId || task.hostId))
-      return [entry.label, entry.path, profile && '环境 ' + (profile.alias || profile.name),
+      const origin = entry.hostId || task.sessionHostId || task.hostId
+      return [entry.label, entry.path, origin && '环境 ' + hostLabel(origin),
         (entry.directory || task.directory) && '目录 ' + (entry.directory || task.directory)].filter(Boolean).join(' · ')
     }).join('\n')
     const upstream = (item.dependencies || []).map((key) => work.get(key)).filter(Boolean)
-      .map((task) => [`### ${task.title}`, task.status === 'canceled' ? '已取消。' : task.summary || '已完成。', files(task)].filter(Boolean).join('\n'))
+      .map((task) => [`### ${task.title}`, task.status === 'canceled' ? '已取消。' : task.summary || '已完成。',
+        sessionLink(task.sessionId, task.sessionHostId || task.hostId, task.directory), files(task)].filter(Boolean).join('\n'))
       .join('\n\n').slice(0, 36000)
+    const origin = sessionLink(item.sourceSessionId, item.sourceHostId, item.sourceDirectory)
+    const planned = item.planRequest?.sessionId && sessionLink(item.planRequest.sessionId, item.planRequest.hostId, item.planRequest.directory)
+    const handoffSource = handoff && sessionLink(handoff.sessionId, handoff.hostId)
+    const role = selected?.agent.role && [selected.agent.name, selected.agent.role].filter(Boolean).join(' · ')
+    const attachedFiles = files(item)
     const prompt = [title, item.description, item.acceptance && '验收要求\n' + item.acceptance,
       project?.description && '项目说明\n' + project.description, project?.goal && '项目目标\n' + project.goal,
+      role && '当前职责\n' + role, origin && '原始会话\n' + origin, planned && '规划会话\n' + planned,
       item.stageHandoff?.instructions && '阶段交接\n' + item.stageHandoff.instructions,
-      files(item) && '资料与交付文件\n' + files(item),
-      handoff && ['交接', handoff.note, handoff.summary].filter(Boolean).join('\n\n'),
+      attachedFiles && '资料与交付文件\n' + attachedFiles,
+      handoff && ['交接', handoff.note, handoff.summary, handoffSource].filter(Boolean).join('\n\n'),
       upstream && '前置任务交付\n' + upstream, extraPrompt || item.dispatchPrompt].filter(Boolean).join('\n\n')
     const execution = { hostId: host.id, agentId: selected?.agent.id, projectId: project?.id }
     workRunning.set(id, execution)
@@ -388,7 +503,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       prompt: contextPrompt(workspaceId, null, prompt) }))
   }
 
-  return { launchAgent, launchAgentChat, launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt }
+  return { launchAgent, launchAgentChat, planWork, launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt }
 }
 
 module.exports = { createTeamExecution }

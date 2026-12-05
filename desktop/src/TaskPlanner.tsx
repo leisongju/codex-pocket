@@ -1,0 +1,124 @@
+import { useRef, useState, type FormEvent } from 'react'
+import { ArrowUpRight, Bot, Folder, LoaderCircle, Server } from 'lucide-react'
+import { Dialog, errorText } from './components'
+import { pocket } from './desktop'
+import type { HostProfile, TeamData, WorkPlanRequest, WorkPlanResult } from './desktop'
+import './TaskComposer.css'
+
+export type TaskPlannerSeed = Omit<WorkPlanRequest, 'agentId' | 'prompt' | 'requestId' | 'dispatch'> & {
+  agentId?: string
+  prompt?: string
+  preferredHostId?: string
+}
+
+interface Props {
+  seed: TaskPlannerSeed
+  hosts: HostProfile[]
+  team: TeamData
+  onClose: () => void
+  onCreateAgent: (seed: TaskPlannerSeed) => void
+  onOpenTask: (id: string) => void
+  onOpenThread: (id: string, hostId: string, directory: string) => void
+  onReport: (message: string) => void
+}
+
+export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenTask, onOpenThread, onReport }: Props) {
+  const project = team.projects.find(({ id }) => id === seed.projectId)
+  const agents = team.agents.filter((agent) => agent.workspaceId === seed.workspaceId
+    && hosts.some(({ id }) => id === agent.hostId) && (!seed.hostId || agent.hostId === seed.hostId))
+  const initial = agents.find(({ id }) => id === seed.agentId)
+    || agents.find(({ id }) => id === project?.defaultAgentId)
+    || agents.find(({ hostId }) => hostId === seed.preferredHostId)
+    || agents[0]
+  const [agentId, setAgentId] = useState(initial?.id || '')
+  const [prompt, setPrompt] = useState(seed.prompt || '')
+  const [dispatch, setDispatch] = useState(false)
+  const [planning, setPlanning] = useState(false)
+  const [error, setError] = useState('')
+  const [result, setResult] = useState<WorkPlanResult>()
+  const request = useRef<{ key: string; id: string } | undefined>(undefined)
+  const pending = useRef(false)
+  const closed = useRef(false)
+  const agent = agents.find(({ id }) => id === agentId)
+  const host = hosts.find(({ id }) => id === (seed.hostId || agent?.hostId))
+  const directory = seed.directory || agent?.directory || host?.cwd || ''
+  const planningSession = result?.sessionId
+
+  function close() {
+    closed.current = true
+    onClose()
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (pending.current || !agent || !prompt.trim()) return
+    const key = JSON.stringify([agent.id, prompt.trim(), dispatch])
+    if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
+    pending.current = true
+    setPlanning(true)
+    setError('')
+    try {
+      const next = await pocket.planWork({
+        workspaceId: seed.workspaceId, agentId: agent.id, prompt: prompt.trim(), requestId: request.current.id,
+        projectId: seed.projectId, hostId: seed.hostId, directory: seed.directory, parentId: seed.parentId,
+        source: seed.source, dispatch,
+      })
+      if (closed.current) onReport('Agent 已创建 ' + next.items.length + ' 张任务卡。')
+      else setResult(next)
+    } catch (failure) {
+      const message = errorText(failure)
+      if (closed.current) onReport(message)
+      else setError(message)
+    } finally {
+      pending.current = false
+      if (!closed.current) setPlanning(false)
+    }
+  }
+
+  return <Dialog title={seed.parentId ? '让 Agent 规划子任务' : '让 Agent 规划任务'} onClose={close}>
+    {result ? <section className="form-stack task-composer">
+      <strong>{result.title}</strong>
+      <p className="quiet" role="status">已创建 {result.items.length} 张任务卡{dispatch ? '，已请求入队' : '，可在看板中调整'}。</p>
+      {result.summary && <p>{result.summary}</p>}
+      {result.sourceContext && result.sourceContext !== 'included' && <p className="quiet">此次规划使用了输入的目标。来源会话暂时无法读取。</p>}
+      <div className="task-planner-items" aria-label="已创建的任务">
+        {result.items.map((item) => <button className="button secondary" key={item.id} onClick={() => { close(); onOpenTask(item.id) }}>
+          <span>{item.title}</span><ArrowUpRight size={14} />
+        </button>)}
+      </div>
+      <div className="form-actions">
+        {planningSession && <button className="button secondary" onClick={() => {
+          close()
+          onOpenThread(planningSession, result.hostId, result.directory)
+        }}>打开规划会话</button>}
+        <button className="button primary" onClick={close}>完成</button>
+      </div>
+    </section> : <form className="form-stack task-composer" onSubmit={(event) => void submit(event)}>
+      <label>规划 Agent<select value={agentId} disabled={planning || agents.length === 0} onChange={(event) => setAgentId(event.target.value)}>
+        {!agent && <option value="">暂无可用 Agent</option>}
+        {agents.map((entry) => <option key={entry.id} value={entry.id}>{[entry.name, entry.role].filter(Boolean).join(' · ')}</option>)}
+      </select></label>
+      <label>目标<textarea autoFocus rows={5} value={prompt} disabled={planning} required maxLength={24000}
+        placeholder="描述目标和约束，Agent 会把执行步骤、验收标准和依赖写入任务卡。"
+        onChange={(event) => setPrompt(event.target.value)} /></label>
+      {(host || project || directory) && <div className="task-composer-context">
+        {host && <span><Server size={13} /><span>{host.name}</span></span>}
+        {(project || directory) && <span title={directory}><Folder size={13} /><span>{project?.name || directory}</span></span>}
+      </div>}
+      {seed.source && <p className="quiet">规划会参考来源会话最近的讨论。</p>}
+      <label className="task-composer-toggle">
+        <input type="checkbox" checked={dispatch} disabled={planning} onChange={(event) => setDispatch(event.target.checked)} />
+        创建后加入队列
+      </label>
+      {error && <div className="task-composer-error" role="alert">{error}</div>}
+      <div className="form-actions">
+        <button className="button secondary" type="button" onClick={close}>{planning ? '转到后台' : '取消'}</button>
+        {!agents.length ? <button className="button primary" type="button" onClick={() => { close(); onCreateAgent({ ...seed, prompt }) }}><Bot size={15} />新建 Agent</button>
+          : <button className="button primary" disabled={planning || !agent || !prompt.trim()}>
+            {planning ? <LoaderCircle size={15} className="task-composer-spinner" /> : <Bot size={15} />}
+            {planning ? '正在规划…' : '规划并创建'}
+          </button>}
+      </div>
+    </form>}
+  </Dialog>
+}

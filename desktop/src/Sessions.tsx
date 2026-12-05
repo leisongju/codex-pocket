@@ -74,6 +74,7 @@ type SessionsProps = {
   onCatalogNew?: () => void
   onToggleSidebar?: () => void
   onCreateWork?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
+  onPlanWork?: (request: { text: string; directory: string; threadId?: string }) => void
   onCreateWorkflow?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
 }
 type NativeModel = Awaited<ReturnType<typeof pocket.listModels>>[number]
@@ -622,7 +623,7 @@ export default function Sessions(props: SessionsProps) {
 
 function HostSessions({
   host, agent, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onCreateWorkflow,
+  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
   const scope = sessionScope(host, paneId)
@@ -1253,6 +1254,10 @@ function HostSessions({
       await createWorkFromDraft(command?.[2] || '', true)
       return
     }
+    if (name === 'tasks' && onPlanWork) {
+      onPlanWork({ text: command?.[2] || '', directory: cwd, threadId: selection.current || undefined })
+      return
+    }
     if (name === 'workflow' && onCreateWorkflow) {
       await createWorkflow(command?.[2] || '', true)
       return
@@ -1269,7 +1274,7 @@ function HostSessions({
     }
     if (command) {
       if (name === 'help') setDraft('')
-      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容 和 /compact。')
+      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task、/tasks 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容 和 /compact。')
       return
     }
     if (!cwd && !selectedId) { openDialog('directory', directory); return }

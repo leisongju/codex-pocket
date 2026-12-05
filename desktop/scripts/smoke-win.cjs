@@ -244,10 +244,14 @@ async function main() {
     for (const [theme, lane, card] of [['dark', 'rgb(23, 23, 27)', 'rgb(30, 30, 34)'], ['light', 'rgb(242, 241, 244)', 'rgb(255, 255, 255)']]) {
       await browser.evaluate(`window.pocket.updateAppearance({ theme: ${JSON.stringify(theme)} })`)
       await until(() => browser.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`), 'Board theme was not applied.')
-      assert.deepEqual(await browser.evaluate(`(() => ({
-        lane: getComputedStyle(document.querySelector('.work-column')).backgroundColor,
-        card: getComputedStyle(document.querySelector('.work-card')).backgroundColor,
-      }))()`), { lane, card }, 'Board columns and task cards should use their own theme fills.')
+      await until(async () => {
+        const colors = await browser.evaluate(`(() => ({
+          lane: getComputedStyle(document.querySelector('.work-column')).backgroundColor,
+          card: getComputedStyle(document.querySelector('.work-card')).backgroundColor,
+        }))()`)
+        assert.deepEqual(colors, { lane, card }, 'Board columns and task cards should use their own theme fills.')
+        return true
+      }, 'The board did not finish switching to the ' + theme + ' palette.')
     }
     await browser.evaluate(`document.querySelector('.rail-button[aria-label="会话"]').click()`)
     await until(() => browser.evaluate('Boolean(document.querySelector(".editor-tab-strip"))'), 'The conversation workspace did not reopen.')

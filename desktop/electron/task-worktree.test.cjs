@@ -27,7 +27,8 @@ test('task worktree preserves the source checkout and is reused for the same tas
   const args = { host: { id: 'local' }, directory: nested, id: 'test-task' }
   const first = await prepare(args)
   assert.equal(first, path.join(jobs, 'test-task', 'project'))
-  assert.equal(await fs.readFile(path.join(first, 'notes.md'), 'utf8'), 'original\n')
+  const checkedOut = await fs.readFile(path.join(first, 'notes.md'), 'utf8')
+  assert.equal(checkedOut.replaceAll('\r\n', '\n'), 'original\n')
   assert.equal(await git(first, 'branch', '--show-current'), 'pocket/task-test-task')
   await fs.writeFile(path.join(first, 'notes.md'), 'task edits\n')
   assert.equal(await prepare(args), first)

@@ -15,7 +15,7 @@ const { createRemoteScheduler } = require('./remote-scheduler.cjs')
 const { createAutomationWebhook } = require('./automation-webhook.cjs')
 const { createLocalTeam } = require('./local-team.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
-const { createWorkItems } = require('./work-items.cjs')
+const { createWorkItems, workStatusLabels } = require('./work-items.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
 const { createTaskWorktree } = require('./task-worktree.cjs')
 const { createImageWindows } = require('./image-windows.cjs')
@@ -101,7 +101,7 @@ function windowContext(record) {
 }
 
 function appearanceBackground(theme) {
-  return effectiveTheme(theme) === 'dark' ? '#0e0e10' : '#f7f7f8'
+  return effectiveTheme(theme) === 'dark' ? '#111214' : '#f0f1f3'
 }
 
 function effectiveTheme(theme) {
@@ -110,7 +110,7 @@ function effectiveTheme(theme) {
 
 function windowsOverlay(theme, tint) {
   const isDark = effectiveTheme(theme) === 'dark'
-  const chrome = isDark ? '#0e0e10' : '#f1f1f4'
+  const chrome = isDark ? '#111214' : '#f0f1f3'
   let color = chrome
   if (tint) {
     color = '#' + [1, 3, 5].map((index) => {
@@ -474,9 +474,8 @@ async function exportProject(id, window) {
   if (!project) throw new Error('找不到此项目。')
   const items = work.load().items.filter((item) => item.projectId === id)
   const prefix = team.load().workspaces.find((scope) => scope.id === project.workspaceId)?.taskPrefix || 'CP'
-  const labels = { queued: '待办', claimed: '已领取', running: '进行中', review: '待验收', done: '完成', failed: '失败', canceled: '取消' }
   const text = [team.projectMarkdown(project), '## 项目任务', ...items.map((item) =>
-    [`### ${prefix}-${item.number} ${item.title}`, `状态 ${labels[item.status]} · 任务 ID ${item.id}`,
+    [`### ${prefix}-${item.number} ${item.title}`, `状态 ${workStatusLabels[item.status]} · 任务 ID ${item.id}`,
       item.description, item.acceptance && '#### 验收要求\n\n' + item.acceptance, item.summary && '#### 结论与交付\n\n' + item.summary,
       ...(item.handoffs || []).map((handoff) => `- 交给 ${handoff.agentName || handoff.agentId}${handoff.note ? ' · ' + handoff.note : ''}`),
     ].filter(Boolean).join('\n\n'))].join('\n\n')

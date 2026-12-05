@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DragEvent, MouseEvent } from 'react'
-import { ArrowUpRight, Bell, BellOff, CalendarDays, ChevronRight, Circle, CircleCheck, ClipboardCheck, Columns3, Download, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, Square, Terminal, UserRound, X, Zap } from 'lucide-react'
+import { ArrowUpRight, Bell, BellOff, CalendarDays, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Download, FileText, Folder, GitBranch, History, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, UserRound, X, Zap } from 'lucide-react'
 import { pocket } from './desktop'
 import type { HostProfile, LocalProject, LocalWorkspace, TeamData, WorkData, WorkDraft, WorkItem, WorkPriority, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { Dialog, errorText } from './components'
@@ -15,21 +15,24 @@ const views = [
   { id: 'all', title: '全部任务', icon: ListChecks },
   { id: 'mine', title: '我的工作', icon: UserRound },
   { id: 'running', title: '运行中', icon: ActivityIcon },
-  { id: 'review', title: '待验收', icon: ClipboardCheck },
+  { id: 'review', title: '审核中', icon: ClipboardCheck },
   { id: 'subscribed', title: '已订阅', icon: Bell },
 ] as const
 
 function ActivityIcon({ size }: { size?: number }) { return <LoaderCircle size={size} /> }
 
 const columns = [
-  { id: 'queued', label: '入队', icon: Inbox },
-  { id: 'claimed', label: '领取', icon: UserRound },
-  { id: 'running', label: '执行', icon: Terminal },
-  { id: 'review', label: '待验收', icon: ClipboardCheck },
-  { id: 'done', label: '完成', icon: CircleCheck },
+  { id: 'backlog', label: '待规划', icon: CircleDashed },
+  { id: 'queued', label: '待办', icon: Circle },
+  { id: 'running', label: '进行中', icon: CircleDot },
+  { id: 'review', label: '审核中', icon: ClipboardCheck },
+  { id: 'blocked', label: '已阻塞', icon: CircleAlert },
+  { id: 'done', label: '已完成', icon: CircleCheck },
 ] as const
+const canceledColumn = { id: 'canceled', label: '已取消', icon: CircleX } as const
+const editableStates = [...columns, canceledColumn]
 const statuses: Record<WorkStatus, string> = {
-  queued: '待领取', claimed: '已领取', running: '执行中', review: '待验收', done: '完成', failed: '失败', canceled: '取消',
+  backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中', blocked: '已阻塞', done: '已完成', failed: '失败', canceled: '已取消',
 }
 const runStatuses: Record<string, string> = {
   queued: '已排队', running: '执行中', succeeded: '成功', completed: '完成', done: '完成',
@@ -38,11 +41,17 @@ const runStatuses: Record<string, string> = {
 const priorities: Record<WorkPriority, string> = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
 const itemMime = 'application/x-pocket-work'
 
-function WorkState({ item, waitingInput, blocked }: { item: WorkItem; waitingInput: boolean; blocked?: boolean }) {
+function boardLane(item: WorkItem, blocked?: boolean): WorkStatus {
+  if (item.status === 'failed' || (blocked && (item.status === 'queued' || item.status === 'claimed'))) return 'blocked'
+  return item.status === 'claimed' ? 'queued' : item.status
+}
+
+function WorkState({ item, waitingInput, blocked, inLane = false }: { item: WorkItem; waitingInput: boolean; blocked?: boolean; inLane?: boolean }) {
   if (waitingInput) return <span className="work-state state-dispatch">等待确认</span>
   if (item.tracking === 'reconnecting') return <span className="work-state state-dispatch">正在重新连接</span>
   if (blocked && (item.status === 'queued' || item.status === 'claimed')) return <span className="work-state state-blocked">等待依赖</span>
   const pending = item.status === 'queued' && item.dispatchRequestedAt !== undefined
+  if (inLane && !pending && item.status !== 'failed') return null
   return <span className={'work-state state-' + (pending ? 'dispatch' : item.status)} title={item.queueReason}>
     {pending ? item.queueReason || '等待 Codex' : statuses[item.status]}
   </span>
@@ -88,7 +97,7 @@ export function WorkHub({
   hosts, scope, team, work, activeHostId, approvalRunIds, sidebarHidden, notify, onCreateTask, onOpenThread, onSchedule,
   workflowOptions = [], workflowRuns = [], selectedWorkId, onOpenWorkflow,
 }: Props) {
-  const [selectedView, setSelectedView] = useState(selectedWorkId ? 'all' : 'overview')
+  const [selectedView, setSelectedView] = useState('all')
   const [format, setFormat] = useState<'board' | 'list'>('board')
   const [query, setQuery] = useState('')
   const [priorityFilter, setPriorityFilter] = useState('')
@@ -100,6 +109,7 @@ export function WorkHub({
   const [handoff, setHandoff] = useState<{ agentId: string; note: string }>()
   const [workflowTarget, setWorkflowTarget] = useState<string>()
   const [movingTo, setMovingTo] = useState<string>()
+  const [draggingId, setDraggingId] = useState<string>()
   const [launching, setLaunching] = useState<string>()
   const draftBase = useRef<WorkDraft | undefined>(undefined)
   const cardClick = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -140,7 +150,7 @@ export function WorkHub({
     if (project && item.projectId !== project.id) return false
     if (priorityFilter && item.priority !== priorityFilter) return false
     if (assigneeFilter && item.assignee?.id !== assigneeFilter) return false
-    if (statusFilter && item.status !== statusFilter) return false
+    if (statusFilter && (statusFilter === 'failed' ? item.status : boardLane(item, blocked(item))) !== statusFilter) return false
     return !search || [item.title, taskNumber(item), ...item.labels, ownerMap.get(item.assignee?.id || '') || '']
       .some((value) => value.toLowerCase().includes(search))
   })
@@ -226,6 +236,7 @@ export function WorkHub({
   }
 
   async function dispatch(item: WorkItem) {
+    if (item.status === 'queued' && item.dispatchRequestedAt !== undefined) return
     const { id, title, workspaceId, hostId, projectId, assignee } = item
     await perform(item, () => pocket.enqueueWorkItem(withExecutionHost({ id, title, workspaceId, hostId, projectId, assignee })))
   }
@@ -236,36 +247,44 @@ export function WorkHub({
   }
 
   function drop(event: DragEvent, status: WorkStatus) {
+    event.preventDefault()
     const source = event.dataTransfer.getData(itemMime)
     const item = items.find(({ id }) => id === source)
     setMovingTo(undefined)
+    setDraggingId(undefined)
     if (!item) return
-    event.preventDefault()
-    if (item.status === status) return
+    if (boardLane(item, blocked(item)) === status || (item.status === 'running' && (item.runId || item.workflowRunId))) return
     if (status === 'running' && item.assignee?.kind !== 'member') {
       void dispatch(item)
       return
     }
-    void change(item, { status, ...(status === 'claimed' && !item.assignee ? { assignee: { kind: 'member', id: myId } } : {}) })
+    void change(item, { status })
   }
 
   function showCard(item: WorkItem) {
-    const projectName = item.projectId ? projectMap.get(item.projectId)?.name : undefined
-    return <article key={item.id} className="work-card" draggable={!(item.status === 'running' && (item.runId || item.workflowRunId))}
+    const projectName = !project && item.projectId ? projectMap.get(item.projectId)?.name : undefined
+    const owner = item.assignee && (ownerMap.get(item.assignee.id) || '成员')
+    const overdue = item.dueAt && item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled'
+    const priority = item.priority === 'urgent' || item.priority === 'high'
+    return <article key={item.id} className={'work-card' + (draggingId === item.id ? ' is-dragging' : '')} draggable={!(item.status === 'running' && (item.runId || item.workflowRunId))}
       onDragStart={(event) => {
         event.dataTransfer.setData(itemMime, item.id)
         event.dataTransfer.effectAllowed = 'move'
-      }} onDragEnd={() => setMovingTo(undefined)}>
+        setDraggingId(item.id)
+      }} onDragEnd={() => { setMovingTo(undefined); setDraggingId(undefined) }}>
       <button type="button" className="work-card-main" title={item.status === 'running' && item.sessionId ? '双击打开会话' : undefined}
         onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
-        <span className="work-card-meta"><span>{taskNumber(item)}</span><WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} /></span>
+        <span className="work-card-meta"><span>{taskNumber(item)}</span>
+          <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} inLane />
+          {priority && <span className="work-priority" title={priorities[item.priority]}><Zap size={12} aria-label={priorities[item.priority]} /></span>}
+        </span>
         <strong>{item.title}</strong>
-        {(projectName || item.assignee || item.dueAt || item.priority === 'urgent' || item.priority === 'high') &&
+        {(projectName || owner || item.dueAt || item.labels.length > 0) &&
           <span className="work-card-footer">
-            {projectName && <span><Folder size={12} />{projectName}</span>}
-            {item.assignee && <span><UserRound size={12} />{ownerMap.get(item.assignee.id) || '成员'}</span>}
-            {(item.priority === 'urgent' || item.priority === 'high') && <span className="work-priority"><Zap size={12} />{priorities[item.priority]}</span>}
-            {!!item.dueAt && <span className={item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled' ? 'work-overdue' : undefined}><CalendarDays size={12} />{workDate(item.dueAt)}</span>}
+            {projectName && <span className="work-card-context" title={projectName}><Folder size={11} /><span>{projectName}</span></span>}
+            {owner && <span className="work-card-context" title={owner}><UserRound size={11} /><span>{owner}</span></span>}
+            {!!item.dueAt && <span className={overdue ? 'work-overdue' : undefined}><CalendarDays size={11} />{workDate(item.dueAt)}</span>}
+            {item.labels.slice(0, 2).map((label) => <span key={label} className="work-card-tag" title={label}>{label}</span>)}
           </span>}
       </button>
       {item.sessionId && <button type="button" className="icon-button work-card-chat" title="打开会话" aria-label={`打开会话 ${taskNumber(item)}`}
@@ -301,6 +320,7 @@ export function WorkHub({
     ...agents.map((row) => ({ ...row, kind: 'agent' as const })),
     ...squads.map((row) => ({ ...row, kind: 'squad' as const })),
   ]
+  const visibleColumns = statusFilter === 'canceled' ? [canceledColumn] : columns
 
   return <div className="work-page">
     {!sidebarHidden && <aside className="work-sidebar" aria-label="工作侧栏">
@@ -353,8 +373,9 @@ export function WorkHub({
         {project.dueAt && <span><CalendarDays size={14} />{workDate(project.dueAt)} 截止</span>}
       </div>}
       {!overview && <div className="work-filters" aria-label="任务筛选">
+        <SlidersHorizontal size={14} aria-hidden="true" />
         <select value={statusFilter} aria-label="按状态筛选" onChange={(event) => setStatusFilter(event.target.value)}>
-          <option value="">所有状态</option>{Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          <option value="">所有状态</option>{editableStates.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}<option value="failed">失败</option>
         </select>
         <select value={priorityFilter} aria-label="按优先级筛选" onChange={(event) => setPriorityFilter(event.target.value)}>
           <option value="">所有优先级</option>{Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -364,22 +385,31 @@ export function WorkHub({
         </select>}
         {(query || statusFilter || priorityFilter || assigneeFilter) && <button type="button" className="button secondary compact"
           onClick={() => { setQuery(''); setStatusFilter(''); setPriorityFilter(''); setAssigneeFilter('') }}><X size={13} />清除筛选</button>}
+        <span className="work-filter-count" aria-live="polite">{rows.filter((item) => format === 'list' || statusFilter === 'canceled' || item.status !== 'canceled').length} 个任务</span>
       </div>}
       {overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
-        onProject={(id) => setSelectedView('project:' + id)} onTask={showDetail} onReveal={revealProject} onExport={exportProject} /> : format === 'board' ? <div className="work-board">
-        {columns.map(({ id, label, icon: Icon }) => {
-          const cards = rows.filter(({ status }) => status === id || id === 'running' && status === 'failed' || id === 'done' && status === 'canceled')
-          return <section key={id} className={'work-column' + (movingTo === id ? ' work-drop-target' : '')}
-            onDragOver={(event) => { if (event.dataTransfer.types.includes(itemMime)) { event.preventDefault(); setMovingTo(id) } }}
+        onProject={(id) => setSelectedView('project:' + id)} onTask={showDetail} onReveal={revealProject} onExport={exportProject}
+        onCreateProject={createProject} /> : format === 'board' ? <div className="work-board" data-archive={statusFilter === 'canceled'} aria-label="任务看板" role="region" tabIndex={0}>
+        {visibleColumns.map(({ id, label, icon: Icon }) => {
+          const cards = rows.filter((item) => boardLane(item, blocked(item)) === id)
+          return <section key={id} aria-label={label} data-lane={id} className={'work-column' + (movingTo === id ? ' work-drop-target' : '')}
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes(itemMime)) {
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+                setMovingTo(id)
+              }
+            }}
             onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setMovingTo(undefined) }}
             onDrop={(event) => drop(event, id)}>
-            <header><Icon size={15} /><h2>{label}</h2><span>{cards.length}</span>
-              {id !== 'running' && id !== 'review' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(id)}><Plus size={14} /></button>}
+            <header><Icon size={14} aria-hidden="true" /><h2>{label}</h2><span>{cards.length}</span>
+              {id !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(id)}><Plus size={14} /></button>}
             </header>
             <div className="work-column-rows">{cards.map(showCard)}</div>
           </section>
         })}
       </div> : <div className="work-rows">
+        {rows.length > 0 && <div className="work-list-heading"><span>编号</span><span>任务</span><span>状态</span></div>}
         {!rows.length && <div className="center-state moderate"><Circle size={22} /><h2>暂无任务</h2></div>}
         {rows.map((item) => <article className="work-list-item" key={item.id}>
           <button className="work-list-row" title={item.status === 'running' && item.sessionId ? '双击打开会话' : undefined}
@@ -562,8 +592,9 @@ export function WorkHub({
             {editing.assignee?.kind === 'member' && <option value={'member:' + editing.assignee.id}>{ownerMap.get(editing.assignee.id) || '当前成员'}</option>}
             {assigneeOptions.map((row) => <option key={row.kind + row.id} value={row.kind + ':' + row.id}>{row.name}</option>)}
           </select></label>
-          <label>状态<select disabled={detailRunning} value={editing.status || 'queued'} onChange={(event) => setEditing({ ...editing, status: event.target.value as WorkStatus })}>
-            {Object.entries(statuses).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          <label>状态<select disabled={detailRunning} value={editing.status === 'claimed' ? 'queued' : editing.status || 'queued'} onChange={(event) => setEditing({ ...editing, status: event.target.value as WorkStatus })}>
+            {editableStates.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+            {editing.status === 'failed' && <option value="failed" disabled>失败</option>}
           </select></label>
           <label>优先级<select value={editing.priority || 'normal'} onChange={(event) => setEditing({ ...editing, priority: event.target.value as WorkPriority })}>
             {Object.entries(priorities).map(([id, label]) => <option key={id} value={id}>{label}</option>)}

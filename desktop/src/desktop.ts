@@ -245,7 +245,7 @@ export type TeamRecordKind = 'workspace' | 'project' | 'agent' | 'squad' | 'memb
 export type TeamRecord = LocalWorkspace | LocalProject | TeamAgent | TeamSquad | TeamMember
 export interface CodexSkill { name: string; description: string; path: string; scope?: string; enabled?: boolean }
 
-export type WorkStatus = 'queued' | 'claimed' | 'running' | 'review' | 'done' | 'failed' | 'canceled'
+export type WorkStatus = 'backlog' | 'queued' | 'claimed' | 'running' | 'review' | 'blocked' | 'done' | 'failed' | 'canceled'
 export type WorkPriority = 'none' | 'low' | 'normal' | 'high' | 'urgent'
 export type WorkAssignee = { kind: 'member' | 'agent' | 'squad'; id: string }
 export interface WorkAttempt {

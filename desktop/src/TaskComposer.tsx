@@ -89,7 +89,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const inheritedAssignment = project?.defaultAgentId ? 'agent:' + project.defaultAgentId : ''
   const assignee = groups.flatMap(({ kind, entries }) => entries.map(({ id }) => ({ kind, id })))
     .find((candidate) => assignmentKey(candidate) === (assignment ?? inheritedAssignment))
-  const canDispatch = status === 'queued'
+  const canDispatch = status === 'queued' || status === 'running'
   const sourceCompatible = !!seed.sourceSessionId && seed.sourceHostId === host?.id && !isolate
 
   function chooseProject(id: string) {
@@ -139,7 +139,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
         workspaceId,
         title: title.trim() || inferredTitle,
         description: text,
-        status,
+        status: status === 'running' ? 'queued' : status,
         priority,
         projectId: project?.id,
         hostId: host?.id,
@@ -167,7 +167,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const locationLabel = project && folder && project.name !== folder
     ? project.name + ' · ' + folder
     : project?.name || folder || '未指定目录'
-  const manualLabel = status === 'queued' ? '保存待领取' : '保存任务'
+  const manualLabel = canDispatch ? '保存为待办' : status === 'backlog' ? '保存为待规划' : '保存任务'
 
   return <Dialog title={seed.parentId ? '新建子任务' : '新建任务'} onClose={() => { if (!submitting.current) onClose() }}>
     <form className="form-stack task-composer" onSubmit={(event) => {

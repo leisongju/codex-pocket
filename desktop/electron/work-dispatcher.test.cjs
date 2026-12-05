@@ -204,3 +204,51 @@ test('Agent queue runs independent roles concurrently and holds work for occupie
   assert.equal(calls.length, 5);
   assert.equal(work.get(dependent.id).status, 'done');
 });
+
+test('planning and blocked states persist without dispatch, while an explicit start remains runnable', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-work-stages-'));
+  const options = {
+    directory,
+    getTeam: () => ({ workspaces: [{ id: 'personal', taskPrefix: 'CP' }], projects: [], members: [], agents: [], squads: [] }),
+    getHosts: () => [],
+    events: () => {},
+  };
+  let work = createWorkItems(options);
+  let dispatcher;
+  context.after(async () => {
+    dispatcher?.shutdown();
+    work.shutdown();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const draft = (title) => ({ workspaceId: 'personal', title });
+  const planned = work.enqueue(draft('Return to planning'));
+  const blocked = work.enqueue(draft('Pause for information'));
+  work.save({ id: planned.id, status: 'backlog' });
+  work.save({ id: blocked.id, status: 'blocked' });
+  const legacy = work.save({ ...draft('Legacy claimed task'), status: 'claimed' });
+  const canceled = work.save({ ...draft('Canceled task'), status: 'canceled' });
+  assert.match(readFileSync(work.filename(planned.id), 'utf8'), /待规划/);
+  assert.match(readFileSync(work.filename(blocked.id), 'utf8'), /已阻塞/);
+  work.shutdown();
+  work = createWorkItems(options);
+  assert.deepEqual([planned, blocked, legacy, canceled].map(({ id }) => work.get(id).status), ['backlog', 'blocked', 'claimed', 'canceled']);
+  assert.equal(work.get(planned.id).dispatchRequestedAt, undefined);
+  assert.equal(work.get(blocked.id).dispatchRequestedAt, undefined);
+
+  const launches = [];
+  dispatcher = createWorkDispatcher({ work, launchWork(id) {
+    launches.push(id);
+    work.save({ id, status: 'running', runId: 'test-native-run' }, true);
+    return { completion: Promise.resolve({ status: 'succeeded' }) };
+  } });
+  dispatcher.schedule();
+  await tick();
+  assert.deepEqual(launches, []);
+  work.save({ id: planned.id, status: 'queued' });
+  work.enqueue({ id: blocked.id });
+  dispatcher.schedule();
+  await tick();
+  assert.deepEqual(launches, [blocked.id]);
+  assert.equal(work.get(planned.id).status, 'queued');
+  assert.equal(work.get(blocked.id).status, 'running');
+});

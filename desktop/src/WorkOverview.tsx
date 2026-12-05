@@ -1,4 +1,4 @@
-import { CalendarDays, ChevronRight, CircleCheck, Download, FileText, Folder } from 'lucide-react'
+import { CalendarDays, ChevronRight, CircleCheck, Download, FileText, Folder, Plus } from 'lucide-react'
 import type { LocalProject, WorkItem } from './desktop'
 import { workDate } from './workDates'
 
@@ -10,9 +10,10 @@ interface Props {
   onTask: (id: string) => void
   onReveal: (id: string) => void
   onExport: (id: string) => void
+  onCreateProject: () => void
 }
 
-export function WorkOverview({ projects, items, prefix, onProject, onTask, onReveal, onExport }: Props) {
+export function WorkOverview({ projects, items, prefix, onProject, onTask, onReveal, onExport, onCreateProject }: Props) {
   const now = Date.now()
   const upcoming = items.filter((item) => item.dueAt && item.status !== 'done' && item.status !== 'canceled')
     .sort((a, b) => a.dueAt! - b.dueAt!).slice(0, 6)
@@ -29,8 +30,10 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
   }
 
   return <div className="work-overview">
-    <section aria-label="项目目标">
-      <h2><Folder size={17} /> 项目目标</h2>
+    <section className="work-overview-projects" aria-labelledby="work-overview-projects-heading">
+      <header className="work-overview-heading"><h2 id="work-overview-projects-heading"><Folder size={16} />项目目标</h2>
+        {!!projects.length && <span>{projects.length} 个项目</span>}
+      </header>
       {projects.length ? <div className="work-project-grid">
         {projects.map((project) => {
           const tasks = items.filter(({ projectId, status }) => projectId === project.id && status !== 'canceled')
@@ -45,7 +48,7 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
             {tasks.length > 0 && <progress aria-label={project.name + '交付进度'} value={completed} max={tasks.length} />}
             <span className="work-project-card-meta">
               {tasks.length ? `${completed}/${tasks.length} 已完成` : '暂无任务'}
-              {!!review && <span>{review} 待验收</span>}
+              {!!review && <span className="work-project-review">{review} 审核中</span>}
               {!!project.dueAt && <time dateTime={new Date(project.dueAt).toISOString()}>{workDate(project.dueAt)} 截止</time>}
             </span>
             </button>
@@ -57,16 +60,18 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
             </div>
           </article>
         })}
-      </div> : <p className="work-overview-empty">创建项目后可集中查看目标、进度和交付。</p>}
+      </div> : <div className="work-overview-empty work-project-empty"><Folder size={18} /><span>暂无项目</span>
+        <button type="button" className="button secondary compact" onClick={onCreateProject}><Plus size={14} />新建项目</button>
+      </div>}
     </section>
     <div className="work-overview-columns">
-      <section aria-label="近期截止">
-        <h2><CalendarDays size={17} /> 近期截止</h2>
+      <section className="work-overview-panel" aria-labelledby="work-overview-upcoming-heading">
+        <header className="work-overview-heading"><h2 id="work-overview-upcoming-heading"><CalendarDays size={15} />近期截止</h2></header>
         {upcoming.length ? upcoming.map((item) => taskRow(item, item.dueAt, item.dueAt! < now))
           : <p className="work-overview-empty">暂无设置截止日期的未完成任务。</p>}
       </section>
-      <section aria-label="最近交付">
-        <h2><CircleCheck size={17} /> 最近交付</h2>
+      <section className="work-overview-panel" aria-labelledby="work-overview-delivered-heading">
+        <header className="work-overview-heading"><h2 id="work-overview-delivered-heading"><CircleCheck size={15} />最近交付</h2></header>
         {delivered.length ? delivered.map((item) => taskRow(item, item.completedAt || item.updatedAt))
           : <p className="work-overview-empty">暂无已完成任务。</p>}
       </section>

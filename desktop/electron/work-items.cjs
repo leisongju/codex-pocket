@@ -2,7 +2,10 @@ const { randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 
-const statuses = { queued: '待办', claimed: '已领取', running: '进行中', review: '待验收', done: '完成', failed: '失败', canceled: '取消' }
+const workStatusLabels = {
+  backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中',
+  blocked: '已阻塞', done: '已完成', failed: '执行失败', canceled: '已取消',
+}
 const priorities = ['none', 'low', 'normal', 'high', 'urgent']
 const assigneeKinds = ['member', 'agent', 'squad']
 const validId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
@@ -28,7 +31,7 @@ function serialize(item, prefix) {
     `- ${handoff.agentName || handoff.agentId} · ${new Date(handoff.at).toISOString()}${handoff.note ? '\n\n  ' + handoff.note.replaceAll('\n', '\n  ') : ''}`).join('\n'))
   const appendix = notes.filter(Boolean).join('\n\n')
   return ['---', JSON.stringify({ format: 'codex-pocket-task/v1', ...state }, null, 2), '---', '',
-    '# ' + title, '', '<!-- ' + taskNumber + ' · ' + statuses[item.status] + ' -->', '', description,
+    '# ' + title, '', '<!-- ' + taskNumber + ' · ' + workStatusLabels[item.status] + ' -->', '', description,
     ...(appendix ? ['', '<!-- codex-pocket-task-details -->', '', appendix] : []), ''].join('\n')
 }
 
@@ -39,7 +42,7 @@ function parse(source, id) {
   if (end < 0) throw new Error('任务文件头缺少结束标记。')
   const { format, ...state } = JSON.parse(normalized.slice(4, end))
   if (format !== 'codex-pocket-task/v1' || state.id !== id || typeof state.workspaceId !== 'string' || !validId.test(state.workspaceId) ||
-      !Object.hasOwn(statuses, state.status) || !Number.isSafeInteger(state.number) || state.number < 1 ||
+      !Object.hasOwn(workStatusLabels, state.status) || !Number.isSafeInteger(state.number) || state.number < 1 ||
       !Number.isFinite(state.createdAt) || !Number.isFinite(state.updatedAt) ||
       (state.labels !== undefined && (!Array.isArray(state.labels) || state.labels.some((value) => typeof value !== 'string'))) ||
       (state.subscribers !== undefined && (!Array.isArray(state.subscribers) || state.subscribers.some((value) => typeof value !== 'string')))) {
@@ -111,7 +114,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     const title = text(input.title, 180)
     if (!title || /[\r\n]/.test(title)) throw new Error('请输入一行任务名称。')
     const status = input.status || 'queued'
-    if (!Object.hasOwn(statuses, status)) throw new Error('任务状态无效。')
+    if (!Object.hasOwn(workStatusLabels, status)) throw new Error('任务状态无效。')
     if (!internal && before?.status === 'running' && before.runId && status !== before.status) throw new Error('Codex 执行结束后可更改状态。')
     if (input.projectId && !team.projects.some((item) => item.id === input.projectId && item.workspaceId === workspaceId)) {
       throw new Error('所选项目与任务工作区不一致。')
@@ -253,4 +256,4 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
   }
 }
 
-module.exports = { createWorkItems }
+module.exports = { createWorkItems, workStatusLabels }

@@ -21,17 +21,19 @@
 .editor-group-header {
   display: flex;
   flex: 0 0 auto;
-  min-height: 35px;
+  min-height: 37px;
   align-items: stretch;
   border-bottom: 1px solid var(--border);
-  background: var(--panel);
+  background: color-mix(in srgb, var(--background) 65%, var(--panel));
 }
 
 .editor-tab-strip {
   display: flex;
   flex: 1;
   min-width: 0;
-  align-items: stretch;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
   overflow: auto hidden;
   scrollbar-width: none;
 }
@@ -46,19 +48,20 @@
   max-width: 188px;
   min-width: 67px;
   align-items: center;
-  border-top: 1px solid transparent;
-  border-right: 1px solid var(--border);
+  min-height: 28px;
+  border: 1px solid transparent;
+  border-radius: 6px;
   color: var(--muted);
 }
 
 .editor-tab:hover { background: var(--hover); color: var(--text); }
-.editor-tab-active { background: var(--background); color: var(--text); }
-.editor-group-active .editor-tab-active { border-top-color: var(--accent); }
+.editor-tab-active { background: var(--surface); color: var(--text); }
+.editor-group-active .editor-tab-active { border-color: var(--border); }
 .editor-tab-drop-before { box-shadow: inset 2px 0 var(--accent); }
 
 .editor-tab-select {
   min-width: 0;
-  min-height: 33px;
+  min-height: 26px;
   overflow: hidden;
   border-radius: 0;
   padding: 0 5px 0 10px;

@@ -2,7 +2,7 @@ const { createHash, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { createMarkdownWorkflowStore } = require('./markdown-store.cjs')
-const { runWorkflow, validateWorkflow } = require('../dist/workflow-engine.cjs')
+const { resetWorkflowTask, runWorkflow, validateWorkflow, workflowTargets } = require('../dist/workflow-engine.cjs')
 
 function sampleWorkflow(directory) {
   return {
@@ -24,7 +24,7 @@ function sampleWorkflow(directory) {
 
 function interrupt(tasks) {
   return tasks.map((task) => ['running', 'queued'].includes(task.status)
-    ? { ...task, status: 'cancelled', error: '上次运行随应用退出而中断。' }
+    ? { ...task, status: 'cancelled', awaitingApproval: undefined, error: '上次运行随应用退出而中断。' }
     : task)
 }
 
@@ -34,10 +34,15 @@ const statuses = {
 }
 
 function signature(workflow, task, hosts) {
-  const host = hosts.find(({ id }) => id === workflow.hostId)
-  return createHash('sha256').update(JSON.stringify([
+  const host = hosts.find(({ id }) => id === (task.hostId || workflow.hostId))
+  const fields = [
     workflow.hostId, host?.alias, workflow.directory || host?.cwd, task.prompt, [...task.dependencies].sort(),
-  ])).digest('hex')
+  ]
+  if (task.agentId || task.hostId || task.directory || task.model || task.handoff === 'outputs' || task.deliverables?.length) {
+    fields.push(task.agentId, task.hostId, task.directory, task.model, task.handoff, task.deliverables)
+  }
+  if (task.execution === 'manual') fields.push(task.execution)
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 }
 
 function executionState(workflows, hosts) {
@@ -47,6 +52,8 @@ function executionState(workflows, hosts) {
       task.id, {
         signature: signature(workflow, task, hosts), status: task.status, attempts: task.attempts,
         runId: task.runId, sessionId: task.sessionId, error: task.error,
+        executionHostId: task.executionHostId, executionDirectory: task.executionDirectory,
+        resultSummary: task.resultSummary, finishedAt: task.finishedAt, workflowRunId: task.workflowRunId,
       },
     ])),
   ]))
@@ -78,8 +85,9 @@ function progressMarkdown(workflow, run) {
     `完成 ${completed} / ${workflow.tasks.length} 个任务`, '',
     '[工作流定义](../' + workflow.id + '.md)', '', '## 任务', '']
   for (const task of workflow.tasks) {
-    lines.push(`- [${task.status === 'completed' ? 'x' : ' '}] **${task.title}** · ${statuses[task.status] || task.status}`)
+    lines.push(`- [${task.status === 'completed' ? 'x' : ' '}] **${task.title}** · ${task.awaitingApproval ? '待人工验收' : statuses[task.status] || task.status}`)
     if (task.dependencies.length) lines.push('  - 前置任务：' + task.dependencies.map((id) => titles.get(id) || id).join('、'))
+    if (task.deliverables?.length) lines.push('  - 交付路径：' + task.deliverables.join('、'))
     if (task.error) lines.push('  - 说明：' + task.error.trim().split(/\r?\n/).join(' '))
   }
   const recent = run?.tasks.filter((task) => run.activity[task.id]?.some((entry) => entry.type === 'message')) || []
@@ -100,9 +108,10 @@ function atomicWrite(filename, contents) {
   fs.renameSync(temporary, filename)
 }
 
-function createWorkspace({ directory, filename, codex, events, contextFor = () => '' }) {
+function createWorkspace({ directory, filename, codex, events, contextFor = () => '', resolveAgent = () => undefined, resolveProject = () => undefined }) {
   const active = new Map()
   const completions = new Map()
+  const confirmations = new Map()
   let timer
   let changeTimer
   const markdown = createMarkdownWorkflowStore(path.join(path.dirname(filename), 'workflows'))
@@ -199,6 +208,19 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     timer = setTimeout(publish, 300)
   }
 
+  function taskTarget(workflow, task) {
+    const agent = task.agentId && resolveAgent(task.agentId)
+    if (task.agentId && (!agent || agent.workspaceId !== (workflow.workspaceId || 'personal'))) {
+      throw new Error('任务「' + task.title + '」的智能体已移除或不属于当前工作区。')
+    }
+    const host = workspace.hosts.find(({ id }) => id === (task.hostId || agent?.hostId || workflow.hostId))
+    if (!host) throw new Error('任务「' + task.title + '」的执行环境已移除。')
+    const cwd = (task.directory || (agent?.hostId === host.id && agent.directory) ||
+      (host.id === workflow.hostId && workflow.directory) || host.cwd)?.trim()
+    if (!cwd) throw new Error('请为任务「' + task.title + '」设置执行目录。')
+    return { host, cwd, agent }
+  }
+
   function saveWorkflow(workflow) {
     if (!workflow || typeof workflow.id !== 'string' || !workflow.name?.trim() || !Array.isArray(workflow.tasks)) {
       throw new Error('请填写有效的工作流名称。')
@@ -210,6 +232,15 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     }
     const [issue] = validateWorkflow(workflow.tasks)
     if (issue) throw new Error(issue.message)
+    if (workflow.projectId) {
+      const project = resolveProject(workflow.projectId)
+      if (!project || project.workspaceId !== (workflow.workspaceId || 'personal')) {
+        throw new Error('工作流关联的项目已移除或不属于当前工作区。')
+      }
+    }
+    for (const task of workflow.tasks) {
+      if (task.hostId || task.agentId) taskTarget(workflow, task)
+    }
     workflow = { ...workflow, createdAt: Number.isFinite(workflow.createdAt) ? workflow.createdAt : Date.now() }
     markdown.save(workflow)
     const index = workspace.workflows.findIndex(({ id }) => id === workflow.id)
@@ -263,7 +294,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
 
   function removeHost(id) {
     if (id === 'local') throw new Error('本机环境为内置环境。')
-    if (workspace.workflows.some((workflow) => workflow.hostId === id)) {
+    if (workspace.workflows.some((workflow) => workflow.hostId === id || workflow.tasks.some((task) => task.hostId === id))) {
       throw new Error('请先为使用此环境的工作流切换执行环境。')
     }
     workspace.hosts = workspace.hosts.filter((host) => host.id !== id)
@@ -271,10 +302,11 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return workspace
   }
 
-  function start({ id, taskId, repeat = false, automationId }) {
+  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream }) {
     reload()
     const workflow = workspace.workflows.find((item) => item.id === id)
     if (!workflow) throw new Error('找不到工作流。')
+    if (workflow.template) throw new Error('请先从模板创建工作流。')
     if (active.has(id)) throw new Error('此工作流正在运行。')
     const host = workspace.hosts.find((item) => item.id === workflow.hostId)
     if (!host) throw new Error('找不到执行环境。')
@@ -282,13 +314,10 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     if (!cwd) throw new Error('请先设置执行目录。')
     const [issue] = validateWorkflow(workflow.tasks)
     if (issue) throw new Error(issue.message)
-    if (repeat) {
-      workflow.tasks = workflow.tasks.map((task) => taskId && task.id !== taskId ? task : {
-        ...task, status: task.dependencies.length ? 'backlog' : 'ready',
-        runId: undefined, sessionId: undefined, error: undefined,
-      })
+    if (repeat || retry === 'fresh') {
+      workflow.tasks = workflow.tasks.map((task) => taskId && task.id !== taskId ? task : resetWorkflowTask(task))
     }
-    const pending = taskId ? workflow.tasks.filter((task) => task.id === taskId) : workflow.tasks
+    const pending = workflowTargets(workflow.tasks, taskId, resumeDownstream)
     if (!pending.some((task) => task.status !== 'completed')) throw new Error('没有待运行的任务。')
 
     const run = {
@@ -296,6 +325,9 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       workflowId: id,
       workspaceId: workflow.workspaceId || 'personal',
       automationId,
+      automationChain,
+      workId,
+      taskId,
       title: workflow.name,
       hostId: host.id,
       hostAlias: host.alias || undefined,
@@ -318,12 +350,55 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     }
 
     const context = contextFor(workflow.workspaceId || 'personal')
+    const project = workflow.projectId && resolveProject(workflow.projectId)
     async function execute(task, signal, report) {
+      const handoffs = task.handoff === 'outputs' || task.execution === 'manual'
+        ? workflow.tasks.filter((input) => task.dependencies.includes(input.id))
+          .flatMap((input) => {
+            if (!input.resultSummary && !input.deliverables?.length) return []
+            const sourceHost = workspace.hosts.find(({ id }) => id === input.executionHostId)
+            const origin = [sourceHost?.name, input.executionDirectory].filter(Boolean).join(' · ')
+            const summary = input.resultSummary
+            const clipped = summary && summary.length > 4000 ? summary.slice(0, 2700) + '\n…\n' + summary.slice(-1300) : summary
+            return [[origin ? input.title + '（' + origin + '）' : input.title, clipped,
+              input.deliverables?.length && '交付路径（相对路径以该任务执行目录为准）：\n' + input.deliverables.join('\n'),
+            ].filter(Boolean).join('\n')]
+          }).join('\n\n').slice(0, 18000) : ''
+      if (task.execution === 'manual') {
+        const result = await new Promise((resolve, reject) => {
+          const key = id + ':' + task.id
+          const finish = (error) => {
+            confirmations.delete(key)
+            signal.removeEventListener('abort', cancel)
+            if (error) reject(error)
+            else resolve({ resultSummary: ['已人工验收。', handoffs].filter(Boolean).join('\n\n').slice(0, 10000) })
+          }
+          const cancel = () => finish(new Error('已取消人工验收。'))
+          confirmations.set(key, () => finish())
+          signal.addEventListener('abort', cancel, { once: true })
+          report({ awaitingApproval: true })
+          if (signal.aborted) cancel()
+        })
+        run.activity[task.id] = [{ type: 'manual', time: Date.now(), text: '已人工验收。' }]
+        return result
+      }
+      const { host: target, cwd: targetDirectory, agent } = taskTarget(workflow, task)
+      const onSameTarget = (!task.executionHostId || task.executionHostId === target.id) &&
+        (!task.executionDirectory || task.executionDirectory === targetDirectory)
+      const prompt = [
+        context && '工作区背景：\n' + context,
+        project?.description && '项目背景：\n' + project.description,
+        agent?.instructions && '智能体指令：\n' + agent.instructions,
+        task.prompt,
+        handoffs && '前置任务交付（来源主机可能与当前主机不同）：\n' + handoffs,
+        task.deliverables?.length && '本任务预期交付路径：\n' + task.deliverables.join('\n'),
+      ].filter(Boolean).join('\n\n')
       const instance = codex.startRun({
-        cwd,
-        host: host.alias || undefined,
-        prompt: [context && '工作区背景：\n' + context, task.prompt].filter(Boolean).join('\n\n'),
-        sessionId: task.sessionId,
+        cwd: targetDirectory,
+        host: target.alias || undefined,
+        prompt,
+        sessionId: onSameTarget ? task.sessionId : undefined,
+        model: task.model || agent?.model,
       }, (event) => {
         if (event.sessionId && event.sessionId !== task.sessionId && event.type === 'thread') {
           report({ runId: event.runId, sessionId: event.sessionId })
@@ -342,23 +417,32 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         if (activity.length > 45) activity.shift()
         flushSoon()
       })
-      report({ runId: instance.id })
+      report({ runId: instance.id, executionHostId: target.id, executionDirectory: targetDirectory,
+        ...(onSameTarget ? {} : { sessionId: undefined }) })
       const cancel = () => void Promise.resolve(codex.cancelRun(instance.id)).catch(() => {})
       signal.addEventListener('abort', cancel, { once: true })
       if (signal.aborted) cancel()
       try {
         const result = await instance.completion
         if (result.sessionId) report({ sessionId: result.sessionId })
-        if (result.status !== 'succeeded') throw new Error(result.error || 'Codex 会话未完成。')
-        return { runId: instance.id, sessionId: result.sessionId }
+        const resultSummary = result.output || run.activity[task.id]?.findLast((entry) => entry.type === 'message')?.text
+        if (result.status !== 'succeeded') {
+          if (resultSummary) report({ resultSummary: String(resultSummary).slice(0, 10000) })
+          throw new Error(result.error || 'Codex 会话未完成。')
+        }
+        return { runId: instance.id, sessionId: result.sessionId,
+          ...(resultSummary ? { resultSummary: String(resultSummary).slice(0, 10000) } : {}) }
       } finally {
         signal.removeEventListener('abort', cancel)
       }
     }
 
-    const completion = runWorkflow(workflow.tasks, { execute, onUpdate, signal: controller.signal, taskId, concurrency: workflow.concurrency })
+    const completion = runWorkflow(workflow.tasks, {
+      execute, onUpdate, signal: controller.signal, taskId, concurrency: workflow.concurrency, workflowRunId: run.id,
+      resumeDownstream,
+    })
       .then((tasks) => {
-        const targets = taskId ? tasks.filter((task) => task.id === taskId) : tasks
+        const targets = workflowTargets(tasks, taskId, resumeDownstream)
         run.status = controller.signal.aborted ? 'canceled'
           : targets.every((task) => task.status === 'completed') ? 'succeeded' : 'failed'
       })
@@ -397,6 +481,12 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     saveHost,
     removeHost,
     start,
+    approve({ id, taskId }) {
+      const confirm = confirmations.get(id + ':' + taskId)
+      if (!confirm) return false
+      confirm()
+      return true
+    },
     stop(id) {
       const controller = active.get(id)
       if (controller) controller.abort()

@@ -14,6 +14,7 @@ import { DocumentPane } from './DocumentPane'
 import { useImageWindows } from './ImageWindows'
 import { useResizableSidebar } from './ResizableSidebar'
 import { artifactKey, artifactName } from './sessionArtifacts'
+import { copyWorkflowFromTemplate, draftWorkflowFromChat } from './workflow'
 
 const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
 const WorkHub = lazy(() => import('./WorkHub').then(({ WorkHub }) => ({ default: WorkHub })))
@@ -23,10 +24,10 @@ const TeamWorkspace = lazy(() => import('./TeamWorkspace').then(({ TeamWorkspace
 
 type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'workspace' | 'hosts' | 'settings'
 type SessionSelection = { id: string; directory: string; title?: string }
-type ChatTab = { id: string; title: string; kind: 'chat'; threadId?: string; directory?: string; request?: string; restore?: boolean }
+type ChatTab = { id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; restore?: boolean }
 type DocumentTab = { id: string; title: string; kind: 'document'; source: ArtifactSource }
 type WorkspaceTab = ChatTab | DocumentTab
-type WorkComposerRequest = { workspaceId: string; seed: TaskComposerSeed; linkDirectory: boolean; resolve: (saved: boolean) => void }
+type WorkComposerRequest = { workspaceId: string; seed: TaskComposerSeed; linkDirectory: boolean; source?: { threadId: string; hostId: string; directory?: string }; resolve: (saved: boolean) => void }
 
 const starterChat: ChatTab = { id: 'primary-chat', title: '新建会话', kind: 'chat', restore: true }
 
@@ -37,18 +38,20 @@ function projectDirectory(directory: string) {
 function chatProject(projects: LocalProject[], workspaceId: string, hostId: string, directory: string) {
   if (!directory) return
   const current = projectDirectory(directory)
-  return projects.filter((project) => {
-    if (project.workspaceId !== workspaceId || project.hostId !== hostId || !project.directory) return false
-    const root = projectDirectory(project.directory)
-    return current === root || current.startsWith(root.endsWith('/') ? root : root + '/')
-  }).sort((a, b) => b.directory.length - a.directory.length)[0]
+  return projects.filter((project) => project.workspaceId === workspaceId).flatMap((project) =>
+    [project, ...(project.environments || [])].flatMap((environment) => {
+      if (environment.hostId !== hostId || !environment.directory) return []
+      const root = projectDirectory(environment.directory)
+      return current === root || current.startsWith(root.endsWith('/') ? root : root + '/') ? [{ project, root }] : []
+    })).sort((a, b) => b.root.length - a.root.length)[0]?.project
 }
 
-function newChat(selection?: SessionSelection): ChatTab {
+function newChat(selection?: SessionSelection, hostId?: string): ChatTab {
   return {
-    id: selection ? 'thread:' + selection.id : crypto.randomUUID(),
+    id: selection ? 'thread:' + (hostId || '') + ':' + selection.id : crypto.randomUUID(),
     title: selection?.title || '新建会话',
     kind: 'chat',
+    hostId,
     threadId: selection?.id,
     directory: selection?.directory,
     request: selection ? crypto.randomUUID() : undefined,
@@ -61,7 +64,7 @@ const mainNavigation = [
   { id: 'flows', label: '工作流', icon: GitBranch },
   { id: 'sessions', label: '会话', icon: MessageSquare },
   { id: 'automations', label: '自动化', icon: Zap },
-  { id: 'team', label: '团队', icon: Users },
+  { id: 'team', label: 'Agent', icon: Users },
 ] as const
 const navigation = [
   ...mainNavigation,
@@ -96,6 +99,8 @@ export default function App() {
   const [flowId, setFlowId] = useState<string>('')
   const [hostId, setHostId] = useState('local')
   const [selectedTask, setSelectedTask] = useState<string>()
+  const [selectedFlowRun, setSelectedFlowRun] = useState<string>()
+  const [selectedWorkId, setSelectedWorkId] = useState<string>()
   const [modal, setModal] = useState<Modal>(null)
   const [search, setSearch] = useState('')
   const [hint, setHint] = useState('')
@@ -132,7 +137,7 @@ export default function App() {
     void pocket.getWindowContext().then((context) => {
       const launch = context.launch
       setHostId(launch?.hostId || (context.primary ? window.localStorage.getItem('pocket.host') : '') || 'local')
-      if (launch?.threadId) editor.reset(newChat({ id: launch.threadId, directory: launch.directory || '' }))
+      if (launch?.threadId) editor.reset(newChat({ id: launch.threadId, directory: launch.directory || '' }, launch.hostId))
       setWindowContext(context)
     }).catch((error) => setFatal(errorText(error)))
     const stopListening = pocket.onCodexEvent((event) => {
@@ -186,9 +191,9 @@ export default function App() {
   }, [effectiveTheme, windowContext?.fontSize])
 
   const activeChat = editor.activeTab?.kind === 'chat' ? editor.activeTab : undefined
-  const openWindow = useCallback((selection?: SessionSelection) => {
+  const openWindow = useCallback((selection?: SessionSelection, selectedHostId?: string) => {
     void pocket.newWindow({
-      hostId: activeHost?.id,
+      hostId: selectedHostId || activeChat?.hostId || activeHost?.id,
       threadId: selection?.id ?? activeChat?.threadId,
       directory: selection?.directory || activeChat?.directory || activeHost?.cwd,
     }).catch((error) => notify(errorText(error)))
@@ -198,10 +203,10 @@ export default function App() {
     setView('sessions')
     const selected = editor.activeTab
     const tab = selected?.kind === 'chat'
-      ? { ...selected, id: crypto.randomUUID(), restore: false }
+      ? { ...selected, hostId: selected.hostId || activeHost?.id, id: crypto.randomUUID(), restore: false }
       : selected
     editor.splitActive(direction, tab)
-  }, [editor.activeTab, editor.splitActive])
+  }, [activeHost?.id, editor.activeTab, editor.splitActive])
 
   const closeActiveTab = useCallback(() => {
     const group = editor.groups.find(({ id }) => id === editor.activeGroupId && editor.activeTab)
@@ -262,7 +267,9 @@ export default function App() {
 
   const scope = team?.workspaces.find(({ id }) => id === scopeId) ?? team?.workspaces[0]
   const workspaceId = scope?.id ?? 'personal'
-  const scopedWorkflows = workspace.workflows.filter((item) => (item.workspaceId || 'personal') === workspaceId)
+  const workspaceFlows = workspace.workflows.filter((item) => (item.workspaceId || 'personal') === workspaceId)
+  const scopedWorkflows = workspaceFlows.filter((item) => !item.template)
+  const workflowTemplates = workspaceFlows.filter((item) => item.template)
   const scopedWorkspace = { ...workspace, workflows: scopedWorkflows,
     runs: workspace.runs.filter((run) => scopedWorkflows.some((item) => item.id === run.workflowId)) }
   const flow = scopedWorkflows.find((item) => item.id === flowId) ?? scopedWorkflows[0]
@@ -272,10 +279,11 @@ export default function App() {
 
   function navigate(next: View) {
     if (next === 'automations') setWakeWorkId(undefined)
+    if (next === 'tasks') setSelectedWorkId(undefined)
     setView(next)
   }
 
-  function openWorkComposer(options: { text?: string; directory?: string; project?: LocalProject; status?: WorkStatus } = {}) {
+  function openWorkComposer(options: { text?: string; directory?: string; project?: LocalProject; status?: WorkStatus; parentId?: string; threadId?: string; hostId?: string } = {}) {
     if (workComposerRef.current) return Promise.resolve(false)
     if (!team) {
       notify(managementError || '工作区正在打开，请稍后再试。')
@@ -284,18 +292,24 @@ export default function App() {
     const activePane = activeChat ?? editor.groups
       .map((group) => group.tabs.find((tab): tab is ChatTab => tab.id === group.activeTabId && tab.kind === 'chat'))
       .find(Boolean)
-    const directory = options.directory || (activePane && chatDirectory.current.get(host.id + ':' + activePane.id)) || activePane?.directory
-    const executionHost = host.id === demoHost.id ? undefined : host.id
+    const contextHost = options.hostId || activePane?.hostId || host.id
+    const directory = options.directory || (activePane && chatDirectory.current.get(contextHost + ':' + activePane.id)) || activePane?.directory
+    const executionHost = contextHost === demoHost.id ? undefined : contextHost
     const project = options.project || (executionHost && directory ? chatProject(team.projects, workspaceId, executionHost, directory) : undefined)
     const seed: TaskComposerSeed = {
       text: options.text,
-      hostId: project?.hostId || executionHost,
-      directory: options.project ? options.project.directory : executionHost ? directory || project?.directory || host.cwd : undefined,
+      hostId: options.project?.hostId || executionHost || project?.hostId,
+      directory: options.project ? options.project.directory : executionHost ? directory || project?.directory || workspace?.hosts.find((entry) => entry.id === executionHost)?.cwd : undefined,
       projectId: project?.id,
       status: options.status,
+      parentId: options.parentId,
+      sourceSessionId: options.threadId,
+      sourceHostId: executionHost,
+      sourceDirectory: directory,
     }
     return new Promise<boolean>((resolve) => {
-      const request = { workspaceId, seed, linkDirectory: !!(executionHost && directory && !project), resolve }
+      const source = options.threadId && executionHost ? { threadId: options.threadId, hostId: executionHost, directory } : undefined
+      const request = { workspaceId, seed, source, linkDirectory: !!(executionHost && directory && !project), resolve }
       workComposerRef.current = request
       setWorkComposer(request)
     })
@@ -313,7 +327,8 @@ export default function App() {
     const followsAgent = draft.assignee?.kind === 'agent' || draft.assignee?.kind === 'squad'
     if (dispatch && !draft.hostId && !draft.projectId && !followsAgent) throw new Error('请在高级选项中选择执行环境。')
     const linkCurrentProject = request.linkDirectory && draft.hostId === request.seed.hostId && draft.directory === request.seed.directory
-    const submission = { ...draft, workspaceId: request.workspaceId, linkCurrentProject }
+    const submission = { ...draft, workspaceId: request.workspaceId, linkCurrentProject,
+      sourceSessionId: request.source?.threadId, sourceHostId: request.source?.hostId, sourceDirectory: request.source?.directory }
     if (dispatch) await pocket.enqueueWorkItem(submission)
     else await pocket.saveWorkItem(submission)
     finishWorkComposer(true)
@@ -323,17 +338,24 @@ export default function App() {
   function selectWorkspace(id: string) {
     setScopeId(id)
     setSelectedTask(undefined)
+    setSelectedWorkId(undefined)
     setWakeWorkId(undefined)
     window.localStorage.setItem('pocket.workspaceScope', id)
   }
 
   async function launchAgent(agent: TeamAgent, prompt: string, squadId?: string) {
-    const run = await pocket.launchAgent({ agentId: agent.id, prompt, squadId })
-    if (run.sessionId) openThread(run.sessionId, run.hostId, run.directory)
+    const title = [...prompt.trim().split('\n')[0]].slice(0, 170).join('')
+    if (!title) throw new Error('请输入任务。')
+    const project = team?.projects.find((entry) => entry.id === agent.projectId)
+    await pocket.enqueueWorkItem({ workspaceId, title, description: prompt, projectId: project?.id,
+      hostId: agent.hostId, directory: agent.directory || project?.directory,
+      assignee: squadId ? { kind: 'squad', id: squadId } : { kind: 'agent', id: agent.id },
+    })
+    notify('已提交任务。可在 Agent 工作台查看运行和排队状态。')
   }
 
   function selectHost(id: string) {
-    if (id !== hostId) editor.reset(starterChat)
+    if ((activeChat?.hostId || hostId) !== id) editor.openTab(newChat(undefined, id))
     setHostId(id)
     navigate('sessions')
     closeModal()
@@ -349,9 +371,10 @@ export default function App() {
     finally { setConnecting(undefined) }
   }
 
-  function openFlow(id: string, taskId?: string) {
+  function openFlow(id: string, taskId?: string, runId?: string) {
     setFlowId(id)
     setSelectedTask(taskId)
+    setSelectedFlowRun(runId)
     setView('flows')
     closeModal()
   }
@@ -361,46 +384,68 @@ export default function App() {
       notify('此运行的执行环境已移除。')
       return
     }
-    if (taskHostId !== hostId) editor.reset(newChat({ id, directory }))
-    else openChat({ id, directory })
+    const group = editor.groups.find((entry) => entry.tabs.some((tab) => tab.kind === 'chat' && tab.threadId === id && (tab.hostId || hostId) === taskHostId))
+    openChat({ id, directory }, group?.id, taskHostId)
     setHostId(taskHostId)
     setView('sessions')
+  }
+
+  function openWork(id: string) { setSelectedWorkId(id); setView('tasks') }
+
+  async function createWorkflowDraft({ text, directory, threadId, paneHost }: { text: string; directory: string; threadId?: string; paneHost: HostProfile }) {
+    if (!text.trim()) throw new Error('请输入希望交给多个 Agent 的步骤或目标。')
+    if (paneHost.id === demoHost.id) throw new Error('请选择一个 Codex 执行环境。')
+    const cwd = directory || paneHost.cwd
+    const project = chatProject(team?.projects || [], workspaceId, paneHost.id, cwd)
+    const suggestion = await pocket.suggestWorkflow({ hostId: paneHost.id, directory: cwd, description: text })
+    const draft = draftWorkflowFromChat({ text: suggestion, source: { sessionId: threadId, hostId: paneHost.id, directory: cwd },
+      base: { id: crypto.randomUUID(), name: text.split('\n')[0].trim().slice(0, 70), hostId: paneHost.id,
+        directory: cwd, workspaceId, concurrency: 2, createdAt: Date.now() },
+    })
+    setWorkspace(await pocket.saveWorkflow({ ...draft, projectId: project?.id, description: text }))
+    openFlow(draft.id)
+    notify('工作流草稿已保存。可在画布里调整，再手动运行。')
+    return true
   }
 
   async function createFlow(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const fields = new FormData(event.currentTarget)
-    const name = String(fields.get('name') ?? '').trim()
-    if (!name) return
+    const template = workflowTemplates.find((item) => item.id === fields.get('template'))
+    const name = String(fields.get('name') ?? '').trim() || template?.name
+    if (!name) { notify('请填写工作流名称或选择模板。'); return }
     const profile = workspace?.hosts.find((item) => item.id === fields.get('host')) ?? workspace!.hosts[0]
-    const newFlow: WorkspaceWorkflow = {
-      id: crypto.randomUUID(), name, tasks: [], hostId: profile.id, directory: profile.cwd,
+    const base = { id: crypto.randomUUID(), name, hostId: profile.id, directory: profile.cwd,
       description: String(fields.get('description') ?? '').trim(), concurrency: 2, createdAt: Date.now(), workspaceId,
     }
+    const newFlow: WorkspaceWorkflow = template
+      ? { ...copyWorkflowFromTemplate(template, base), description: base.description || template.description }
+      : { ...base, tasks: [] }
     try {
       setWorkspace(await pocket.saveWorkflow(newFlow))
       openFlow(newFlow.id)
     } catch (error) { notify(errorText(error)) }
   }
 
-  function openChat(selection: SessionSelection, groupId = editor.activeGroupId) {
+  function openChat(selection: SessionSelection, groupId = editor.activeGroupId, selectionHostId = host.id) {
     const group = editor.groups.find((item) => item.id === groupId)
-    const existing = group?.tabs.find((tab) => tab.kind === 'chat' && tab.threadId === selection.id)
+    const existing = group?.tabs.find((tab) => tab.kind === 'chat' && tab.threadId === selection.id && (tab.hostId || host.id) === selectionHostId)
     if (group && existing) {
       editor.activateTab(group.id, existing.id)
       return
     }
     const active = group?.tabs.find((tab) => tab.id === group.activeTabId)
-    if (active?.kind === 'chat' && !active.threadId) {
+    if (active?.kind === 'chat' && !active.threadId && (!active.hostId || active.hostId === selectionHostId)) {
       editor.updateTab(active.id, {
         title: selection.title || '会话',
         threadId: selection.id,
+        hostId: selectionHostId,
         directory: selection.directory,
         request: crypto.randomUUID(),
       }, groupId)
       return
     }
-    editor.openTab(newChat(selection), { groupId })
+    editor.openTab(newChat(selection, selectionHostId), { groupId })
   }
 
   function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], groupId = editor.activeGroupId) {
@@ -421,9 +466,9 @@ export default function App() {
 
   function droppedChat(payload: string) {
     try {
-      const { id, title, directory } = JSON.parse(payload)
+      const { id, title, directory, hostId: draggedHost } = JSON.parse(payload)
       return typeof id === 'string' && typeof title === 'string' && typeof directory === 'string'
-        ? newChat({ id, title, directory }) : undefined
+        ? newChat({ id, title, directory }, draggedHost === demoHost.id || workspace?.hosts.some((profile) => profile.id === draggedHost) ? draggedHost : host.id) : undefined
     } catch { return undefined }
   }
 
@@ -488,39 +533,47 @@ export default function App() {
         </div>}
         <Suspense fallback={<div className="center-state"><span className="quiet">正在打开视图…</span></div>}>
         {view === 'flows' && (flow
-          ? <FlowScreen key={flow.id} flow={flow} workspace={scopedWorkspace} initialTask={selectedTask} notify={notify} onOpenThread={openThread} nativeRequests={nativeRequests} onRemove={() => setFlowId('')} theme={effectiveTheme} />
+          ? <FlowScreen key={flow.id} flow={flow} workspace={scopedWorkspace} team={team} initialTask={selectedTask} initialRunId={selectedFlowRun} notify={notify} onOpenThread={openThread} nativeRequests={nativeRequests}
+              onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }}
+              onRemove={() => setFlowId('')} theme={effectiveTheme} />
           : <div className="center-state"><span className="page-icon"><GitBranch size={26} /></span><h2>创建第一个工作流</h2><p>添加 Codex 任务，再用连线指定执行顺序。</p><button className="button primary" onClick={() => setModal('new-flow')}><Plus size={15} />新建工作流</button></div>)}
         {view === 'tasks' && (scope && team && work
           ? <WorkHub key={workspaceId} hosts={workspace.hosts} scope={scope} team={team} work={work} activeHostId={host.id} sidebarHidden={sidebarHidden} notify={notify}
               approvalRunIds={new Set(nativeRequests.flatMap(({ runId }) => runId ? [runId] : []))}
-              onCreateTask={(status, project) => { void openWorkComposer({ status, project }) }}
+              workflowOptions={scopedWorkspace.workflows} workflowRuns={scopedWorkspace.runs} selectedWorkId={selectedWorkId}
+              onOpenWorkflow={(id, runId) => openFlow(id, undefined, runId)}
+              onCreateTask={(status, project, parentId) => { void openWorkComposer({ status, project, parentId }) }}
               onOpenThread={openThread} onSchedule={(id) => { setWakeWorkId(id); setView('automations') }} />
           : <div className="center-state">{managementError || '正在读取任务…'}</div>)}
         {view === 'automations' && (team && work
           ? <Automations key={workspaceId} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} notify={notify}
-              tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} />
+              tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} onOpenThread={openThread} onOpenWorkflow={openFlow} />
           : <div className="center-state">{managementError || '正在读取自动化…'}</div>)}
-        {(view === 'team' || view === 'workspace') && (team
-          ? <TeamWorkspace view={view} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} onSelectWorkspace={selectWorkspace}
+        {(view === 'team' || view === 'workspace') && (team && work
+          ? <TeamWorkspace view={view} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} onSelectWorkspace={selectWorkspace}
+              onOpenSession={(run) => openThread(run.sessionId, run.hostId, run.directory || '')} onOpenWork={openWork}
               onLaunchAgent={launchAgent} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
           : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
         </Suspense>
         {view === 'sessions' && <div className="chat-workspace" style={{ '--sidebar-width': chatSidebar.width + 'px' } as CSSProperties}>
           {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
           {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} paneId="catalog-only"
-            catalogTarget={catalogTarget} onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat())}
+            catalogTarget={catalogTarget} onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
-          <EditorWorkspace workspace={editor} createTab={() => newChat()} resolveDroppedTab={droppedChat}
-            renderTab={(tab, { groupId, active, groupActive }) => tab.kind === 'document'
-              ? <DocumentPane source={tab.source} onClose={() => editor.closeTab(tab.id, groupId)}
+          <EditorWorkspace workspace={editor} createTab={() => newChat(undefined, activeChat?.hostId || host.id)} resolveDroppedTab={droppedChat}
+            renderTab={(tab, { groupId, active, groupActive }) => {
+              if (tab.kind === 'document') return <DocumentPane source={tab.source} onClose={() => editor.closeTab(tab.id, groupId)}
                   onOpenArtifact={(source, gallery) => openArtifact(source, gallery, groupId)} />
-              : <Sessions host={host} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
-                  compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || host.cwd}
+              const paneHost = tab.hostId === demoHost.id ? demoHost : tab.hostId ? workspace.hosts.find((profile) => profile.id === tab.hostId) : host
+              if (!paneHost) return <div className="center-state">此会话的执行环境已移除。</div>
+              return <Sessions host={paneHost} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
+                  compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request}
                   nativeRequests={nativeRequests} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
-                  onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat())}
-                  onCreateWork={({ text, directory }) => openWorkComposer({ text, directory })}
-                  onDirectoryChange={(directory) => { chatDirectory.current.set(host.id + ':' + tab.id, directory) }}
+                  onCatalogOpen={(selection) => openChat(selection, groupId, paneHost.id)} onCatalogNew={() => editor.openTab(newChat(undefined, paneHost.id), { groupId })}
+                  onCreateWork={({ text, directory, threadId }) => openWorkComposer({ text, directory, threadId, hostId: paneHost.id })}
+                  onCreateWorkflow={(request) => createWorkflowDraft({ ...request, paneHost })}
+                  onDirectoryChange={(directory) => { chatDirectory.current.set(paneHost.id + ':' + tab.id, directory) }}
                   onToggleSidebar={active && groupActive ? () => setSidebarHidden((value) => !value) : undefined}
                   onOpenArtifact={(source, gallery) => openArtifact(source, gallery, groupId)}
                   onSelectionChange={(selection) => {
@@ -528,11 +581,12 @@ export default function App() {
                     const title = selection?.title || (selection ? tab.title : '新建会话')
                     const directory = selection?.directory || tab.directory
                     if (selection?.id !== tab.threadId || title !== tab.title || directory !== tab.directory) {
-                      editor.updateTab(tab.id, { threadId: selection?.id, title, directory }, groupId)
+                      editor.updateTab(tab.id, { hostId: paneHost.id, threadId: selection?.id, title, directory }, groupId)
                     }
                   }}
-                  onOpenInSplit={(id, directory) => editor.openTab(newChat({ id, directory }), { groupId, split: 'right' })}
-                  onOpenInWindow={(id, directory) => openWindow({ id, directory })} />} />
+                  onOpenInSplit={(id, directory) => editor.openTab(newChat({ id, directory }, paneHost.id), { groupId, split: 'right' })}
+                  onOpenInWindow={(id, directory) => openWindow({ id, directory }, paneHost.id)} />
+            }} />
         </div>}
         {view === 'settings' && <Appearance context={windowContext} update={updateAppearance} />}
         {view === 'hosts' && <Hosts hosts={workspace.hosts} activeHost={host.id} notify={notify} onSelect={selectHost}
@@ -580,8 +634,10 @@ export default function App() {
     </Dialog>}
     {modal === 'new-flow' && <Dialog title="新建工作流" onClose={closeModal}>
       <form className="form-stack" onSubmit={createFlow}>
-        <label>名称<input name="name" placeholder="例：实验结果复核" required autoFocus maxLength={100} /></label>
+        <label>名称<input name="name" placeholder="例：并行调查与复核" required={!workflowTemplates.length} autoFocus maxLength={100} /></label>
         <label>说明<textarea name="description" placeholder="这个工作流需要完成什么？" rows={3} maxLength={400} /></label>
+        {!!workflowTemplates.length && <label>模板<select name="template"><option value="">空白工作流</option>
+          {workflowTemplates.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}</select></label>}
         <label>执行环境<select name="host" defaultValue={host.id}>{workspace.hosts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
         <div className="form-actions"><button type="button" className="button secondary" onClick={closeModal}>取消</button><button className="button primary" type="submit"><Plus size={15} />创建</button></div>
       </form>
@@ -670,6 +726,8 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
         {editing.id !== 'local' && <label>OpenSSH 主机 / 别名<input value={editing.alias} onChange={(event) => setEditing({ ...editing, alias: event.target.value })} placeholder="例：gpu-server" required /><small>使用本机 ~/.ssh/config 中的连接参数与认证。</small></label>}
         <label>默认项目目录<div className="input-row"><input value={editing.cwd} onChange={(event) => setEditing({ ...editing, cwd: event.target.value })} placeholder={editing.alias ? '/srv/projects/experiment' : '/Users/…/project'} required />
           {editing.id === 'local' && <button className="button secondary" type="button" onClick={() => void pocket.chooseDirectory().then((directory) => { if (directory) setEditing({ ...editing, cwd: directory }) }).catch((error) => notify(errorText(error)))}><Folder size={15} />选择</button>}</div></label>
+        <label>任务并发上限<input type="number" min={1} max={64} value={editing.maxConcurrent ?? ''} placeholder="不限"
+          onChange={(event) => setEditing({ ...editing, maxConcurrent: event.target.value ? Number(event.target.value) : undefined })} /></label>
         <div className="form-actions">
           {editing.id !== 'local' && hosts.some((host) => host.id === editing.id) && <button className="button danger text-button push-left" type="button" onClick={() => { setRemoving(editing); close() }}>移除配置</button>}
           <button className="button secondary" type="button" onClick={close}>取消</button><button className="button primary" type="submit">保存</button>

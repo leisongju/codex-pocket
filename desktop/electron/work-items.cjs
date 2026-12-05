@@ -2,12 +2,14 @@ const { randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 
-const statuses = { queued: '入队', claimed: '领取', running: '执行', done: '完成', failed: '失败', canceled: '取消' }
+const statuses = { queued: '待办', claimed: '已领取', running: '进行中', review: '待验收', done: '完成', failed: '失败', canceled: '取消' }
 const priorities = ['none', 'low', 'normal', 'high', 'urgent']
 const assigneeKinds = ['member', 'agent', 'squad']
 const validId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
-const persistedFields = ['workspaceId', 'status', 'priority', 'projectId', 'hostId', 'directory', 'assignee', 'subscribers', 'labels']
+const persistedFields = ['workspaceId', 'status', 'priority', 'projectId', 'hostId', 'directory', 'assignee', 'subscribers', 'labels',
+  'sourceSessionId', 'sourceHostId', 'sourceDirectory', 'reuseSourceSession', 'parentId', 'dependencies', 'acceptance', 'summary',
+  'reviewRequired', 'isolate', 'dueAt', 'workflowId']
 const editableFields = ['title', 'description', ...persistedFields]
 const validDispatchTime = (value) => Number.isSafeInteger(value) && value > 0
 
@@ -19,8 +21,15 @@ function safeId(id) {
 function serialize(item, prefix) {
   const { title, description, ...state } = item
   const taskNumber = prefix + '-' + item.number
+  const notes = [item.acceptance && '## 验收要求\n\n' + item.acceptance, item.summary && '## 结论与交付\n\n' + item.summary]
+  if (item.parentId) notes.push(`上级任务：[${item.parentId}](./${item.parentId}.md)`)
+  if (item.dependencies?.length) notes.push('前置任务：' + item.dependencies.map((id) => `[${id}](./${id}.md)`).join(' · '))
+  if (item.handoffs?.length) notes.push('## 交接\n\n' + item.handoffs.map((handoff) =>
+    `- ${handoff.agentName || handoff.agentId} · ${new Date(handoff.at).toISOString()}${handoff.note ? '\n\n  ' + handoff.note.replaceAll('\n', '\n  ') : ''}`).join('\n'))
+  const appendix = notes.filter(Boolean).join('\n\n')
   return ['---', JSON.stringify({ format: 'codex-pocket-task/v1', ...state }, null, 2), '---', '',
-    '# ' + title, '', '<!-- ' + taskNumber + ' · ' + statuses[item.status] + ' -->', '', description, ''].join('\n')
+    '# ' + title, '', '<!-- ' + taskNumber + ' · ' + statuses[item.status] + ' -->', '', description,
+    ...(appendix ? ['', '<!-- codex-pocket-task-details -->', '', appendix] : []), ''].join('\n')
 }
 
 function parse(source, id) {
@@ -40,7 +49,8 @@ function parse(source, id) {
   const title = body.match(/^# (.+)(?:\n|$)/)?.[1]?.trim()
   if (!title) throw new Error('缺少任务标题。')
   const firstNewline = body.indexOf('\n')
-  const description = firstNewline < 0 ? '' : body.slice(firstNewline + 1).replace(/^\s*<!-- [^\n]* -->\s*/, '').trim()
+  const description = firstNewline < 0 ? '' : body.slice(firstNewline + 1).replace(/^\s*<!-- [^\n]* -->\s*/, '')
+    .split('\n<!-- codex-pocket-task-details -->')[0].trim()
   if (state.status !== 'queued' || !validDispatchTime(state.dispatchRequestedAt)) delete state.dispatchRequestedAt
   return { ...state, title, description, labels: state.labels || [], subscribers: state.subscribers || [] }
 }
@@ -110,7 +120,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
       throw new Error('执行环境不存在。')
     }
     const directory = text(input.directory, 3000)
-    if (directory && !path.isAbsolute(directory)) throw new Error('请输入绝对项目路径。')
+    const host = getHosts().find((entry) => entry.id === input.hostId)
+    if (directory && !(host?.alias ? path.posix : path).isAbsolute(directory)) throw new Error('请输入绝对项目路径。')
     if (input.assignee) {
       const collection = { member: team.members, agent: team.agents, squad: team.squads }
       if (!assigneeKinds.includes(input.assignee.kind) ||
@@ -121,6 +132,24 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     const projectId = input.projectId || (!before && draft.linkCurrentProject === true && input.hostId && directory
       ? projectForDirectory?.({ workspaceId, hostId: input.hostId, directory })
       : undefined)
+    const parentId = input.parentId || undefined
+    const dependencies = Array.isArray(input.dependencies) ? [...new Set(input.dependencies.map(safeId))] : []
+    if (!internal) {
+      const siblings = new Map(data.items.filter((item) => item.workspaceId === workspaceId).map((item) => [item.id, item]))
+      if ([...(parentId ? [safeId(parentId)] : []), ...dependencies].some((key) => key === id || !siblings.has(key))) {
+        throw new Error('父任务和前置任务必须是当前工作区内的其他任务。')
+      }
+      function reachesTask(key, relationship, visited = new Set()) {
+        if (key === id) return true
+        if (visited.has(key)) return false
+        visited.add(key)
+        const related = siblings.get(key)?.[relationship]
+        return (Array.isArray(related) ? related : related ? [related] : []).some((entry) => reachesTask(entry, relationship, visited))
+      }
+      if ((parentId && reachesTask(parentId, 'parentId')) || dependencies.some((key) => reachesTask(key, 'dependencies'))) {
+        throw new Error('任务关联不能形成循环。')
+      }
+    }
     const now = Date.now()
     const number = before?.number || 1 + Math.max(0, ...data.items.filter((item) => item.workspaceId === workspaceId).map((item) => item.number))
     const completedAt = status === 'done' ? input.completedAt || now : undefined
@@ -136,9 +165,16 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     }
     return write({
       ...input, id, number, workspaceId, title, description: text(input.description, 120000), status,
-      ...(manualTransition ? { runId: undefined, automationId: undefined, error: undefined, startedAt: status === 'running' ? now : undefined } : {}),
+      ...(manualTransition ? { runId: undefined, automationId: undefined, error: undefined, tracking: undefined, queueReason: undefined,
+        startedAt: status === 'running' ? now : undefined } : {}),
       priority: priorities.includes(input.priority) ? input.priority : 'normal',
       projectId, hostId: input.hostId || undefined, directory: directory || undefined,
+      sourceSessionId: text(input.sourceSessionId, 128) || undefined, sourceHostId: text(input.sourceHostId, 128) || undefined,
+      sourceDirectory: text(input.sourceDirectory, 3000) || undefined, reuseSourceSession: input.reuseSourceSession === true || undefined,
+      parentId, dependencies: dependencies.length ? dependencies : undefined, acceptance: text(input.acceptance, 24000) || undefined,
+      summary: text(input.summary, 32000) || undefined, reviewRequired: input.reviewRequired === true || undefined,
+      isolate: input.isolate === true || undefined, dueAt: Number.isSafeInteger(input.dueAt) && input.dueAt > 0 ? input.dueAt : undefined,
+      workflowId: input.workflowId ? safeId(input.workflowId) : undefined,
       assignee: input.assignee || undefined,
       labels: [...new Set((Array.isArray(input.labels) ? input.labels : []).map((value) => text(value, 40)).filter(Boolean))].slice(0, 15),
       subscribers: [...new Set((Array.isArray(input.subscribers) ? input.subscribers : []).filter((id) =>
@@ -152,13 +188,26 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     return save({ ...draft, status: 'queued' }, false, true)
   }
 
+  function handoff({ id, agentId, note } = {}) {
+    const item = data.items.find((entry) => entry.id === safeId(id))
+    if (!item) throw new Error('找不到此任务。')
+    if (item.status === 'running' && item.runId) throw new Error('请先停止当前执行，或等待它结束后交接。')
+    const agent = getTeam().agents.find((entry) => entry.id === agentId && entry.workspaceId === item.workspaceId)
+    if (!agent) throw new Error('接手 Agent 必须属于当前工作区。')
+    return save({ id, status: 'queued', assignee: { kind: 'agent', id: agent.id }, sessionId: undefined,
+      sessionHostId: undefined, runId: undefined, reuseSourceSession: false, retryNewSession: true, tracking: undefined, queueReason: undefined,
+      handoffs: [...(item.handoffs || []), { agentId, agentName: agent.name, fromAgentId: item.assignee?.id,
+        sessionId: item.sessionId, hostId: item.sessionHostId, note: text(note, 24000), summary: item.summary, at: Date.now() }],
+    }, true, true)
+  }
+
   function withdraw(id) {
     const key = safeId(id)
     const item = data.items.find((entry) => entry.id === key)
     if (!item) throw new Error('找不到此任务。')
     if (item.status !== 'queued') throw new Error('任务已离开队列，不能撤回。')
     if (!validDispatchTime(item.dispatchRequestedAt)) return item
-    return write({ ...item, dispatchRequestedAt: undefined, updatedAt: Date.now() })
+    return write({ ...item, dispatchRequestedAt: undefined, queueReason: undefined, updatedAt: Date.now() })
   }
 
   function failDispatch(id, requestedAt, reason) {
@@ -175,7 +224,11 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
   reload(false)
   for (const item of [...data.items]) {
     if (item.status === 'running' && item.runId) {
-      write({ ...item, status: 'failed', error: '应用退出时中断了对本次执行的跟踪。', updatedAt: Date.now() }, false)
+      const now = Date.now()
+      const error = '应用退出时中断了对本次执行的跟踪，尚未收到会话标识。'
+      write({ ...item, ...(item.sessionId && item.workflowRunId !== item.runId ? { tracking: 'reconnecting' }
+        : { status: 'failed', error, attempts: item.attempts?.map((attempt) => attempt.id === item.runId
+          ? { ...attempt, status: 'interrupted', finishedAt: now, error } : attempt) }), updatedAt: now }, false)
     }
   }
   const watcher = fs.watch(directory, (_event, name) => {
@@ -192,6 +245,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, ev
     get: (id) => data.items.find((item) => item.id === id),
     save,
     enqueue,
+    handoff,
     withdraw,
     failDispatch,
     filename,

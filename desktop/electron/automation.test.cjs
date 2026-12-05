@@ -148,3 +148,78 @@ test('completion rules preserve source context and webhook trigger requires its 
   assert.equal(scheduler.load().runs[0].trigger, 'webhook');
   assert.equal(source.length, 2);
 });
+
+test('dependency triggers record the exact failed attempt and do not repeat in the same causal chain', async (context) => {
+  const directory = await directoryFor(context);
+  const calls = [];
+  const scheduler = createAutomationScheduler({
+    filename: path.join(directory, 'automation.json'),
+    launch: async (_action, attempt) => { calls.push(attempt); return { sessionId: 'result' }; },
+  });
+  context.after(() => scheduler.shutdown());
+  scheduler.save({ id: 'recover', name: 'Recover', action: followup,
+    schedule: { type: 'task-completion', workflowId: 'flow', taskId: 'step', status: 'failed' } });
+  const task = { id: 'step', title: 'Check', status: 'failed', workflowRunId: 'first', finishedAt: Date.now() };
+  const failed = { id: 'first', workflowId: 'flow', status: 'running', tasks: [task] };
+  const repeated = { ...failed, id: 'other', tasks: [{ ...task, workflowRunId: 'other' }], automationChain: ['recover'] };
+  scheduler.observeWorkspace({ runs: [failed, repeated, { ...failed, id: 'later' }] });
+  scheduler.observeWorkspace({ runs: [failed] });
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].triggerStatus, 'failed');
+  assert.equal(calls[0].sourceRunId, 'first');
+  assert.equal(calls[0].sourceTaskId, 'step');
+  assert.equal(calls[0].triggerDetail, 'Check');
+});
+
+test('SSH rules import durable history without executing their schedule on desktop', async (context) => {
+  const directory = await directoryFor(context);
+  const filename = path.join(directory, 'automation.json');
+  let clock = Date.parse('2026-12-02T10:05:00Z');
+  let rule;
+  let snapshot;
+  const remoteScheduler = {
+    target: () => ({ host: 'sandbox', cwd: '/repo' }),
+    save: async (next) => {
+      rule = next;
+      snapshot = { revision: rule.updatedAt, runs: [] };
+      return snapshot;
+    },
+    status: async () => snapshot,
+    run: async (_rule, runId) => { snapshot.pendingId = runId; },
+    remove: async () => ({ installed: false, runs: snapshot.runs }),
+  };
+  function makeScheduler() {
+    return createAutomationScheduler({ filename, remoteScheduler, now: () => clock,
+      launch: async () => { assert.fail('A remote rule launched on desktop'); } });
+  }
+  const first = makeScheduler();
+  context.after(() => first.shutdown());
+  const created = await first.save({ name: 'Remote', runner: 'ssh',
+    schedule: { type: 'hourly', minute: 0, timezone: 'UTC' },
+    action: { ...followup, hostId: 'example', cwd: '/repo' } });
+  assert.equal(created.automations[0].runner, 'ssh');
+  assert.equal(created.automations[0].remoteError, undefined);
+  clock = Date.parse('2026-12-02T11:05:00Z');
+  first.refresh();
+  assert.deepEqual(first.load().runs, []);
+  const { runId } = await first.runNow(rule.id);
+  first.shutdown();
+
+  snapshot.runs = [
+    { id: runId, startedAt: clock, trigger: 'manual', status: 'succeeded', sessionId: 'remote-session' },
+    { id: 'timed', startedAt: clock - 500, trigger: 'schedule', status: 'succeeded' },
+  ];
+  delete snapshot.pendingId;
+  const second = makeScheduler();
+  context.after(() => second.shutdown());
+  assert.equal(second.load().runs[0].status, 'queued');
+  await second.refreshRemote();
+  assert.equal(second.load().runs.length, 2);
+  assert.equal(second.load().runs[0].status, 'succeeded');
+  assert.equal(second.load().runs[0].hostId, 'example');
+  assert.equal(second.load().runs[0].sessionId, 'remote-session');
+  assert.equal(second.load().automations[0].nextRunAt, Date.parse('2026-12-02T12:00:00Z'));
+  await second.remove(rule.id);
+  assert.equal(second.load().automations.length, 0);
+});

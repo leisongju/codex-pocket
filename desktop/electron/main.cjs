@@ -11,11 +11,13 @@ const { createVoiceController } = require('./voice.cjs')
 const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
 const { createWorkspace } = require('./workspace.cjs')
 const { createAutomationScheduler } = require('./automation.cjs')
+const { createRemoteScheduler } = require('./remote-scheduler.cjs')
 const { createAutomationWebhook } = require('./automation-webhook.cjs')
 const { createLocalTeam } = require('./local-team.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
+const { createTaskWorktree } = require('./task-worktree.cjs')
 const { createImageWindows } = require('./image-windows.cjs')
 const { createImagePreview } = require('./image-preview.cjs')
 const { createDemoRuntime, demoHost } = require('../runtime/demo.cjs')
@@ -47,6 +49,7 @@ let imageWindows
 let team
 let work
 let workDispatcher
+let workTrackingTimer
 let execution
 let automations
 let webhook
@@ -421,6 +424,70 @@ async function connectSshHost(alias) {
   return { host, workspace: workspace.saveHost(host) }
 }
 
+function startLinkedWorkflow(options) {
+  if (!options?.workId) return workspace.start(options)
+  const item = work.get(options.workId)
+  const flow = workspace.load().workflows.find(({ id }) => id === options.id)
+  if (!item || !flow || item.workspaceId !== (flow.workspaceId || 'personal') ||
+      (item.projectId && flow.projectId && item.projectId !== flow.projectId)) throw new Error('任务与工作流需要属于同一工作区和项目。')
+  if (item.status === 'running' || item.dispatchRequestedAt) throw new Error('请先撤回或停止当前任务执行。')
+  if ((item.dependencies || []).some((id) => work.get(id)?.status !== 'done')) throw new Error('等待前置任务完成。')
+  const run = workspace.start({ ...options, repeat: !options.taskId && !options.resumeDownstream })
+  try {
+    work.save({ id: item.id, status: 'running', tracking: undefined, runId: run.id, workflowId: flow.id, workflowRunId: run.id,
+      attempts: [...(item.attempts || []), { id: run.id, startedAt: Date.now(), hostId: flow.hostId, directory: flow.directory, status: 'running' }],
+    }, true)
+  } catch (error) { workspace.stop(flow.id); throw error }
+  void workspace.waitRun(run.id).then((result) => {
+    const current = work.get(item.id)
+    if (current?.workflowRunId !== run.id || current.runId !== run.id) return
+    const finishedAt = Date.now()
+    const status = result?.status === 'succeeded' ? 'succeeded' : result?.status === 'canceled' ? 'canceled' : 'failed'
+    const summary = result?.tasks.filter((task) => task.resultSummary).map((task) => `### ${task.title}\n${task.resultSummary}`).join('\n\n').slice(0, 32000)
+    const last = result?.tasks.findLast((task) => task.sessionId)
+    work.save({ id: item.id, status: status === 'succeeded' ? current.reviewRequired || current.acceptance ? 'review' : 'done' : status,
+      error: status === 'failed' ? result?.error || '工作流未完成。' : undefined,
+      ...(last ? { sessionId: last.sessionId, sessionHostId: last.executionHostId || flow.hostId } : {}), ...(summary ? { summary } : {}),
+      attempts: current.attempts?.map((attempt) => attempt.id === run.id ? { ...attempt, status, finishedAt, summary } : attempt),
+    }, true)
+  }).catch((error) => console.warn('Could not record linked workflow:', error.message))
+  return run
+}
+
+async function suggestWorkflow({ hostId, directory, description } = {}) {
+  const host = workspace.load().hosts.find((profile) => profile.id === hostId)
+  if (!host || typeof description !== 'string' || !description.trim()) throw new Error('请选择执行环境并描述工作流。')
+  const prompt = [
+    '根据下面的描述拟一份可编辑的 Codex 协作工作流。当前只设计方案，不执行里面的任务。',
+    '只输出 JSON。格式为 {"tasks":[{"id":"step-1","title":"步骤名称","prompt":"给本步骤 Codex 的完整指令","dependencies":[],"deliverables":["可选交付说明"]}]}。如果用户明确要求人工确认，可用 execution:"manual"。',
+    '用短 ID 表示依赖，独立步骤并行，汇总或复核依赖实际需要的步骤。最多 12 步。',
+    description.trim().slice(0, 24000),
+  ].join('\n\n')
+  const run = codex.startRun({ host: host.alias || undefined, cwd: directory || host.cwd, prompt })
+  const result = await run.completion
+  if (result.status !== 'succeeded' || !result.output?.trim()) throw new Error(result.error || 'Codex 没有返回工作流草稿。')
+  return result.output
+}
+
+async function exportProject(id, window) {
+  const project = team.load().projects.find((entry) => entry.id === id)
+  if (!project) throw new Error('找不到此项目。')
+  const items = work.load().items.filter((item) => item.projectId === id)
+  const prefix = team.load().workspaces.find((scope) => scope.id === project.workspaceId)?.taskPrefix || 'CP'
+  const labels = { queued: '待办', claimed: '已领取', running: '进行中', review: '待验收', done: '完成', failed: '失败', canceled: '取消' }
+  const text = [team.projectMarkdown(project), '## 项目任务', ...items.map((item) =>
+    [`### ${prefix}-${item.number} ${item.title}`, `状态 ${labels[item.status]} · 任务 ID ${item.id}`,
+      item.description, item.acceptance && '#### 验收要求\n\n' + item.acceptance, item.summary && '#### 结论与交付\n\n' + item.summary,
+      ...(item.handoffs || []).map((handoff) => `- 交给 ${handoff.agentName || handoff.agentId}${handoff.note ? ' · ' + handoff.note : ''}`),
+    ].filter(Boolean).join('\n\n'))].join('\n\n')
+  const name = project.name.replace(/[\\/:*?"<>|]/g, '-') + ' · 进展.md'
+  const result = await dialog.showSaveDialog(window, { title: '导出项目进展', defaultPath: path.join(app.getPath('documents'), name),
+    filters: [{ name: 'Markdown', extensions: ['md'] }] })
+  if (result.canceled || !result.filePath) return false
+  await fs.writeFile(result.filePath, text, { mode: 0o600 })
+  return true
+}
+
 function registerHandlers() {
   async function opened(run) {
     const result = await run.opened
@@ -437,15 +504,25 @@ function registerHandlers() {
     'image-window:source': imageWindows.provideSource,
     'workspace:load': workspace.load,
     'team:load': team.load,
-    'team:save': team.save,
-    'team:remove': team.remove,
+    'team:save': (options) => {
+      if (options?.kind === 'member') throw new Error('人员管理未开放。')
+      return team.save(options)
+    },
+    'team:remove': (options) => {
+      if (options?.kind === 'member') throw new Error('人员管理未开放。')
+      return team.remove(options)
+    },
     'team:launch': (options) => opened(execution.launchAgent(options)),
     'work:load': work.load,
     'work:save': (draft) => work.save(draft),
     'work:enqueue': work.enqueue,
     'work:withdraw': work.withdraw,
+    'work:handoff': work.handoff,
+    'work:stop': execution.stopWork,
     'work:run': (id) => opened(execution.launchWork(id)),
     'work:reveal': (id) => shell.showItemInFolder(work.filename(id)),
+    'project:reveal': (id) => shell.showItemInFolder(team.projectPath(id)),
+    'project:export': (id, record) => exportProject(id, record.window),
     'automation:list': () => webhook.snapshot(automations.load()),
     'automation:save': (draft) => webhook.snapshot(automations.save(draft)),
     'automation:remove': (id) => webhook.snapshot(automations.remove(id)),
@@ -489,8 +566,10 @@ function registerHandlers() {
     'voice:cancel': (_options, record) => voiceOwnerId === record.window.id && voice.cancel(),
     'workflow:save': workspace.saveWorkflow,
     'workflow:remove': workspace.removeWorkflow,
-    'workflow:run': workspace.start,
+    'workflow:run': startLinkedWorkflow,
+    'workflow:suggest': suggestWorkflow,
     'workflow:stop': workspace.stop,
+    'workflow:approve': (options) => workspace.approve(options),
     'host:save': workspace.saveHost,
     'ssh:list-hosts': () => listSshHosts(),
     'ssh:connect': connectSshHost,
@@ -604,16 +683,20 @@ if (!app.requestSingleInstanceLock()) {
       filename: path.join(userData, 'workspace.json'),
       events: (value) => {
         broadcast('workspace:changed', value)
+        workDispatcher?.schedule()
         automations?.observeWorkspace(value)
       },
       contextFor: (id) => team?.load().workspaces.find((item) => item.id === id)?.context || '',
+      resolveAgent: (id) => team?.load().agents.find((agent) => agent.id === id),
+      resolveProject: (id) => team?.load().projects.find((project) => project.id === id),
     })
     team = createLocalTeam({
       filename: path.join(userData, 'team.json'),
       hosts: () => workspace.load().hosts,
       emit: (state) => broadcast('team:changed', state),
-      references: (kind, id) => work.load().items.some((item) => kind === 'project' ? item.projectId === id : item.assignee?.kind === kind && item.assignee.id === id)
-        || automations.load().automations.some((rule) => kind === 'project' ? rule.projectId === id : kind === 'agent' && rule.agentId === id),
+      references: (kind, id) => work?.load().items.some((item) => kind === 'project' ? item.projectId === id : item.assignee?.kind === kind && item.assignee.id === id)
+        || automations?.load().automations.some((rule) => kind === 'project' ? rule.projectId === id : kind === 'agent' && rule.agentId === id)
+        || workspace.load().workflows.some((flow) => kind === 'project' ? flow.projectId === id : kind === 'agent' && flow.tasks.some((task) => task.agentId === id)),
     })
     work = createWorkItems({
       directory: path.join(userData, 'work'),
@@ -626,9 +709,13 @@ if (!app.requestSingleInstanceLock()) {
         automations?.observeWork(value)
       },
     })
-    execution = createTeamExecution({ codex, team, work, workspace })
-    workDispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork })
+    execution = createTeamExecution({ codex, team, work, workspace, prepareWorktree: createTaskWorktree(path.join(userData, 'worktrees')),
+      onAvailable: () => workDispatcher?.schedule() })
+    workDispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock })
     workDispatcher.schedule()
+    workTrackingTimer = setInterval(execution.refreshTracking, 12_000)
+    workTrackingTimer.unref()
+    void execution.refreshTracking()
     webhook = createAutomationWebhook({
       filename: path.join(userData, 'webhook-port'),
       trigger: (id, token) => automations.triggerWebhook(id, token),
@@ -637,14 +724,16 @@ if (!app.requestSingleInstanceLock()) {
     automations = createAutomationScheduler({
       filename: path.join(userData, 'automations.json'),
       launch: execution.launchAutomation,
+      remoteScheduler: createRemoteScheduler({ resolveHost: (id) => workspace.load().hosts.find((host) => host.id === id) }),
       currentWorkspace: workspace.load,
       emit: (state) => broadcast('automation:changed', webhook.snapshot(state)),
     })
     automations.observeWork(work.load())
     automations.observeWorkspace(workspace.load())
     automations.refresh()
+    void automations.refreshRemote()
     webhook.snapshot(automations.load())
-    powerMonitor.on('resume', automations.refresh)
+    powerMonitor.on('resume', () => { automations.refresh(); void automations.refreshRemote(); void execution.refreshTracking() })
     cache = createCache(path.join(app.getPath('userData'), 'cache'))
     downloads = createDownloads({
       codex: {
@@ -696,7 +785,9 @@ if (!app.requestSingleInstanceLock()) {
     webhook?.shutdown()
     automations?.shutdown()
     workDispatcher?.shutdown()
+    clearInterval(workTrackingTimer)
     work?.shutdown()
+    team?.shutdown()
     workspace?.shutdown()
     demo.shutdown?.()
     codex.shutdown()

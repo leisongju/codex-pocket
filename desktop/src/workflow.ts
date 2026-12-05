@@ -11,6 +11,12 @@ export type TaskStatus =
 export interface TaskRun {
   runId?: string
   sessionId?: string
+  executionHostId?: string
+  executionDirectory?: string
+  resultSummary?: string
+  finishedAt?: number
+  workflowRunId?: string
+  awaitingApproval?: boolean
 }
 
 export interface WorkflowTask extends TaskRun {
@@ -22,6 +28,19 @@ export interface WorkflowTask extends TaskRun {
   position?: { x: number; y: number }
   attempts?: number
   error?: string
+  agentId?: string
+  hostId?: string
+  directory?: string
+  model?: string
+  handoff?: 'none' | 'outputs'
+  deliverables?: string[]
+  execution?: 'codex' | 'manual'
+}
+
+export interface WorkflowSource {
+  sessionId?: string
+  hostId: string
+  directory: string
 }
 
 export interface Workflow {
@@ -29,6 +48,116 @@ export interface Workflow {
   name: string
   description?: string
   tasks: WorkflowTask[]
+  source?: WorkflowSource
+  projectId?: string
+  template?: boolean
+}
+
+interface DraftWorkflowInput {
+  text: string
+  source?: WorkflowSource
+  base: Pick<Workflow, 'id' | 'name' | 'projectId'> & {
+    hostId: string
+    directory: string
+    workspaceId?: string
+    concurrency: number
+    createdAt: number
+  }
+}
+
+function draftTasksFromJson(text: string): WorkflowTask[] | undefined {
+  const block = text.match(/^```(?:json|workflow)[ \t]*\r?\n([\s\S]*?)^\s*```[ \t]*$/m)
+  const source = block?.[1] || (text.startsWith('{') && text.endsWith('}') ? text : '')
+  if (!source) return undefined
+  let parsed: unknown
+  try { parsed = JSON.parse(source) } catch { return undefined }
+  if (!parsed || typeof parsed !== 'object' || !('tasks' in parsed) || !Array.isArray(parsed.tasks)) return undefined
+  if (!parsed.tasks.length || parsed.tasks.length > 24) throw new Error('导入的工作流应包含 1 到 24 个任务。')
+  const tasks = parsed.tasks.map((entry: Partial<WorkflowTask>): WorkflowTask => {
+    if (!entry || typeof entry.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(entry.id) ||
+        typeof entry.title !== 'string' || !entry.title.trim() || /[\r\n]/.test(entry.title) ||
+        typeof entry.prompt !== 'string' || !entry.prompt.trim() ||
+        (entry.dependencies !== undefined && (!Array.isArray(entry.dependencies) ||
+          entry.dependencies.some((dependency) => typeof dependency !== 'string')))) {
+      throw new Error('每个工作流任务需要 ID、单行标题、指令和有效的依赖列表。')
+    }
+    const dependencies = [...new Set(entry.dependencies || [])]
+    const deliverables = Array.isArray(entry.deliverables) ? entry.deliverables
+      .filter((value): value is string => typeof value === 'string' && !!value.trim())
+      .map((value) => value.trim().slice(0, 1000)).slice(0, 20) : undefined
+    return {
+      id: entry.id, title: entry.title.trim().slice(0, 80), prompt: entry.prompt.trim(), dependencies,
+      status: dependencies.length ? 'backlog' : 'ready', handoff: 'outputs',
+      ...(deliverables?.length ? { deliverables } : {}),
+      ...(entry.execution === 'manual' ? { execution: 'manual' as const } : {}),
+    }
+  })
+  const [issue] = validateWorkflow(tasks)
+  if (issue) throw new Error(issue.message)
+  return tasks
+}
+
+export function draftWorkflowFromChat({ text, source, base }: DraftWorkflowInput) {
+  const prompt = text.trim()
+  if (!prompt) throw new Error('请输入要整理成工作流的内容。')
+  const imported = draftTasksFromJson(prompt)
+  if (imported) return { ...base, source, tasks: imported }
+
+  const steps = [...prompt.matchAll(/^[ \t]*\d+[.、)][ \t]*(\S[^\r\n]*)$/gm)]
+  const tasks: WorkflowTask[] = steps.length >= 2 && steps.length <= 24
+    ? steps.map((match, index) => {
+      const title = match[1].trim()
+      const continuation = prompt.slice((match.index ?? 0) + match[0].length, steps[index + 1]?.index).trim()
+      return {
+        id: 'step-' + (index + 1),
+        title: title.slice(0, 80),
+        prompt: [title, continuation].filter(Boolean).join('\n\n'),
+        dependencies: index ? ['step-' + index] : [],
+        status: index ? 'backlog' : 'ready',
+        handoff: 'outputs',
+      }
+    })
+    : [{ id: 'step-1', title: '执行会话中的安排', prompt, dependencies: [], status: 'ready', handoff: 'outputs' }]
+  return {
+    ...base,
+    source,
+    description: steps.length >= 2 && steps.length <= 24 ? prompt.slice(0, steps[0].index).trim() || undefined : undefined,
+    tasks,
+  }
+}
+
+export function resetWorkflowTask(task: WorkflowTask): WorkflowTask {
+  return {
+    ...task, status: task.dependencies.length ? 'backlog' : 'ready',
+    error: undefined, runId: undefined, sessionId: undefined, attempts: undefined,
+    resultSummary: undefined, finishedAt: undefined, workflowRunId: undefined,
+    executionHostId: undefined, executionDirectory: undefined, awaitingApproval: undefined,
+  }
+}
+
+export function copyWorkflowFromTemplate<T extends Workflow>(
+  flow: T,
+  options: Partial<Pick<T, 'id' | 'name' | 'template'>> & Partial<DraftWorkflowInput['base']>,
+): T {
+  return {
+    ...flow, template: undefined, projectId: undefined, source: undefined,
+    ...options, tasks: flow.tasks.map(resetWorkflowTask),
+  }
+}
+
+export function workflowTargets(tasks: readonly WorkflowTask[], taskId?: string, resumeDownstream?: boolean) {
+  if (!taskId) return tasks
+  const selected = new Set([taskId])
+  if (resumeDownstream) {
+    let count: number
+    do {
+      count = selected.size
+      for (const task of tasks) {
+        if (task.dependencies.some((dependency) => selected.has(dependency))) selected.add(task.id)
+      }
+    } while (count !== selected.size)
+  }
+  return tasks.filter((task) => selected.has(task.id))
 }
 
 export interface WorkflowIssue {
@@ -157,6 +286,8 @@ interface RunWorkflowOptions {
   signal?: AbortSignal
   taskId?: string
   concurrency?: number
+  workflowRunId?: string
+  resumeDownstream?: boolean
 }
 
 /**
@@ -165,7 +296,7 @@ interface RunWorkflowOptions {
  */
 export async function runWorkflow(
   tasks: readonly WorkflowTask[],
-  { execute, onUpdate, signal = new AbortController().signal, taskId, concurrency }: RunWorkflowOptions,
+  { execute, onUpdate, signal = new AbortController().signal, taskId, concurrency, workflowRunId, resumeDownstream }: RunWorkflowOptions,
 ): Promise<WorkflowTask[]> {
   const [issue] = validateWorkflow(tasks)
   if (issue) throw new Error(issue.message)
@@ -184,7 +315,8 @@ export async function runWorkflow(
       if (task.status !== 'completed') waiting.add(task.id)
     }
   } else {
-    addPrerequisites(taskId)
+    if (!byId.has(taskId)) throw new Error('找不到要运行的任务。')
+    workflowTargets(tasks, taskId, resumeDownstream).forEach((task) => addPrerequisites(task.id))
   }
 
   const active = new Map<string, Promise<void>>()
@@ -199,7 +331,7 @@ export async function runWorkflow(
   }
 
   if (waiting.size) {
-    for (const id of waiting) patch(id, { status: 'queued', error: undefined })
+    for (const id of waiting) patch(id, { status: 'queued', error: undefined, finishedAt: undefined, workflowRunId })
     onUpdate(snapshot())
   }
 
@@ -209,6 +341,9 @@ export async function runWorkflow(
       status: 'running',
       attempts: (task.attempts ?? 0) + 1,
       runId: undefined,
+      resultSummary: undefined,
+      finishedAt: undefined,
+      awaitingApproval: undefined,
     })
     onUpdate(snapshot())
     try {
@@ -217,11 +352,11 @@ export async function runWorkflow(
         patch(id, update)
         onUpdate(snapshot())
       })
-      patch(id, { ...run, status: signal.aborted ? 'cancelled' : 'completed' })
+      patch(id, { ...run, status: signal.aborted ? 'cancelled' : 'completed', finishedAt: Date.now(), awaitingApproval: undefined })
     } catch (error) {
       patch(id, signal.aborted
-        ? { status: 'cancelled' }
-        : { status: 'failed', error: error instanceof Error ? error.message : String(error) })
+        ? { status: 'cancelled', finishedAt: Date.now(), awaitingApproval: undefined }
+        : { status: 'failed', error: error instanceof Error ? error.message : String(error), finishedAt: Date.now(), awaitingApproval: undefined })
     }
     onUpdate(snapshot())
   }
@@ -229,7 +364,7 @@ export async function runWorkflow(
   while (waiting.size || active.size) {
     let changed = false
     if (signal.aborted) {
-      for (const id of waiting) patch(id, { status: 'cancelled' })
+      for (const id of waiting) patch(id, { status: 'cancelled', finishedAt: Date.now() })
       changed = waiting.size > 0
       waiting.clear()
     }
@@ -240,7 +375,7 @@ export async function runWorkflow(
       const readiness = getReadiness(task, byId)
       if (readiness.blocking.length) {
         const names = readiness.blocking.map(({ title }) => title).join('、')
-        patch(id, { status: 'blocked', error: `等待前置任务「${names}」成功。` })
+        patch(id, { status: 'blocked', error: `等待前置任务「${names}」成功。`, finishedAt: Date.now() })
         waiting.delete(id)
         changed = true
         continue
@@ -248,7 +383,7 @@ export async function runWorkflow(
       if (!readiness.ready || active.size >= limit) continue
       waiting.delete(id)
       if (!task.prompt.trim()) {
-        patch(id, { status: 'failed', error: '请先填写 Codex 任务指令。' })
+        patch(id, { status: 'failed', error: '请先填写 Codex 任务指令。', finishedAt: Date.now() })
         changed = true
         continue
       }

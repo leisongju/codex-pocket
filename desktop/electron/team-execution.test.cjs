@@ -6,6 +6,25 @@ const test = require('node:test')
 const { createLocalTeam } = require('./local-team.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
+const { createCodexRuntime } = require('../runtime/codex.cjs')
+
+function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-team-attempt-'))
+  const host = { id: 'fixture', name: 'Fixture SSH', alias: 'fixture', cwd: '/remote/project' }
+  const workspace = { load: () => ({ hosts: [host] }) }
+  const hosts = () => workspace.load().hosts
+  const team = createLocalTeam({ filename: path.join(root, 'team.json'), hosts, emit: () => {} })
+  const openWork = () => createWorkItems({
+    directory: path.join(root, 'work'), getTeam: team.load, getHosts: hosts, events: () => {},
+  })
+  for (const [id, name] of [['author', '编写'], ['reviewer', '复核']]) {
+    team.save({ kind: 'agent', record: {
+      id, workspaceId: 'personal', hostId: host.id, directory: host.cwd, name, instructions: name + '角色指令。',
+    } })
+  }
+  const remove = () => { team.shutdown(); fs.rmSync(root, { recursive: true, force: true }) }
+  return { openWork, host, team, workspace, remove }
+}
 
 test('Markdown tasks follow native Codex state and preserve links and workspace assignments', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-team-test-'))
@@ -55,6 +74,176 @@ test('Markdown tasks follow native Codex state and preserve links and workspace 
     finally { reopened.shutdown() }
   } finally {
     work.shutdown()
+    team.shutdown()
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('review preserves every attempt and a handoff opens a fresh native session with prior context', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  let work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const calls = []
+  const codex = {
+    startRun(options, emit) {
+      const id = 'run-' + (calls.length + 1)
+      const sessionId = options.sessionId || 'session-' + id
+      const turnId = 'turn-' + id
+      let finish
+      const completion = new Promise((resolve) => { finish = resolve })
+      calls.push({ options, id, sessionId, turnId, finish })
+      queueMicrotask(() => {
+        emit({ type: 'thread', runId: id, sessionId, thread: { cwd: options.cwd } })
+        emit({ type: 'status', status: 'running', runId: id, sessionId, turnId })
+      })
+      return { id, completion }
+    },
+  }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const task = work.save({
+    workspaceId: 'personal', title: '比较评测结果', description: '从基线确认差异。',
+    assignee: { kind: 'agent', id: 'author' }, acceptance: '列出评测版本和指标。',
+    sourceSessionId: 'source-session', sourceHostId: host.id, reuseSourceSession: true,
+  })
+  const first = execution.launchWork(task.id)
+  assert.throws(() => work.handoff({ id: task.id, agentId: 'reviewer' }), /停止当前执行/)
+  assert.equal((await first.opened).sessionId, 'source-session')
+  assert.match(calls[0].options.prompt, /编写角色指令/)
+  assert.match(calls[0].options.prompt, /列出评测版本和指标/)
+  calls[0].finish({ status: 'succeeded', sessionId: 'source-session', turnId: calls[0].turnId, output: '  基线准确率 90%。  ' })
+  await first.completion
+  const awaiting = work.get(task.id)
+  assert.equal(awaiting.status, 'review')
+  assert.equal(awaiting.completedAt, undefined)
+  assert.equal(awaiting.summary, '基线准确率 90%。')
+  assert.equal(awaiting.attempts[0].turnId, 'turn-run-1')
+  assert.equal(awaiting.attempts[0].status, 'succeeded')
+  assert.equal(awaiting.attempts[0].summary, awaiting.summary)
+
+  const assigned = work.handoff({ id: task.id, agentId: 'reviewer', note: '独立检查差异。' })
+  assert.equal(assigned.status, 'queued')
+  assert.ok(assigned.dispatchRequestedAt)
+  assert.equal(assigned.sessionId, undefined)
+  assert.equal(assigned.reuseSourceSession, undefined)
+  assert.deepEqual(assigned.attempts, awaiting.attempts)
+  assert.deepEqual({ ...assigned.handoffs[0], at: 0 }, {
+    agentId: 'reviewer', agentName: '复核', fromAgentId: 'author', sessionId: 'source-session',
+    hostId: host.id, note: '独立检查差异。', summary: awaiting.summary, at: 0,
+  })
+  const second = execution.launchWork(task.id)
+  const opened = await second.opened
+  assert.equal(calls[1].options.sessionId, undefined)
+  assert.equal(opened.sessionId, 'session-run-2')
+  assert.match(calls[1].options.prompt, /复核角色指令/)
+  assert.match(calls[1].options.prompt, /交接\n\n独立检查差异。\n\n基线准确率 90%。/)
+  calls[1].finish({ status: 'succeeded', sessionId: opened.sessionId, turnId: calls[1].turnId, output: '复核通过。' })
+  await second.completion
+  const updated = work.get(task.id)
+  assert.equal(updated.status, 'review')
+  assert.equal(updated.summary, '复核通过。')
+  assert.deepEqual(updated.attempts.map(({ agentId, sessionId, turnId, summary }) => [agentId, sessionId, turnId, summary]), [
+    ['author', 'source-session', 'turn-run-1', '基线准确率 90%。'],
+    ['reviewer', 'session-run-2', 'turn-run-2', '复核通过。'],
+  ])
+  assert.deepEqual(new Set(team.load().runs.map(({ agentId }) => agentId)), new Set(['author', 'reviewer']))
+  assert.match(fs.readFileSync(work.filename(task.id), 'utf8'), /## 验收要求[\s\S]+## 结论与交付[\s\S]+## 交接/)
+  const accepted = work.save({ id: task.id, status: 'done' })
+  assert.ok(accepted.completedAt)
+  work.shutdown()
+  work = openWork()
+  assert.deepEqual(work.get(task.id).attempts, JSON.parse(JSON.stringify(updated.attempts)))
+  assert.deepEqual(work.get(task.id).handoffs, updated.handoffs)
+  assert.equal(work.get(task.id).status, 'done')
+})
+
+test('restart reattaches the exact saved Codex turn and leaves unrelated active turns alone', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const sessionId = 'shared-session'
+  const turnId = 'owned-turn'
+  const runId = 'saved-run'
+  let work = openWork()
+  const item = work.save({ workspaceId: 'personal', title: '恢复评测', reviewRequired: true,
+    assignee: { kind: 'agent', id: 'reviewer' } })
+  work.save({ id: item.id, status: 'running', runId, sessionId, sessionHostId: host.id,
+    attempts: [{ id: runId, startedAt: Date.now(), agentId: 'reviewer', status: 'running', sessionId, turnId, hostId: host.id }],
+  }, true)
+  team.recordRun({ id: runId, workspaceId: 'personal', agentId: 'reviewer', hostId: host.id,
+    status: 'interrupted', sessionId, startedAt: Date.now() })
+  work.shutdown()
+  work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const turnRequests = []
+  const itemRequests = []
+  const interrupts = []
+  let ownedStatus
+  const codex = createCodexRuntime({
+    connect: async (alias) => {
+      assert.equal(alias, host.alias)
+      return {
+        mode: 'shared',
+        async request(method, params) {
+          assert.equal(params.threadId, sessionId)
+          if (method === 'thread/read') return { thread: { id: sessionId, cwd: host.cwd, status: { type: 'active' } } }
+          if (method === 'thread/turns/list') {
+            const unrelated = { id: 'unrelated-turn', status: ownedStatus === 'inProgress' ? 'completed' : 'inProgress', items: [] }
+            turnRequests.push(params)
+            if (!params.cursor) return { data: [unrelated], nextCursor: 'earlier-turns' }
+            return { data: ownedStatus ? [{ id: turnId, status: ownedStatus, items: [] }] : [] }
+          }
+          if (method === 'thread/items/list') {
+            itemRequests.push(params)
+            if (!params.cursor) return { data: [{ turnId: 'unrelated-turn',
+              item: { id: 'unrelated-output', type: 'agentMessage', phase: 'final_answer', text: '另一轮执行的输出。' },
+            }], nextCursor: 'earlier-items' }
+            return { data: [{ turnId, item: { id: 'output', type: 'agentMessage', phase: 'final_answer', text: ' 原执行评测成功。 ' } }] }
+          }
+          if (method === 'turn/interrupt') { interrupts.push(params.turnId); return {} }
+          assert.fail('Unexpected native method ' + method)
+        },
+        close() {},
+      }
+    },
+  })
+  context.after(() => codex.shutdown())
+  const execution = createTeamExecution({ codex, work, team, workspace })
+  host.maxConcurrent = 1
+  const sameAgent = work.save({ workspaceId: 'personal', title: '同一 Agent 的后续工作',
+    assignee: { kind: 'agent', id: 'reviewer' } })
+  const sameHost = work.save({ workspaceId: 'personal', title: '不同 Agent 使用同一执行环境',
+    assignee: { kind: 'agent', id: 'author' } })
+  const assertReservations = () => {
+    assert.equal(execution.dispatchBlock(sameAgent), '等待所选 Agent 空闲')
+    assert.equal(execution.dispatchBlock(sameHost), '等待执行环境的并发名额')
+  }
+  assert.equal(work.get(item.id).tracking, 'reconnecting')
+  assertReservations()
+  await execution.refreshTracking()
+  assert.equal(work.get(item.id).status, 'running')
+  assert.equal(work.get(item.id).tracking, 'reconnecting')
+  assert.ok(turnRequests.some((params) => params.cursor === 'earlier-turns'))
+  assert.equal(await execution.stopWork(item.id), false)
+  assert.deepEqual(interrupts, [])
+  assert.deepEqual(itemRequests, [])
+
+  ownedStatus = 'inProgress'
+  await execution.refreshTracking()
+  assert.equal(work.get(item.id).tracking, 'monitoring')
+  assertReservations()
+  assert.deepEqual(itemRequests, [])
+
+  ownedStatus = 'completed'
+  await execution.refreshTracking()
+  const resumed = work.get(item.id)
+  assert.equal(resumed.status, 'review')
+  assert.equal(resumed.tracking, undefined)
+  assert.equal(resumed.attempts[0].id, runId)
+  assert.equal(resumed.attempts[0].turnId, turnId)
+  assert.equal(resumed.attempts[0].status, 'succeeded')
+  assert.equal(resumed.summary, '原执行评测成功。')
+  assert.equal(resumed.attempts[0].summary, resumed.summary)
+  assert.ok(itemRequests.some((params) => params.cursor === 'earlier-items'))
+  assert.equal(execution.dispatchBlock(sameAgent), undefined)
+  assert.equal(execution.dispatchBlock(sameHost), undefined)
+  assert.equal(team.load().runs.find((run) => run.id === runId).status, 'succeeded')
+  assert.deepEqual(interrupts, [])
 })

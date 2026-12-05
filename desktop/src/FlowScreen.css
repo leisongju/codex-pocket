@@ -80,6 +80,12 @@
 
 .workflow-meta > span { min-width: 0; gap: 6px; white-space: nowrap; }
 .workflow-meta > span > svg { color: var(--subtle); }
+.workflow-meta > .button { flex: 0 0 auto; }
+.flow-task-settings > summary { color: var(--muted); cursor: pointer; padding-block: 4px; }
+.flow-task-settings > .form-stack { margin-top: 8px; }
+.flow-artifact-link { max-width: 100%; justify-content: flex-start; margin-block: 3px; }
+.flow-artifact-link > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-artifact-link > svg { flex: 0 0 auto; }
 .workflow-host { max-width: 28%; }
 .workflow-host > span,
 .workflow-directory > span { overflow: hidden; text-overflow: ellipsis; }

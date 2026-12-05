@@ -21,16 +21,41 @@ function workspaceOwner(workspaceId) {
   return { id: workspaceId + '-owner', workspaceId, name: '我', role: 'owner' }
 }
 
-function atomicJson(filename, value) {
+function atomicText(filename, content) {
   fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
   const temporary = filename + '.' + randomUUID() + '.tmp'
   try {
-    fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+    fs.writeFileSync(temporary, content, { mode: 0o600, flag: 'wx' })
     fs.renameSync(temporary, filename)
   } finally { fs.rmSync(temporary, { force: true }) }
 }
 
+function atomicJson(filename, value) { atomicText(filename, JSON.stringify(value, null, 2) + '\n') }
+
+const goalBoundary = '\n<!-- codex-pocket-project-goal -->\n'
+
+function projectMarkdown(project) {
+  const { name, description, goal, ...metadata } = project
+  return `---\n${JSON.stringify({ format: 'codex-pocket-project/v1', ...metadata }, null, 2)}\n---\n\n# ${name}\n\n${description || ''}\n` +
+    (goal ? `${goalBoundary}\n## 项目目标\n\n${goal}\n` : '')
+}
+
+function parseProject(source, id) {
+  const normalized = source.replaceAll('\r\n', '\n')
+  const end = normalized.indexOf('\n---\n', 4)
+  if (!normalized.startsWith('---\n') || end < 0) throw new Error('项目文件缺少文件头。')
+  const { format, ...metadata } = JSON.parse(normalized.slice(4, end))
+  const match = /^# ([^\n]+)\n*([\s\S]*)$/.exec(normalized.slice(end + 5).trimStart())
+  if (id !== metadata.id || format !== 'codex-pocket-project/v1' || !match) throw new Error('项目 Markdown 格式无效。')
+  const [description, goal] = match[2].split(goalBoundary)
+  return { ...metadata, name: match[1].trim(), description: description.trim(),
+    goal: goal?.replace(/^\s*## 项目目标\s*/, '').trim() || undefined }
+}
+
 function createLocalTeam({ filename, hosts, emit, references = () => false }) {
+  const projectsDirectory = path.join(path.dirname(filename), 'projects')
+  fs.mkdirSync(projectsDirectory, { recursive: true, mode: 0o700 })
+  const projectPath = (id) => path.join(projectsDirectory, identifier(id) + '.md')
   let initial
   try { initial = JSON.parse(fs.readFileSync(filename, 'utf8')) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
@@ -43,10 +68,47 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     run.status = 'interrupted'
     run.finishedAt = Date.now()
   }
-  atomicJson(filename, data)
+  for (const project of data.projects || []) {
+    if (!fs.existsSync(projectPath(project.id))) atomicText(projectPath(project.id), projectMarkdown(project))
+  }
+  const diskProjects = new Map()
+  function reloadProjects() {
+    const next = []
+    for (const entry of fs.readdirSync(projectsDirectory, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+      const id = entry.name.slice(0, -3)
+      try {
+        const source = fs.readFileSync(projectPath(id), 'utf8')
+        const project = parseProject(source, id)
+        if (!data.workspaces.some((scope) => scope.id === project.workspaceId)) continue
+        diskProjects.set(id, source)
+        next.push(project)
+      } catch (error) {
+        const previous = data.projects.find((project) => project.id === id)
+        if (previous) next.push(previous)
+        console.warn('Could not reload project Markdown:', error.message)
+      }
+    }
+    const changed = JSON.stringify(next) !== JSON.stringify(data.projects)
+    data.projects = next
+    return changed
+  }
+  reloadProjects()
+  const persistTeam = () => {
+    const { projects: _projects, ...state } = data
+    atomicJson(filename, state)
+  }
+  persistTeam()
+  let reloadTimer
+  const watcher = fs.watch(projectsDirectory, (_event, name) => {
+    if (name && !String(name).endsWith('.md')) return
+    clearTimeout(reloadTimer)
+    reloadTimer = setTimeout(() => { if (reloadProjects()) emit(data) }, 150)
+  })
+  watcher.unref()
 
   function publish() {
-    atomicJson(filename, data)
+    persistTeam()
     emit(data)
     return data
   }
@@ -55,7 +117,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     const collection = collections[kind]
     if (!collection || !record) throw new Error('无法保存此记录。')
     const id = identifier(record.id)
-    const name = label(record.name)
+    const name = label(record.name).replace(/[\r\n]+/g, ' ')
     if (!name) throw new Error('请输入名称。')
     const prior = data[collection].find((item) => item.id === id)
     const description = label(record.description, 12000)
@@ -75,19 +137,37 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
       const base = { id, workspaceId, name }
       if (kind === 'agent' || kind === 'project') {
         const hostId = identifier(record.hostId)
-        if (!hosts().some((host) => host.id === hostId)) throw new Error('请选择有效的执行环境。')
+        const host = hosts().find((entry) => entry.id === hostId)
+        if (!host) throw new Error('请选择有效的执行环境。')
         const directory = label(record.directory, 3000)
-        if (directory && !path.isAbsolute(directory)) throw new Error('请输入绝对项目路径。')
+        if (directory && !(host.alias ? path.posix : path).isAbsolute(directory)) throw new Error('请输入绝对项目路径。')
         if (kind === 'project') {
           const color = /^#[0-9a-f]{6}$/i.test(record.color) ? record.color : undefined
-          result = { ...base, description, hostId, directory, color }
+          const environments = (Array.isArray(record.environments) ? record.environments : []).map((entry) => {
+            const profile = hosts().find((item) => item.id === entry.hostId)
+            const folder = label(entry.directory, 3000)
+            if (!profile || !(profile.alias ? path.posix : path).isAbsolute(folder)) throw new Error('备用目录必须使用有效环境和绝对路径。')
+            return { hostId: profile.id, directory: folder }
+          }).filter((entry, i, entries) => entries.findIndex((other) => other.hostId === entry.hostId && other.directory === entry.directory) === i)
+          const defaultAgentId = record.defaultAgentId || undefined
+          if (defaultAgentId && !data.agents.some((agent) => agent.id === defaultAgentId && agent.workspaceId === workspaceId)) {
+            throw new Error('默认 Agent 必须属于当前工作区。')
+          }
+          result = { ...base, description, hostId, directory, color, defaultAgentId, goal: label(record.goal, 24000) || undefined,
+            dueAt: Number.isSafeInteger(record.dueAt) && record.dueAt > 0 ? record.dueAt : undefined,
+            maxConcurrent: Number.isSafeInteger(record.maxConcurrent) && record.maxConcurrent >= 1 && record.maxConcurrent <= 64 ? record.maxConcurrent : undefined,
+            environments: environments.length ? environments : undefined }
         } else {
           const ownerId = record.ownerId || prior?.ownerId || workspaceOwner(workspaceId).id
           if (!data.members.some((member) => member.id === ownerId && member.workspaceId === workspaceId)) {
             throw new Error('智能体所有者必须是当前工作区成员。')
           }
+          const projectId = record.projectId || undefined
+          if (projectId && !data.projects.some((project) => project.id === projectId && project.workspaceId === workspaceId)) {
+            throw new Error('Agent 项目必须属于当前工作区。')
+          }
           result = { ...base, description, hostId, directory, role: label(record.role), instructions: label(record.instructions, 30000),
-            model: label(record.model) || undefined, ownerId }
+            model: label(record.model) || undefined, ownerId, projectId }
         }
       } else if (kind === 'squad') {
         const leadId = identifier(record.leadId)
@@ -101,6 +181,15 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
         if (!roles.has(role)) throw new Error('请选择有效的成员角色。')
         result = { ...base, role, email: label(record.email, 250) || undefined }
       }
+    }
+    if (kind === 'project') {
+      const destination = projectPath(id)
+      if (fs.existsSync(destination) && fs.readFileSync(destination, 'utf8') !== diskProjects.get(id)) {
+        throw new Error('项目 Markdown 已在外部更新，请重新打开项目后保存。')
+      }
+      const source = projectMarkdown(result)
+      atomicText(destination, source)
+      diskProjects.set(id, source)
     }
     const index = data[collection].findIndex((item) => item.id === id)
     if (index === -1) {
@@ -117,9 +206,14 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     if (!row) return data
     if (kind === 'workspace') throw new Error('工作区资料应先迁移后再移除。')
     if (kind === 'member' && row.id === workspaceOwner(row.workspaceId).id) throw new Error('工作区的当前用户不能移除。')
-    if ((kind === 'agent' && data.squads.some((squad) => squad.agentIds.includes(id)))
+    if ((kind === 'agent' && (data.squads.some((squad) => squad.agentIds.includes(id)) || data.projects.some((project) => project.defaultAgentId === id)))
+        || (kind === 'project' && data.agents.some((agent) => agent.projectId === id))
         || (kind === 'member' && data.agents.some((agent) => agent.ownerId === id)) || references(kind, id)) {
       throw new Error('此记录仍用于小队、任务或自动化。请先更换关联。')
+    }
+    if (kind === 'project') {
+      fs.rmSync(projectPath(id), { force: true })
+      diskProjects.delete(id)
     }
     data[collection] = data[collection].filter((item) => item.id !== id)
     return publish()
@@ -144,15 +238,16 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     const folder = canonical(directory)
     const name = paths.basename(folder)
     if (!name || !paths.isAbsolute(folder)) return
-    const existing = data.projects.find((project) => project.workspaceId === workspaceId && project.hostId === hostId &&
-      project.directory && canonical(project.directory) === folder)
+    const existing = data.projects.find((project) => project.workspaceId === workspaceId && [project, ...(project.environments || [])]
+      .some((entry) => entry.hostId === hostId && entry.directory && canonical(entry.directory) === folder))
     if (existing) return existing.id
     const id = randomUUID()
     save({ kind: 'project', record: { id, workspaceId, hostId, directory: folder, name } })
     return id
   }
 
-  return { load: () => data, save, remove, recordRun, projectForDirectory }
+  return { load: () => data, save, remove, recordRun, projectForDirectory, projectPath, projectMarkdown,
+    shutdown() { clearTimeout(reloadTimer); watcher.close() } }
 }
 
 module.exports = { createLocalTeam, workspaceOwner }

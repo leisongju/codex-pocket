@@ -16,28 +16,50 @@ function assertTitle(value) {
   }
 }
 
-function workflowMetadata({ id, hostId, directory, concurrency, createdAt, workspaceId }) {
+function workflowMetadata({ id, hostId, directory, concurrency, createdAt, workspaceId, projectId, source, template }) {
   assertId(id)
   if (typeof hostId !== 'string' || !hostId || typeof directory !== 'string' ||
       !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8 || !Number.isFinite(createdAt)) {
     throw new Error('工作流的执行环境、目录、并行数或创建时间无效。')
   }
   if (workspaceId !== undefined) assertId(workspaceId)
-  return { id, hostId, directory, concurrency, createdAt, ...(workspaceId ? { workspaceId } : {}) }
+  if (projectId !== undefined) assertId(projectId)
+  if (source !== undefined && (typeof source?.hostId !== 'string' || !source.hostId ||
+      typeof source.directory !== 'string' || (source.sessionId !== undefined && typeof source.sessionId !== 'string'))) {
+    throw new Error('来源会话格式无效。')
+  }
+  return {
+    id, hostId, directory, concurrency, createdAt, workspaceId, projectId, template: template === true || undefined,
+    source: source && { hostId: source.hostId, directory: source.directory, sessionId: source.sessionId },
+  }
 }
 
-function taskMetadata({ id, dependencies, position, status }) {
+function taskMetadata({ id, dependencies, position, status, agentId, hostId, directory, model, handoff, deliverables, execution }) {
   assertId(id)
   if (!Array.isArray(dependencies)) throw new Error('任务依赖应为 ID 列表。')
   dependencies.forEach(assertId)
   if (position !== undefined && (!Number.isFinite(position?.x) || !Number.isFinite(position?.y))) {
     throw new Error('任务坐标无效。')
   }
+  for (const setting of [agentId, hostId, directory, model]) {
+    if (setting !== undefined && (typeof setting !== 'string' || !setting.trim() || /[\r\n\0]/.test(setting))) {
+      throw new Error('任务的执行配置应为一行文字。')
+    }
+  }
+  if (handoff !== undefined && handoff !== 'none' && handoff !== 'outputs') {
+    throw new Error('任务的交接方式无效。')
+  }
+  if (execution !== undefined && execution !== 'codex' && execution !== 'manual') throw new Error('任务执行方式无效。')
+  if (deliverables !== undefined && (!Array.isArray(deliverables) || deliverables.length > 20 ||
+      deliverables.some((file) => typeof file !== 'string' || !file.trim() || file.length > 1024 || /[\r\n\0]/.test(file)))) {
+    throw new Error('交付文件应为路径列表，每个任务最多 20 个。')
+  }
   return {
     id,
     dependencies,
     position: position && { x: position.x, y: position.y },
     status: status === 'ready' || status === 'backlog' ? status : dependencies.length ? 'backlog' : 'ready',
+    agentId, hostId, directory, model, handoff, deliverables, execution,
   }
 }
 

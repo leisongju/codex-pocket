@@ -1,6 +1,6 @@
 import {
   ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
-  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, ImagePlus, Info, ListPlus, LoaderCircle, MessageSquare,
+  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, ListPlus, LoaderCircle, MessageSquare,
   ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Plus, Search, ShieldCheck, Square, Target, Terminal, X, Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent } from 'react'
@@ -70,6 +70,7 @@ type SessionsProps = {
   onCatalogNew?: () => void
   onToggleSidebar?: () => void
   onCreateWork?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
+  onCreateWorkflow?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
 }
 type NativeModel = Awaited<ReturnType<typeof pocket.listModels>>[number]
 type QueueItem = { id: string; text: string; attachmentCount: number; uncertain?: boolean }
@@ -611,7 +612,7 @@ export default function Sessions(props: SessionsProps) {
 
 function HostSessions({
   host, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork,
+  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
   const scope = sessionScope(host, paneId)
@@ -1150,6 +1151,19 @@ function HostSessions({
     void createWorkFromDraft(task ? task[1] || '' : draft, Boolean(task))
   }
 
+  async function createWorkflow(text: string, clearCommand = false) {
+    if (!onCreateWorkflow || openingWork.current) return
+    const threadId = selection.current
+    setChatError('')
+    openingWork.current = true
+    setWorkComposerBusy(true)
+    try {
+      const saved = await onCreateWorkflow({ text, directory: cwd, threadId: threadId || undefined })
+      if (saved && clearCommand) setDrafts((previous) => previous[draftKey] === draft ? { ...previous, [draftKey]: '' } : previous)
+    } catch (error) { if (selection.current === threadId) setChatError(errorText(error)) }
+    finally { openingWork.current = false; setWorkComposerBusy(false) }
+  }
+
   async function updateSettings(fields: { model?: string; effort?: string; tier?: string }) {
     if (!selectedId || !canTune) return
     const id = selectedId
@@ -1189,6 +1203,10 @@ function HostSessions({
       await createWorkFromDraft(command?.[2] || '', true)
       return
     }
+    if (name === 'workflow' && onCreateWorkflow) {
+      await createWorkflow(command?.[2] || '', true)
+      return
+    }
     if (name === 'compact') {
       if (command?.[2]) setChatError('/compact 无需参数。')
       else if (await compact()) setDrafts(previous => previous[draftKey] === draft ? { ...previous, [draftKey]: '' } : previous)
@@ -1201,7 +1219,7 @@ function HostSessions({
     }
     if (command) {
       if (name === 'help') setDraft('')
-      setNotice(onCreateWork ? '可用指令包括 /goal、/compact 和 /task。/task 后可附上任务描述。' : '可用指令包括 /goal、/goal 目标内容 和 /compact。')
+      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容 和 /compact。')
       return
     }
     if (!cwd && !selectedId) { openDialog('directory', directory); return }
@@ -1571,7 +1589,7 @@ function HostSessions({
               aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)} onContextMenu={event => showThreadActions(event, item)}
               draggable={externalCatalog} onDragStart={event => {
                 event.dataTransfer.effectAllowed = 'copy'
-                event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '' }))
+                event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: host.id }))
               }}>
               <MessageSquare size={15} /><span>{item.title}</span>{isActive(item.status) ? <span className="session-active-dot" title="进行中" /> : <small>{threadTime(item.updatedAt)}</small>}
             </button>)}
@@ -1746,6 +1764,8 @@ function HostSessions({
               title="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /> Goal</button>
             {onCreateWork && <button type="button" className="session-task-button" title="创建任务" aria-label="创建任务"
               disabled={workComposerBusy} onClick={openWorkComposer}><ClipboardPlus size={15} /><span>创建任务</span></button>}
+            {onCreateWorkflow && <button type="button" className="session-icon-button" title="从草稿拟工作流" aria-label="从草稿拟工作流"
+              disabled={workComposerBusy || !draft.trim()} onClick={() => { const command = /^\/workflow\s+([\s\S]+)$/i.exec(draft.trim()); void createWorkflow(command?.[1] || draft.trim(), !!command) }}><GitBranch size={15} /></button>}
             <span className="session-composer-divider" />
             <label className="session-select" title="模型"><Cpu size={14} /><select aria-label="模型" value={modelValue} disabled={!models.length || !canTune}
               onChange={event => chooseModel(event.target.value)}>

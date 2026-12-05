@@ -79,6 +79,15 @@ async function sshTarget(host, config = {}) {
   };
 }
 
+async function runSshScript(host, script, argv = [], options = {}) {
+  const target = await sshTarget(normalizeHost(host), options);
+  const command = ['sh', '-c', script, 'codex-pocket', ...argv].map(shellWord).join(' ');
+  const { stdout } = await execFileAsync(target.command, [...target.args, command], {
+    timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, ...options,
+  });
+  return stdout;
+}
+
 const remoteFileGuard = [
     'file=$(realpath "$2") || exit 2',
     'if [ ! -f "$file" ]; then printf "%s\\n" "The remote path does not point to a file." >&2; exit 4; fi',
@@ -481,5 +490,5 @@ class CodexConnection {
 module.exports = {
   CodexConnection, commandFor, normalizeHost, versionFor, runCodexCommand,
   readRemoteFile, remoteFileInfo, streamRemoteFile, readRemoteRolloutTail,
-  resolveSshExecutable, resolveWindowsCodex,
+  resolveSshExecutable, resolveWindowsCodex, runSshScript,
 };

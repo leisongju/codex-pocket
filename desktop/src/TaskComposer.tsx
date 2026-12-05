@@ -3,6 +3,7 @@ import { ChevronRight, Folder, LoaderCircle, Server, SlidersHorizontal, Terminal
 import { Dialog, errorText } from './components'
 import { basename } from './desktop'
 import type { HostProfile, LocalProject, TeamData, WorkAssignee, WorkDraft, WorkPriority, WorkStatus } from './desktop'
+import { taskDueAt } from './workDates'
 import './TaskComposer.css'
 
 export interface TaskComposerSeed {
@@ -11,6 +12,10 @@ export interface TaskComposerSeed {
   directory?: string
   projectId?: string
   status?: WorkStatus
+  parentId?: string
+  sourceSessionId?: string
+  sourceHostId?: string
+  sourceDirectory?: string
 }
 
 interface TaskComposerProps {
@@ -33,11 +38,12 @@ const priorities: Record<WorkPriority, string> = { none: '无优先级', low: '�
 function initialLocation(seed: TaskComposerSeed, hosts: HostProfile[], projects: LocalProject[]): TaskLocation {
   const project = projects.find(({ id }) => id === seed.projectId)
   const host = hosts.find(({ id }) => id === (seed.hostId ?? project?.hostId))
-  const matchedProject = project?.hostId === host?.id ? project : undefined
+  const defaultDirectory = project?.hostId === host?.id ? project?.directory
+    : project?.environments?.find(({ hostId }) => hostId === host?.id)?.directory
   return {
     hostId: host?.id ?? '',
-    directory: seed.directory || matchedProject?.directory || host?.cwd || '',
-    projectId: matchedProject?.id ?? '',
+    directory: seed.directory || defaultDirectory || host?.cwd || '',
+    projectId: project?.id ?? '',
   }
 }
 
@@ -55,34 +61,40 @@ function assignmentKey(assignee: WorkAssignee) {
 
 export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit }: TaskComposerProps) {
   const projects = team.projects.filter((project) => project.workspaceId === workspaceId)
-  const members = team.members.filter((member) => member.workspaceId === workspaceId)
   const agents = team.agents.filter((agent) => agent.workspaceId === workspaceId)
   const squads = team.squads.filter((squad) => squad.workspaceId === workspaceId)
   const groups = [
     { label: '智能体', kind: 'agent', entries: agents },
     { label: '小队', kind: 'squad', entries: squads },
-    { label: '成员', kind: 'member', entries: members },
   ] as const
 
   const [text, setText] = useState(seed.text ?? '')
   const [title, setTitle] = useState('')
   const [location, setLocation] = useState(() => initialLocation(seed, hosts, projects))
-  const [assignment, setAssignment] = useState('')
+  const [assignment, setAssignment] = useState<string>()
   const [priority, setPriority] = useState<WorkPriority>('normal')
+  const [due, setDue] = useState('')
+  const [acceptance, setAcceptance] = useState('')
+  const [reviewRequired, setReviewRequired] = useState(false)
+  const [isolate, setIsolate] = useState(false)
+  const [reuseSource, setReuseSource] = useState(false)
   const [busy, setBusy] = useState<'dispatch' | 'save'>()
   const [error, setError] = useState('')
   const submitting = useRef(false)
   const host = hosts.find(({ id }) => id === location.hostId)
   const project = projects.find(({ id }) => id === location.projectId)
-  const directory = location.directory.trim() || project?.directory || host?.cwd || ''
+  const directory = location.directory.trim() || host?.cwd || ''
   const inferredTitle = text.trim() ? titleFromText(text) : ''
   const status = seed.status ?? 'queued'
+  const inheritedAssignment = project?.defaultAgentId ? 'agent:' + project.defaultAgentId : ''
   const assignee = groups.flatMap(({ kind, entries }) => entries.map(({ id }) => ({ kind, id })))
-    .find((candidate) => assignmentKey(candidate) === assignment)
-  const canDispatch = status === 'queued' && assignee?.kind !== 'member'
+    .find((candidate) => assignmentKey(candidate) === (assignment ?? inheritedAssignment))
+  const canDispatch = status === 'queued'
+  const sourceCompatible = !!seed.sourceSessionId && seed.sourceHostId === host?.id && !isolate
 
   function chooseProject(id: string) {
     const selected = projects.find((entry) => entry.id === id)
+    setAssignment(undefined)
     setLocation((previous) => {
       if (!selected) return { ...previous, projectId: '' }
       const nextHost = hosts.find((entry) => entry.id === selected.hostId)
@@ -98,8 +110,9 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
     const next = hosts.find((entry) => entry.id === id)
     setLocation((previous) => {
       if (previous.hostId === id) return previous
-      const matching = projects.find((entry) => entry.id === previous.projectId && entry.hostId === id)
-      return { hostId: id, projectId: matching?.id ?? '', directory: matching?.directory || next?.cwd || '' }
+      const configured = project?.hostId === id ? project?.directory
+        : project?.environments?.find(({ hostId }) => hostId === id)?.directory
+      return { ...previous, hostId: id, directory: configured || next?.cwd || '' }
     })
   }
 
@@ -132,6 +145,15 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
         hostId: host?.id,
         directory: directory || undefined,
         assignee,
+        parentId: seed.parentId,
+        dueAt: taskDueAt(due),
+        acceptance: acceptance.trim() || undefined,
+        reviewRequired: reviewRequired || undefined,
+        isolate: isolate || undefined,
+        sourceSessionId: seed.sourceSessionId,
+        sourceHostId: seed.sourceHostId,
+        sourceDirectory: seed.sourceDirectory,
+        reuseSourceSession: (sourceCompatible && reuseSource) || undefined,
       }, dispatch)
     } catch (failure) {
       setError(errorText(failure))
@@ -147,7 +169,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
     : project?.name || folder || '未指定目录'
   const manualLabel = status === 'queued' ? '保存待领取' : '保存任务'
 
-  return <Dialog title="新建任务" onClose={() => { if (!submitting.current) onClose() }}>
+  return <Dialog title={seed.parentId ? '新建子任务' : '新建任务'} onClose={() => { if (!submitting.current) onClose() }}>
     <form className="form-stack task-composer" onSubmit={(event) => {
       event.preventDefault()
       void submit(canDispatch)
@@ -198,6 +220,18 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
             <input value={location.directory} placeholder="沿用执行环境目录" maxLength={3000}
               onChange={(event) => setLocation((previous) => ({ ...previous, directory: event.target.value }))} />
           </label>
+          {!!project?.environments?.length && <label className="task-composer-wide">项目环境
+            <select value={project.environments.findIndex(({ hostId, directory }) => hostId === host?.id && directory === location.directory)}
+              onChange={(event) => {
+                const environment = project.environments?.[Number(event.target.value)]
+                if (environment) setLocation((previous) => ({ ...previous, ...environment }))
+              }}>
+              <option value={-1}>使用当前执行目录</option>
+              {project.environments.map(({ hostId, directory }, index) => <option key={index} value={index}>
+                {hosts.find((item) => item.id === hostId)?.name || hostId} · {directory}
+              </option>)}
+            </select>
+          </label>}
           <label>负责人
             <select value={assignee ? assignmentKey(assignee) : ''} onChange={(event) => chooseAssignment(event.target.value)}>
               <option value="">默认 Codex</option>
@@ -213,6 +247,25 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
               {Object.entries(priorities).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
           </label>
+          <label>截止日期<input type="date" value={due} onChange={(event) => setDue(event.target.value)} /></label>
+          <label className="task-composer-wide">验收标准
+            <textarea rows={2} value={acceptance} maxLength={12000} placeholder="完成后要核对什么"
+              onChange={(event) => setAcceptance(event.target.value)} />
+          </label>
+          <label className="task-composer-toggle task-composer-wide">
+            <input type="checkbox" checked={reviewRequired || !!acceptance.trim()} disabled={!!acceptance.trim()}
+              onChange={(event) => setReviewRequired(event.target.checked)} />
+            完成后进入待验收
+          </label>
+          <label className="task-composer-toggle task-composer-wide">
+            <input type="checkbox" checked={isolate} onChange={(event) => setIsolate(event.target.checked)} />
+            使用独立 Git 工作树
+          </label>
+          {seed.sourceSessionId && <label className="task-composer-toggle task-composer-wide">
+            <input type="checkbox" checked={sourceCompatible && reuseSource} disabled={!sourceCompatible}
+              onChange={(event) => setReuseSource(event.target.checked)} />
+            在来源会话继续执行
+          </label>}
         </fieldset>
       </details>
       {error && <div className="task-composer-error" role="alert">{error}</div>}

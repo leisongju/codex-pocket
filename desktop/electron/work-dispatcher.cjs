@@ -1,9 +1,10 @@
 'use strict';
 
-function createWorkDispatcher({ work, launchWork }) {
+function createWorkDispatcher({ work, launchWork, dispatchBlock = () => undefined }) {
   const active = new Set();
   let scheduled = false;
   let closed = false;
+  const priority = { urgent: 4, high: 3, normal: 2, low: 1, none: 0 };
 
   function pending(item) {
     return item?.status === 'queued' &&
@@ -25,15 +26,27 @@ function createWorkDispatcher({ work, launchWork }) {
     scheduled = false;
     if (closed) return;
     const candidates = work.load().items.filter(pending)
-      .sort((a, b) => a.dispatchRequestedAt - b.dispatchRequestedAt);
+      .sort((a, b) => (priority[b.priority] ?? priority.normal) - (priority[a.priority] ?? priority.normal) ||
+        a.dispatchRequestedAt - b.dispatchRequestedAt);
     for (const candidate of candidates) {
       const item = work.get(candidate.id);
       if (!pending(item) || active.has(item.id)) continue;
       active.add(item.id);
       try {
+        const reason = dispatchBlock(item);
+        if (reason) {
+          active.delete(item.id);
+          if (item.queueReason !== reason) work.save({ id: item.id, queueReason: reason }, true);
+          continue;
+        }
+        // If Codex previously reported an external active turn, retry on the next periodic check.
+        if (item.queueReason === '等待原会话空闲' && Date.now() < (item.retryAfter || 0)) {
+          active.delete(item.id);
+          continue;
+        }
         const run = launchWork(item.id);
         void Promise.resolve(run.completion).then(
-          (result) => fail(item, result?.error || 'Codex 未确认任务开始。'),
+          (result) => { if (result?.code !== 'POCKET_SESSION_BUSY') fail(item, result?.error || 'Codex 未确认任务开始。'); },
           (error) => fail(item, error),
         ).finally(() => {
           active.delete(item.id);
@@ -46,6 +59,9 @@ function createWorkDispatcher({ work, launchWork }) {
     }
   }
 
+  const timer = setInterval(schedule, 4_000);
+  timer.unref();
+
   function schedule() {
     if (closed || scheduled) return;
     scheduled = true;
@@ -54,7 +70,7 @@ function createWorkDispatcher({ work, launchWork }) {
 
   return {
     schedule,
-    shutdown() { closed = true; },
+    shutdown() { closed = true; clearInterval(timer); },
   };
 }
 

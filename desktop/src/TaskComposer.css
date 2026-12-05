@@ -96,6 +96,19 @@
   grid-column: 1 / -1;
 }
 
+.task-composer.form-stack .task-composer-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.task-composer.form-stack .task-composer-toggle input {
+  width: 14px;
+  min-height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .task-composer-actions {
   display: flex;
   justify-content: flex-end;

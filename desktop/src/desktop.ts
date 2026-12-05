@@ -5,6 +5,7 @@ export interface HostProfile {
   name: string
   alias: string
   cwd: string
+  maxConcurrent?: number
 }
 
 export interface SshHost {
@@ -20,6 +21,8 @@ export interface WorkspaceWorkflow extends Workflow {
   directory: string
   concurrency: number
   createdAt: number
+  projectId?: string
+  source?: { sessionId?: string; hostId: string; directory: string }
 }
 
 export interface RunActivity {
@@ -31,6 +34,8 @@ export interface RunActivity {
 export interface WorkflowRun {
   id: string
   workflowId: string
+  workId?: string
+  taskId?: string
   hostId: string
   hostAlias?: string
   directory?: string
@@ -84,6 +89,7 @@ export interface CodexMessage {
   text: string
   images?: { source: string; kind: 'local' | 'url' }[]
   kind?: string
+  nativeAgents?: { id: string; name?: string; status?: string; output?: string; model?: string }[]
 }
 
 export interface CodexModel {
@@ -204,8 +210,12 @@ export interface WindowContext {
 export type AppearancePatch = Partial<Pick<WindowContext, 'theme' | 'fontSize' | 'color' | 'name'>>
 
 export interface LocalWorkspace { id: string; name: string; slug: string; description: string; context: string; taskPrefix: string }
-export interface LocalProject { id: string; workspaceId: string; name: string; description: string; hostId: string; directory: string; color?: string }
-export interface TeamAgent { id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; ownerId?: string }
+export interface LocalProject {
+  id: string; workspaceId: string; name: string; description: string; hostId: string; directory: string; color?: string
+  goal?: string; defaultAgentId?: string; dueAt?: number; environments?: { hostId: string; directory: string }[]
+  maxConcurrent?: number
+}
+export interface TeamAgent { id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; ownerId?: string; projectId?: string }
 export interface TeamSquad { id: string; workspaceId: string; name: string; description: string; leadId: string; agentIds: string[] }
 export interface TeamMember { id: string; workspaceId: string; name: string; email?: string; role: 'owner' | 'admin' | 'member' }
 export interface TeamRun {
@@ -214,6 +224,10 @@ export interface TeamRun {
   agentId: string
   hostId: string
   sessionId?: string
+  directory?: string
+  squadId?: string
+  workId?: string
+  title?: string
   startedAt: number
   finishedAt?: number
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'
@@ -231,9 +245,13 @@ export type TeamRecordKind = 'workspace' | 'project' | 'agent' | 'squad' | 'memb
 export type TeamRecord = LocalWorkspace | LocalProject | TeamAgent | TeamSquad | TeamMember
 export interface CodexSkill { name: string; description: string; path: string; scope?: string; enabled?: boolean }
 
-export type WorkStatus = 'queued' | 'claimed' | 'running' | 'done' | 'failed' | 'canceled'
+export type WorkStatus = 'queued' | 'claimed' | 'running' | 'review' | 'done' | 'failed' | 'canceled'
 export type WorkPriority = 'none' | 'low' | 'normal' | 'high' | 'urgent'
 export type WorkAssignee = { kind: 'member' | 'agent' | 'squad'; id: string }
+export interface WorkAttempt {
+  id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
+  status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string
+}
 export interface WorkItem {
   id: string
   workspaceId: string
@@ -255,6 +273,23 @@ export interface WorkItem {
   sessionId?: string
   sessionHostId?: string
   runId?: string
+  sourceSessionId?: string
+  sourceHostId?: string
+  sourceDirectory?: string
+  reuseSourceSession?: boolean
+  parentId?: string
+  dependencies?: string[]
+  acceptance?: string
+  summary?: string
+  reviewRequired?: boolean
+  dueAt?: number
+  isolate?: boolean
+  attempts?: WorkAttempt[]
+  handoffs?: { agentId: string; agentName?: string; fromAgentId?: string; sessionId?: string; hostId?: string; note?: string; summary?: string; at: number }[]
+  workflowId?: string
+  workflowRunId?: string
+  queueReason?: string
+  tracking?: 'reconnecting' | 'monitoring'
   dispatchRequestedAt?: number
   error?: string
 }
@@ -283,6 +318,8 @@ export interface AutomationDefinition {
   kind: 'automation' | 'wake'
   enabled: boolean
   execution?: 'run' | 'task'
+  runner?: 'desktop' | 'ssh'
+  remoteError?: string
   projectId?: string
   agentId?: string
   schedule: AutomationSchedule
@@ -310,6 +347,16 @@ export interface AutomationRun {
   finishedAt?: number
   sessionId?: string
   workId?: string
+  workflowRunId?: string
+  workflowId?: string
+  sourceRunId?: string
+  sourceWorkflowId?: string
+  sourceTaskId?: string
+  runner?: 'desktop' | 'ssh'
+  hostId?: string
+  directory?: string
+  triggerDetail?: string
+  triggerStatus?: string
   error?: string
 }
 export interface AutomationState { automations: AutomationDefinition[]; runs: AutomationRun[] }
@@ -325,8 +372,12 @@ export interface PocketAPI {
   saveWorkItem(item: WorkDraft): Promise<WorkItem>
   enqueueWorkItem(item: WorkDraft): Promise<WorkItem>
   withdrawWorkItem(id: string): Promise<WorkItem>
+  handoffWorkItem(args: { id: string; agentId: string; note?: string }): Promise<WorkItem>
+  stopWorkItem(id: string): Promise<boolean>
   runWorkItem(id: string): Promise<{ id: string; hostId: string; sessionId?: string; directory: string }>
   revealWorkItem(id: string): Promise<void>
+  revealProject(id: string): Promise<void>
+  exportProject(id: string): Promise<boolean>
   onWork(listener: (state: WorkData) => void): () => void
   listAutomations(): Promise<AutomationState>
   saveAutomation(draft: AutomationDraft): Promise<AutomationState>
@@ -351,8 +402,10 @@ export interface PocketAPI {
   removeHost(id: string): Promise<Workspace>
   listSshHosts(): Promise<SshHost[]>
   connectSshHost(alias: string): Promise<{ workspace: Workspace; host: HostProfile }>
-  runWorkflow(options: { id: string; taskId?: string }): Promise<{ id: string }>
+  runWorkflow(options: { id: string; taskId?: string; workId?: string; retry?: 'fresh'; resumeDownstream?: boolean }): Promise<{ id: string }>
+  suggestWorkflow(options: { hostId: string; directory: string; description: string }): Promise<string>
   stopWorkflow(id: string): Promise<boolean>
+  approveWorkflowStep(options: { id: string; taskId: string }): Promise<boolean>
   onWorkspace(listener: (value: Workspace) => void): () => void
   chooseDirectory(): Promise<string | null>
   chooseImages(): Promise<string[]>

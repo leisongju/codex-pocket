@@ -173,7 +173,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       host: run.host,
       cwd: run.cwd,
       status,
+      ...(run.connectionLost ? { connectionLost: true } : {}),
       error: error?.message ?? error ?? null,
+      ...(error?.code === 'POCKET_SESSION_BUSY' ? { code: error.code } : {}),
       output: run.finalOutput || run.lastOutput || '',
       itemId: run.finalItemId || run.lastItemId || null,
       turnId: run.turnId,
@@ -190,7 +192,10 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
   function disconnect(host, connection, error) {
     if (connections.get(host) === connection) connections.delete(host);
     for (const run of runs.values()) {
-      if (run.connection === connection) finish(run, 'failed', error);
+      if (run.connection === connection) {
+        run.connectionLost = !!run.sessionId && !!(run.turnId || run.starting);
+        finish(run, 'failed', error);
+      }
     }
     for (const [id, request] of pendingRequests) {
       if (request.connection !== connection) continue;
@@ -263,6 +268,14 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     if (method === 'thread/status/changed' || method === 'thread/name/updated' || method === 'thread/goal/updated' ||
         method === 'thread/goal/cleared' || method === 'thread/queue/changed' || method === 'thread/compacted') {
       publish({ type: 'sessionChanged', method, runId: run?.id ?? null, sessionId: threadId, host, params }, run);
+      return;
+    }
+    if (!run && threadId && (method === 'item/started' || method === 'item/completed') &&
+        ['subAgentActivity', 'collabAgentToolCall'].includes(params.item?.type)) {
+      const item = describeItem(params.item, params);
+      if (item?.nativeAgents) {
+        publish({ type: 'activity', sessionId: threadId, host, item, final: method === 'item/completed' });
+      }
       return;
     }
     if (!run || !run.starting && !run.turnId) return;
@@ -564,10 +577,10 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       ({ thread } = await connection.request('thread/read', { ...params, includeTurns: false }));
       const metadata = describeThread(thread, run.host);
       if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
-      if (metadata.status === 'active') throw new Error('This Codex session is already running.');
+      if (metadata.status === 'active') throw busySession();
       if (run.cancelRequested) return finish(run, 'canceled');
       thread = await resumeThread(connection, run.sessionId);
-      if (describeThread(thread, run.host).status === 'active') throw new Error('This Codex session is already running.');
+      if (describeThread(thread, run.host).status === 'active') throw busySession();
     } else {
       thread = await startThread(connection, run.cwd, options);
     }
@@ -590,7 +603,12 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     }
     run.starting = false;
     run.turnId = turn.id;
+    if (runs.has(run.id)) emit(run, { type: 'status', status: 'running', turnId: turn.id, cwd: run.cwd });
     if (runs.has(run.id) && run.cancelRequested) await interrupt(run);
+  }
+
+  function busySession() {
+    return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
   function startRun({ prompt, cwd, sessionId, model, effort, tier, host: rawHost, images = [] } = {}, handler) {
@@ -598,7 +616,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const host = normalizeHost(rawHost);
     const input = normalizeInputs(prompt, images);
     const existingId = sessionId ? requireThreadId(sessionId) : null;
-    if (findRun(host, existingId)) throw new Error('This Codex session is already running.');
+    if (findRun(host, existingId)) throw busySession();
     const directory = existingId && !cwd ? undefined : directoryPath(cwd, host);
     const id = randomUUID();
     let resolve;
@@ -758,6 +776,58 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const activeTurnId = result.data?.find((turn) => turn.status === 'inProgress')?.id ?? null;
     threadProfile(connection, threadId).activeTurnId = activeTurnId;
     return activeTurnId;
+  }
+
+  async function inspectExecution({ id, host: rawHost, turnId } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const connection = await acquire(host);
+    const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+    const metadata = describeThread(thread, host);
+    if (!turnId) return { status: metadata.status === 'active' ? 'running' : 'unknown', cwd: metadata.cwd };
+
+    let found;
+    let cursor;
+    try {
+      for (let page = 0; page < 5; page++) {
+        const result = await connection.request('thread/turns/list', {
+          threadId, limit: 100, sortDirection: 'desc', itemsView: 'notLoaded', ...(cursor ? { cursor } : {}),
+        });
+        found = result.data?.find((turn) => turn.id === turnId);
+        if (found || !result.nextCursor || result.nextCursor === cursor) break;
+        cursor = result.nextCursor;
+      }
+    } catch (error) {
+      if (!missingMethod(error)) throw error;
+      const result = await connection.request('thread/read', { threadId, includeTurns: true });
+      found = result.thread?.turns?.find((turn) => turn.id === turnId);
+    }
+    const status = { inProgress: 'running', completed: 'succeeded', interrupted: 'canceled', failed: 'failed' }[found?.status] || 'unknown';
+    let output;
+    if (status === 'succeeded') {
+      const fromItems = (items) => {
+        const messages = items.filter((item) => item?.type === 'agentMessage' && item.text);
+        return (messages.find((item) => item.phase === 'final_answer' || item.phase === 'finalAnswer') || messages[0])?.text;
+      };
+      output = fromItems([...(found.items || [])].reverse());
+      if (!output) {
+        try {
+          for (let page = 0, cursor; page < 5; page++) {
+            const result = await connection.request('thread/items/list', {
+              threadId, turnId, limit: 100, sortDirection: 'desc', ...(cursor ? { cursor } : {}),
+            });
+            output = fromItems((result.data || []).filter((entry) => entry.turnId === turnId).map((entry) => entry.item));
+            if (output || !result.nextCursor || result.nextCursor === cursor) break;
+            cursor = result.nextCursor;
+          }
+        } catch (error) {
+          if (!missingMethod(error)) throw error;
+          const result = await connection.request('thread/read', { threadId, includeTurns: true });
+          output = fromItems([...(result.thread?.turns?.find((turn) => turn.id === turnId)?.items || [])].reverse());
+        }
+      }
+    }
+    return { status, cwd: metadata.cwd, turnId, error: found?.error?.message, output };
   }
 
   async function enqueueTurn({ id, host: rawHost, prompt, images = [], mode = 'queue', ...options } = {}) {
@@ -945,15 +1015,15 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return result;
   }
 
-  async function cancelThread({ id, host: rawHost } = {}) {
+  async function cancelThread({ id, host: rawHost, expectedTurnId } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const run = findRun(host, threadId);
-    if (run) return cancelRun(run.id);
+    if (run) return !expectedTurnId || run.turnId === expectedTurnId ? cancelRun(run.id) : false;
     const connection = await acquire(host);
     requireControl(host, connection, threadId);
     const turnId = await activeTurn(connection, threadId);
-    if (!turnId) return false;
+    if (!turnId || (expectedTurnId && turnId !== expectedTurnId)) return false;
     await connection.request('turn/interrupt', { threadId, turnId });
     return true;
   }
@@ -1019,6 +1089,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
   function shutdown() {
     shuttingDown = true;
     for (const run of runs.values()) {
+      run.connectionLost = !!run.sessionId && !!(run.turnId || run.starting);
       finish(run, 'failed', run.connection?.mode === 'shared' && run.turnId ?
         'Disconnected from the shared Codex session.' : 'Codex Pocket closed before the turn completed.');
     }
@@ -1032,6 +1103,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     listThreads,
     listSkills,
     readThread,
+    inspectExecution,
     listModels,
     startRun,
     updateThreadSettings,

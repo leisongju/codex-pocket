@@ -110,3 +110,97 @@ test('only explicitly enqueued work dispatches to Codex, with restart recovery a
   assert.equal(store.get(second.id).error, 'Native preflight failed.');
   assert.equal(calls.length, 2);
 });
+
+test('Agent queue runs independent roles concurrently and holds work for occupied roles or dependencies', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-agent-queue-'));
+  const host = { id: 'shared', alias: 'fixture', cwd: '/remote/project', maxConcurrent: 2 };
+  const agents = ['implementer', 'verifier', 'reporter'].map((id) => ({
+    id, name: id, workspaceId: 'personal', hostId: host.id, directory: host.cwd, instructions: id + ' role.',
+  }));
+  const runs = new Map();
+  const team = {
+    load: () => ({ workspaces: [{ id: 'personal', taskPrefix: 'CP' }], projects: [], members: [], agents, squads: [],
+      runs: [...runs.values()] }),
+    recordRun: (run) => runs.set(run.id, { ...runs.get(run.id), ...run }),
+  };
+  const workspace = {
+    load: () => ({ hosts: [host] }),
+    start() { assert.fail('Agent queue must launch native Codex directly.'); },
+  };
+  let dispatcher;
+  const work = createWorkItems({
+    directory, getTeam: team.load, getHosts: () => [host], events: () => dispatcher?.schedule(),
+  });
+  context.after(async () => {
+    dispatcher?.shutdown();
+    work.shutdown();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const calls = [];
+  const active = new Map();
+  const codex = {
+    activeRuns: () => [...active.values()],
+    startRun(options, emit) {
+      const id = 'run-' + (calls.length + 1);
+      const sessionId = 'session-' + id;
+      let resolve;
+      const completion = new Promise((done) => { resolve = done; });
+      const complete = (output) => {
+        active.delete(id);
+        resolve({ id, sessionId, status: 'succeeded', output });
+      };
+      calls.push({ options, id, complete });
+      active.set(id, { id, sessionId, host: options.host });
+      queueMicrotask(() => emit({ type: 'thread', runId: id, sessionId }));
+      return { id, completion };
+    },
+  };
+  const execution = createTeamExecution({ codex, team, work, workspace, onAvailable: () => dispatcher.schedule() });
+  dispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock });
+  const queue = (title, agentId, priority, more) => work.enqueue({
+    workspaceId: 'personal', title, priority, assignee: { kind: 'agent', id: agentId }, ...more,
+  });
+  const first = queue('Implement first change', 'implementer', 'urgent', { acceptance: 'Show the validation.' });
+  const serial = queue('Implement follow-up', 'implementer', 'high');
+  const independent = queue('Verify independently', 'verifier', 'normal');
+  const next = queue('Report independent results', 'reporter', 'low');
+  const dependent = queue('Report approved result', 'reporter', 'urgent', { dependencies: [first.id] });
+  await tick();
+  assert.deepEqual(calls.map(({ options }) => options.prompt.split('\n\n').at(1)?.split('\n')[0]), [first.title, independent.title]);
+  assert.equal(work.get(first.id).status, 'running');
+  assert.equal(work.get(independent.id).status, 'running');
+  assert.equal(work.get(serial.id).queueReason, '等待所选 Agent 空闲');
+  assert.equal(work.get(next.id).queueReason, '等待执行环境的并发名额');
+  assert.equal(work.get(dependent.id).queueReason, '等待前置任务完成');
+  assert.equal(active.size, 2);
+  dispatcher.schedule();
+  dispatcher.schedule();
+  await tick();
+  assert.equal(calls.length, 2);
+
+  calls[0].complete('Accepted evidence goes here.');
+  await tick();
+  assert.equal(work.get(first.id).status, 'review');
+  assert.equal(work.get(serial.id).status, 'running');
+  assert.equal(work.get(dependent.id).status, 'queued');
+  assert.match(calls[2].options.prompt, /Implement follow-up/);
+  assert.equal(active.size, 2);
+
+  calls[1].complete('Verified.');
+  await tick();
+  assert.equal(work.get(next.id).status, 'running');
+  assert.equal(work.get(dependent.id).status, 'queued');
+  work.save({ id: first.id, status: 'done' });
+  await tick();
+  assert.equal(work.get(dependent.id).queueReason, '等待所选 Agent 空闲');
+  calls[3].complete('Reported independently.');
+  await tick();
+  assert.equal(work.get(dependent.id).status, 'running');
+  assert.match(calls[4].options.prompt, /前置任务交付\n### Implement first change\nAccepted evidence goes here\./);
+  calls[2].complete('Follow-up delivered.');
+  calls[4].complete('Approved result reported.');
+  await tick();
+  assert.equal(active.size, 0);
+  assert.equal(calls.length, 5);
+  assert.equal(work.get(dependent.id).status, 'done');
+});

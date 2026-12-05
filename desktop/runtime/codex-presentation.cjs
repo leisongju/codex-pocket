@@ -54,6 +54,26 @@ function describeTurnTimes(turn) {
   };
 }
 
+function describeNativeAgents(item) {
+  if (item.type === 'subAgentActivity' && typeof item.agentThreadId === 'string' && item.agentThreadId) {
+    const kind = typeof item.kind === 'string' ? item.kind : item.kind?.type;
+    const name = item.agentNickname || item.agentName || trimText(item.agentPath).split('/').filter(Boolean).at(-1);
+    const status = ({ started: 'running', completed: 'completed', interrupted: 'interrupted' })[kind];
+    return [{ id: item.agentThreadId, name: trimText(name) || undefined, status, model: trimText(item.model) || undefined }];
+  }
+  if (item.type !== 'collabAgentToolCall') return [];
+  const states = item.agentsStates && typeof item.agentsStates === 'object' ? item.agentsStates : {};
+  const receivers = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : [];
+  const ids = [...new Set([...receivers, ...Object.keys(states)])]
+    .filter((id) => typeof id === 'string' && id && id !== item.senderThreadId).slice(0, 64);
+  return ids.map((id) => ({
+    id,
+    status: typeof states[id]?.status === 'string' ? states[id].status : undefined,
+    output: trimText(states[id]?.message) || undefined,
+    model: item.tool === 'spawnAgent' ? trimText(item.model) || undefined : undefined,
+  }));
+}
+
 function activityText(item) {
   switch (item.type) {
     case 'commandExecution':
@@ -72,7 +92,7 @@ function activityText(item) {
     case 'collabAgentToolCall':
       return { label: 'Codex agent', text: [item.tool, item.status].filter(Boolean).join(' · ') };
     case 'subAgentActivity':
-      return { label: 'Codex agent', text: [item.agentPath, item.kind?.type].filter(Boolean).join(' · ') };
+      return { label: 'Codex agent', text: [item.agentPath, typeof item.kind === 'string' ? item.kind : item.kind?.type].filter(Boolean).join(' · ') };
     case 'webSearch':
       return { label: 'Web search', text: item.query || '' };
     case 'plan':
@@ -116,10 +136,12 @@ function describeItem(item, envelope = {}) {
   }
   const activity = activityText(item);
   if (!activity) return null;
+  const nativeAgents = describeNativeAgents(item);
   const image = imageReference(item.type === 'imageGeneration' ? imageResult(item) : item.type === 'imageView' ? item.path : null);
   return {
     ...base,
     ...activity,
+    ...(nativeAgents.length ? { nativeAgents } : {}),
     role: 'activity',
     status: item.status ?? null,
     exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null,

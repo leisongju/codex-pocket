@@ -5,14 +5,15 @@ import type { Connection, Edge, Node, NodeProps } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Circle, CircleCheck,
   CircleDashed, CircleX, Clock3, Download, FileText, Folder, GitBranch, History,
-  ListChecks, LoaderCircle, LockKeyhole, Network, Pencil, Play, Plus, Settings2, Square,
+  ListChecks, LoaderCircle, LockKeyhole, Network, Pencil, Play, Plus, Save, Settings2, Square,
   Terminal, Trash2, X } from 'lucide-react'
 import { basename, pocket } from './desktop'
-import type { CodexEvent, Workspace, WorkspaceWorkflow, WorkflowRun } from './desktop'
-import { connectTasks, disconnectTasks, getTaskReadiness } from './workflow'
+import type { ArtifactSource, CodexEvent, TeamData, Workspace, WorkspaceWorkflow, WorkflowRun } from './desktop'
+import { connectTasks, copyWorkflowFromTemplate, disconnectTasks, getTaskReadiness, resetWorkflowTask } from './workflow'
 import type { TaskStatus, WorkflowTask } from './workflow'
 import { Dialog, errorText } from './components'
 import { RequestCard } from './Sessions'
+import { artifactKey, artifactSources, createArtifactSource } from './sessionArtifacts'
 import './FlowScreen.css'
 
 const stateInfo = {
@@ -56,7 +57,7 @@ function FlowNodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
     <Handle type="target" position={Position.Left} isConnectable={isConnectable} aria-label="上游连接点" />
     <div className="node-title"><Terminal size={14} /><h3 title={task.title}>{task.title}</h3></div>
     <div className="node-bottom">
-      <Status state={status} />
+      {task.awaitingApproval ? <span className="task-status waiting"><Clock3 size={12} />待验收</span> : <Status state={status} />}
       {task.dependencies.length > 0 && <span className="node-dependencies" title={task.dependencies.length + ' 个前置任务'}><GitBranch size={12} />{task.dependencies.length}</span>}
     </div>
     <Handle type="source" position={Position.Right} isConnectable={isConnectable} aria-label="下游连接点" />
@@ -72,19 +73,22 @@ function position(task: WorkflowTask, index: number) {
 interface FlowProps {
   flow: WorkspaceWorkflow
   workspace: Workspace
+  team?: TeamData
   initialTask?: string
+  initialRunId?: string
   theme?: 'light' | 'dark'
   notify: (message: string) => void
   onOpenThread: (id: string, hostId: string, directory: string) => void
+  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[]) => void
   nativeRequests: CodexEvent[]
   onRemove: () => void
 }
 
-export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notify, onOpenThread, nativeRequests, onRemove }: FlowProps) {
-  const [tab, setTab] = useState<'canvas' | 'tasks' | 'runs'>('canvas')
+export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, theme = 'dark', notify, onOpenThread, onOpenArtifact, nativeRequests, onRemove }: FlowProps) {
+  const [tab, setTab] = useState<'canvas' | 'tasks' | 'runs'>(initialRunId ? 'runs' : 'canvas')
   const [taskId, setTaskId] = useState(initialTask || flow.tasks[0]?.id)
-  const [selectedRunId, setSelectedRunId] = useState<string>()
-  const [dialog, setDialog] = useState<'task' | 'settings' | 'delete-task' | 'delete-workflow' | 'reset' | null>(null)
+  const [selectedRunId, setSelectedRunId] = useState(initialRunId)
+  const [dialog, setDialog] = useState<'task' | 'settings' | 'delete-task' | 'delete-workflow' | 'reset' | 'template' | null>(null)
   const [draft, setDraft] = useState<WorkflowTask>()
   const [busy, setBusy] = useState(false)
   const runs = workspace.runs.filter((run) => run.workflowId === flow.id)
@@ -95,8 +99,13 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
   const activeRequest = nativeRequests.find((event) => event.runId && event.runId === task?.runId)
   const canEdit = !running && !busy
   const isComplete = flow.tasks.length > 0 && flow.tasks.every((item) => item.status === 'completed')
+  const agents = team?.agents.filter((agent) => agent.workspaceId === (flow.workspaceId || 'personal')) ?? []
+  const projects = team?.projects.filter((project) => project.workspaceId === (flow.workspaceId || 'personal')) ?? []
+  const project = projects.find((entry) => entry.id === flow.projectId)
+  const taskAgent = agents.find((agent) => agent.id === task?.agentId)
 
   useEffect(() => { if (initialTask) { setTaskId(initialTask); setTab('canvas') } }, [initialTask])
+  useEffect(() => { if (initialRunId) { setSelectedRunId(initialRunId); setTab('runs') } }, [initialRunId])
 
   const nodesForFlow = useMemo(() => flow.tasks.map((item, index): FlowNode => ({
     id: item.id,
@@ -132,7 +141,7 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
   }
 
   function addTask() {
-    setDraft({ id: crypto.randomUUID(), title: '', prompt: '', dependencies: [], status: 'ready' })
+    setDraft({ id: crypto.randomUUID(), title: '', prompt: '', dependencies: [], status: 'ready', handoff: 'outputs' })
     setDialog('task')
   }
 
@@ -140,7 +149,9 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
     event.preventDefault()
     if (!draft || !draft.title.trim() || !draft.prompt.trim()) return
     const prior = flow.tasks.find(({ id }) => id === draft.id)
-    const changed = prior && prior.prompt !== draft.prompt
+    const definition = ({ prompt, agentId, hostId, directory, model, handoff, deliverables, execution }: WorkflowTask) =>
+      JSON.stringify([prompt, agentId, hostId, directory, model, handoff, deliverables, execution])
+    const changed = prior && definition(prior) !== definition(draft)
     const edited = { ...draft, title: draft.title.trim(), prompt: draft.prompt.trim() }
     const tasks = prior ? flow.tasks.map((item) => item.id === draft.id ? edited : item) : [...flow.tasks, edited]
     if (await update({ ...flow, tasks: changed ? resetDownstream(tasks, draft.id) : tasks })) {
@@ -162,17 +173,31 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
     addDependency(connection.source, connection.target)
   }
 
-  async function start(target?: string) {
+  async function start(target?: string, retry?: 'fresh', resumeDownstream?: boolean) {
     setBusy(true)
     try {
-      const run = await pocket.runWorkflow({ id: flow.id, taskId: target })
+      const prior = selectedRun?.workId ? selectedRun : runs[0]
+      const resumable = prior && ['failed', 'canceled', 'interrupted'].includes(prior.status) &&
+        flow.tasks.some((item) => item.attempts || item.status === 'completed' || item.status === 'cancelled')
+      const workId = target || resumable ? prior?.workId : undefined
+      const run = await pocket.runWorkflow({ id: flow.id, taskId: target, retry, workId, resumeDownstream: resumeDownstream || Boolean(workId && resumable) })
       setSelectedRunId(run.id)
     } catch (error) { notify(errorText(error)) }
     finally { setBusy(false) }
   }
 
   function reset() {
-    void update({ ...flow, tasks: flow.tasks.map(resetTask) }).then((success) => { if (success) setDialog(null) })
+    void update({ ...flow, tasks: flow.tasks.map(resetWorkflowTask) }).then((success) => { if (success) setDialog(null) })
+  }
+
+  async function saveTemplate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const name = String(new FormData(event.currentTarget).get('name') || '').trim()
+    if (!name) return
+    if (await update(copyWorkflowFromTemplate(flow, { id: crypto.randomUUID(), name, createdAt: Date.now(), template: true }))) {
+      setDialog(null)
+      notify('已保存模板，可在新建工作流时使用。')
+    }
   }
 
   async function saveSettings(event: FormEvent<HTMLFormElement>) {
@@ -184,10 +209,11 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
       ...flow,
       name: String(fields.get('name')).trim(),
       description: String(fields.get('description')).trim(),
+      projectId: String(fields.get('projectId') || '') || undefined,
       hostId: nextHost,
       directory,
       concurrency: Number(fields.get('concurrency')),
-      tasks: nextHost !== flow.hostId || directory !== flow.directory ? flow.tasks.map(resetTask) : flow.tasks,
+      tasks: nextHost !== flow.hostId || directory !== flow.directory ? flow.tasks.map(resetWorkflowTask) : flow.tasks,
     }
     if (await update(next)) setDialog(null)
   }
@@ -205,9 +231,11 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
           {flow.description && <p title={flow.description}>{flow.description}</p>}
         </div>
         <div className="workflow-actions">
+          {!flow.template && <button className="icon-button" disabled={!canEdit || !flow.tasks.length} onClick={() => setDialog('template')}
+            title="保存为模板" aria-label="保存为模板"><Save size={16} /></button>}
           <button className="icon-button" onClick={() => void pocket.exportWorkflowMarkdown(flow.id).catch((error) => notify(errorText(error)))} title="导出进度 Markdown" aria-label="导出进度 Markdown"><Download size={16} /></button>
           <button className="icon-button" onClick={() => setDialog('settings')} disabled={!canEdit} title="工作流设置" aria-label="工作流设置"><Settings2 size={16} /></button>
-          {running ? <button className="button danger" onClick={() => void pocket.stopWorkflow(flow.id).catch((error) => notify(errorText(error)))}><Square size={14} />停止</button>
+          {flow.template ? null : running ? <button className="button danger" onClick={() => void pocket.stopWorkflow(flow.id).catch((error) => notify(errorText(error)))}><Square size={14} />停止</button>
             : isComplete ? <button className="button secondary" onClick={() => setDialog('reset')}><History size={15} />重置任务</button>
               : <button className="button primary" disabled={!flow.tasks.length || busy} onClick={() => void start()}><Play size={15} fill="currentColor" />运行工作流</button>}
         </div>
@@ -216,6 +244,10 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
         <span className="workflow-host" title={host.name}><Terminal size={13} /><span>{host.name}</span></span>
         <span className="workflow-directory" title={taskDirectory}><Folder size={13} /><span>{basename(taskDirectory) || '未指定目录'}</span></span>
         <span><GitBranch size={13} />并行上限 {flow.concurrency}</span>
+        {project && <span title={'关联项目 ' + project.name}><Folder size={13} />{project.name}</span>}
+        {flow.source?.sessionId && <button type="button" className="button secondary compact" onClick={() => {
+          if (flow.source?.sessionId) onOpenThread(flow.source.sessionId, flow.source.hostId, flow.source.directory)
+        }}>来源会话<ArrowUpRight size={12} /></button>}
         <span className="workflow-progress">
           <span className="workflow-progress-track" aria-hidden="true"><span style={{ width: (flow.tasks.length ? statusComplete / flow.tasks.length * 100 : 0) + '%' }} /></span>
           {statusComplete} / {flow.tasks.length} 完成
@@ -249,27 +281,64 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
             <Controls showInteractive={false} position="bottom-left" orientation="horizontal" aria-label="画布缩放" />
           </ReactFlow> : <div className="center-state canvas-empty"><Network size={22} /><h2>暂无任务</h2><p>添加任务后，可拖动连接点安排执行顺序。</p><button className="button secondary" onClick={addTask}><Plus size={15} />添加任务</button></div>}
         </div>
-        {task && <TaskInspector key={task.id} task={task} flow={flow} run={selectedRun} canEdit={canEdit}
+        {task && <TaskInspector key={task.id} task={task} flow={flow} run={selectedRun} canEdit={canEdit} workspace={workspace}
+          agent={taskAgent?.name} host={workspace.hosts.find(({ id }) => id === (task.hostId || taskAgent?.hostId || flow.hostId))?.name}
           request={activeRequest} notify={notify} onSelect={setTaskId}
+          onOpenArtifact={onOpenArtifact}
           onEdit={() => { setDraft(task); setDialog('task') }}
           onDelete={() => setDialog('delete-task')} onStart={() => void start(task.id)}
-          onOpenThread={() => { if (task.sessionId) onOpenThread(task.sessionId, flow.hostId, taskDirectory) }}
+          onStartFresh={() => void start(task.id, 'fresh')}
+          onResume={() => void start(task.id, undefined, true)}
+          onApprove={() => void pocket.approveWorkflowStep({ id: flow.id, taskId: task.id }).catch((error) => notify(errorText(error)))}
+          onOpenThread={() => { if (task.sessionId) onOpenThread(task.sessionId, task.executionHostId || flow.hostId, task.executionDirectory || taskDirectory) }}
           onConnect={(source) => addDependency(source, task.id)}
           onDisconnect={(source) => { void update({ ...flow, tasks: resetDownstream(disconnectTasks(flow.tasks, source, task.id), task.id) }) }} />}
       </div>}
       {tab === 'tasks' && <div className="flow-table-contain"><TasksTable tasks={flow.tasks.map((item) => ({ task: item, flow }))} onOpen={(_flowId, selected) => { setTaskId(selected); setTab('canvas') }} /></div>}
-      {tab === 'runs' && <RunHistory runs={runs} selected={selectedRun} directory={taskDirectory} onSelect={setSelectedRunId} onOpenThread={onOpenThread} />}
+      {tab === 'runs' && <RunHistory runs={runs} selected={selectedRun} directory={taskDirectory} workspace={workspace}
+        onSelect={setSelectedRunId} onOpenThread={onOpenThread} onOpenArtifact={onOpenArtifact} />}
     </div>
 
     {dialog === 'task' && draft && <Dialog title={flow.tasks.some(({ id }) => id === draft.id) ? '编辑任务' : '添加 Codex 任务'} onClose={closeDialog}>
       <form className="form-stack" onSubmit={saveTask}>
         <label>任务名称<input autoFocus required maxLength={80} value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} placeholder="例：核对评估脚本" /></label>
-        <label>Codex 指令<textarea rows={6} required value={draft.prompt} onChange={(event) => setDraft({ ...draft, prompt: event.target.value })} placeholder="描述目标、需要检查的文件和验收条件…" /></label>
+        <label>节点类型<select value={draft.execution || 'codex'} onChange={(event) => setDraft({ ...draft, execution: event.target.value === 'manual' ? 'manual' : 'codex' })}>
+          <option value="codex">Codex 任务</option><option value="manual">人工验收</option>
+        </select></label>
+        <label>{draft.execution === 'manual' ? '验收条件' : 'Codex 指令'}<textarea rows={6} required value={draft.prompt} onChange={(event) => setDraft({ ...draft, prompt: event.target.value })} placeholder="描述目标、需要检查的文件和验收条件…" /></label>
+        {draft.execution !== 'manual' && <details className="flow-task-settings">
+          <summary>执行环境与交接</summary>
+          <div className="form-stack">
+            <label>智能体<select value={draft.agentId || ''} onChange={(event) => setDraft({ ...draft, agentId: event.target.value || undefined })}>
+              <option value="">默认 Codex</option>
+              {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            </select></label>
+            <label>执行环境<select value={draft.hostId || ''} onChange={(event) => setDraft({ ...draft, hostId: event.target.value || undefined })}>
+              <option value="">跟随智能体或工作流</option>
+              {workspace.hosts.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+            </select></label>
+            <label>执行目录<input defaultValue={draft.directory} onChange={(event) => setDraft({ ...draft, directory: event.target.value.trim() || undefined })} placeholder="跟随执行环境" /></label>
+            <label>模型<input defaultValue={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value.trim() || undefined })} placeholder="跟随智能体或 Codex 设置" /></label>
+            <label>前置任务交接<select value={draft.handoff || 'none'} onChange={(event) => setDraft({ ...draft, handoff: event.target.value === 'outputs' ? 'outputs' : 'none' })}>
+              <option value="outputs">带上结果摘要及交付路径</option>
+              <option value="none">仅等待前置任务完成</option>
+            </select></label>
+            <label>本任务交付路径<textarea rows={2} defaultValue={draft.deliverables?.join('\n')} placeholder={'每行一条路径，例如 reports/summary.md'}
+              onChange={(event) => setDraft({ ...draft, deliverables: event.target.value.split('\n').map((line) => line.trim()).filter(Boolean) })} /></label>
+          </div>
+        </details>}
         <div className="form-actions"><button className="button secondary" type="button" onClick={closeDialog}>取消</button><button disabled={busy} className="button primary" type="submit">保存任务</button></div>
       </form>
     </Dialog>}
+    {dialog === 'template' && <Dialog title="保存为模板" onClose={closeDialog}>
+      <form className="form-stack" onSubmit={saveTemplate}>
+        <label>模板名称<input name="name" defaultValue={flow.name} autoFocus maxLength={100} required /></label>
+        <div className="form-actions"><button className="button secondary" type="button" onClick={closeDialog}>取消</button>
+          <button className="button primary" type="submit" disabled={busy}>保存模板</button></div>
+      </form>
+    </Dialog>}
     {dialog === 'settings' && <Dialog title="工作流设置" onClose={closeDialog}>
-      <WorkflowSettings flow={flow} workspace={workspace} notify={notify} onSave={saveSettings} busy={busy} onRemove={() => setDialog('delete-workflow')} />
+      <WorkflowSettings flow={flow} workspace={workspace} projects={projects} notify={notify} onSave={saveSettings} busy={busy} onRemove={() => setDialog('delete-workflow')} />
     </Dialog>}
     {dialog === 'delete-task' && task && <Dialog title="移除此任务？" onClose={closeDialog}>
       <div className="form-stack"><p>将移除「{task.title}」和关联依赖，既有执行记录仍可查看。</p><div className="form-actions">
@@ -295,10 +364,6 @@ export function FlowScreen({ flow, workspace, initialTask, theme = 'dark', notif
   </div>
 }
 
-function resetTask(task: WorkflowTask): WorkflowTask {
-  return { ...task, status: task.dependencies.length ? 'backlog' : 'ready', error: undefined, runId: undefined, sessionId: undefined, attempts: undefined }
-}
-
 function resetDownstream(tasks: WorkflowTask[], id: string) {
   const reset = new Set([id])
   let previousSize = 0
@@ -306,11 +371,11 @@ function resetDownstream(tasks: WorkflowTask[], id: string) {
     previousSize = reset.size
     for (const task of tasks) if (task.dependencies.some((source) => reset.has(source))) reset.add(task.id)
   }
-  return tasks.map((task) => reset.has(task.id) ? resetTask(task) : task)
+  return tasks.map((task) => reset.has(task.id) ? resetWorkflowTask(task) : task)
 }
 
-function WorkflowSettings({ flow, workspace, busy, onSave, onRemove, notify }: {
-  flow: WorkspaceWorkflow; workspace: Workspace; busy: boolean; onSave: (event: FormEvent<HTMLFormElement>) => void; onRemove: () => void; notify: (message: string) => void
+function WorkflowSettings({ flow, workspace, projects, busy, onSave, onRemove, notify }: {
+  flow: WorkspaceWorkflow; workspace: Workspace; projects: TeamData['projects']; busy: boolean; onSave: (event: FormEvent<HTMLFormElement>) => void; onRemove: () => void; notify: (message: string) => void
 }) {
   const [hostId, setHostId] = useState(flow.hostId)
   const [directory, setDirectory] = useState(flow.directory)
@@ -318,6 +383,8 @@ function WorkflowSettings({ flow, workspace, busy, onSave, onRemove, notify }: {
   return <form className="form-stack" onSubmit={onSave}>
     <label>名称<input name="name" defaultValue={flow.name} autoFocus required maxLength={100} /></label>
     <label>说明<textarea name="description" defaultValue={flow.description} rows={2} maxLength={400} /></label>
+    {projects.length > 0 && <label>关联项目<select name="projectId" defaultValue={flow.projectId || ''}><option value="">无</option>
+      {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>}
     <label>执行环境<select name="host" value={hostId} onChange={(event) => { setHostId(event.target.value); setDirectory(workspace.hosts.find(({ id }) => id === event.target.value)?.cwd ?? '') }}>{workspace.hosts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
     <label>项目目录<div className="input-row"><input name="directory" value={directory} onChange={(event) => setDirectory(event.target.value)} placeholder={host?.cwd} />
       {!host?.alias && <button className="button secondary" type="button" onClick={() => void pocket.chooseDirectory().then((value) => { if (value) setDirectory(value) }).catch((error) => notify(errorText(error)))}><Folder size={15} />选择</button>}</div></label>
@@ -327,23 +394,45 @@ function WorkflowSettings({ flow, workspace, busy, onSave, onRemove, notify }: {
   </form>
 }
 
-function TaskInspector({ task, flow, run, canEdit, request, notify, onSelect, onEdit, onDelete, onStart, onOpenThread, onConnect, onDisconnect }: {
+function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, request, notify, onSelect, onEdit, onDelete, onStart, onStartFresh, onResume,
+  onApprove, onOpenThread, onOpenArtifact, onConnect, onDisconnect }: {
   task: WorkflowTask; flow: WorkspaceWorkflow; run?: WorkflowRun; canEdit: boolean; request?: CodexEvent; notify: (message: string) => void;
+  workspace: Workspace; onOpenArtifact?: FlowProps['onOpenArtifact'];
+  agent?: string; host?: string;
   onSelect: (id: string) => void; onEdit: () => void; onDelete: () => void; onStart: () => void; onOpenThread: () => void;
+  onStartFresh: () => void; onResume: () => void; onApprove: () => void;
   onConnect: (id: string) => void; onDisconnect: (id: string) => void
 }) {
   const [adding, setAdding] = useState(false)
   const [addingId, setAddingId] = useState('')
   const activity = run?.activity[task.id] ?? []
   const ready = visualStatus(task, flow.tasks)
+  const manual = task.execution === 'manual'
+  const mayRetry = ['failed', 'cancelled', 'blocked'].includes(task.status)
   const choices = flow.tasks.filter((item) => item.id !== task.id && !task.dependencies.includes(item.id))
   return <aside className="task-inspector" aria-label="任务详情">
     <header className="inspector-heading">
-      <div><h2>{task.title}</h2><Status state={ready} /></div>
+      <div><h2>{task.title}</h2>{task.awaitingApproval ? <span className="task-status waiting"><Clock3 size={12} />待人工验收</span> : <Status state={ready} />}</div>
       <button className="icon-button" title="编辑任务" aria-label="编辑任务" disabled={!canEdit} onClick={onEdit}><Pencil size={14} /></button>
     </header>
     <div className="inspector-scroll">
-      <div className="inspector-section"><h3>Codex 指令</h3><p className="task-prompt">{task.prompt}</p></div>
+      <div className="inspector-section"><h3>{manual ? '验收条件' : 'Codex 指令'}</h3><p className="task-prompt">{task.prompt}</p></div>
+      {!manual && <div className="inspector-section"><h3>执行</h3><p className="quiet">{[agent || 'Codex', host, task.model].filter(Boolean).join(' · ')}</p>
+        {(task.executionDirectory || task.directory) && <p className="task-prompt">{task.executionDirectory || task.directory}</p>}
+        {canEdit && task.sessionId && ['failed', 'cancelled'].includes(task.status) &&
+          <button className="button secondary compact" onClick={onStartFresh}>用新会话重试</button>}
+      </div>}
+      {Boolean(task.deliverables?.length || task.resultSummary) && <div className="inspector-section"><h3>交付</h3>
+        <Deliverables task={task} hostId={flow.hostId} directory={flow.directory} workspace={workspace} onOpen={onOpenArtifact} />
+        {task.resultSummary && <details><summary>结果摘要</summary><div className="activity-preview">{task.resultSummary}</div></details>}
+      </div>}
+      {manual && task.awaitingApproval && <div className="inspector-section"><h3>验收材料</h3>
+        {flow.tasks.filter((input) => task.dependencies.includes(input.id)).map((input) => <details key={input.id}>
+          <summary>{input.title}</summary>
+          {input.resultSummary && <div className="activity-preview">{input.resultSummary}</div>}
+          <Deliverables task={input} hostId={flow.hostId} directory={flow.directory} workspace={workspace} onOpen={onOpenArtifact} />
+        </details>)}
+      </div>}
       <div className="inspector-section">
         <h3>前置任务{canEdit && choices.length > 0 && <button className="icon-button" onClick={() => setAdding(!adding)} aria-label="添加前置任务" title="添加前置任务"><Plus size={14} /></button>}</h3>
         {task.dependencies.length === 0 && <p className="quiet">无</p>}
@@ -361,7 +450,10 @@ function TaskInspector({ task, flow, run, canEdit, request, notify, onSelect, on
     </div>
     <div className="inspector-footer">
       {task.sessionId && <button className="button secondary" onClick={onOpenThread}>打开会话<ArrowUpRight size={14} /></button>}
-      {canEdit && task.status !== 'completed' && <button className="button primary" onClick={onStart}><Play size={14} />{task.status === 'failed' || task.status === 'cancelled' ? '重试任务' : '运行任务'}</button>}
+      {task.awaitingApproval && <button className="button primary" onClick={onApprove}><CircleCheck size={14} />通过验收</button>}
+      {canEdit && !flow.template && task.status !== 'completed' && <button className="button primary" onClick={mayRetry ? onResume : onStart}>
+        <Play size={14} />{mayRetry ? '从此处继续' : '运行任务'}
+      </button>}
       {canEdit && <button className="icon-button delete-icon" onClick={onDelete} title="移除任务" aria-label="移除任务"><Trash2 size={14} /></button>}
     </div>
   </aside>
@@ -402,8 +494,26 @@ function TasksTable({ tasks, onOpen }: { tasks: { task: WorkflowTask; flow: Work
   </div>
 }
 
-function RunHistory({ runs, selected, directory, onSelect, onOpenThread }: {
-  runs: WorkflowRun[]; selected?: WorkflowRun; directory: string; onSelect: (id: string) => void; onOpenThread: FlowProps['onOpenThread']
+function Deliverables({ task, hostId, directory, workspace, onOpen }: {
+  task: WorkflowTask; hostId: string; directory: string; workspace: Workspace; onOpen?: FlowProps['onOpenArtifact']
+}) {
+  const target = workspace.hosts.find((entry) => entry.id === (task.executionHostId || task.hostId || hostId))
+  const scope = { host: target?.alias, cacheHost: target?.id || hostId,
+    cwd: task.executionDirectory || task.directory || directory || target?.cwd || '', id: task.sessionId }
+  const configured = [...new Set(task.deliverables || [])].map((label) => ({ label, source: createArtifactSource(label, scope) }))
+  const discovered = task.resultSummary && task.execution !== 'manual'
+    ? artifactSources(task.resultSummary, scope).map((source) => ({ label: source.path, source })) : []
+  const results = [...new Map([...configured, ...discovered].map((entry) => [entry.source ? artifactKey(entry.source) : entry.label, entry])).values()]
+  const gallery = results.flatMap(({ source }) => source?.kind === 'image' ? [source] : [])
+  return results.map(({ label, source }) => source && onOpen && target && task.status === 'completed'
+    ? <button type="button" key={label} className="button secondary compact flow-artifact-link"
+      onClick={() => onOpen(source, gallery)}><FileText size={13} /><span title={label}>{label}</span><ArrowUpRight size={13} /></button>
+    : <p key={label} className="task-prompt">{label}</p>)
+}
+
+function RunHistory({ runs, selected, directory, workspace, onSelect, onOpenThread, onOpenArtifact }: {
+  runs: WorkflowRun[]; selected?: WorkflowRun; directory: string; workspace: Workspace;
+  onSelect: (id: string) => void; onOpenThread: FlowProps['onOpenThread']; onOpenArtifact?: FlowProps['onOpenArtifact'];
 }) {
   if (!selected) return <div className="center-state moderate"><History size={25} /><h2>尚无运行记录</h2><p>启动工作流后，任务结果和 Codex 会话会显示在这里。</p></div>
   return <div className="run-layout">
@@ -419,7 +529,8 @@ function RunHistory({ runs, selected, directory, onSelect, onOpenThread }: {
         <summary><FileText size={15} /><strong>{task.title}</strong><Status state={visualStatus(task, selected.tasks)} /></summary>
         <div className="run-task-details">
           {task.error && <p className="inspector-error">{task.error}</p>}
-          {task.sessionId && <button className="button secondary compact" onClick={() => onOpenThread(task.sessionId!, selected.hostId, selected.directory || directory)}><ArrowUpRight size={14} />打开 Codex 会话</button>}
+          {task.sessionId && <button className="button secondary compact" onClick={() => onOpenThread(task.sessionId!, task.executionHostId || selected.hostId, task.executionDirectory || selected.directory || directory)}><ArrowUpRight size={14} />打开 Codex 会话</button>}
+          <Deliverables task={task} hostId={selected.hostId} directory={selected.directory || directory} workspace={workspace} onOpen={onOpenArtifact} />
           {(selected.activity[task.id] || []).map((entry, index) => <div className="run-log" key={index}><time>{clock.format(entry.time)}</time><p>{entry.text}</p></div>)}
           {!task.sessionId && !selected.activity[task.id]?.length && <p className="quiet">暂无活动</p>}
         </div>

@@ -169,3 +169,62 @@ test('running a Markdown workflow updates the project progress and preserves def
   assert.equal(reopened.runs[0].id, id)
   assert.equal(await fs.readFile(markdownPath, 'utf8'), edited)
 })
+
+test('workflow approval, remote-agent handoff and descendant retry preserve completed delivery', async (scope) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-workflow-handoff-'))
+  const launched = []
+  let fail = true
+  const codex = {
+    startRun(options) {
+      launched.push(options)
+      const id = 'turn-' + launched.length
+      const sessionId = options.sessionId || 'session-' + launched.length
+      const completion = Promise.resolve(options.prompt.includes('复核') && fail
+        ? { status: 'failed', error: '测试失败', sessionId }
+        : { status: 'succeeded', sessionId, output: '检查完成。[报告](reports/result.md)' })
+      return { id, completion }
+    },
+    cancelRun() {},
+  }
+  const workspace = createWorkspace({
+    directory, filename: path.join(directory, 'workspace.json'), codex, events() {},
+    resolveAgent: (id) => id === 'agent' && { workspaceId: 'personal', hostId: 'remote', directory: '/repo', instructions: '检查数据标准', model: 'chosen-model' },
+  })
+  scope.after(async () => { workspace.shutdown(); await fs.rm(directory, { recursive: true, force: true }) })
+  workspace.saveHost({ id: 'remote', name: 'Fixture', alias: 'fixture', cwd: '/tmp' })
+  workspace.saveWorkflow({
+    ...workflow(directory), source: { hostId: 'local', sessionId: 'source-session', directory },
+    tasks: [
+      { id: 'data', title: '准备数据', prompt: '整理数据', status: 'ready', dependencies: [], agentId: 'agent', deliverables: ['reports/result.md'] },
+      { id: 'approval', title: '人工审批', prompt: '确认报告', status: 'backlog', dependencies: ['data'], execution: 'manual' },
+      { id: 'verify', title: '复核', prompt: '复核', status: 'backlog', dependencies: ['approval'], handoff: 'outputs' },
+      { id: 'finish', title: '交付', prompt: '整理交付', status: 'backlog', dependencies: ['verify'], handoff: 'outputs' },
+    ],
+  })
+  const { id } = workspace.start({ id: 'project-plan', workId: 'linked-work' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(launched.length, 1)
+  assert.equal(launched[0].host, 'fixture')
+  assert.equal(launched[0].cwd, '/repo')
+  assert.equal(launched[0].model, 'chosen-model')
+  assert.match(launched[0].prompt, /检查数据标准/)
+  assert.equal(workspace.approve({ id: 'project-plan', taskId: 'approval' }), true)
+  assert.equal(workspace.approve({ id: 'project-plan', taskId: 'approval' }), false)
+  const first = await workspace.waitRun(id)
+  assert.equal(first.workId, 'linked-work')
+  assert.deepEqual(first.tasks.map((task) => task.status), ['completed', 'completed', 'failed', 'blocked'])
+  assert.match(launched[1].prompt, /reports\/result\.md/)
+  assert.match(launched[1].prompt, /人工验收/)
+  const saved = parseWorkflow(await fs.readFile(path.join(directory, 'workflows/project-plan.md'), 'utf8'))
+  assert.equal(saved.source.sessionId, 'source-session')
+  assert.equal(saved.tasks[1].execution, 'manual')
+  assert.deepEqual(saved.tasks[0].deliverables, ['reports/result.md'])
+  fail = false
+  const retried = workspace.start({ id: 'project-plan', taskId: 'verify', resumeDownstream: true })
+  const second = await workspace.waitRun(retried.id)
+  assert.equal(second.status, 'succeeded')
+  assert.deepEqual(second.tasks.map((task) => task.status), ['completed', 'completed', 'completed', 'completed'])
+  assert.equal(launched[2].sessionId, first.tasks[2].sessionId)
+  assert.equal(second.tasks[0].sessionId, first.tasks[0].sessionId)
+  assert.equal(launched.length, 4)
+})

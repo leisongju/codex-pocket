@@ -28,6 +28,7 @@ function serialize(item, prefix) {
   const { title, description, ...state } = item
   const taskNumber = prefix + '-' + item.number
   const notes = [item.acceptance && '## 验收要求\n\n' + item.acceptance, item.summary && '## 结论与交付\n\n' + item.summary]
+  if (item.workerRole && !item.assignee) notes.push('执行角色 · ' + item.workerRole)
   if (item.parentId) notes.push(`上级任务：[${item.parentId}](./${item.parentId}.md)`)
   if (item.dependencies?.length) notes.push('前置任务：' + item.dependencies.map((id) => `[${id}](./${id}.md)`).join(' · '))
   if (item.handoffs?.length) notes.push('## 交接\n\n' + item.handoffs.map((handoff) =>

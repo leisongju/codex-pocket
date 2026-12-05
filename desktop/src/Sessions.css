@@ -274,6 +274,9 @@
   color: var(--session-text);
 }
 .session-context-menu button { width: 100%; }
+.session-menu button.session-danger { color: var(--session-red); }
+.session-dialog .session-primary.session-danger { border-color: var(--danger-border); background: var(--danger-fill); color: var(--danger); }
+.session-dialog .session-primary.session-danger:hover:enabled { background: var(--danger-hover); }
 .session-goal {
   display: flex;
   flex: 0 0 auto;

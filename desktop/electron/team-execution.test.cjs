@@ -13,7 +13,8 @@ function fixture() {
   const host = { id: 'fixture', name: 'Fixture SSH', alias: 'fixture', cwd: '/remote/project' }
   const workspace = { load: () => ({ hosts: [host] }) }
   const hosts = () => workspace.load().hosts
-  const team = createLocalTeam({ filename: path.join(root, 'team.json'), hosts, emit: () => {} })
+  const openTeam = () => createLocalTeam({ filename: path.join(root, 'team.json'), hosts, emit: () => {} })
+  const team = openTeam()
   const openWork = () => createWorkItems({
     directory: path.join(root, 'work'), getTeam: team.load, getHosts: hosts, events: () => {},
   })
@@ -23,7 +24,7 @@ function fixture() {
     } })
   }
   const remove = () => { team.shutdown(); fs.rmSync(root, { recursive: true, force: true }) }
-  return { openWork, host, team, workspace, remove }
+  return { openTeam, openWork, host, team, workspace, remove }
 }
 
 test('Codex planning saves dependency-ordered Markdown cards without replacing the source or Agent chat', async (context) => {
@@ -54,7 +55,7 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
       starts.push(options)
       const id = 'plan-run-' + starts.length
       return { id, completion: Promise.resolve({
-        status: 'succeeded', sessionId: 'session-' + id, cwd: '/resolved/project', output: JSON.stringify(result),
+        status: 'succeeded', sessionId: options.sessionId || 'session-' + id, cwd: '/resolved/project', output: JSON.stringify(result),
       }) }
     },
   }
@@ -79,7 +80,8 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   const [baseline, review] = first.items
   assert.equal(baseline.title, '记录基线')
   assert.equal(review.assignee.id, 'reviewer')
-  assert.equal(baseline.assignee.id, 'author')
+  assert.equal(baseline.assignee, undefined)
+  assert.equal(baseline.workerRole, '执行 Agent')
   assert.equal(review.status, 'backlog')
   assert.equal(review.dispatchRequestedAt, undefined)
   assert.deepEqual(review.dependencies, [baseline.id])
@@ -96,6 +98,7 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
 
   const deferred = await execution.planWork({ ...args, requestId: 'explicit-dispatch', dispatch: true,
     source: { hostId: 'another-host', sessionId: 'other-chat' } })
+  assert.equal(starts[1].sessionId, first.sessionId)
   assert.equal(reads.length, 1)
   assert.equal(deferred.sourceContext, 'different-host')
   assert.ok(deferred.items.every((item) => item.status === 'queued' && item.dispatchRequestedAt && !item.sourceSessionId))
@@ -105,6 +108,103 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   const previous = work.load().items.length
   await assert.rejects(execution.planWork({ ...args, requestId: 'invalid-cycle' }), /循环依赖/)
   assert.equal(work.load().items.length, previous)
+})
+
+test('the scoped planner resumes native history after restart and replaces only a missing planner thread', async (context) => {
+  const { openTeam, openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  team.recordRun({ id: 'old-plan', workspaceId: 'personal', agentId: 'author', hostId: host.id,
+    sessionId: 'previous-planner', directory: host.cwd, title: '规划 · 之前的目标', startedAt: Date.now(), status: 'succeeded' })
+  const calls = []
+  let fail
+  const output = JSON.stringify({ title: '制作基线', summary: '', tasks: [
+    { id: 'baseline', title: '记录指标', description: '生成版本记录。', dependencies: [] },
+  ] })
+  const codex = {
+    startRun(params) {
+      calls.push(params)
+      const id = 'plan-' + calls.length
+      const completion = Promise.resolve(fail?.(params) || { status: 'succeeded', sessionId: params.sessionId || id, output })
+      return { id, completion }
+    },
+  }
+  const args = { workspaceId: 'personal', agentId: 'author', prompt: '建立可复用的验证流程。' }
+  await createTeamExecution({ codex, team, work, workspace }).planWork({ ...args, requestId: 'migrated' })
+  assert.equal(calls[0].sessionId, 'previous-planner')
+  const reopened = openTeam()
+  context.after(() => reopened.shutdown())
+  const execution = createTeamExecution({ codex, team: reopened, work, workspace })
+  fail = () => ({ status: 'failed', code: 'POCKET_SESSION_BUSY', error: 'Codex 尚在执行。' })
+  await assert.rejects(execution.planWork({ ...args, requestId: 'busy' }), /尚在执行/)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].sessionId, 'previous-planner')
+  fail = ({ sessionId }) => sessionId ? { status: 'failed', code: 'POCKET_THREAD_MISSING', error: '已删除。' } : undefined
+  const next = await execution.planWork({ ...args, requestId: 'missing' })
+  assert.equal(calls[2].sessionId, 'previous-planner')
+  assert.equal(calls[3].sessionId, undefined)
+  fail = undefined
+  await execution.planWork({ ...args, requestId: 'latest' })
+  assert.equal(calls[4].sessionId, next.sessionId)
+  await execution.planWork({ ...args, directory: '/remote/other-project', requestId: 'different-scope' })
+  assert.equal(calls[5].sessionId, undefined)
+})
+
+test('delegated work uses scoped worker identities and releases dependencies only after verification', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  team.save({ kind: 'project', record: {
+    id: 'evaluation', name: '评测项目', workspaceId: 'personal', hostId: host.id, directory: host.cwd, defaultAgentId: 'author',
+  } })
+  const calls = []
+  let report = { outcome: 'completed', summary: '对照评测记录已提交。', checks: [
+    { criterion: '结果可复核', evidence: '验证脚本成功，版本已记录。', passed: true },
+  ] }
+  const codex = { startRun(options, emit) {
+    calls.push(options)
+    const id = 'run-worker-' + calls.length
+    const sessionId = 'thread-worker-' + calls.length
+    queueMicrotask(() => emit({ type: 'thread', runId: id, sessionId }))
+    return { id, completion: Promise.resolve({ status: 'succeeded', sessionId, output: JSON.stringify(report) }) }
+  } }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const args = {
+    workspaceId: 'personal', projectId: 'evaluation', hostId: host.id, directory: host.cwd, agentId: 'author',
+    sourceSessionId: 'planner-chat', sourceTurnId: 'planner-turn', sourceRootTurnId: 'project-turn', requestId: 'native-call-1',
+    plan: { title: '对照评测', summary: '确认数据，再做独立验证。', tasks: [
+      { id: 'baseline', title: '建立基线', description: '复现对照指标。', dependencies: [], agentId: 'author',
+        workerRole: '基线执行员', acceptance: '保留复核证据。' },
+      { id: 'audit', title: '独立复核', description: '抽样检查核验记录。', dependencies: ['baseline'], agentId: 'reviewer',
+        acceptance: '复核指标误差。' },
+    ] },
+  }
+  const [baseline, audit] = execution.delegateFromChat(args).items
+  assert.equal(baseline.assignee, undefined)
+  assert.equal(baseline.workerRole, '基线执行员')
+  assert.deepEqual(audit.assignee, { kind: 'agent', id: 'reviewer' })
+  assert.equal(audit.sourceSessionId, 'planner-chat')
+  assert.deepEqual(execution.delegateFromChat(args).items.map(({ id }) => id), [baseline.id, audit.id])
+  assert.equal(execution.dispatchBlock(audit), '等待前置任务完成')
+  const first = execution.launchWork(baseline.id)
+  assert.equal((await first.opened).sessionId, 'thread-worker-1')
+  await first.completion
+  assert.equal(work.get(baseline.id).status, 'done')
+  assert.equal(work.get(baseline.id).sessionId, 'thread-worker-1')
+  assert.match(calls[0].instructions, /基线执行员/)
+  assert.ok(calls[0].outputSchema.properties.outcome)
+  assert.doesNotMatch(calls[0].instructions, /编写角色指令/)
+  assert.equal(calls[0].sessionId, undefined)
+  assert.equal(calls[0].parentTurnId, 'planner-turn')
+  assert.equal(calls[0].rootTurnId, 'project-turn')
+  assert.equal(execution.dispatchBlock(audit), undefined)
+  report = { outcome: 'blocked', summary: '结果的验证数据无法取得。', checks: [] }
+  await execution.launchWork(audit.id).completion
+  assert.equal(work.get(audit.id).status, 'blocked')
+  assert.match(calls[1].instructions, /复核角色指令/)
+  assert.doesNotMatch(calls[1].instructions, /编写角色指令/)
+  assert.match(calls[1].prompt, /验证脚本成功，版本已记录/)
+  assert.match(calls[1].prompt, /thread-worker-1/)
 })
 
 test('Markdown tasks follow native Codex state and preserve links and workspace assignments', async () => {
@@ -130,8 +230,8 @@ test('Markdown tasks follow native Codex state and preserve links and workspace 
       startRun(options, onEvent) {
         assert.equal(options.host, host.alias)
         assert.equal(options.cwd, host.cwd)
-        assert.match(options.prompt, /使用当前项目约定/)
-        assert.match(options.prompt, /记录验证结果/)
+        assert.match(options.instructions, /使用当前项目约定/)
+        assert.match(options.instructions, /记录验证结果/)
         assert.match(options.prompt, /核对 \*\*Markdown\*\*/)
         queueMicrotask(() => onEvent({ type: 'thread', runId: 'run-1', sessionId: 'session-1' }))
         return { id: 'run-1', completion: new Promise((resolve) => { finish = resolve }) }
@@ -189,7 +289,7 @@ test('review preserves every attempt and a handoff opens a fresh native session 
   const first = execution.launchWork(task.id)
   assert.throws(() => work.handoff({ id: task.id, agentId: 'reviewer' }), /停止当前执行/)
   assert.equal((await first.opened).sessionId, 'source-session')
-  assert.match(calls[0].options.prompt, /编写角色指令/)
+  assert.match(calls[0].options.instructions, /编写角色指令/)
   assert.match(calls[0].options.prompt, /列出评测版本和指标/)
   calls[0].finish({ status: 'succeeded', sessionId: 'source-session', turnId: calls[0].turnId, output: '  基线准确率 90%。  ' })
   await first.completion
@@ -215,7 +315,7 @@ test('review preserves every attempt and a handoff opens a fresh native session 
   const opened = await second.opened
   assert.equal(calls[1].options.sessionId, undefined)
   assert.equal(opened.sessionId, 'session-run-2')
-  assert.match(calls[1].options.prompt, /复核角色指令/)
+  assert.match(calls[1].options.instructions, /复核角色指令/)
   assert.match(calls[1].options.prompt, /交接\n\n独立检查差异。\n\n基线准确率 90%。/)
   calls[1].finish({ status: 'succeeded', sessionId: opened.sessionId, turnId: calls[1].turnId, output: '复核通过。' })
   await second.completion

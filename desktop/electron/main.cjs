@@ -16,6 +16,7 @@ const { createAutomationWebhook } = require('./automation-webhook.cjs')
 const { createLocalTeam } = require('./local-team.cjs')
 const { createKnowledge } = require('./knowledge.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
+const { createChatDelegation } = require('./chat-delegation.cjs')
 const { createWorkItems, workStatusLabels } = require('./work-items.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
 const { createTaskWorktree } = require('./task-worktree.cjs')
@@ -497,6 +498,14 @@ function registerHandlers() {
     if (result.error) throw new Error(result.error)
     return result
   }
+  function withChatDelegation(options, record) {
+    const { workContext, id, mode, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills } = options || {}
+    const input = { id, mode, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills }
+    const workDelegation = runtimeFor(input) === codex && workContext
+      ? createChatDelegation({ options, team, workspace, execution, publish: (event) => send(record, 'codex:event', event) })
+      : undefined
+    return { ...input, workDelegation }
+  }
   const handlers = {
     'window:context': (_options, record) => windowContext(record),
     'window:settings': updateWindowSettings,
@@ -609,9 +618,14 @@ function registerHandlers() {
       if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('只支持 HTTP 网页链接。')
       return shell.openExternal(url.href)
     },
-    'codex:start-run': (options) => {
-      const run = options?.agentId ? execution.launchAgentChat(options) : runtimeFor(options).startRun(options)
+    'codex:start-run': (options, record) => {
+      const input = withChatDelegation(options, record)
+      const run = input.agentId ? execution.launchAgentChat(input) : runtimeFor(input).startRun(input)
       return { id: run.id }
+    },
+    'codex:enqueue-turn': (options, record) => {
+      const input = withChatDelegation(options, record)
+      return runtimeFor(input).enqueueTurn(input)
     },
     'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
     'codex:active-runs': () => [...codex.activeRuns(), ...demo.activeRuns()],
@@ -631,7 +645,8 @@ function registerHandlers() {
     'codex:compact': 'compact',
     'codex:rename-thread': 'renameThread',
     'codex:archive-thread': 'archiveThread',
-    'codex:enqueue-turn': 'enqueueTurn',
+    'codex:unarchive-thread': 'unarchiveThread',
+    'codex:delete-thread': 'deleteThread',
     'codex:list-queue': 'listQueue',
     'codex:edit-queued': 'editQueued',
     'codex:ack-queued-edit': 'ackQueuedEdit',
@@ -648,6 +663,22 @@ function registerHandlers() {
         if (method === 'listQueue') return { items: [] }
         if (method === 'listSkills') return []
         throw new Error('当前执行环境不支持此操作。')
+      }
+      if (['archiveThread', 'unarchiveThread', 'deleteThread'].includes(method)) {
+        return Promise.resolve(runtime[method](options)).then(async (result) => {
+          const profile = workspace.load().hosts.find(({ id, alias }) => options?.host ? alias === options.host : id === 'local')
+          const cacheHost = profile?.id || (options?.host === demoHost ? 'demo' : undefined)
+          if (!cacheHost) return result
+          const scope = scopedCacheArgs({ host: cacheHost })
+          try {
+            await cache.clear({ ...scope, id: 'catalog' })
+            if (method === 'deleteThread') {
+              await cache.clear({ ...scope, id: options.id })
+              await artifacts.clear({ ...scope, id: options.id })
+            }
+          } catch (error) { console.error('Failed to clear Codex session cache:', error.message) }
+          return result
+        })
       }
       return runtime[method](options)
     }

@@ -126,6 +126,7 @@ export default function App() {
   const [modal, setModal] = useState<Modal>(null)
   const [search, setSearch] = useState('')
   const [hint, setHint] = useState('')
+  const [delegatedWork, setDelegatedWork] = useState<{ workspaceId: string; count: number; firstId: string; dispatch: boolean }>()
   const [fatal, setFatal] = useState('')
   const [health, setHealth] = useState<CodexStatus>()
   const [sshHosts, setSshHosts] = useState<SshHost[]>([])
@@ -171,6 +172,9 @@ export default function App() {
       }
       if (event.type === 'status' && event.status !== 'running') {
         setNativeRequests((previous) => previous.filter((item) => item.runId !== event.runId))
+      }
+      if (event.type === 'workDelegated' && event.workspaceId && event.items?.length) {
+        setDelegatedWork({ workspaceId: event.workspaceId, count: event.items.length, firstId: event.items[0].id, dispatch: event.dispatch === true })
       }
     })
     void pocket.loadWorkspace().then(setWorkspace).catch((error) => setFatal(errorText(error)))
@@ -836,6 +840,7 @@ export default function App() {
               return <Sessions host={paneHost} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
                   compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request}
+                  workContext={scope && paneHost.id !== demoHost.id ? { workspaceId } : undefined}
                   agent={team?.agents.find((entry) => entry.id === tab.agentId)} externalDraft={tab.externalDraft}
                   onExternalDraftApplied={(id) => { if (tab.externalDraft?.id === id) editor.updateTab(tab.id, { externalDraft: undefined }, groupId) }}
                   nativeRequests={nativeRequests} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
@@ -946,7 +951,15 @@ export default function App() {
         ])}
       </div>
     </Dialog>}
-    {hint && <div className="toast" role="status"><Activity size={16} />{hint}<button className="icon-button" aria-label="关闭通知" onClick={() => setHint('')}><X size={15} /></button></div>}
+    {delegatedWork ? <div className="toast" role="status">
+      <ListChecks size={16} /><span>已创建 {delegatedWork.count} 张任务卡{delegatedWork.dispatch && '，已请求执行'}</span>
+      <button className="button secondary compact" onClick={() => {
+        if (delegatedWork.workspaceId !== workspaceId) selectWorkspace(delegatedWork.workspaceId)
+        openWork(delegatedWork.firstId)
+        setDelegatedWork(undefined)
+      }}>查看任务</button>
+      <button className="icon-button" aria-label="关闭任务通知" onClick={() => setDelegatedWork(undefined)}><X size={15} /></button>
+    </div> : hint && <div className="toast" role="status"><Activity size={16} />{hint}<button className="icon-button" aria-label="关闭通知" onClick={() => setHint('')}><X size={15} /></button></div>}
   </div>
 }
 

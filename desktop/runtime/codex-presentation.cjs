@@ -2,13 +2,15 @@
 
 const path = require('node:path');
 const { validSkill } = require('./codex-extras.cjs');
+const { visibleDelegationText } = require('./codex-delegation.cjs');
+const { nativeTitle } = require('./codex-session-titles.cjs');
 
 function describeThread(thread, host) {
   const rawStatus = thread.status;
   return {
     id: thread.id,
     host,
-    title: thread.name || thread.preview || 'Untitled session',
+    title: nativeTitle(thread),
     cwd: thread.cwd || '',
     createdAt: thread.createdAt ?? 0,
     updatedAt: thread.updatedAt ?? thread.createdAt ?? 0,
@@ -18,6 +20,7 @@ function describeThread(thread, host) {
     effort: thread.reasoningEffort ?? null,
     canAcceptDirectInput: thread.canAcceptDirectInput ?? null,
     parentThreadId: thread.parentThreadId ?? null,
+    archived: thread.archived === true || /(?:^|[/\\])archived_sessions(?:[/\\]|$)/u.test(thread.path || ''),
   };
 }
 
@@ -133,7 +136,7 @@ function describeItem(item, envelope = {}) {
     };
   }
   if (item.type === 'agentMessage') {
-    return { ...base, role: 'assistant', text: item.text || '', phase: item.phase ?? null };
+    return { ...base, role: 'assistant', text: visibleDelegationText(item.text), phase: item.phase ?? null };
   }
   const activity = activityText(item);
   if (!activity) return null;

@@ -39,12 +39,12 @@ function createDemoRuntime({ onEvent = () => {} } = {}) {
 
   function get(id) {
     const thread = threads.get(id);
-    if (!thread || thread.archived) throw new Error('找不到此演示会话。');
+    if (!thread) throw new Error('找不到此演示会话。');
     return thread;
   }
 
   function summary({ messages, archived, ...thread }) {
-    return thread;
+    return { ...thread, archived: Boolean(archived) };
   }
 
   function publish(run, event) {
@@ -105,10 +105,10 @@ function createDemoRuntime({ onEvent = () => {} } = {}) {
 
   return {
     status: () => ({ available: true, host: demoHost, version: '离线演示', mode: 'demo' }),
-    listThreads: ({ query, cwd, cursor, limit = 40 } = {}) => {
+    listThreads: ({ query, cwd, cursor, limit = 40, archived = false } = {}) => {
       const term = query?.trim().toLowerCase();
       const rows = [...threads.values()]
-        .filter((thread) => !thread.archived && (!cwd || thread.cwd === cwd) &&
+        .filter((thread) => Boolean(thread.archived) === archived && (!cwd || thread.cwd === cwd) &&
           (!term || thread.title.toLowerCase().includes(term)))
         .sort((a, b) => b.updatedAt - a.updatedAt);
       const offset = Number(cursor) || 0;
@@ -146,6 +146,12 @@ function createDemoRuntime({ onEvent = () => {} } = {}) {
       get(id).title = label;
     },
     archiveThread: ({ id }) => { get(id).archived = true; },
+    unarchiveThread: ({ id }) => { get(id).archived = false; },
+    deleteThread: ({ id }) => {
+      if (get(id).status === 'active') throw new Error('请先结束正在执行的会话。');
+      threads.delete(id);
+      goals.delete(id);
+    },
     getGoal: ({ id }) => goals.get(id) ?? null,
     startGoal: ({ objective, cwd }) => {
       const text = objective?.trim();

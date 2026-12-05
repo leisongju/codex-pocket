@@ -83,6 +83,7 @@ export interface CodexThread extends CodexThreadSettings {
   host?: string
   contextUsage?: CodexContextUsage | null
   activeTurnId?: string | null
+  archived?: boolean
 }
 
 export interface CodexMessage {
@@ -114,7 +115,7 @@ export interface CodexGoal {
 
 export interface CodexEvent {
   runId?: string | null
-  type: 'thread' | 'activity' | 'message' | 'userMessage' | 'status' | 'request' | 'requestResolved' | 'sessionChanged'
+  type: 'thread' | 'activity' | 'message' | 'userMessage' | 'status' | 'request' | 'requestResolved' | 'sessionChanged' | 'workDelegated'
   host?: string | null
   sessionId?: string | null
   thread?: CodexThread
@@ -132,6 +133,9 @@ export interface CodexEvent {
   params?: Record<string, unknown>
   contextUsage?: CodexContextUsage | null
   settings?: CodexThreadSettings
+  workspaceId?: string
+  items?: { id: string; title: string }[]
+  dispatch?: boolean
 }
 
 export interface ActiveCodexRun {
@@ -144,6 +148,7 @@ export interface ActiveCodexRun {
 }
 
 interface HostArgs { host?: string | null }
+export interface ChatWorkContext { workspaceId: string }
 interface ThreadArgs extends HostArgs { id: string }
 interface FileArgs extends HostArgs { path: string; cwd: string }
 
@@ -283,6 +288,7 @@ export interface WorkItem {
   hostId?: string
   directory?: string
   assignee?: WorkAssignee
+  workerRole?: string
   subscribers: string[]
   labels: string[]
   createdAt: number
@@ -506,10 +512,10 @@ export interface PocketAPI {
   showFile(args: FileArgs): Promise<boolean>
   openLink(url: string): Promise<void>
   status(args?: HostArgs): Promise<CodexStatus>
-  listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
+  listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string; archived?: boolean }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
   listModels(args?: HostArgs): Promise<CodexModel[]>
-  startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[] }): Promise<{ id: string }>
+  startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string }>
   cancelRun(id: string): Promise<boolean>
   respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>
   startGoal(args: HostArgs & { cwd: string; objective: string; model?: string; effort?: string; tier?: string }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
@@ -519,9 +525,11 @@ export interface PocketAPI {
   compact(args: ThreadArgs): Promise<unknown>
   renameThread(args: ThreadArgs & { title: string }): Promise<unknown>
   archiveThread(args: ThreadArgs): Promise<unknown>
+  unarchiveThread(args: ThreadArgs): Promise<unknown>
+  deleteThread(args: ThreadArgs): Promise<unknown>
   activeRuns(): Promise<ActiveCodexRun[]>
   updateThreadSettings(args: ThreadArgs & { model?: string; effort?: string; tier?: string }): Promise<CodexThreadSettings>
-  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; model?: string; effort?: string; tier?: string; skills?: SkillReference[] }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
+  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; cwd?: string; agentId?: string; workContext?: ChatWorkContext }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
   promoteQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId?: string }): Promise<{ status: 'started' | 'steered' | 'uncertain'; turnId?: string; note?: string }>
   listQueue(args: ThreadArgs & { limit?: number; cursor?: string }): Promise<{ items: { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }[]; nextCursor?: string | null }>
   cancelThread(args: ThreadArgs): Promise<boolean>

@@ -10,6 +10,8 @@ const taskFields = {
   id: string, title: string, description: string, acceptance: string,
   dependencies: { type: 'array', items: string },
   agentId: { type: ['string', 'null'] },
+  workerRole: { type: ['string', 'null'] },
+  reviewRequired: { type: 'boolean' },
   priority: { type: 'string', enum: priorityNames },
 };
 
@@ -26,6 +28,30 @@ const planSchema = {
   additionalProperties: false,
 };
 
+const workerResultSchema = {
+  type: 'object',
+  properties: {
+    outcome: { type: 'string', enum: ['completed', 'blocked'] },
+    summary: string,
+    checks: { type: 'array', items: { type: 'object', properties: {
+      criterion: string, evidence: string, passed: { type: 'boolean' },
+    }, required: ['criterion', 'evidence', 'passed'], additionalProperties: false } },
+  },
+  required: ['outcome', 'summary', 'checks'],
+  additionalProperties: false,
+};
+
+function parseWorkerResult(output) {
+  try {
+    const value = JSON.parse(output);
+    if (!['completed', 'blocked'].includes(value?.outcome) || typeof value.summary !== 'string' || !value.summary.trim() || !Array.isArray(value.checks) ||
+        value.checks.length > 40 || value.checks.some((check) => typeof check?.criterion !== 'string' ||
+          !check.criterion.trim() || typeof check.evidence !== 'string' || typeof check.passed !== 'boolean' ||
+          (check.passed && !check.evidence.trim()))) return;
+    return value;
+  } catch { /* Old runtimes can return ordinary text. */ }
+}
+
 function planText(value, bound, label, required = true) {
   const text = typeof value === 'string' ? value.trim() : '';
   if (text.length > bound || /\0|<!-- codex-pocket-task-details -->/.test(text) || required && !text) {
@@ -40,13 +66,15 @@ function labelText(value, label) {
   return text;
 }
 
-function parseWorkPlan(output, assignees) {
-  if (typeof output !== 'string' || Buffer.byteLength(output) > 512 * 1024) throw new Error('Codex 未返回可用的任务计划。');
-  const text = output.trim();
-  const fenced = /^\x60\x60\x60(?:json)?\s+([\s\S]*?)\s+\x60\x60\x60$/i.exec(text);
+function parseWorkPlan(output, assignees, plannerId) {
   let plan;
-  try { plan = JSON.parse(fenced?.[1] || text); }
-  catch { throw new Error('Codex 返回的任务计划不是有效的 JSON。'); }
+  if (typeof output === 'string') {
+    if (Buffer.byteLength(output) > 512 * 1024) throw new Error('Codex 未返回可用的任务计划。');
+    const text = output.trim();
+    const fenced = /^\x60\x60\x60(?:json)?\s+([\s\S]*?)\s+\x60\x60\x60$/i.exec(text);
+    try { plan = JSON.parse(fenced?.[1] || text); }
+    catch { throw new Error('Codex 返回的任务计划不是有效的 JSON。'); }
+  } else plan = output;
   if (!Array.isArray(plan?.tasks) || !plan.tasks.length || plan.tasks.length > maxTasks) {
     throw new Error('任务计划必须包含 1 至 12 个任务。');
   }
@@ -58,12 +86,17 @@ function parseWorkPlan(output, assignees) {
         item.dependencies.some((key) => typeof key !== 'string' || !keyFormat.test(key))) {
       throw new Error('Codex 任务计划包含重复标识或无效的依赖。');
     }
-    if (item.agentId != null && !allowed.has(item.agentId)) throw new Error('任务计划指定了当前环境中不可用的 Agent。');
+    const agentId = item.agentId === plannerId ? undefined : item.agentId ?? undefined;
+    if (agentId !== undefined && !allowed.has(agentId)) throw new Error('任务计划指定了当前环境中不可用的 Agent。');
+    const role = !agentId && planText(item.workerRole, 120, '执行角色名称', false);
+    if (role && /[\r\n]/.test(role)) throw new Error('执行角色名称必须是一行。');
+    if (item.reviewRequired !== undefined && typeof item.reviewRequired !== 'boolean') throw new Error('人工审核标志无效。');
     definitions.set(item.id, {
       title: labelText(item.title, '任务名称'), description: planText(item.description, 20000, '任务说明'),
       acceptance: planText(item.acceptance, 6000, '验收要求', false),
       priority: priorityNames.includes(item.priority) ? item.priority : 'normal',
-      agentId: item.agentId ?? undefined, dependencies: [...new Set(item.dependencies)],
+      agentId, workerRole: agentId ? undefined : role || '执行 Agent',
+      reviewRequired: item.reviewRequired === true, dependencies: [...new Set(item.dependencies)],
     });
   }
   const ordered = [];
@@ -86,12 +119,13 @@ function parseWorkPlan(output, assignees) {
 
 function plannedDrafts(plan, fields, metadata) {
   const ids = new Map(plan.tasks.map(({ id }) => [id, randomUUID()]));
-  return plan.tasks.map(({ id, agentId, dependencies, title, description, acceptance, priority }, index) => ({
+  return plan.tasks.map(({ id, agentId, workerRole, reviewRequired, dependencies, title, description, acceptance, priority }, index) => ({
     ...fields, id: ids.get(id), title, description, acceptance, priority,
-    assignee: { kind: 'agent', id: agentId || metadata.agentId },
+    assignee: agentId ? { kind: 'agent', id: agentId } : undefined,
+    workerRole, reviewRequired,
     dependencies: dependencies.map((key) => ids.get(key)),
-    planRequest: { ...metadata, title: plan.title, summary: plan.summary, index, count: plan.tasks.length },
+    planRequest: { ...metadata, separateWorkers: true, title: plan.title, summary: plan.summary, index, count: plan.tasks.length },
   }));
 }
 
-module.exports = { maxTasks, planSchema, parseWorkPlan, plannedDrafts };
+module.exports = { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult };

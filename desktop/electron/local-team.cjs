@@ -201,7 +201,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           result = { ...base, description, hostId, directory, role: label(record.role), instructions: label(record.instructions, 30000),
             model: label(record.model) || undefined, effort: label(record.effort, 40) || undefined, tier: label(record.tier, 40) || undefined,
             starters: starters.length ? starters : undefined, skills: skills.length ? skills : undefined, ownerId, projectId,
-            chat: prior?.chat?.hostId === hostId ? prior.chat : undefined }
+            chat: prior?.chat?.hostId === hostId ? prior.chat : undefined, planningSessions: prior?.planningSessions }
         }
       } else if (kind === 'squad') {
         const leadId = identifier(record.leadId)
@@ -268,6 +268,17 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     publish()
   }
 
+  function readPlanningSession(agentId, key) {
+    return data.agents.find((agent) => agent.id === agentId)?.planningSessions?.[key]
+  }
+
+  function savePlanningSession(agentId, key, sessionId) {
+    const agent = data.agents.find((entry) => entry.id === agentId)
+    if (!agent || readPlanningSession(agentId, key) === sessionId) return
+    agent.planningSessions = { ...agent.planningSessions, [key]: sessionId }
+    publish()
+  }
+
   function projectForDirectory({ workspaceId, hostId, directory }) {
     const host = hosts().find((item) => item.id === hostId)
     if (!host) return
@@ -287,7 +298,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     return id
   }
 
-  return { load: () => data, save, remove, recordRun, projectForDirectory, projectPath, projectMarkdown,
+  return { load: () => data, save, remove, recordRun, readPlanningSession, savePlanningSession, projectForDirectory, projectPath, projectMarkdown,
     shutdown() { clearTimeout(reloadTimer); watcher.close() } }
 }
 

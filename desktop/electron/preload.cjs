@@ -85,6 +85,8 @@ const requests = {
   compact: 'codex:compact',
   renameThread: 'codex:rename-thread',
   archiveThread: 'codex:archive-thread',
+  unarchiveThread: 'codex:unarchive-thread',
+  deleteThread: 'codex:delete-thread',
   activeRuns: 'codex:active-runs',
   enqueueTurn: 'codex:enqueue-turn',
   listQueue: 'codex:list-queue',

@@ -294,7 +294,9 @@ export function WorkHub({
 
   function openTaskThread(item: WorkItem) {
     if (!item.sessionId) return
-    onOpenThread(item.sessionId, item.sessionHostId || item.hostId || projectMap.get(item.projectId || '')?.hostId || 'local', item.directory || '')
+    const attempt = item.attempts?.find((entry) => entry.id === item.runId && entry.sessionId === item.sessionId)
+    onOpenThread(item.sessionId, attempt?.hostId || item.sessionHostId || item.hostId || projectMap.get(item.projectId || '')?.hostId || 'local',
+      attempt?.directory || item.directory || '')
   }
 
   function showDetail(id: string) {
@@ -347,7 +349,7 @@ export function WorkHub({
 
   function clickTask(item: WorkItem, event: MouseEvent<HTMLButtonElement>) {
     clearTimeout(cardClick.current)
-    if (event.detail === 0 || item.status !== 'running' || !item.sessionId) {
+    if (event.detail === 0 || !item.sessionId) {
       showDetail(item.id)
     } else if (event.detail === 1) {
       cardClick.current = setTimeout(() => showDetail(item.id), 450)
@@ -489,7 +491,7 @@ export function WorkHub({
 
   function showCard(item: WorkItem) {
     const projectName = !project && item.projectId ? projectMap.get(item.projectId)?.name : undefined
-    const owner = item.assignee && (ownerMap.get(item.assignee.id) || '成员')
+    const owner = item.assignee ? ownerMap.get(item.assignee.id) || '成员' : item.workerRole
     const overdue = item.dueAt && item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled'
     const priority = item.priority === 'urgent' || item.priority === 'high'
     const lane = boardLane(item, blocked(item))
@@ -509,7 +511,7 @@ export function WorkHub({
         setInsert((previous) => previous?.id === item.id && previous.after === after ? previous : { id: item.id, after })
       }} onDrop={(event) => drop(event, lane, item.id, insert?.id === item.id ? insert.after : false)}>
       {selectionButton(item)}
-      <button type="button" className="work-card-main" title={item.status === 'running' && item.sessionId ? '双击打开会话' : undefined}
+      <button type="button" className="work-card-main" title={item.sessionId ? '双击打开执行会话' : undefined}
         onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
         <span className="work-card-meta"><span>{taskNumber(item)}</span>
           <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} inLane />
@@ -524,7 +526,7 @@ export function WorkHub({
             {item.labels.slice(0, 2).map((label) => <span key={label} className="work-card-tag" title={label}>{label}</span>)}
           </span>}
       </button>
-      {item.sessionId && <button type="button" className="icon-button work-card-chat" title="打开会话" aria-label={`打开会话 ${taskNumber(item)}`}
+      {item.sessionId && <button type="button" className="icon-button work-card-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
         onClick={() => openTaskThread(item)}><ArrowUpRight size={15} /></button>}
     </article>
   }
@@ -731,11 +733,11 @@ export function WorkHub({
         {!rows.length && <div className="center-state moderate"><Circle size={22} /><h2>暂无任务</h2></div>}
         {rows.map((item) => <article className="work-list-item" key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)}>
           {selectionButton(item)}
-          <button className="work-list-row" title={item.status === 'running' && item.sessionId ? '双击打开会话' : undefined}
+          <button className="work-list-row" title={item.sessionId ? '双击打开执行会话' : undefined}
             onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
             <small>{taskNumber(item)}</small><strong>{item.title}</strong><WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} /><ChevronRight size={15} />
           </button>
-          {item.sessionId && <button type="button" className="icon-button work-list-chat" title="打开会话" aria-label={`打开会话 ${taskNumber(item)}`}
+          {item.sessionId && <button type="button" className="icon-button work-list-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
             onClick={() => openTaskThread(item)}><ArrowUpRight size={15} /></button>}
         </article>)}
       </div>}
@@ -752,7 +754,9 @@ export function WorkHub({
         <div className="work-detail-title"><h2>{detail.title}</h2><WorkState item={detail} waitingInput={waitingInput(detail)} blocked={blocked(detail)} /></div>
         <div className="work-detail-meta">
           {detail.projectId && <span><Folder size={14} />{projectMap.get(detail.projectId)?.name || '项目'}</span>}
-          {detail.assignee && <span><UserRound size={14} />{ownerMap.get(detail.assignee.id)}</span>}
+          {(detail.assignee || detail.workerRole) && <span><UserRound size={14} />
+            {detail.assignee ? ownerMap.get(detail.assignee.id) : detail.workerRole}
+          </span>}
           {detail.dueAt && <span><CalendarDays size={14} />{workDate(detail.dueAt)} 截止</span>}
           {detail.isolate && <span><GitBranch size={14} />独立 Git 工作树</span>}
           {detail.labels.map((label) => <span key={label}>{label}</span>)}
@@ -761,7 +765,7 @@ export function WorkHub({
         {detail.queueReason && <p className="work-detail-note">{detail.queueReason}</p>}
         <div className="work-quick-actions" aria-label="任务快捷操作">
           <button className="button secondary compact" onClick={() => { draftBase.current = detail; setEditing(detail) }}>编辑</button>
-          {detail.sessionId && <button className={'button compact ' + (waitingInput(detail) ? 'primary' : 'secondary')} onClick={() => openTaskThread(detail)}><ArrowUpRight size={14} />打开会话</button>}
+          {detail.sessionId && <button className={'button compact ' + (waitingInput(detail) ? 'primary' : 'secondary')} onClick={() => openTaskThread(detail)}><ArrowUpRight size={14} />打开执行会话</button>}
           {!detailRunning && !detailPending && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
             <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined} onClick={() => void dispatch(detail)}><Terminal size={14} />{detail.status === 'failed' ? '重试执行' : '交给 Codex'}</button>}
           {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&

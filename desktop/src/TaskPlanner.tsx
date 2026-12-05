@@ -105,6 +105,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
         {host && <span><Server size={13} /><span>{host.name}</span></span>}
         {(project || directory) && <span title={directory}><Folder size={13} /><span>{project?.name || directory}</span></span>}
       </div>}
+      {agent && <p className="quiet">此 Agent 会在同一项目继续使用之前的规划会话。</p>}
       {seed.source && <p className="quiet">规划会参考来源会话最近的讨论。</p>}
       <label className="task-composer-toggle">
         <input type="checkbox" checked={dispatch} disabled={planning} onChange={(event) => setDispatch(event.target.checked)} />

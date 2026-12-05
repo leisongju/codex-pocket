@@ -206,7 +206,7 @@ test('Agent queue runs independent roles concurrently and holds work for occupie
   const next = queue('Report independent results', 'reporter', 'low');
   const dependent = queue('Report approved result', 'reporter', 'urgent', { dependencies: [first.id] });
   await tick();
-  assert.deepEqual(calls.map(({ options }) => options.prompt.split('\n\n').at(1)?.split('\n')[0]), [first.title, independent.title]);
+  assert.deepEqual(calls.map(({ options }) => options.prompt.split('\n\n')[0]), [first.title, independent.title]);
   assert.equal(work.get(first.id).status, 'running');
   assert.equal(work.get(independent.id).status, 'running');
   assert.equal(work.get(serial.id).queueReason, '等待所选 Agent 空闲');

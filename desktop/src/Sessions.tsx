@@ -1,7 +1,7 @@
 import {
-  ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
+  Archive, ArchiveRestore, ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, LoaderCircle, MessageSquare,
-  ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Plus, Search, ShieldCheck, Square, Target, Terminal, X, Zap,
+  ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, X, Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
@@ -10,7 +10,7 @@ import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import type { Processor } from 'unified'
-import { pocket, type ArtifactSource, type CodexSkill, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
+import { pocket, type ArtifactSource, type ChatWorkContext, type CodexSkill, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
 import { Dialog } from './components'
 import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSettings } from './desktop'
 import { useResizableSidebar } from './ResizableSidebar'
@@ -24,6 +24,7 @@ type Thread = {
   canAcceptDirectInput?: boolean; access?: 'shared' | 'owned' | 'queueOnly'
   contextUsage?: ContextUsage | null
   activeTurnId?: string | null
+  archived?: boolean
 } & ModelSettings
 type Image = { source: string; kind: string }
 type MessageTime = { turnId?: string | null; startedAt?: number | null; completedAt?: number | null; turnStartedAt?: number | null; turnCompletedAt?: number | null }
@@ -55,6 +56,7 @@ type SessionSelection = { id: string; directory: string; title?: string }
 type SessionsProps = {
   host: HostProfile
   agent?: TeamAgent
+  workContext?: ChatWorkContext
   externalDraft?: { id: string; text: string }
   onExternalDraftApplied?: (id: string) => void
   initialDirectory?: string
@@ -104,6 +106,7 @@ function captureHistoryAnchor(view: HTMLDivElement): HistoryAnchor {
 }
 
 type CatalogSnapshot = { threads: Thread[]; nextCursor?: string | null }
+type CatalogView = 'threads' | 'projects' | 'archived'
 type CacheScope = { host?: string; id?: string }
 type CacheEntry = { host: string; id: string; kind: 'history' | 'file' | 'image' | 'catalog'; key?: string }
 type CacheBucket = { count: number; bytes: number }
@@ -622,7 +625,7 @@ export default function Sessions(props: SessionsProps) {
 }
 
 function HostSessions({
-  host, agent, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
+  host, agent, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
@@ -677,8 +680,8 @@ function HostSessions({
   const [goalDirectory, setGoalDirectory] = useState('')
   const [menu, setMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ thread: Thread; x: number; y: number } | null>(null)
-  const [renameTarget, setRenameTarget] = useState<Thread | null>(null)
-  const [dialog, setDialog] = useState<'directory' | 'goal' | 'clear-goal' | 'rename' | 'archive' | 'image' | 'cache' | null>(null)
+  const [threadTarget, setThreadTarget] = useState<Thread | null>(null)
+  const [dialog, setDialog] = useState<'directory' | 'goal' | 'clear-goal' | 'rename' | 'archive' | 'delete' | 'image' | 'cache' | null>(null)
   const [cacheUsage, setCacheUsage] = useState<{ current?: CacheUsage; all?: CacheUsage }>({})
   const [clearAll, setClearAll] = useState(false)
   const [dialogInput, setDialogInput] = useState('')
@@ -691,7 +694,8 @@ function HostSessions({
   const [download, setDownload] = useState<DownloadState | null>(null)
   const [listOpen, setListOpen] = useState(defaultListOpen)
   const [atBottom, setAtBottom] = useState(true)
-  const [listView, setListView] = useState<'threads' | 'projects'>('threads')
+  const catalogViewKey = 'pocket.chat.catalog-view:' + host.id
+  const [listView, setListView] = useState<CatalogView>(() => window.sessionStorage.getItem(catalogViewKey) === 'archived' ? 'archived' : 'threads')
   const [dictation, setDictation] = useState<Dictation | null>(null)
   const transcript = useRef<HTMLDivElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
@@ -916,7 +920,7 @@ function HostSessions({
   }, [selectedId, cwd, thread?.title])
   useEffect(() => {
     if (!contextMenu) return
-    contextMenuElement.current?.querySelector('button')?.focus()
+    contextMenuElement.current?.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus()
     const dismiss = (event: PointerEvent) => {
       if (event.target instanceof Node && !contextMenuElement.current?.contains(event.target)) setContextMenu(null)
     }
@@ -928,6 +932,11 @@ function HostSessions({
       window.removeEventListener('keydown', escape)
     }
   }, [contextMenu])
+  useLayoutEffect(() => {
+    if (!catalogTarget) return
+    const archived = window.sessionStorage.getItem(catalogViewKey) === 'archived'
+    setListView(value => archived ? 'archived' : value === 'archived' ? 'threads' : value)
+  }, [catalogTarget, catalogViewKey])
   useEffect(() => {
     writePreference(scope, 'selection', selectedId)
   }, [scope, selectedId])
@@ -943,8 +952,11 @@ function HostSessions({
     const generation = ++threadGeneration.current
     const cacheVersion = cacheGeneration.current
     const term = query.trim()
-    const filtered = !!term || filterProject
-    const entry: CacheEntry = { host: host.id, id: 'catalog', kind: 'catalog', ...(after ? { key: after } : {}) }
+    const archived = listView === 'archived'
+    const projectFilter = filterProject && !archived
+    const filtered = !!term || projectFilter
+    const key = archived ? ['archived', after].filter(Boolean).join(':') : after
+    const entry: CacheEntry = { host: host.id, id: 'catalog', kind: 'catalog', ...(key ? { key } : {}) }
     let authoritative = false
     const apply = (snapshot: CatalogSnapshot) => {
       if (generation !== threadGeneration.current) return
@@ -965,12 +977,12 @@ function HostSessions({
       const snapshot = value as CatalogSnapshot
       if (!Array.isArray(snapshot.threads)) return
       apply(filtered ? {
-        threads: snapshot.threads.filter(item => (!filterProject || item.cwd === directory) &&
+        threads: snapshot.threads.filter(item => (!projectFilter || item.cwd === directory) &&
           (!term || [item.title, item.cwd].some(value => value?.toLocaleLowerCase().includes(term.toLocaleLowerCase())))),
       } : snapshot)
     }, () => {}) : undefined
     try {
-      const result = await pocket.listThreads({ host: alias, query: term || undefined, cwd: filterProject ? directory : undefined, limit: 40, cursor: after })
+      const result = await pocket.listThreads({ host: alias, archived, query: term || undefined, cwd: projectFilter ? directory : undefined, limit: 40, cursor: after })
       authoritative = true
       apply(result)
       if (!filtered && cacheVersion === cacheGeneration.current && generation === threadGeneration.current) {
@@ -982,7 +994,7 @@ function HostSessions({
     } finally {
       if (generation === threadGeneration.current) setCatalogBusy(false)
     }
-  }, [alias, directory, filterProject, host.id, query])
+  }, [alias, directory, filterProject, host.id, listView, query])
   useEffect(() => {
     if (externalCatalog && !catalogTarget) return
     const timer = window.setTimeout(() => { void loadThreads() }, query ? 220 : 0)
@@ -1094,6 +1106,24 @@ function HostSessions({
   useEffect(() => pocket.onCodexEvent((incoming: Event) => {
     if ((incoming.host || undefined) !== alias) return
     if (incoming.type === 'sessionChanged') {
+      if (incoming.sessionId && incoming.method === 'thread/name/updated') {
+        const id = incoming.sessionId
+        const name = incoming.params?.threadName ?? incoming.params?.name
+        if (typeof name === 'string' && name.trim()) {
+          setThreads(items => items.map(item => item.id === id ? { ...item, title: name } : item))
+          setSelectedThread(item => item?.id === id ? { ...item, title: name } : item)
+        }
+        setCatalogVersion(value => value + 1)
+      }
+      if (incoming.sessionId && ['thread/archived', 'thread/unarchived', 'thread/deleted'].includes(incoming.method || '')) {
+        const id = incoming.sessionId
+        setThreads(items => items.filter(item => item.id !== id))
+        if (selection.current === id) {
+          if (incoming.method === 'thread/deleted') select('')
+          else setSelectedThread(item => item?.id === id ? { ...item, archived: incoming.method === 'thread/archived' } : item)
+        }
+        setCatalogVersion(value => value + 1)
+      }
       if (!incoming.sessionId || selection.current !== incoming.sessionId) return
       if (incoming.method === 'thread/tokenUsage/updated' && incoming.contextUsage !== undefined) {
         observeThread(incoming.sessionId, { contextUsage: incoming.contextUsage })
@@ -1168,6 +1198,16 @@ function HostSessions({
     if (overlayList) closeList()
   }
 
+  function chooseCatalog(view: CatalogView) {
+    if (view === listView) return
+    if (view === 'archived' || listView === 'archived') {
+      setThreads([])
+      setThreadCursor(null)
+    }
+    window.sessionStorage.setItem(catalogViewKey, view)
+    setListView(view)
+  }
+
   function showThreadActions(event: MouseEvent<HTMLButtonElement>, thread: Thread) {
     event.preventDefault()
     const bounds = event.currentTarget.getBoundingClientRect()
@@ -1175,7 +1215,7 @@ function HostSessions({
     setContextMenu({
       thread,
       x: Math.max(8, Math.min(event.clientX || bounds.left, window.innerWidth - 168)),
-      y: Math.max(8, Math.min(event.clientY || bounds.bottom, window.innerHeight - 52)),
+      y: Math.max(8, Math.min(event.clientY || bounds.bottom, window.innerHeight - 132)),
     })
   }
 
@@ -1295,7 +1335,8 @@ function HostSessions({
     }
     try {
       if ((busy || queueOnly) && idOnStart) {
-        const result = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode })
+        const result = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
+          cwd, agentId: agent?.id, workContext })
         const notices = { queued: '消息已加入 Codex 队列。', steered: '消息已发送到当前轮次。', started: 'Codex 已开始处理消息。' }
         setNotice(notices[result.status])
         clearSubmitted()
@@ -1304,7 +1345,7 @@ function HostSessions({
         return
       }
       const nextSettings = idOnStart ? {} : { model: model || undefined, effort: effort || undefined, tier: tier || undefined }
-      const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images, skills, agentId: agent?.id })
+      const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images, skills, agentId: agent?.id, workContext })
       const known = runBook.current[result.id]
       const initial: Run = {
         ...(known || { id: result.id, status: 'running', messages: [], requests: [] }), threadId: known?.threadId || idOnStart || undefined,
@@ -1430,10 +1471,22 @@ function HostSessions({
     setDialogError('')
   }
 
-  function openRename(target: Thread) {
+  function openThreadDialog(action: 'rename' | 'archive' | 'delete', target: Thread) {
     setContextMenu(null)
-    setRenameTarget(target)
-    openDialog('rename', target.title)
+    setThreadTarget(target)
+    openDialog(action, action === 'rename' ? target.title : '')
+  }
+
+  async function restoreThread(target: Thread) {
+    setContextMenu(null)
+    setMenu(false)
+    try {
+      await pocket.unarchiveThread({ id: target.id, host: alias })
+      setThreads(items => listView === 'archived' ? items.filter(item => item.id !== target.id) : items)
+      if (selection.current === target.id) setSelectedThread(item => item?.id === target.id ? { ...item, archived: false } : item)
+      setCatalogVersion(value => value + 1)
+      setNotice('会话已从归档恢复。')
+    } catch (error) { setChatError(errorText(error)) }
   }
 
   function openGoal(objective = goal?.objective || '') {
@@ -1547,17 +1600,20 @@ function HostSessions({
         if (/^\/goal(?:\s|$)/i.test(draft.trim())) setDraft('')
       }
       if (dialog === 'clear-goal' && selectedId) await changeGoal()
-      if (dialog === 'rename' && renameTarget) {
-        const id = renameTarget.id
+      if (dialog === 'rename' && threadTarget) {
+        const id = threadTarget.id
         await pocket.renameThread({ id, host: alias, title: input })
         setThreads(items => items.map(item => item.id === id ? { ...item, title: input } : item))
-        if (id === selection.current) setSelectedThread(current => ({ ...(current?.id === id ? current : renameTarget), title: input }))
+        if (id === selection.current) setSelectedThread(current => ({ ...(current?.id === id ? current : threadTarget), title: input }))
         setCatalogVersion(value => value + 1)
       }
-      if (dialog === 'archive' && selectedId) {
-        await pocket.archiveThread({ id: selectedId, host: alias })
-        select('')
+      if ((dialog === 'archive' || dialog === 'delete') && threadTarget) {
+        const id = threadTarget.id
+        await pocket[dialog === 'delete' ? 'deleteThread' : 'archiveThread']({ id, host: alias })
+        setThreads(items => items.filter(item => item.id !== id))
+        if (selection.current === id) select('')
         setCatalogVersion(value => value + 1)
+        setNotice(dialog === 'delete' ? '会话已永久删除。' : '会话已归档。')
       }
       setDialog(null)
     } catch (error) { setDialogError(errorText(error)) }
@@ -1649,7 +1705,7 @@ function HostSessions({
   }
   const title = thread?.title || (selectedId ? 'Codex 会话' : '新建会话')
   const dialogTitle = dialog === 'directory' ? '工作目录' : dialog === 'goal' ? '设置目标' :
-    dialog === 'clear-goal' ? '清除目标' : dialog === 'archive' ? '归档会话' :
+    dialog === 'clear-goal' ? '清除目标' : dialog === 'archive' ? '归档会话' : dialog === 'delete' ? '删除会话' :
       dialog === 'image' ? '添加远程图片' : dialog === 'cache' ? '缓存管理' : '重命名会话'
 
   const catalogVisible = externalCatalog ? sidebarHidden !== true : listOpen
@@ -1664,14 +1720,15 @@ function HostSessions({
       </div>
       <label className="session-search"><Search size={15} /><input ref={listSearch} aria-label="搜索会话" placeholder="搜索会话…" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <div className="session-list-tabs">
-        <button type="button" className={listView === 'threads' ? 'selected' : ''} onClick={() => setListView('threads')}>最近</button>
-        <button type="button" className={listView === 'projects' ? 'selected' : ''} onClick={() => { setListView('projects'); setFilterProject(false) }}>项目</button>
+        <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => chooseCatalog('threads')}>最近</button>
+        <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => { chooseCatalog('projects'); setFilterProject(false) }}>项目</button>
+        <button type="button" className={listView === 'archived' ? 'selected' : ''} aria-pressed={listView === 'archived'} onClick={() => chooseCatalog('archived')}>归档</button>
       </div>
       <div className="session-list-scroll">
         {listView === 'projects' ? projectPaths.map(path => <button type="button" className="session-thread" key={path} title={path}
-          onClick={() => { selectDirectory(path); setFilterProject(true); setListView('threads') }}><Folder size={15} /><span>{shortPath(path)}</span><ChevronRight size={13} /></button>)
+          onClick={() => { selectDirectory(path); setFilterProject(true); chooseCatalog('threads') }}><Folder size={15} /><span>{shortPath(path)}</span><ChevronRight size={13} /></button>)
           : <>
-            {filterProject && <button type="button" className="session-project-filter" onClick={() => setFilterProject(false)} title="清除项目筛选"><Folder size={12} /> <span>{shortPath(directory)}</span> <X size={12} /></button>}
+            {listView !== 'archived' && filterProject && <button type="button" className="session-project-filter" onClick={() => setFilterProject(false)} title="清除项目筛选"><Folder size={12} /> <span>{shortPath(directory)}</span> <X size={12} /></button>}
             {threads.map(item => <button type="button" className={`session-thread ${item.id === selectedId ? 'selected' : ''}`} title={item.title} key={item.id}
               aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)} onContextMenu={event => showThreadActions(event, item)}
               draggable={externalCatalog} onDragStart={event => {
@@ -1681,10 +1738,10 @@ function HostSessions({
               <MessageSquare size={15} /><span>{item.title}</span>{isActive(item.status) ? <span className="session-active-dot" title="进行中" /> : <small>{threadTime(item.updatedAt)}</small>}
             </button>)}
           </>}
-        {!threads.length && !catalogBusy && !catalogError && <p className="session-list-note">{query ? '未找到匹配会话' : '暂无会话'}</p>}
+        {!threads.length && !catalogBusy && !catalogError && <p className="session-list-note">{query ? '未找到匹配会话' : listView === 'archived' ? '暂无归档会话' : '暂无会话'}</p>}
         {catalogBusy && <div className="session-list-note"><LoaderCircle size={14} className="session-spin" /> 读取会话…</div>}
         {catalogError && <div className="session-list-note session-error-text" role="alert"><span>{catalogError}</span><button type="button" className="session-inline-link" onClick={() => setCatalogVersion(value => value + 1)}>重试</button></div>}
-        {threadCursor && !catalogBusy && listView === 'threads' && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>加载更多</button>}
+        {threadCursor && !catalogBusy && listView !== 'projects' && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>加载更多</button>}
       </div>
       <div className="session-list-footer"><Terminal size={14} /><span>{host.name}</span>
         {disk.cacheStats && <button className="session-icon-button" type="button" aria-label="缓存管理" title="缓存管理"
@@ -1699,8 +1756,23 @@ function HostSessions({
     {externalCatalog ? catalogTarget && createPortal(catalog, catalogTarget) : catalog}
     {!externalCatalog && listOpen && listDivider}
     {contextMenu && createPortal(<div className="session-menu session-context-menu" role="menu" aria-label="会话操作" ref={contextMenuElement}
+      onKeyDown={(event) => {
+        const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+        if (!step) return
+        const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])')]
+        const current = buttons.findIndex((button) => button === document.activeElement)
+        buttons[(current + step + buttons.length) % buttons.length]?.focus()
+        event.preventDefault()
+      }}
       style={{ left: contextMenu.x, top: contextMenu.y }}>
-      <button type="button" role="menuitem" disabled={contextMenu.thread.access === 'queueOnly'} onClick={() => openRename(contextMenu.thread)}>重命名</button>
+      <button type="button" role="menuitem" disabled={contextMenu.thread.access === 'queueOnly'}
+        onClick={() => openThreadDialog('rename', contextMenu.thread)}><Pencil size={14} />重命名</button>
+      {contextMenu.thread.archived ? <button type="button" role="menuitem" disabled={contextMenu.thread.access === 'queueOnly'}
+        onClick={() => void restoreThread(contextMenu.thread)}><ArchiveRestore size={14} />恢复会话</button>
+        : <button type="button" role="menuitem" disabled={contextMenu.thread.access === 'queueOnly' || isActive(contextMenu.thread.status)}
+          onClick={() => openThreadDialog('archive', contextMenu.thread)}><Archive size={14} />归档会话</button>}
+      <button type="button" role="menuitem" className="session-danger" disabled={contextMenu.thread.access === 'queueOnly' || isActive(contextMenu.thread.status)}
+        onClick={() => openThreadDialog('delete', contextMenu.thread)}><Trash2 size={14} />删除会话</button>
     </div>, document.body)}
     <main className="session-main">
       <header className="session-header">
@@ -1723,11 +1795,14 @@ function HostSessions({
               {onOpenInWindow && <button type="button" onClick={() => { setMenu(false); onOpenInWindow(selectedId, cwd) }}>
                 <ExternalLink size={14} /> 在新窗口打开
               </button>}
-              <button type="button" disabled={!thread || queueOnly} onClick={() => thread && openRename(thread)}>重命名</button>
+              <button type="button" disabled={!thread || queueOnly} onClick={() => thread && openThreadDialog('rename', thread)}><Pencil size={14} />重命名</button>
               <button type="button" disabled={!canControl} onClick={() => openGoal()}><Target size={14} /> Goal · {goal ? '管理目标' : '设置目标'}</button>
               <button type="button" disabled={!canCompact} onClick={() => void compact()}><Minimize2 size={14} /> 压缩上下文 <small>/compact</small></button>
               {disk.cacheStats && <button type="button" onClick={openCacheManagement}><Database size={14} /> 缓存管理</button>}
-              <button type="button" disabled={busy || queueOnly} onClick={() => openDialog('archive', '')}>归档会话</button>
+              {thread?.archived ? <button type="button" disabled={queueOnly} onClick={() => void restoreThread(thread)}><ArchiveRestore size={14} />恢复会话</button>
+                : <button type="button" disabled={!thread || busy || queueOnly} onClick={() => thread && openThreadDialog('archive', thread)}><Archive size={14} />归档会话</button>}
+              <button type="button" className="session-danger" disabled={!thread || busy || queueOnly}
+                onClick={() => thread && openThreadDialog('delete', thread)}><Trash2 size={14} />删除会话</button>
             </div>}
           </div>
         </div>}
@@ -1944,7 +2019,9 @@ function HostSessions({
             <button type="button" className="session-quiet" disabled={dialogBusy || !Object.values(cacheUsage.all).some(item => item.count)}
               onClick={() => void clearCache({})}>{clearAll ? '确认清除全部缓存' : '清除全部缓存'}</button>
           </section>}
-        </div> : dialog === 'archive' ? <p>将「{title}」移到 Codex 的归档会话中。</p> : dialog === 'clear-goal' ? <p>清除此会话的目标并停止后续目标推进。</p> : dialog === 'goal'
+        </div> : dialog === 'archive' ? <p>将「{threadTarget?.title}」移到归档，可在会话侧栏恢复。</p>
+          : dialog === 'delete' ? <p>永久删除「{threadTarget?.title}」及其 Codex 子会话和聊天记录。删除后无法恢复。</p>
+          : dialog === 'clear-goal' ? <p>清除此会话的目标并停止后续目标推进。</p> : dialog === 'goal'
           ? <>
               {goal && <p>{[goalLabels[goal.status] || goal.status, goal.tokensUsed == null ? '' : `${goal.tokensUsed.toLocaleString('zh-CN')} Token`,
                 goal.timeUsedSeconds == null ? '' : `${Math.floor(goal.timeUsedSeconds)} 秒`].filter(Boolean).join(' · ')}</p>}
@@ -1961,9 +2038,11 @@ function HostSessions({
             placeholder={dialog === 'directory' ? '/path/to/project' : dialog === 'image' ? '/path/to/image.png' : '输入会话名称'} onChange={event => setDialogInput(event.target.value)} />
             {dialog === 'directory' && !alias && <button type="button" className="session-quiet" onClick={() => void pocket.chooseDirectory().then(result => { if (result) setDialogInput(result) }, error => setDialogError(errorText(error)))}><FolderOpen size={15} /> 浏览</button>}</div>}
         {dialogError && <p className="session-error-text" role="alert">{dialogError}</p>}
-        <footer><button type="button" className="session-quiet" disabled={dialogBusy} onClick={() => setDialog(null)}>{dialog === 'cache' ? '完成' : '取消'}</button>
-          {dialog !== 'cache' && <button type="submit" className="session-primary" disabled={dialogBusy || (dialog !== 'archive' && dialog !== 'clear-goal' && !dialogInput.trim())}>
-            {dialog === 'archive' ? '归档' : dialog === 'clear-goal' ? '清除' : dialog === 'goal' && !goal ? '创建并启用目标' : '保存'}
+        <footer><button type="button" className="session-quiet" autoFocus={dialog === 'archive' || dialog === 'delete'}
+          disabled={dialogBusy} onClick={() => setDialog(null)}>{dialog === 'cache' ? '完成' : '取消'}</button>
+          {dialog !== 'cache' && <button type="submit" className={'session-primary' + (dialog === 'delete' ? ' session-danger' : '')}
+            disabled={dialogBusy || (!['archive', 'delete', 'clear-goal'].includes(dialog) && !dialogInput.trim())}>
+            {dialog === 'archive' ? '归档' : dialog === 'delete' ? '永久删除' : dialog === 'clear-goal' ? '清除' : dialog === 'goal' && !goal ? '创建并启用目标' : '保存'}
           </button>}</footer>
       </form>
     </div>}

@@ -167,6 +167,33 @@ async function main() {
       const tools = document.querySelector('.titlebar-tools').getBoundingClientRect()
       return search.right <= tools.left && tools.right <= innerWidth - 140
     })()`), true, 'Title bar controls overlap one another or the Windows caption buttons.')
+    for (const [theme, color] of [['light', '#000000'], ['dark', '#ffffff']]) {
+      await browser.evaluate(`window.pocket.updateAppearance(${JSON.stringify({ theme, color })})`)
+      await until(() => browser.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(theme)} &&
+        document.querySelector('.app-shell').style.getPropertyValue('--window-color') === ${JSON.stringify(color)}`),
+        'Renderer did not apply the custom window tint.')
+      const contrast = await browser.evaluate(`(() => {
+        const titlebar = getComputedStyle(document.querySelector('.titlebar'))
+        const search = getComputedStyle(document.querySelector('.titlebar-search'))
+        const context = document.createElement('canvas').getContext('2d')
+        const luminance = (...colors) => {
+          context.clearRect(0, 0, 1, 1)
+          for (const color of colors) {
+            context.fillStyle = color
+            context.fillRect(0, 0, 1, 1)
+          }
+          const pixel = context.getImageData(0, 0, 1, 1).data
+          return [0.2126, 0.7152, 0.0722].reduce((total, weight, index) => {
+            const value = pixel[index] / 255
+            return total + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+          }, 0)
+        }
+        const ink = luminance(search.color)
+        const fill = luminance(titlebar.backgroundColor, search.backgroundColor)
+        return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05)
+      })()`)
+      assert.ok(contrast >= 4.5, `Title bar text contrast under the ${theme} custom tint was ${contrast}.`)
+    }
     assert.equal(await browser.evaluate('window.pocket.status({}).then(value => value.version)'), 'codex-cli 0.172.0-pocket-smoke')
     assert.equal(await browser.evaluate("window.pocket.listSshHosts().then(hosts => hosts.find(host => host.alias === 'wgc')?.hostname)"), 'windows-smoke.invalid')
 

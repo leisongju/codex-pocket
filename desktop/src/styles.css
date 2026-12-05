@@ -18,6 +18,8 @@
   --teal: var(--accent);
   --selected: #33313c;
   --navigation-hover: #26262b;
+  --titlebar-tint: 18%;
+  --titlebar-ink: #c4c1ce;
   --primary-fill: #e2dfe8;
   --primary-hover: #f3f0f7;
   --primary-text: #242229;
@@ -81,8 +83,8 @@ time { font-variant-numeric: tabular-nums; }
   gap: 10px;
   min-width: 0;
   padding: 0 10px 0 88px;
-  background: color-mix(in srgb, var(--window-color, var(--chrome)) 37%, var(--chrome));
-  box-shadow: inset 0 2px color-mix(in srgb, var(--window-color, var(--chrome)) 62%, var(--chrome));
+  background: color-mix(in srgb, var(--window-color, var(--chrome)) var(--titlebar-tint), var(--chrome));
+  box-shadow: inset 0 3px color-mix(in srgb, var(--window-color, var(--chrome)) 76%, var(--chrome));
   -webkit-app-region: drag;
 }
 .app-shell[data-platform="win32"] .titlebar { padding-left: 15px; padding-right: 148px; }
@@ -101,11 +103,11 @@ time { font-variant-numeric: tabular-nums; }
   white-space: nowrap;
   -webkit-app-region: no-drag;
 }
-.titlebar-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 430; }
+.titlebar-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--titlebar-ink); font-weight: 430; }
 .titlebar-project > span { margin-right: 3px; color: var(--subtle); font-weight: 400; }
 .titlebar-tools { display: flex; justify-self: end; align-items: center; gap: 5px; min-width: 0; -webkit-app-region: no-drag; }
 .titlebar-layout { display: flex; align-items: center; gap: 2px; }
-.titlebar-tools .icon-button { width: 27px; height: 27px; }
+.titlebar-tools .icon-button { width: 27px; height: 27px; color: var(--titlebar-ink); }
 .titlebar-tools .icon-button[aria-pressed="true"] { color: var(--accent); background: var(--selected); }
 .titlebar-scope {
   display: flex;
@@ -115,7 +117,7 @@ time { font-variant-numeric: tabular-nums; }
   height: 28px;
   padding: 0 3px 0 7px;
   border-radius: var(--radius-control);
-  color: var(--muted);
+  color: var(--titlebar-ink);
   font-size: var(--text-caption);
 }
 .titlebar-scope:hover, .titlebar-tools .icon-button:hover:enabled { background: color-mix(in srgb, var(--text) 7%, transparent); }
@@ -138,7 +140,7 @@ time { font-variant-numeric: tabular-nums; }
   height: 28px;
   padding: 0 7px;
   border-radius: var(--radius-control);
-  color: var(--muted);
+  color: var(--titlebar-ink);
   font-size: var(--text-caption);
   white-space: nowrap;
 }
@@ -153,7 +155,7 @@ time { font-variant-numeric: tabular-nums; }
 }
 .titlebar-search:hover, .titlebar-runtime:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
 .titlebar-search > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.titlebar-search kbd { display: inline-flex; align-items: center; gap: 2px; min-height: 18px; margin-inline-start: auto; padding: 0 4px; border: 1px solid color-mix(in srgb, var(--text) 11%, transparent); border-radius: 4px; color: var(--subtle); font: var(--text-micro)/1 var(--font-interface); }
+.titlebar-search kbd { display: inline-flex; align-items: center; gap: 2px; min-height: 18px; margin-inline-start: auto; padding: 0 4px; border: 1px solid color-mix(in srgb, var(--text) 11%, transparent); border-radius: 4px; color: var(--titlebar-ink); font: var(--text-micro)/1 var(--font-interface); }
 .titlebar-separator { flex: 0 0 1px; height: 14px; margin-inline: 2px; background: color-mix(in srgb, var(--text) 15%, transparent); }
 .titlebar-runtime { max-width: 145px; }
 .titlebar-runtime > span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -422,6 +424,8 @@ time { font-variant-numeric: tabular-nums; }
   --accent: #5d499e;
   --selected: #eae6f1;
   --navigation-hover: #e8e6ec;
+  --titlebar-tint: 13%;
+  --titlebar-ink: #514d5c;
   --primary-fill: #2f2d36;
   --primary-hover: #43404e;
   --primary-text: #fff;

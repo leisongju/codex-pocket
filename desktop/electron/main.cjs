@@ -113,12 +113,14 @@ function effectiveTheme(theme) {
 function windowsOverlay(theme, tint) {
   const isDark = effectiveTheme(theme) === 'dark'
   const chrome = appearanceBackground(theme)
+  // Match the renderer's --titlebar-tint under the native caption buttons.
+  const strength = isDark ? 0.18 : 0.13
   let color = chrome
   if (tint) {
     color = '#' + [1, 3, 5].map((index) => {
       const base = parseInt(chrome.slice(index, index + 2), 16)
       const accent = parseInt(tint.slice(index, index + 2), 16)
-      return Math.round(base * .63 + accent * .37).toString(16).padStart(2, '0')
+      return Math.round(base + (accent - base) * strength).toString(16).padStart(2, '0')
     }).join('')
   }
   return { color, symbolColor: isDark ? '#eeedf0' : '#25242b', height: 43 }

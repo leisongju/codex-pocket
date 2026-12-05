@@ -113,7 +113,7 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRe
   const [compare, setCompare] = useState<string[]>([])
   const selected = compare.flatMap((id) => artifacts.filter((artifact) => artifact.key === id && artifact.reference?.snapshot !== undefined))
   const [saving, setSaving] = useState(false)
-  return <section className="work-detail-section">
+  return <section className="work-detail-section" data-work-section="deliveries" tabIndex={-1}>
     <div className="work-section-head"><h3><ClipboardList size={15} /> 交付文件</h3>
       {onAdd && <button type="button" className="button secondary compact" onClick={() => setAdding(!adding)}>{adding ? '取消' : <><Plus size={14} />添加文件引用</>}</button>}
     </div>

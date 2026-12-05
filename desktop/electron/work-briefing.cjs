@@ -1,7 +1,9 @@
 // Only public fields from the card belong in a worker's briefing. Attempts also
 // contain private instructions and the exact old prompt for the explicit retry action.
+const { workStatusLabels, deliveryAttempt } = require('./work-items.cjs')
+
 function excerpt(value, limit) {
-  if (typeof value !== 'string') return ''
+  if (typeof value !== 'string' || limit < 4) return ''
   const text = value.trim()
   if (text.length <= limit) return text
   const tail = Math.floor(limit / 3)
@@ -18,7 +20,9 @@ function publicDiscussion(task, limit = 6000) {
   const perComment = Math.max(80, Math.floor(limit / recent.length) - 40)
   return recent.map((entry) => {
     const type = entry.kind === 'changes_requested' ? '退回意见' : '评论'
-    return '[' + type + ' · ' + (entry.authorName || (entry.author === 'user' ? '用户' : 'Agent')) + '] ' + excerpt(entry.body, perComment)
+    const quote = excerpt(entry.quote, Math.floor(perComment / 3))
+    return '[' + type + ' · ' + (entry.authorName || (entry.author === 'user' ? '用户' : 'Agent')) + '] ' +
+      (quote ? '引用「' + quote + '」\n' : '') + excerpt(entry.body, perComment - quote.length)
   }).join('\n')
 }
 
@@ -27,49 +31,70 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
   const agentNames = new Map(agents.map((agent) => [agent.id, agent.name]))
   const hostLabel = (id) => hostNames.get(id) || id
   const agentLabel = (id) => agentNames.get(id) || id || 'Codex'
-  const sessionLink = (id, host, cwd) => id && [
-    'Codex 会话 ' + id, host && '环境 ' + hostLabel(host), cwd && '目录 ' + cwd,
+  const sessionLink = (id, host, cwd, turn) => [
+    id && 'Codex 会话 ' + id, turn && '轮次 ' + turn, (id || turn) && host && '环境 ' + hostLabel(host),
+    (id || turn) && cwd && '目录 ' + cwd,
   ].filter(Boolean).join(' · ')
+  const resultLink = (task) => {
+    const attempt = deliveryAttempt(task)
+    return sessionLink(attempt?.sessionId || task.sessionId, attempt?.hostId || task.sessionHostId || task.hostId,
+      attempt?.directory || task.directory, attempt?.turnId)
+  }
+  const identity = (task) => [task.number && '#' + task.number, task.id && '卡片 ID ' + task.id].filter(Boolean).join(' · ')
   const files = (task) => (task.deliverables || []).map((entry) => {
     const origin = entry.hostId || task.sessionHostId || task.hostId
     const directory = entry.directory || task.directory
     return [entry.label, entry.path, origin && '环境 ' + hostLabel(origin), directory && '目录 ' + directory].filter(Boolean).join(' · ')
   }).join('\n')
 
-  const attempts = (item.attempts || []).filter((attempt) => attempt.summary || attempt.error).slice(-6)
+  const attempts = (item.attempts || []).filter((attempt) => attempt.status !== 'running' || attempt.summary || attempt.error).slice(-6)
   const previous = attempts.map((attempt) => [
-    agentLabel(attempt.agentId), sessionLink(attempt.sessionId, attempt.hostId, attempt.directory),
-    excerpt(attempt.summary || attempt.error, 1300),
+    agentLabel(attempt.agentId) + (attempt.status ? ' · ' + ({
+      succeeded: '执行完成', failed: '执行失败', canceled: '已取消', interrupted: '执行中断', running: '执行中',
+    }[attempt.status] || attempt.status) : ''),
+    sessionLink(attempt.sessionId, attempt.hostId, attempt.directory, attempt.turnId),
+    excerpt(attempt.summary, 1300), section('执行错误', excerpt(attempt.error, 600)),
   ].filter(Boolean).join('\n')).join('\n\n')
   const handoffs = (item.handoffs || []).slice(-6).map((entry) => [
     agentLabel(entry.fromAgentId) + ' → ' + (entry.agentName || agentLabel(entry.agentId)),
-    excerpt(entry.note, 1100), excerpt(entry.summary, 800), sessionLink(entry.sessionId, entry.hostId),
+    excerpt(entry.note, 1100), excerpt(entry.summary, 800), sessionLink(entry.sessionId, entry.hostId, entry.directory, entry.turnId),
   ].filter(Boolean).join('\n')).join('\n\n')
   const linked = prerequisites.slice(0, 60)
   const share = Math.floor(36000 / Math.max(1, linked.length))
   const upstream = linked.map((task) => {
-    const links = [sessionLink(task.sessionId, task.sessionHostId || task.hostId, task.directory),
+    const links = [resultLink(task),
       excerpt(files(task), Math.floor(share * 0.25))].filter(Boolean).join('\n')
-    const details = [task.status === 'canceled' && '已取消。', excerpt(task.summary, Math.floor(share * 0.5)),
+    const details = [identity(task), '状态 · ' + (workStatusLabels[task.status] || task.status || '未知'),
+      excerpt(task.summary, Math.floor(share * 0.5)),
       publicDiscussion(task, Math.floor(share * 0.15)), links].filter(Boolean).join('\n')
-    return '### ' + task.title + '\n' + excerpt(details || '已完成。', share - 160)
+    return '### ' + task.title + '\n' + excerpt(details, share - 160)
   })
   if (prerequisites.length > linked.length) upstream.push('另有 ' + (prerequisites.length - linked.length) + ' 项前置任务，可在本卡查看。')
   const latestSummary = attempts.at(-1)?.summary
-  const origin = sessionLink(item.sourceSessionId, item.sourceHostId, item.sourceDirectory)
-  const planned = item.planRequest && sessionLink(item.planRequest.sessionId, item.planRequest.hostId, item.planRequest.directory)
+  const origin = sessionLink(item.sourceSessionId, item.sourceHostId, item.sourceDirectory, item.planRequest?.sourceTurnId)
+  const planned = item.planRequest && sessionLink(item.planRequest.sessionId, item.planRequest.hostId, item.planRequest.directory,
+    item.planRequest.sessionId === item.sourceSessionId ? item.planRequest.sourceTurnId : undefined)
+  const stage = item.stageHandoff
+  const changeRequest = (item.comments || []).findLast(({ kind }) => kind === 'changes_requested')
+  const description = typeof item.description === 'string' ? item.description : ''
+  const title = item.title || ''
   return [
-    item.description.startsWith(item.title.replace(/…$/, '')) ? '' : item.title, item.description,
+    description.startsWith(title.replace(/…$/, '')) ? '' : title, identity(item), description,
     section('验收要求', item.acceptance), section('项目说明', project?.description), section('项目目标', project?.goal), section('共享项目事实与来源', excerpt(memory, 8000)),
     section('整体目标与分工', item.planRequest?.summary), section('原始会话', origin),
     planned !== origin && section('规划会话', planned),
-    parent && section('父任务', [parent.title, excerpt(parent.description, 1700), section('验收要求', excerpt(parent.acceptance, 900)),
-      excerpt(parent.summary, 1200), publicDiscussion(parent, 1000)].filter(Boolean).join('\n')),
-    section('阶段交接', item.stageHandoff?.instructions), section('资料与交付文件', excerpt(files(item), 8000)),
+    parent && section('父任务', [parent.title, identity(parent), excerpt(parent.description, 1700), section('验收要求', excerpt(parent.acceptance, 900)),
+      resultLink(parent), excerpt(files(parent), 2200), excerpt(parent.summary, 1200), publicDiscussion(parent, 1000)].filter(Boolean).join('\n')),
+    stage && section('阶段交接', [stage.instructions, stage.next && '建议后续阶段 · ' + (workStatusLabels[stage.next] || stage.next),
+      stage.returnTo && '退回阶段 · ' + (workStatusLabels[stage.returnTo] || stage.returnTo)].filter(Boolean).join('\n')),
+    section('资料与交付文件', excerpt(files(item), 8000)),
     section('交接记录', handoffs),
     section('会诊意见', (item.consultations || []).filter((entry) => entry.status === 'succeeded').slice(-6).map((entry) => entry.agentName + ' · ' + excerpt(entry.note, 300) + '\n' + excerpt(entry.output, 1000)).join('\n\n')), section('本卡已有执行结论', previous),
     item.summary !== latestSummary && section('本卡已记录的结论', excerpt(item.summary, 3200)),
-    section('前置任务交付', upstream.join('\n\n')), section('本卡讨论与退回意见', publicDiscussion(item)),
+    section('前置任务交付', upstream.join('\n\n')),
+    changeRequest && section('最新退回意见', [changeRequest.reviewRunId && '复核执行 ' + changeRequest.reviewRunId,
+      changeRequest.reviewTurnId && '复核轮次 ' + changeRequest.reviewTurnId, excerpt(changeRequest.body, 2400)].filter(Boolean).join('\n')),
+    section('本卡讨论与退回意见', publicDiscussion(item)),
     extraPrompt || item.dispatchPrompt,
   ].filter(Boolean).join('\n\n')
 }

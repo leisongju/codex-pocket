@@ -38,6 +38,8 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
           const batch = JSON.parse(options.input).batch
           assert.deepEqual(batch.cards.map(({ id }) => id), ['build', 'verify'])
           assert.deepEqual(batch.cards[1].dependencies, ['build'])
+          assert.deepEqual(batch.cards[1].requiredCheckKeys, ['checkinput', 'checkoutcome'])
+          assert.ok(batch.cards[1].schema.properties.checks)
           assert.deepEqual(batch.cards[0].environment, { POCKET_FIXTURE: 'role-specific' })
           assert.doesNotMatch(batch.cards[0].prompt + batch.cards[0].instructions, /role-specific/)
           assert.doesNotMatch(fs.readFileSync(work.filename('build'), 'utf8'), /role-specific/)
@@ -65,7 +67,8 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
     [{ name: 'POCKET_FIXTURE', value: 'role-specific' }])
   assert.throws(() => team.readAgentEnvironment({ id: 'builder', workspaceId: 'another' }), /找不到/)
   work.save({ id: 'build', workspaceId: 'personal', title: 'Build outcome', hostId: host.id, status: 'queued', assignee: { kind: 'agent', id: 'builder' } })
-  work.save({ id: 'verify', workspaceId: 'personal', title: 'Verify outcome', hostId: host.id, status: 'queued', dependencies: ['build'] })
+  work.save({ id: 'verify', workspaceId: 'personal', title: 'Verify outcome', hostId: host.id, status: 'queued', dependencies: ['build'],
+    acceptance: '- Check input\n- Check outcome' })
   await assert.rejects(board.send({ workspaceId: 'personal', ids: ['verify'] }), /前置|依赖/)
   await assert.rejects(board.send({ workspaceId: 'personal', ids: ['verify', 'build'] }), /连接恢复后/)
   const key = board.list('personal')[0].key
@@ -80,7 +83,9 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
   assert.equal(board.list('personal')[0].key, key)
   assert.equal(execution.dispatchBlock(work.get('verify')), '任务由 SSH 常驻队列执行')
   remoteCards.build = { ...remoteCards.build, status: 'done', sessionId: 'ssh-build-thread', turnId: 'ssh-build-turn', output: 'Build completed' }
-  remoteCards.verify = { ...remoteCards.verify, status: 'review', sessionId: 'ssh-check-thread', output: 'Verify completed' }
+  remoteCards.verify = { ...remoteCards.verify, status: 'review', sessionId: 'ssh-check-thread', turnId: 'ssh-check-turn', directory: '/srv/worktree',
+    output: JSON.stringify({ outcome: 'completed', summary: 'Verify completed',
+      checks: [{ criterion: 'Check input', evidence: 'saved input version', passed: true }], deliverables: [{ path: 'evidence.md' }] }) }
   // Recovery reads the earlier remote results before honoring a stop request.
   await board.cancel({ workspaceId: 'personal', key })
   assert.equal(uploads, 1)
@@ -90,6 +95,8 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
   assert.equal(work.get('verify').status, 'review')
   assert.equal(work.get('verify').remoteBoard, undefined)
   assert.equal(work.get('verify').attempts.length, 1)
+  assert.equal(work.get('verify').attempts[0].report.deliverables[0].directory, '/srv/worktree')
+  assert.equal(work.get('verify').attempts[0].acceptanceAtStart, '- Check input\n- Check outcome')
   assert.equal(board.owned('build'), undefined)
   assert.equal(board.ownsHost(host.id), false)
 })

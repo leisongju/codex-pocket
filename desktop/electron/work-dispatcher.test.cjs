@@ -211,7 +211,7 @@ test('Agent queue runs independent roles concurrently and holds work for occupie
   assert.equal(work.get(independent.id).status, 'running');
   assert.equal(work.get(serial.id).queueReason, '等待所选 Agent 空闲');
   assert.equal(work.get(next.id).queueReason, '等待执行环境的并发名额');
-  assert.equal(work.get(dependent.id).queueReason, '等待前置任务完成');
+  assert.match(work.get(dependent.id).queueReason, /等待前置任务完成 · #\d+ Implement first change（进行中）/);
   assert.equal(active.size, 2);
   dispatcher.schedule();
   dispatcher.schedule();
@@ -236,7 +236,7 @@ test('Agent queue runs independent roles concurrently and holds work for occupie
   calls[3].complete('Reported independently.');
   await tick();
   assert.equal(work.get(dependent.id).status, 'running');
-  assert.match(calls[4].options.prompt, /前置任务交付\n### Implement first change\nAccepted evidence goes here\./);
+  assert.match(calls[4].options.prompt, /前置任务交付\n### Implement first change\n[\s\S]+状态 · 已完成\nAccepted evidence goes here\./);
   calls[2].complete('Follow-up delivered.');
   calls[4].complete('Approved result reported.');
   await tick();

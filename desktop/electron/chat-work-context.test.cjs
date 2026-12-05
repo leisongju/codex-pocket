@@ -1,0 +1,49 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { executionChat, originatingChat, linkedWork, followUpContext } = require('../dist/chat-work-context.cjs')
+
+const team = { agents: [{ id:'pat', name:'交付复核员', workspaceId:'design' }], squads:[], members:[], projects:[] }
+const card = { workspaceId:'design', id:'b', title:'复核清单', number:2, status:'review', hostId:'ssh', updatedAt:1,
+  dependencies:['a'], assignee:{kind:'agent',id:'pat'}, sourceSessionId:'plan', sourceHostId:'local', sourceDirectory:'/project',
+  planRequest:{ sessionId:'plan',hostId:'local' }, sessionId:'worker', sessionHostId:'ssh', directory:'/project',
+  runId:'new', attempts:[{id:'old',sessionId:'old-worker',hostId:'legacy'}, {id:'new',sessionId:'worker',hostId:'ssh',directory:'/trees/review',prompt:'PRIVATE_ROLE'}],
+  summary:'清单已核对', acceptance:'逐条复现', comments:[{kind:'changes_requested',body:'补上版本'}], deliverables:[{hostId:'ssh',directory:'/trees/review',path:'result.md'}] }
+const prior = { workspaceId:'design', id:'a', number:1, title:'整理', status:'running' }
+const data = {items:[card, prior, {...card,id:'wrong',workspaceId:'elsewhere',summary:'PRIVATE_OTHER_WORKSPACE'}]}
+
+test('one card per relationship; scope by workspace and SSH host, keep historical and archived attempts', () => {
+  const [link] = linkedWork(data,team,'design','local','plan')
+  assert.deepEqual(link.roles,['发起','规划'])
+  assert.equal(link.owner, '交付复核员')
+  assert.deepEqual(link.waiting,['#1 整理'])
+  assert.deepEqual(linkedWork(data,team,'design','legacy','old-worker')[0].roles,['历史执行'])
+  assert.deepEqual(linkedWork(data,team,'design','other','worker'),[])
+  assert.equal(linkedWork({items:[],archived:[card]},team,'design','ssh','worker').length,1)
+  assert.deepEqual(executionChat(card),{id:'worker',hostId:'ssh',directory:'/trees/review'})
+  assert.deepEqual(originatingChat(card),{id:'plan',hostId:'local',directory:'/project'})
+})
+test('follow-up reflects accepted state, current dependency state and public feedback only', () => {
+  const done = {...card,status:'done',allowCanceledDependencies:true}
+  const updated = {items:[done,{...prior,status:'canceled'}]}
+  assert.deepEqual(linkedWork(updated,team,'design','local','plan')[0].waiting,[])
+  const context = followUpContext(updated,team,'design','local','plan')
+  for (const fact of ['已完成','交付复核员','#1 已取消','清单已核对','逐条复现','补上版本','/trees/review','result.md']) assert.ok(context.includes(fact))
+  assert.doesNotMatch(context,/PRIVATE_ROLE|PRIVATE_OTHER_WORKSPACE/)
+  assert.equal(followUpContext(data,team,'design','ssh','plan'),'')
+})
+test('focus on actionable cards, limit large reports and disclose omissions', () => {
+  const items = Array.from({length:30}, (_,i) => ({...card, id:String(i), number:i, status:i === 0 ? 'review' : 'done', updatedAt:i, summary:'长'.repeat(18000)}))
+  const context = followUpContext({items},team,'design','ssh','worker')
+  assert.match(context, /#0 复核清单/)
+  assert.match(context, /另有 \d+ 张关联卡/)
+  assert.ok(context.length < 6200)
+  assert.equal(linkedWork({items},team,'design','ssh','worker')[0].item.number,0)
+})
+
+test('older reused card stays reachable from both the requesting chat and the dedicated planner', () => {
+  const reused = {items:[{...card, sourceChats:[{sessionId:'reuse',hostId:'local'}, {sessionId:'dedicated',hostId:'ssh',planner:true}]}]}
+  assert.deepEqual(linkedWork(reused,team,'design','local','reuse')[0].roles,['发起'])
+  assert.deepEqual(linkedWork(reused,team,'design','ssh','dedicated')[0].roles,['规划'])
+  assert.deepEqual(linkedWork(reused,team,'design','local','plan')[0].roles,['发起','规划'])
+  assert.deepEqual(linkedWork(reused,team,'design','ssh','reuse'),[])
+})

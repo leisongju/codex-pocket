@@ -124,7 +124,10 @@
   gap: 5px;
 }
 
-.task-planner-items > .button {
+.task-planner-result { display: grid; gap: 3px; min-width: 0; }
+.task-planner-result > small { padding-inline: 10px; overflow-wrap: anywhere; }
+
+.task-planner-result > .button {
   justify-content: space-between;
   min-width: 0;
   gap: 10px;
@@ -132,11 +135,11 @@
   white-space: normal;
 }
 
-.task-planner-items > .button span {
+.task-planner-result > .button span {
   overflow-wrap: anywhere;
 }
 
-.task-planner-items > .button svg {
+.task-planner-result > .button svg {
   flex: none;
   color: var(--muted);
 }
@@ -162,4 +165,20 @@
 .task-planner-agent-label { display: inline-flex; align-items: center; gap: 6px; }
 
 .task-composer button > kbd { opacity: .75; font: inherit; font-size: var(--text-micro, .79rem); }
-.task-planner-items > .button small { margin-inline-start: auto; white-space: nowrap; }
+.task-planner-result > .button small { margin-inline-start: auto; white-space: nowrap; }
+
+.task-composer-source { display: grid; gap: 4px; overflow-wrap: anywhere; }
+
+.task-composer .task-composer-context .task-composer-assignment {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.task-composer-assignment > svg { flex: none; }
+.task-composer-assignment > select {
+  min-width: 0;
+  min-height: 28px;
+  max-width: 100%;
+  font-size: var(--text-caption, 12px);
+}

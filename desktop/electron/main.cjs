@@ -92,7 +92,10 @@ let automations
 let webhook
 let tray
 let quitting = false
-const publishCodex = (event) => broadcast('codex:event', event)
+const publishCodex = (event) => {
+  const windowKey = event.type === 'message' && event.final ? activeWindow()?.key : undefined
+  broadcast('codex:event', windowKey ? { ...event, unreadWindowKey: windowKey } : event)
+}
 const codex = createCodexRuntime({
   onEvent: publishCodex,
   getConfig: () => ({ queueRecoveryDirectory: path.join(app.getPath('userData'), 'queue-recovery') }),
@@ -590,6 +593,14 @@ function registerHandlers() {
     const workDelegation = runtimeFor(input) === codex && workContext
       ? createChatDelegation({ options, team, workspace, execution, publish: (event) => send(record, 'codex:event', event) })
       : undefined
+    const threadId = sessionId || id
+    if (workDelegation && threadId) {
+      const profile = workspace.load().hosts.find(entry => (entry.alias || null) === (host || null))
+      const state = team.load()
+      const scope = state.agents.find(entry => entry.id === agentId)?.workspaceId || workContext.workspaceId
+      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(work.load(), state, scope, profile.id, threadId)
+      if (context) workDelegation.instructions += '\n\n' + context
+    }
     return { ...input, workDelegation }
   }
   const handlers = {

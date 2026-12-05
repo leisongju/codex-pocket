@@ -1,0 +1,13 @@
+.chat-work-links { flex:none; border-bottom:1px solid var(--border); font-size:.88em; color:var(--muted) }
+.chat-work-links summary { cursor:pointer; width:fit-content }
+.chat-work-links > summary { display:flex; align-items:center; gap:7px; padding:6px 16px; list-style:none }
+.chat-work-links[open] > summary > svg:first-child { transform:rotate(90deg) }
+.chat-work-links small { font-size:inherit; margin-inline-start:5px }
+.chat-work-list { max-height:min(33vh,300px); overflow:auto; padding:0 16px 8px }
+.chat-work-row { display:grid; gap:4px; padding:8px 0; border-top:1px solid var(--border); overflow-wrap:anywhere }
+.chat-work-links button, .native-agent-badges button { color:inherit; display:inline-flex; align-items:center; gap:4px; text-align:start; padding:2px 4px; border-radius:4px }
+.chat-work-links .chat-work-title { color:var(--text); justify-self:start; font-weight:550 }
+.chat-work-links button:hover, .native-agent-badges button:hover { background:var(--hover) }
+.chat-work-row p { margin:4px 0; white-space:pre-wrap }
+.session-evidence-notice { padding:4px 16px; font-size:.85em; color:var(--muted) }
+.session-transcript [data-evidence-found] { outline:2px solid var(--accent); outline-offset:-2px }

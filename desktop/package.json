@@ -1,14 +1,14 @@
 {
   "name": "codex-pocket-desktop",
   "productName": "Codex Pocket",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "Codex Pocket desktop workspace",
   "private": true,
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "npm run build && electron .",
     "build": "tsc --noEmit && vite build && npm run build:engine",
-    "build:engine": "esbuild src/workflow.ts --bundle --platform=node --format=cjs --outfile=dist/workflow-engine.cjs",
+    "build:engine": "esbuild workflow-engine=src/workflow.ts chat-work-context=src/collaborationLinks.ts --bundle --platform=node --format=cjs --outdir=dist --out-extension:.js=.cjs",
     "package:mac": "npm run build && sh scripts/build-mac-icon.sh && sh scripts/build-mac-voice.sh && node scripts/package-mac.cjs",
     "package:win": "npm run build && node scripts/package-win.cjs",
     "test": "npm run build:engine && node --test"

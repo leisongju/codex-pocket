@@ -1,5 +1,5 @@
-import { Atom, Bot, Box, CodeXml, Cpu, FlaskConical, ScanFace, Sparkles, Telescope, Terminal, Waypoints, Workflow } from 'lucide-react'
-import type { NativeAgent } from './nativeAgents'
+import { Atom, Bot, Box, ChevronRight, CodeXml, Cpu, FlaskConical, ScanFace, Sparkles, Telescope, Terminal, Waypoints, Workflow } from 'lucide-react'
+import { nativeAgentStatus, type NativeAgent } from './nativeAgents'
 import { glyphAvatarValues, glyphForAvatar } from './avatarCatalog'
 import './AgentAvatar.css'
 
@@ -35,11 +35,17 @@ export function AgentAvatar({ identity, icon, size = 24 }: AgentIdentity & { siz
   </span>
 }
 
-export function NativeAgentBadges({ agents }: { agents?: NativeAgent[] }) {
+export function NativeAgentBadges({ agents, onOpen }: { agents?: NativeAgent[]; onOpen?: (id: string) => void }) {
   if (!agents?.length) return null
   return <div className="native-agent-badges">
-    {agents.map((agent) => <span key={agent.id}>
-      <AgentAvatar identity={agent.id} size={17} />{agent.name || '子代理 ' + agent.id.slice(0, 8)}
-    </span>)}
+    {agents.map((agent) => {
+      const name = agent.name || '子代理 ' + agent.id.slice(0, 8)
+      const status = nativeAgentStatus(agent.status)
+      const label = <><AgentAvatar identity={agent.id} size={17} /><span>{name}</span><small>{status}</small></>
+      return onOpen
+        ? <button type="button" key={agent.id} className="native-agent-badge" onClick={() => onOpen(agent.id)}
+          title={agent.id} aria-label={'打开子代理会话 ' + name + ' · ' + status + ' · ' + agent.id}>{label}<ChevronRight size={12} /></button>
+        : <span key={agent.id} className="native-agent-badge" title={agent.id}>{label}</span>
+    })}
   </div>
 }

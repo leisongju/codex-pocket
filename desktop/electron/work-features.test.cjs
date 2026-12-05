@@ -25,6 +25,7 @@ function fixture(t) {
 test('review feedback is committed with its transition and survives replay, reload and competing comment edits', (t) => {
   const { work, options, draft } = fixture(t)
   const card = work.save({ ...draft, projectId: undefined, status: 'review' })
+  work.save({ id: card.id, runId: 'reviewed-run', attempts: [{ id: 'reviewed-run', turnId: 'reviewed-turn', status: 'succeeded', startedAt: 1 }] }, true)
   const key = { id: card.id, workspaceId: 'personal' }
   const add = { ...key, entryId: 'remarks', action: 'comment', body: '交付时列出版本' }
   work.discuss(add)
@@ -37,12 +38,15 @@ test('review feedback is committed with its transition and survives replay, relo
   assert.equal(revision.status, 'queued')
   assert.equal(revision.reviewRequired, true)
   assert.ok(revision.dispatchRequestedAt)
+  assert.equal(revision.comments.at(-1).reviewRunId, 'reviewed-run')
+  assert.equal(revision.comments.at(-1).reviewTurnId, 'reviewed-turn')
   assert.equal(work.discuss(feedback).dispatchRequestedAt, revision.dispatchRequestedAt)
   assert.throws(() => work.discuss({ ...feedback, entryId: 'other-review' }), /离开审核/)
   assert.throws(() => work.discuss({ ...feedback, action: 'remove', expectedBody: feedback.body }), /审核记录/)
   const reread = createWorkItems(options)
   t.after(reread.shutdown)
   assert.equal(reread.get(card.id).comments.at(-1).body, feedback.body)
+  assert.equal(reread.get(card.id).comments.at(-1).reviewTurnId, 'reviewed-turn')
   assert.match(fs.readFileSync(work.filename(card.id), 'utf8'), /## 任务讨论[\s\S]+核对输入版本后重新提交/)
 })
 

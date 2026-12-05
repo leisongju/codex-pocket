@@ -129,6 +129,7 @@ export interface CodexEvent {
   text?: string
   delta?: string
   phase?: string
+  unreadWindowKey?: string
   final?: boolean
   status?: 'running' | 'succeeded' | 'failed' | 'canceled'
   output?: string
@@ -139,7 +140,8 @@ export interface CodexEvent {
   contextUsage?: CodexContextUsage | null
   settings?: CodexThreadSettings
   workspaceId?: string
-  items?: { id: string; number?: number; title: string; status?: WorkStatus; reused?: boolean }[]
+  items?: { id: string; number?: number; label?: string; title: string; status?: WorkStatus; reused?: boolean;
+    dispatchRequestedAt?: number; waitingFor?: WorkPlanDependency[]; dispatchError?: string }[]
   proposal?: ResourceProposal
   dispatch?: boolean
 }
@@ -298,6 +300,7 @@ export interface WorkAttempt {
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string
   prompt?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
+  report?: { outcome: 'completed' | 'blocked'; checks: { criterion: string; evidence: string; passed: boolean }[]; deliverables: WorkDeliverable[] }
 }
 export interface WorkEvent { id: string; at: number; kind: string; text?: string; fromStatus?: WorkStatus; toStatus?: WorkStatus; fromProjectId?: string; toProjectId?: string }
 export interface WorkDeliverable { path: string; label?: string; hostId?: string; directory?: string; sessionId?: string; messageId?: string; version?: string; snapshot?: string }
@@ -309,7 +312,7 @@ export interface WorkItem {
   squadOriginId?: string
   consultations?: WorkConsultation[]
   steering?: WorkSteering[]
-  comments?: { id: string; at: number; editedAt?: number; author: 'user'; body: string; kind: 'comment' | 'changes_requested'; replyTo?: string; quote?: string }[]
+  comments?: { id: string; at: number; editedAt?: number; author: 'user'; body: string; kind: 'comment' | 'changes_requested'; replyTo?: string; quote?: string; reviewRunId?: string; reviewTurnId?: string }[]
   id: string
   archivedAt?: number
   trashedAt?: number
@@ -334,9 +337,10 @@ export interface WorkItem {
   sessionHostId?: string
   runId?: string
   sourceSessionId?: string
+  sourceChats?: { sessionId: string; hostId: string; directory: string; turnId?: string; rootTurnId?: string; planner?: boolean }[]
   sourceHostId?: string
   sourceDirectory?: string
-  planRequest?: { id: string; squadId?: string; agentId: string; sessionId?: string; hostId?: string; directory?: string; title: string }
+  planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; title: string }
   reuseSourceSession?: boolean
   parentId?: string
   dependencies?: string[]
@@ -352,7 +356,7 @@ export interface WorkItem {
   mergedInto?: string
   isolate?: boolean
   attempts?: WorkAttempt[]
-  handoffs?: { agentId: string; agentName?: string; fromAgentId?: string; sessionId?: string; hostId?: string; note?: string; summary?: string; at: number }[]
+  handoffs?: { agentId: string; agentName?: string; fromAgentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string; note?: string; summary?: string; at: number }[]
   workflowId?: string
   workflowRunId?: string
   queueReason?: string
@@ -391,14 +395,16 @@ export interface WorkPlanRequest {
   source?: { hostId: string; sessionId: string; directory?: string }
   dispatch?: boolean
 }
+export interface WorkPlanDependency { id: string; number?: number; title?: string }
+export type WorkPlanItem = WorkItem & { reused?: boolean; prerequisites?: WorkPlanDependency[]; waitingFor?: WorkPlanDependency[]; dispatchError?: string }
 export interface WorkPlanResult {
   title: string
   summary: string
   hostId: string
   directory: string
   sessionId?: string
-  items: WorkItem[]
-  sourceContext?: 'included' | 'different-host' | 'unavailable'
+  items: WorkPlanItem[]
+  sourceContext?: 'included' | 'different-host' | 'different-project' | 'empty' | 'unavailable'
 }
 export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'dueAt' | 'labels' | 'status' | 'assignee' | 'customStageId'>>
 

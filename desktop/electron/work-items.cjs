@@ -37,6 +37,24 @@ function workRunOwnsCard(item, runId) {
   const current = workRunScope(item)
   return !expected || Object.keys(current).every((key) => current[key] === expected[key])
 }
+
+function deliveryAttempt(item) {
+  const attempts = item.attempts || []
+  return (item.runId && attempts.find((attempt) => attempt.id === item.runId)) ||
+    (item.sessionId && attempts.findLast((attempt) => attempt.sessionId === item.sessionId &&
+      (!item.sessionHostId || attempt.hostId === item.sessionHostId)))
+}
+
+function handoffSource(item) {
+  const attempt = deliveryAttempt(item)
+  return {
+    sessionId: attempt?.sessionId || item.sessionId,
+    hostId: attempt?.hostId || item.sessionHostId,
+    directory: attempt?.directory || item.directory,
+    turnId: attempt?.turnId,
+    summary: attempt?.summary || item.summary,
+  }
+}
 const checksum = (source) => createHash('sha256').update(source).digest('hex')
 
 function replaceFile(destination, content) {
@@ -720,10 +738,12 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (item.status === 'running' && item.runId) throw new Error('请先停止当前执行，或等待它结束后交接。')
     const agent = getTeam().agents.find((entry) => !entry.archivedAt && entry.id === agentId && entry.workspaceId === item.workspaceId)
     if (!agent) throw new Error('接手 Agent 必须属于当前工作区。')
+    if (item.assignee?.kind === 'agent' && item.assignee.id === agentId) throw new Error('请选择另一名接手 Agent。')
     return save({ id, status: 'queued', assignee: { kind: 'agent', id: agent.id }, sessionId: undefined,
       sessionHostId: undefined, runId: undefined, reuseSourceSession: false, retryNewSession: true, tracking: undefined, queueReason: undefined,
+      retryAttemptId: undefined, retryAfter: undefined,
       handoffs: [...(item.handoffs || []), { agentId, agentName: agent.name, fromAgentId: item.assignee?.id,
-        sessionId: item.sessionId, hostId: item.sessionHostId, note: text(note, 24000), summary: item.summary, at: Date.now() }],
+        ...handoffSource(item), note: text(note, 24000), at: Date.now() }],
     }, true, true)
   }
 
@@ -750,12 +770,13 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     }
     if (replyTo && !comments.some((entry) => entry.id === replyTo)) throw new Error('原留言已删除，请直接发表新留言。')
     const reference = text(quote, 12000) || undefined
-    const next = [...comments, { id: entryId, at: now, author: 'user', kind: action, body: content, replyTo, quote: reference }]
-    if (action === 'comment') return write({ ...item, comments: next, updatedAt: now })
+    const entry = { id: entryId, at: now, author: 'user', kind: action, body: content, replyTo, quote: reference }
+    if (action === 'comment') return write({ ...item, comments: [...comments, entry], updatedAt: now })
     if (item.status !== 'review') throw new Error('任务已离开审核阶段，请刷新后查看。')
+    const reviewed = deliveryAttempt(item)
     const target = item.stageHandoff?.returnTo || 'queued'
     const updated = save({ id, status: target, reviewRequired: true, confirmStageDispatch: true }, false, target === 'queued', true)
-    return write({ ...updated, comments: next })
+    return write({ ...updated, comments: [...comments, { ...entry, reviewRunId: reviewed?.id, reviewTurnId: reviewed?.turnId }] })
   }
 
   function withdraw(id) {
@@ -843,4 +864,4 @@ function finishLinkedWorkflow(work, itemId, runId, hostId, result) {
   }, true)
 }
 
-module.exports = { createWorkItems, workStatusLabels, workRunOwnsCard, finishLinkedWorkflow }
+module.exports = { createWorkItems, workStatusLabels, workRunOwnsCard, finishLinkedWorkflow, deliveryAttempt, handoffSource }

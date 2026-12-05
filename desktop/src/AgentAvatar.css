@@ -15,7 +15,7 @@
 .run-inspector-event .agent-avatar { margin-inline-end: 5px; }
 
 .native-agent-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 5px; }
-.native-agent-badges > span {
+.native-agent-badges > .native-agent-badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -27,3 +27,6 @@
   font-size: var(--text-micro, .79rem);
   overflow-wrap: anywhere;
 }
+.native-agent-badge small { color: var(--muted); font: inherit; border-inline-start: 1px solid var(--border); padding-inline-start: 5px; }
+.native-agent-badges > button:hover { background: var(--hover); color: var(--text); }
+.native-agent-badges > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

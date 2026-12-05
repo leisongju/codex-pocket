@@ -366,3 +366,19 @@
 .work-list-name { display: grid; min-width: 0; gap: 2px; padding-block: 5px; }
 .work-list-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work-inspector-heading .work-copy-task { margin-inline-end: auto; font-variant-numeric: tabular-nums; }
+
+.work-card-dependencies {
+  pointer-events: auto;
+  position: relative;
+  justify-self: start;
+  max-width: 100%;
+  text-align: left;
+  font: inherit;
+  font-size: var(--text-micro, .79rem);
+  padding: 2px 4px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.work-card-dependencies:hover, .work-card-dependencies:focus-visible { text-decoration: underline; }
+.work-detail-section[data-work-section] { scroll-margin-block-start: 10px; }
+.work-linked-task .work-dependency-reason { color: var(--warning); }

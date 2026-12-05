@@ -3,9 +3,28 @@ import { useRef, useState, type FormEvent } from 'react'
 import { ArrowUpRight, Bot, Folder, LoaderCircle, Server } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
-import type { HostProfile, TeamData, WorkPlanRequest, WorkPlanResult } from './desktop'
+import type { HostProfile, TeamData, WorkPlanRequest, WorkPlanResult, WorkPlanItem } from './desktop'
 import { workStatusLabels } from './WorkViews'
 import './TaskComposer.css'
+
+const sourceMessages = {
+  'different-host': '来源会话在另一个执行环境，本次仅使用输入的目标。',
+  'different-project': '来源会话关联其他项目，本次仅使用输入的目标。',
+  empty: '来源会话暂没有可用的聊天内容。',
+  unavailable: '暂时无法读取来源会话，本次仅使用输入的目标。',
+}
+
+function planProgress(items: WorkPlanItem[]) {
+  const reused = items.filter((item) => item.reused).length
+  const queued = items.filter((item) => item.status === 'queued' && item.dispatchRequestedAt).length
+  const waiting = items.filter((item) => item.waitingFor?.length).length
+  return [
+    items.length > reused && '新建 ' + (items.length - reused) + ' 张',
+    reused > 0 && '复用 ' + reused + ' 张',
+    queued > 0 && '已入队 ' + queued + ' 张',
+    waiting > 0 && waiting + ' 张等待前置任务',
+  ].filter(Boolean).join('，') + '。'
+}
 
 const planShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ + Enter' : 'Ctrl + Enter'
 
@@ -27,9 +46,14 @@ interface Props {
 }
 
 export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenTask, onOpenThread, onReport }: Props) {
-  const project = team.projects.find(({ id }) => id === seed.projectId)
+  const preferredAgent = team.agents.find(({ id }) => id === seed.agentId)
+  const projectId = seed.projectId || preferredAgent?.projectId
+  const project = team.projects.find(({ id }) => id === projectId)
+  const workspace = team.workspaces.find(({ id }) => id === seed.workspaceId)
+  const planningHostId = seed.hostId || project?.hostId
   const agents = team.agents.filter((agent) => !agent.archivedAt && agent.workspaceId === seed.workspaceId
-    && hosts.some(({ id }) => id === agent.hostId) && (!seed.hostId || agent.hostId === seed.hostId))
+    && (!projectId || !agent.projectId || agent.projectId === projectId)
+    && hosts.some(({ id }) => id === agent.hostId) && (!planningHostId || agent.hostId === planningHostId))
   const initial = agents.find(({ id }) => id === seed.agentId)
     || agents.find(({ id }) => id === project?.defaultAgentId)
     || agents.find(({ hostId }) => hostId === seed.preferredHostId)
@@ -44,8 +68,11 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   const pending = useRef(false)
   const closed = useRef(false)
   const agent = agents.find(({ id }) => id === agentId)
-  const host = hosts.find(({ id }) => id === (seed.hostId || agent?.hostId))
-  const directory = seed.directory || agent?.directory || host?.cwd || ''
+  const executionProject = project || team.projects.find(({ id }) => id === agent?.projectId)
+  const host = hosts.find(({ id }) => id === (planningHostId || executionProject?.hostId || agent?.hostId))
+  const projectDirectory = executionProject?.hostId === host?.id ? executionProject?.directory
+    : executionProject?.environments?.find(({ hostId }) => hostId === host?.id)?.directory
+  const directory = seed.directory || projectDirectory || agent?.directory || host?.cwd || ''
   const planningSession = result?.sessionId
   const promptTooLong = prompt.trim().length > 24000
 
@@ -57,7 +84,8 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending.current || !agent || !prompt.trim() || promptTooLong) return
-    const key = JSON.stringify([agent.id, prompt.trim(), dispatch])
+    const key = JSON.stringify([agent.id, seed.workspaceId, executionProject?.id, host?.id, directory, seed.parentId,
+      seed.source?.hostId, seed.source?.sessionId, seed.source?.directory, prompt.trim(), dispatch])
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
     pending.current = true
     setPlanning(true)
@@ -65,10 +93,10 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
     try {
       const next = await pocket.planWork({
         workspaceId: seed.workspaceId, agentId: agent.id, prompt: prompt.trim(), requestId: request.current.id,
-        projectId: seed.projectId, hostId: seed.hostId, directory: seed.directory, parentId: seed.parentId,
+        projectId: executionProject?.id, hostId: host?.id, directory, parentId: seed.parentId,
         source: seed.source, dispatch,
       })
-      if (closed.current) onReport('Agent 已创建 ' + next.items.length + ' 张任务卡。')
+      if (closed.current) onReport(planProgress(next.items))
       else setResult(next)
     } catch (failure) {
       const message = errorText(failure)
@@ -83,13 +111,25 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   return <Dialog title={seed.parentId ? '让 Agent 规划子任务' : '让 Agent 规划任务'} onClose={close}>
     {result ? <section className="form-stack task-composer">
       <strong>{result.title}</strong>
-      <p className="quiet" role="status">已创建 {result.items.length} 张任务卡{dispatch ? '，已请求入队' : '，可在看板中调整'}。</p>
+      <p className="quiet" role="status">{planProgress(result.items)}</p>
       {result.summary && <p>{result.summary}</p>}
-      {result.sourceContext && result.sourceContext !== 'included' && <p className="quiet">此次规划使用了输入的目标。来源会话暂时无法读取。</p>}
-      <div className="task-planner-items" aria-label="已创建的任务">
-        {result.items.map((item) => <button className="button secondary" key={item.id} onClick={() => { close(); onOpenTask(item.id) }}>
-          <span>{item.title}</span><small className="quiet">{item.status === 'queued' && item.dispatchRequestedAt ? '已排队' : workStatusLabels[item.status]}</small><ArrowUpRight size={14} />
-        </button>)}
+      {result.sourceContext && result.sourceContext !== 'included' && <p className="quiet">{sourceMessages[result.sourceContext]}</p>}
+      <div className="task-planner-items" aria-label="计划中的任务">
+        {result.items.map((item) => {
+          const collection = item.assignee?.kind === 'agent' ? team.agents : item.assignee?.kind === 'squad' ? team.squads : team.members
+          const assignee = collection.find(({ id }) => id === item.assignee?.id)?.name || item.workerRole
+          const prerequisites = item.prerequisites?.map((card) => card.number
+            ? (workspace?.taskPrefix || 'TASK') + '-' + card.number : card.id)
+          const status = item.waitingFor?.length ? '等待前置' : item.dispatchRequestedAt ? '已入队' : workStatusLabels[item.status]
+          return <div className="task-planner-result" key={item.id}>
+            <button className="button secondary" onClick={() => { close(); onOpenTask(item.id) }}>
+              <span>{workspace?.taskPrefix || 'TASK'}-{item.number} · {item.title}</span>
+              <small className="quiet">{item.reused ? '已复用 · ' : ''}{status}</small><ArrowUpRight size={14} />
+            </button>
+            {(assignee || prerequisites?.length) && <small className="quiet">{[assignee, prerequisites?.length && '前置 ' + prerequisites.join('、')].filter(Boolean).join(' · ')}</small>}
+            {item.dispatchError && <small className="task-composer-error">{item.dispatchError}</small>}
+          </div>
+        })}
       </div>
       <div className="form-actions">
         {planningSession && <button className="button secondary" onClick={() => {
@@ -110,12 +150,12 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
           event.preventDefault()
           event.currentTarget.form?.requestSubmit()
         }} /></label>
-      {(host || project || directory) && <div className="task-composer-context">
+      {(host || executionProject || directory) && <div className="task-composer-context">
         {host && <span><Server size={13} /><span>{host.name}</span></span>}
-        {(project || directory) && <span title={directory}><Folder size={13} /><span>{project?.name || directory}</span></span>}
+        {(executionProject || directory) && <span title={directory}><Folder size={13} /><span>{executionProject?.name || directory}</span></span>}
       </div>}
-      {agent && <p className="quiet">此 Agent 会在同一项目继续使用之前的规划会话。</p>}
-      {seed.source && <p className="quiet">规划会参考来源会话最近的讨论。</p>}
+      {seed.source && <p className="quiet">{seed.source.hostId === host?.id
+        ? '规划会参考来源会话最近的讨论。' : '来源会话在另一个执行环境。'}</p>}
       <label className="task-composer-toggle">
         <input type="checkbox" checked={dispatch} disabled={planning} onChange={(event) => setDispatch(event.target.checked)} />
         创建后加入队列

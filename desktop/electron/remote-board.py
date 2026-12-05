@@ -17,6 +17,11 @@ def git(directory, *arguments):
     return subprocess.run(["git", *arguments], cwd=directory, capture_output=True,
                           check=True, text=True, timeout=90).stdout.strip()
 
+def check_key(text):
+    text = re.sub(r"^(?:[-*+]\s+|\d+[.)、]\s*)", "", text.strip())
+    text = re.sub(r"^\[[ xX]\]\s*", "", text)
+    return re.sub(r"\s+", "", text.rstrip("。.!！?？;；")).lower()
+
 
 def work_directory(card):
     origin = Path(card["directory"])
@@ -146,9 +151,10 @@ WantedBy=timers.target
                 if (self.directory / "canceled.json").exists():
                     state.update(status="canceled", finishedAt=timestamp())
                 else:
-                    prerequisites = [states[key] for key in card["dependencies"]]
-                    if any(previous["status"] != "done" for previous in prerequisites):
-                        state.update(status="blocked", finishedAt=timestamp(), error="前置任务尚未通过。请在桌面复核后重新派发。")
+                    prerequisites = [(key, states[key]) for key in card["dependencies"]]
+                    blocked = next((key for key, previous in prerequisites if previous["status"] != "done"), None)
+                    if blocked:
+                        state.update(status="blocked", finishedAt=timestamp(), error=f"前置任务尚未通过 · {blocked}。请在桌面复核后重新派发。")
                     else:
                         state.update(status="running", startedAt=timestamp())
                         write_json(self.state, states)
@@ -179,8 +185,13 @@ def execute_card(batch, card, prereqs, state, session_found):
     if card.get("tier") in ("priority", "flex"):
         argv += ["-c", "service_tier=" + json.dumps(card["tier"])]
     upstream = []
-    for previous in prereqs:
-        upstream.append("\n".join(filter(None, [previous.get("directory"), previous.get("output")])))
+    for key, previous in prereqs:
+        upstream.append("\n".join(filter(None, [
+            "已完成的前置任务 · " + key,
+            "Codex 会话 " + previous["sessionId"] if previous.get("sessionId") else None,
+            "轮次 " + previous["turnId"] if previous.get("turnId") else None,
+            previous.get("directory"), previous.get("output"),
+        ])))
     started = False
     completed = False
     error = None
@@ -230,11 +241,17 @@ def execute_card(batch, card, prereqs, state, session_found):
         try:
             report = json.loads(output)
             checks = report["checks"]
+            if not isinstance(checks, list) or len(checks) > 40 or not report["summary"].strip():
+                return {**result, "status": "review"}
             if report["outcome"] == "blocked" or any(check["passed"] is not True for check in checks):
                 return {**result, "status": "blocked"}
-            if report["outcome"] != "completed" or card.get("acceptance") and not checks:
+            criteria = {check_key(check["criterion"]) for check in checks if check["evidence"].strip()}
+            required = set(card.get("requiredCheckKeys", []))
+            missing = not required.issubset(criteria) if len(required) > 1 else card.get("acceptance") and not checks
+            if (report["outcome"] != "completed" or any(not check["criterion"].strip() or not check["evidence"].strip() for check in checks)
+                    or missing):
                 return {**result, "status": "review"}
-        except (TypeError, KeyError, ValueError):
+        except (AttributeError, TypeError, KeyError, ValueError):
             return {**result, "status": "review"}
     return {**result, "status": "review" if card.get("review") else "done"}
 

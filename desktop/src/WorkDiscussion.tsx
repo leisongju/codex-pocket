@@ -10,50 +10,81 @@ import './WorkDiscussion.css'
 
 type FeedbackProps = { item: WorkItem; notify: (message: string) => void }
 
-export function RequestChanges({ item, notify, destination, disabled }: FeedbackProps & { destination: string; disabled: boolean }) {
-  const [entryId, setEntryId] = useState('')
+export function RequestChanges({ item, notify, destination, recipient, currentRecipient, disabled }: FeedbackProps & {
+  destination: string; recipient: string; currentRecipient: string; disabled: boolean
+}) {
+  const [open, setOpen] = useState(false)
   const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
-  if (!entryId) return <button type="button" className="button secondary compact" disabled={disabled}
-    onClick={() => setEntryId(crypto.randomUUID())}>退回修改</button>
+  const [failure, setFailure] = useState('')
+  const request = useRef<string | null>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const submitting = useRef(false)
+  function collapse() {
+    setOpen(false)
+    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }))
+  }
+  if (!open) return <button ref={trigger} type="button" className="button secondary compact" disabled={disabled}
+    onClick={() => setOpen(true)}>{reason.trim() ? '继续填写退回意见' : '退回修改'}</button>
   return <form className="work-comment-form" onSubmit={async (event) => {
     event.preventDefault()
-    if (saving || !reason.trim()) return
+    if (disabled || submitting.current || !reason.trim()) return
+    submitting.current = true
     setSaving(true)
+    setFailure('')
     try {
-      await pocket.discussWorkItem({ id: item.id, workspaceId: item.workspaceId, entryId, body: reason, action: 'changes_requested' })
-      setEntryId(''); setReason('')
+      request.current ??= crypto.randomUUID()
+      await pocket.discussWorkItem({ id: item.id, workspaceId: item.workspaceId, entryId: request.current, body: reason, action: 'changes_requested' })
+      setOpen(false); setReason(''); request.current = null
       notify('退回意见已写入任务。')
-    } catch (error) { notify(errorText(error)) }
-    finally { setSaving(false) }
+    } catch (error) { setFailure(errorText(error)) }
+    finally { submitting.current = false; setSaving(false) }
   }}>
-    <label>退回原因<textarea autoFocus required maxLength={12000} rows={3} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
+    <p className="quiet">接手人 · {recipient}{currentRecipient !== recipient && ' · 本轮执行者：' + currentRecipient}</p>
+    <label>退回原因<textarea autoFocus required maxLength={12000} rows={3} value={reason} disabled={saving}
+      onChange={(event) => { setReason(event.target.value); setFailure(''); request.current = null }} /></label>
+    {failure && <p className="check-error" role="alert">{failure}</p>}
     <div className="work-detail-actions">
-      <button type="submit" className="button primary compact" disabled={disabled || saving || !reason.trim()}>{destination}</button>
-      <button type="button" className="button secondary compact" disabled={saving} onClick={() => setEntryId('')}>取消</button>
+      <button type="submit" className="button primary compact" disabled={disabled || saving || !reason.trim()}>{saving ? '正在提交…' : destination}</button>
+      <button type="button" className="button secondary compact" disabled={saving} onClick={collapse}>收起</button>
+      {reason && <button type="button" className="button secondary compact" disabled={saving}
+        onClick={() => { setReason(''); setFailure(''); request.current = null; collapse() }}>清空退回意见</button>}
     </div>
   </form>
 }
 
-export function WorkDiscussion({ item, notify, onConvert, quotedPassage }: FeedbackProps & {
+export type DiscussionDraft = { text: string; reference?: { replyTo?: string; quote?: string }; requestId?: string }
+
+export function WorkDiscussion({ item, notify, onConvert, quotedPassage, draft, onDraftChange, activeAgentName }: FeedbackProps & {
   onConvert?: (body: string, commentId: string) => void
   quotedPassage?: { text: string }
+  draft?: DiscussionDraft
+  onDraftChange?: (draft: DiscussionDraft) => void
+  activeAgentName?: string
 }) {
-  const [reference, setReference] = useState<{ replyTo?: string; quote?: string }>()
+  const [reference, setReference] = useState<DiscussionDraft['reference']>(draft?.reference)
+  const discussion = useRef<HTMLElement>(null)
   const editor = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
     if (!quotedPassage || editing) return
     setReference({ quote: quotedPassage.text })
     editor.current?.focus()
   }, [quotedPassage])
-  const [text, setText] = useState('')
+  const [text, setText] = useState(draft?.text || '')
   const [editing, setEditing] = useState<{ id: string; original: string }>()
   const [confirmRemove, setConfirmRemove] = useState('')
   const [busy, setBusy] = useState(false)
-  const request = useRef<string | null>(null)
-  const reset = () => { setText(''); setEditing(undefined); setReference(undefined); request.current = null }
+  const request = useRef(draft?.requestId || null)
+  useEffect(() => {
+    if (!editing) onDraftChange?.({ text, reference, requestId: request.current ?? undefined })
+  }, [text, reference, editing, onDraftChange])
+  const reset = () => {
+    setText(''); setEditing(undefined); setReference(undefined); request.current = null
+    onDraftChange?.({ text: '' })
+  }
   const entries = item.comments || []
-  const activeTurn = item.status === 'running' && item.attempts?.some((entry) => entry.id === item.runId && entry.turnId)
+  const entryIds = new Set(entries.map(({ id }) => id))
+  const activeTurn = item.status === 'running' && item.attempts?.find((entry) => entry.id === item.runId && entry.sessionId && entry.turnId)
   const steer = async (entryId: string, body?: string) => {
     setBusy(true)
     try {
@@ -67,25 +98,30 @@ export function WorkDiscussion({ item, notify, onConvert, quotedPassage }: Feedb
   }
   const readOnly = !!(item.archivedAt || item.trashedAt)
   if (readOnly && !entries.length) return null
-  return <section className="work-detail-section work-discussion">
+  return <section className="work-detail-section work-discussion" ref={discussion}>
     <h3><MessageSquare size={15} />任务讨论</h3>
     {entries.map((entry) => <article key={entry.id}>
       <header><strong>{entry.kind === 'changes_requested' ? '我的退回意见' : '我'}</strong>
         <time dateTime={new Date(entry.at).toISOString()}>{workDate(entry.at, true)}{entry.editedAt ? ' · 已编辑' : ''}</time>
         {entry.kind === 'comment' && !readOnly && <span>
-          <button type="button" className="icon-button" aria-label="编辑留言" disabled={busy || !!editing || !!text.trim()} onClick={() => {
+          <button type="button" className="icon-button" aria-label="编辑留言" disabled={busy || !!editing || !!text.trim() || !!reference} onClick={() => {
             setConfirmRemove(''); setEditing({ id: entry.id, original: entry.body }); setText(entry.body)
           }}><Pencil size={13} /></button>
           <button type="button" className="icon-button" aria-label="删除留言" disabled={busy || !!editing} onClick={() => setConfirmRemove(entry.id)}><Trash2 size={13} /></button>
         </span>}
       </header>
-      {entry.replyTo && <a href={'#work-comment-' + entry.replyTo}>回复留言</a>}
+      {entry.replyTo && (entryIds.has(entry.replyTo) ? <button type="button" className="button secondary compact"
+        onClick={() => {
+          const target = discussion.current?.querySelector<HTMLElement>('#' + CSS.escape('work-comment-' + entry.replyTo))
+          target?.scrollIntoView({ block: 'center' })
+          target?.focus({ preventScroll: true })
+        }}>查看原留言</button> : <small className="quiet">原留言已删除</small>)}
       {entry.quote && <blockquote>{entry.quote}</blockquote>}
-      <div className="session-message-body" id={'work-comment-' + entry.id}><Markdown text={entry.body} /></div>
+      <div className="session-message-body" id={'work-comment-' + entry.id} tabIndex={-1}><Markdown text={entry.body} /></div>
       {!readOnly && <div className="work-detail-actions">
         <button type="button" className="button secondary compact" disabled={busy || !!editing} onClick={() => {
           const selection = window.getSelection()
-          const paragraph = document.getElementById('work-comment-' + entry.id)
+          const paragraph = discussion.current?.querySelector('#' + CSS.escape('work-comment-' + entry.id))
           const selected = selection?.anchorNode && selection.focusNode && paragraph?.contains(selection.anchorNode) && paragraph.contains(selection.focusNode) ? selection.toString().trim() : ''
           setReference({ replyTo: entry.id, quote: (selected || entry.body).slice(0, 12000) })
           editor.current?.focus()
@@ -116,6 +152,7 @@ export function WorkDiscussion({ item, notify, onConvert, quotedPassage }: Feedb
       setBusy(true)
       try {
         request.current ??= crypto.randomUUID()
+        if (!editing) onDraftChange?.({ text, reference, requestId: request.current })
         await pocket.discussWorkItem({ id: item.id, workspaceId: item.workspaceId, entryId: editing?.id || request.current,
           action: editing ? 'edit' : 'comment', body: text, expectedBody: editing?.original, ...(!editing && reference) })
         reset()
@@ -123,10 +160,17 @@ export function WorkDiscussion({ item, notify, onConvert, quotedPassage }: Feedb
       finally { setBusy(false) }
     }}>
       {!!reference && !editing && <div className="work-detail-actions"><blockquote>{reference.quote}</blockquote><button className="button secondary compact" type="button" onClick={() => setReference(undefined)}>清除引用</button></div>}
-      <textarea ref={editor} aria-label={editing ? '编辑留言内容' : '任务留言'} rows={2} maxLength={12000} placeholder="给下一位接手的 Agent 留言…" value={text} onChange={(event) => setText(event.target.value)} />
+      <textarea ref={editor} aria-label={editing ? '编辑留言内容' : '任务留言'} rows={2} maxLength={12000} placeholder="给下一位接手的 Agent 留言…" value={text} disabled={busy}
+        onChange={(event) => { request.current = null; setText(event.target.value) }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing || event.keyCode === 229 || busy || !text.trim()) return
+          event.preventDefault()
+          event.currentTarget.form?.requestSubmit()
+        }} />
       <KnowledgeMention key={JSON.stringify([item.id, editing?.id])} value={text} change={setText}
         projectId={item.projectId} workspaceId={item.workspaceId} hostId={item.hostId} directory={item.directory} />
       <VoiceInput label="听写任务留言" onAppend={(value) => setText((previous) => [previous, value].filter(Boolean).join(' ').slice(0, 12000))} />
+      {!editing && activeTurn && <small className="quiet">留言写入任务讨论。引导会发送给 {activeAgentName || 'Codex'} 的当前执行轮次。</small>}
       <div className="work-detail-actions"><button type="submit" className="button secondary compact" disabled={busy || !text.trim()}>{editing ? '保存修改' : '发表留言'}</button>
         {editing && <button type="button" className="button secondary compact" disabled={busy} onClick={reset}>取消</button>}
         {!editing && activeTurn && <button type="button" className="button secondary compact" disabled={busy || !text.trim()}

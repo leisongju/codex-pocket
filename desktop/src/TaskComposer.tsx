@@ -102,7 +102,10 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const invalidDates = !!(plannedStart && due && plannedStart > due)
   const acceptanceText = acceptance.trim()
   const canDispatch = status === 'queued' || status === 'running'
-  const sourceCompatible = !!seed.sourceSessionId && seed.sourceHostId === host?.id && !isolate
+  const sourceCompatible = !!seed.sourceSessionId && !!host && seed.sourceHostId === host.id && !isolate
+  const sourceReuseReason = !host || seed.sourceHostId !== host.id
+    ? '选择与来源会话相同的执行环境后可续跑。'
+    : '使用独立 Git 工作树时会新建执行会话。'
 
   function chooseProject(id: string) {
     const selected = projects.find((entry) => entry.id === id)
@@ -209,8 +212,30 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
       <div className="task-composer-context" aria-label="执行环境和目录">
         <span title={host?.name || '未选择执行环境'}><Server size={13} /><span>{host?.name || '未选择执行环境'}</span></span>
         <span title={directory || project?.name || '未指定目录'}><Folder size={13} /><span>{locationLabel}</span></span>
-        <span title={'负责人 · ' + (assigneeName || '默认 Codex')}><Bot size={13} /><span>{assigneeName || '默认 Codex'}</span></span>
+        <label className="task-composer-assignment" title={'负责人 · ' + (assigneeName || '默认 Codex')}>
+          <Bot size={13} />
+          <select aria-label="负责人" disabled={!!busy} value={assignee ? assignmentKey(assignee) : ''} onChange={(event) => chooseAssignment(event.target.value)}>
+            <option value="">默认 Codex</option>
+            {groups.filter(({ entries }) => entries.length > 0).map(({ label, kind, entries }) =>
+              <optgroup key={kind} label={label}>
+                {entries.map((entry) => <option key={entry.id} value={assignmentKey({ kind, id: entry.id })}>
+                  {entry.name}{'hostId' in entry && ' · ' + (hosts.find(({ id }) => id === entry.hostId)?.name || '执行环境已移除')}
+                </option>)}
+              </optgroup>
+            )}
+          </select>
+        </label>
       </div>
+      {seed.sourceSessionId && <div className="task-composer-source">
+        <label className="task-composer-toggle">
+          <input type="checkbox" checked={sourceCompatible && reuseSource} disabled={!sourceCompatible || !!busy}
+            onChange={(event) => setReuseSource(event.target.checked)} />
+          在来源会话继续执行
+        </label>
+        <small className="quiet">{sourceCompatible ? reuseSource
+          ? '将在来源会话续跑' + (seed.sourceDirectory ? ' · ' + seed.sourceDirectory : '') : '将新建执行会话。'
+          : sourceReuseReason}</small>
+      </div>}
       <label className="task-composer-toggle">
         <input type="checkbox" checked={reviewRequired || !!acceptanceText} disabled={!!busy || !!acceptanceText}
           onChange={(event) => setReviewRequired(event.target.checked)} />
@@ -255,18 +280,6 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
               </option>)}
             </select>
           </label>}
-          <label>负责人
-            <select value={assignee ? assignmentKey(assignee) : ''} onChange={(event) => chooseAssignment(event.target.value)}>
-              <option value="">默认 Codex</option>
-              {groups.filter(({ entries }) => entries.length > 0).map(({ label, kind, entries }) =>
-                <optgroup key={kind} label={label}>
-                  {entries.map((entry) => <option key={entry.id} value={assignmentKey({ kind, id: entry.id })}>
-                    {entry.name}{'hostId' in entry && ' · ' + (hosts.find(({ id }) => id === entry.hostId)?.name || '执行环境已移除')}
-                  </option>)}
-                </optgroup>
-              )}
-            </select>
-          </label>
           <label>优先级
             <select value={priority} onChange={(event) => setPriority(event.target.value as WorkPriority)}>
               {Object.entries(priorities).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -287,11 +300,6 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
             <input type="checkbox" checked={isolate} onChange={(event) => setIsolate(event.target.checked)} />
             使用独立 Git 工作树
           </label>
-          {seed.sourceSessionId && <label className="task-composer-toggle task-composer-wide">
-            <input type="checkbox" checked={sourceCompatible && reuseSource} disabled={!sourceCompatible}
-              onChange={(event) => setReuseSource(event.target.checked)} />
-            在来源会话继续执行
-          </label>}
         </fieldset>
       </details>
       {error && <div className="task-composer-error" role="alert">{error}</div>}

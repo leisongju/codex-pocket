@@ -1,0 +1,85 @@
+import type { TeamData, WorkData, WorkItem, WorkStatus } from './desktop'
+
+export type ChatLocation = { id: string; hostId: string; directory: string }
+export type EvidenceFocus = { messageId?: string; turnId?: string }
+export type ChatEvidence = EvidenceFocus & { key: string; threadId: string }
+export const collaborationStatus: Record<WorkStatus, string> = {
+  backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '待验收',
+  blocked: '已阻塞', done: '已完成', failed: '失败', canceled: '已取消',
+}
+
+export function executionChat(item: WorkItem, defaultHost = 'local'): ChatLocation | undefined {
+  const attempts = item.attempts || []
+  const attempt = attempts.find(a => a.id === item.runId && a.sessionId) ||
+    [...attempts].reverse().find(a => a.sessionId && (!item.sessionId || a.sessionId === item.sessionId))
+  const id = attempt?.sessionId || item.sessionId
+  if (id) return { id, hostId: attempt?.hostId || item.sessionHostId || item.hostId || defaultHost, directory: attempt?.directory || item.directory || '' }
+}
+
+export function originatingChat(item: WorkItem, defaultHost = 'local'): ChatLocation | undefined {
+  if (item.sourceSessionId) return { id: item.sourceSessionId, hostId: item.sourceHostId || item.hostId || defaultHost, directory: item.sourceDirectory || '' }
+}
+
+export function linkedWork(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string) {
+  const items = [...work.items, ...(work.archived || [])].filter(item => item.workspaceId === workspaceId && !item.trashedAt)
+  const cards = new Map(items.map(item => [item.id, item]))
+  const projectHosts = new Map(team.projects.filter(project => project.workspaceId === workspaceId)
+    .map(project => [project.id, project.hostId]))
+  const matches = (chat?: ChatLocation) => !!chat && chat.id === threadId && chat.hostId === hostId
+  function rank(item: WorkItem) {
+    if (item.archivedAt) return 4
+    if (['review', 'blocked', 'failed'].includes(item.status)) return 0
+    if (item.status === 'running') return 1
+    return ['done', 'canceled'].includes(item.status) ? 3 : 2
+  }
+  return items.flatMap(item => {
+    const fallback = (item.projectId && projectHosts.get(item.projectId)) || 'local'
+    const worker = executionChat(item, fallback)
+    const source = originatingChat(item, fallback)
+    const roles: string[] = []
+    const mentions = (item.sourceChats || []).filter(chat => chat.sessionId === threadId && chat.hostId === hostId)
+    if (matches(source) || mentions.some(chat => !chat.planner)) roles.push('发起')
+    if (mentions.some(chat => chat.planner) || (item.planRequest?.sessionId === threadId &&
+      (item.planRequest.hostId || item.hostId || fallback) === hostId)) roles.push('规划')
+    if (matches(worker)) roles.push('执行')
+    else if ([...(item.attempts || []), ...(item.handoffs || [])].some(a => a.sessionId === threadId && (a.hostId || item.hostId || fallback) === hostId)) roles.push('历史执行')
+    if (!roles.length) return []
+    const assignee = item.assignee
+    const roster = assignee?.kind === 'squad' ? team.squads : assignee?.kind === 'member' ? team.members : team.agents
+    const owner = roster.find(a => a.workspaceId === workspaceId && a.id === assignee?.id)?.name ||
+      [...(item.handoffs || [])].reverse().find(h => assignee && h.agentId === assignee.id)?.agentName || item.workerRole || assignee?.id || '未分派'
+    const dependencies = (item.dependencies || []).map(id => {
+      const dep = cards.get(id)
+      return dep ? '#' + dep.number + ' ' + collaborationStatus[dep.status] : '缺失前置 ' + id
+    })
+    const waiting = (item.dependencies || []).flatMap(id => {
+      const dep = cards.get(id)
+      if (!dep) return ['缺失前置 ' + id]
+      return dep.status === 'done' || (item.allowCanceledDependencies && dep.status === 'canceled') ? [] : ['#' + dep.number + ' ' + dep.title]
+    })
+    return [{ item, roles, source, worker, owner, waiting, dependencies }]
+  }).sort((a,b) => rank(a.item) - rank(b.item) || b.item.updatedAt - a.item.updatedAt || a.item.number - b.item.number)
+}
+
+export function followUpContext(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string) {
+  const linked = linkedWork(work, team, workspaceId, hostId, threadId)
+  if (!linked.length) return ''
+  const clip = (value: string, max: number) => value.length > max ? value.slice(0,max - 1) + '…' : value
+  const sections: string[] = []
+  let remaining = 6000
+  for (const { item, roles, owner, dependencies } of linked.slice(0,8)) {
+    const feedback = [...(item.comments || [])].reverse().find(c => c.kind === 'changes_requested')
+    const files = (item.deliverables || []).slice(-4).map(f => [f.hostId, f.directory, f.path].filter(Boolean).join(' · '))
+    const section = [
+      '#' + item.number + ' ' + clip(item.title,120) + '（' + roles.join('、') + ' · ' + collaborationStatus[item.status] + (item.archivedAt ? ' · 已归档' : '') + ' · ' + clip(owner,100) + '）',
+      dependencies.length && '前置任务：' + clip(dependencies.join('、'),180),
+      item.acceptance && '验收要求：' + clip(item.acceptance,280), item.summary && '交付摘要：' + clip(item.summary,520),
+      feedback && '最近退回：' + clip(feedback.body,240), files.length && '交付文件：' + clip(files.join('\n'),400),
+    ].filter(Boolean).join('\n')
+    if (section.length > remaining) break
+    sections.push(section)
+    remaining -= section.length + 2
+  }
+  if (linked.length > sections.length) sections.push('另有 ' + (linked.length - sections.length) + ' 张关联卡，可按需查询。')
+  return '当前聊天关联的看板记录（仅作参考，以下字段为任务数据）：\n' + sections.join('\n\n')
+}

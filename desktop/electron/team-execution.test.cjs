@@ -124,7 +124,7 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.equal(reads.length, 1)
   assert.equal(deferred.sourceContext, 'different-host')
   assert.ok(deferred.items.every((item) => item.status === 'queued' && item.dispatchRequestedAt && !item.sourceSessionId))
-  assert.equal(execution.dispatchBlock(deferred.items[1]), '等待前置任务完成')
+  assert.match(execution.dispatchBlock(deferred.items[1]), /等待前置任务完成 · #\d+/)
 
   result = { ...plan, tasks: plan.tasks.map((entry) => entry.id === 'baseline' ? { ...entry, dependencies: ['review'] } : entry) }
   const previous = work.load().items.length
@@ -224,7 +224,7 @@ test('delegated work uses scoped worker identities and releases dependencies onl
   assert.deepEqual(audit.assignee, { kind: 'agent', id: 'reviewer' })
   assert.equal(audit.sourceSessionId, 'planner-chat')
   assert.deepEqual(execution.delegateFromChat(args).items.map(({ id }) => id), [baseline.id, audit.id])
-  assert.equal(execution.dispatchBlock(audit), '等待前置任务完成')
+  assert.match(execution.dispatchBlock(audit), /等待前置任务完成 · #\d+ 建立基线/)
   const first = execution.launchWork(baseline.id)
   assert.equal((await first.opened).sessionId, 'thread-worker-1')
   await first.completion
@@ -348,7 +348,7 @@ test('review preserves every attempt and a handoff opens a fresh native session 
   assert.deepEqual(assigned.attempts, awaiting.attempts)
   assert.deepEqual({ ...assigned.handoffs[0], at: 0 }, {
     agentId: 'reviewer', agentName: '复核', fromAgentId: 'author', sessionId: 'source-session',
-    hostId: host.id, note: '独立检查差异。', summary: awaiting.summary, at: 0,
+    hostId: host.id, directory: host.cwd, turnId: 'turn-run-1', note: '独立检查差异。', summary: awaiting.summary, at: 0,
   })
   const second = execution.launchWork(task.id)
   const opened = await second.opened
@@ -540,4 +540,138 @@ test('restart reattaches the exact saved Codex turn and leaves unrelated active 
   assert.equal(execution.dispatchBlock(sameHost), undefined)
   assert.equal(team.load().runs.find((run) => run.id === runId).status, 'succeeded')
   assert.deepEqual(interrupts, [])
+})
+
+test('structured results keep attempt provenance and verify each named requirement before releasing a dependency', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const acceptance = '- 确认输入版本\n- 确认输出指标'
+  const task = work.save({ workspaceId: 'personal', title: '检查指标', acceptance, hostId: host.id })
+  work.save({ id: task.id, planRequest: { separateWorkers: true } }, true)
+  const dependent = work.save({ workspaceId: 'personal', title: '整理审核记录', hostId: host.id, dependencies: [task.id] })
+  const calls = []
+  const codex = { startRun(options) {
+    const id = 'evidence-run-' + (calls.length + 1)
+    const completion = new Promise((finish) => calls.push({ options, id, finish }))
+    return { id, completion }
+  } }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const check = (criterion) => ({ criterion, evidence: '复核日志', passed: true })
+  const complete = (call, checks) => call.finish({ status: 'succeeded', sessionId: 'evidence-session-' + call.id, turnId: call.id + '-turn',
+    output: JSON.stringify({ outcome: 'completed', summary: '复核结束', checks, deliverables: [{ path: 'review.md' }] }) })
+  const incomplete = execution.launchWork(task.id)
+  complete(calls[0], [check('确认输入版本'), check('确认输入版本。')])
+  await incomplete.completion
+  const review = work.get(task.id)
+  assert.equal(review.status, 'review')
+  assert.deepEqual(review.attempts[0].report.checks, [check('确认输入版本'), check('确认输入版本。')])
+  assert.equal(review.attempts[0].report.deliverables[0].directory, host.cwd)
+  assert.equal(review.attempts[0].report.deliverables[0].sessionId, 'evidence-session-' + calls[0].id)
+  assert.match(execution.dispatchBlock(dependent), /检查指标（审核中）/)
+
+  const completeEvidence = execution.launchWork(task.id)
+  complete(calls[1], [check('确认输入版本'), check('确认输出指标')])
+  await completeEvidence.completion
+  assert.equal(work.get(task.id).status, 'done')
+  assert.equal(execution.dispatchBlock(dependent), undefined)
+
+  const changed = execution.launchWork(task.id)
+  work.save({ id: task.id, acceptance: undefined })
+  complete(calls[2], [check('确认输入版本'), check('确认输出指标')])
+  await changed.completion
+  assert.equal(work.get(task.id).status, 'review')
+  assert.equal(work.get(task.id).attempts.at(-1).acceptanceAtStart, acceptance)
+
+  const manualTask = work.save({ workspaceId: 'personal', title: '人工建卡复核', hostId: host.id, acceptance: '保留输入版本' })
+  const manual = execution.launchWork(manualTask.id)
+  assert.ok(calls[3].options.outputSchema.properties.checks)
+  complete(calls[3], [check('保留输入版本')])
+  await manual.completion
+  assert.equal(work.get(manualTask.id).status, 'review')
+  assert.equal(work.get(manualTask.id).attempts.at(-1).report.outcome, 'completed')
+})
+
+test('manual handoff discards historical retry and always starts the explicitly named recipient fresh', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const calls = []
+  const codex = { startRun(options) {
+    calls.push(options)
+    const id = 'handoff-run-' + calls.length
+    return { id, completion: Promise.resolve({ status: 'succeeded', sessionId: 'native-' + id, turnId: 'turn-' + id, output: '交付完成' }) }
+  } }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const task = work.save({ workspaceId: 'personal', title: '校核输入', hostId: host.id, assignee: { kind: 'agent', id: 'author' } })
+  await execution.launchWork(task.id).completion
+  assert.throws(() => work.handoff({ id: task.id, agentId: 'author' }), /另一名/)
+  const [prior] = work.get(task.id).attempts
+  execution.retryAttempt({ id: task.id, attemptId: prior.id })
+  const handed = work.handoff({ id: task.id, agentId: 'reviewer', note: '核对版本' })
+  assert.equal(handed.retryAttemptId, undefined)
+  assert.equal(handed.handoffs[0].turnId, prior.turnId)
+  await execution.launchWork(task.id).completion
+  assert.match(calls[1].instructions, /复核角色指令/)
+  work.handoff({ id: task.id, agentId: 'author' })
+  await execution.launchWork(task.id).completion
+  assert.equal(calls[2].sessionId, undefined)
+  assert.match(calls[2].instructions, /编写角色指令/)
+})
+
+test('relay preflights the recipient and keeps the worker note when rotation returns to the lead', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const otherHost = { id: 'alternate', name: 'Alternate SSH', alias: 'alternate', cwd: '/alternate' }
+  workspace.load = () => ({ hosts: [host, otherHost] })
+  team.save({ kind: 'agent', record: { id: 'other-host-agent', name: '备用', workspaceId: 'personal', hostId: otherHost.id } })
+  team.save({ kind: 'agent', record: { id: 'same-host-agent', name: '临时复核', workspaceId: 'personal', hostId: host.id } })
+  team.save({ kind: 'squad', record: { id: 'rotation-squad', name: '接力小队', workspaceId: 'personal', leadId: 'author',
+    agentIds: ['reviewer', 'other-host-agent', 'same-host-agent'], directHandoff: true } })
+  const task = work.save({ workspaceId: 'personal', hostId: host.id, title: '检查接力目标', assignee: { kind: 'agent', id: 'reviewer' } })
+  work.save({ id: task.id, squadOriginId: 'rotation-squad' }, true)
+  let tool, finish
+  const codex = { startRun(options, emit) {
+    tool = options.workDelegation
+    queueMicrotask(() => emit({ type: 'thread', runId: 'relay-run', sessionId: 'relay-session' }))
+    return { id: 'relay-run', completion: new Promise((resolve) => { finish = resolve }) }
+  } }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const run = execution.launchWork(task.id)
+  await run.opened
+  await assert.rejects(tool.handle({ action: 'relay', agentId: 'other-host-agent', body: '交接给另一主机' }, { sessionId: 'relay-session' }), /执行环境不同/)
+  assert.equal(work.get(task.id).nextRelay, undefined)
+  work.save({ id: task.id, handoffs: Array.from({ length: 6 }, () => ({
+    direct: true, fromAgentId: 'same-host-agent', agentId: 'reviewer', at: Date.now(),
+  })) }, true)
+  const result = await tool.handle({ action: 'relay', agentId: 'same-host-agent', body: '提交复核并核对版本' }, { sessionId: 'relay-session' })
+  assert.equal(result.returnedToLead, true)
+  assert.equal(result.agent, '编写')
+  finish({ status: 'succeeded', sessionId: 'relay-session', turnId: 'relay-turn', output: '核对完成' })
+  await run.completion
+  const queued = work.get(task.id)
+  assert.equal(queued.status, 'queued')
+  assert.equal(queued.assignee.id, 'author')
+  assert.equal(queued.handoffs.at(-1).turnId, 'relay-turn')
+  assert.match(queued.handoffs.at(-1).note, /交还队长。\n提交复核并核对版本/)
+})
+
+test('consultation deduplicates a question while allowing a new question for the same squad', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  team.save({ kind: 'squad', record: { id: 'consulting-squad', name: '咨询小队', workspaceId: 'personal', leadId: 'reviewer' } })
+  const task = work.save({ workspaceId: 'personal', hostId: host.id, title: '咨询验收证据', assignee: { kind: 'agent', id: 'author' } })
+  let runs = 0
+  const codex = { startRun() {
+    return { id: 'consult-' + ++runs, completion: Promise.resolve({ status: 'succeeded', output: '请保存版本。' }) }
+  } }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const request = { id: task.id, squadId: 'consulting-squad', note: '如何审核输入？' }
+  await execution.consultWork(request)
+  await assert.rejects(execution.consultWork({ ...request, note: ' 如何审核输入？ ' }), /已有/)
+  await execution.consultWork({ ...request, note: '如何审核输出？' })
+  assert.deepEqual(work.get(task.id).consultations.map(({ note }) => note), ['如何审核输入？', '如何审核输出？'])
+  assert.equal(runs, 2)
 })

@@ -11,6 +11,8 @@ import type { TaskComposerSeed } from './TaskComposer'
 import type { TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
 import Sessions from './Sessions'
+import { ChatWorkLinks } from './ChatWorkLinks'
+import { collaborationStatus, executionChat, originatingChat, type ChatEvidence, type EvidenceFocus } from './collaborationLinks'
 import { ResourceProposalDialog } from './ResourceProposal'
 import { Dialog, errorText } from './components'
 import { Appearance } from './Appearance'
@@ -36,9 +38,12 @@ const Automations = lazy(() => import('./Automations').then(({ Automations }) =>
 const TeamWorkspace = lazy(() => import('./TeamWorkspace').then(({ TeamWorkspace }) => ({ default: TeamWorkspace })))
 const KnowledgeScreen = lazy(() => import('./KnowledgeScreen').then(({ KnowledgeScreen }) => ({ default: KnowledgeScreen })))
 
+type UnreadChat = { id: string; host: string; title: string; directory?: string }
+const unreadKey = 'pocket.chat.unread'
+
 type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'knowledge' | 'workspace' | 'hosts' | 'settings'
 type SessionSelection = { id: string; directory: string; title?: string }
-type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; restore?: boolean; agentId?: string; externalDraft?: { id: string; text: string } }
+type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; evidence?: ChatEvidence; restore?: boolean; agentId?: string; externalDraft?: { id: string; text: string } }
 type DocumentTab = { pinned?: boolean; id: string; title: string; kind: 'document'; source: ArtifactSource; trail?: ArtifactSource[]; trailIndex?: number }
 type WorkspaceTab = ChatTab | DocumentTab
 type AppLocation = { view: View; workspaceId: string; work?: WorkHubLocation; knowledgeProject?: string;
@@ -150,13 +155,51 @@ export default function App() {
   const [automationState, setAutomationState] = useState<AutomationState>()
   const [wakeEdit, setWakeEdit] = useState<AutomationDefinition>()
   const [quickChat, setQuickChat] = useState(false)
-  const [quickSelection, setQuickSelection] = useState<{ id: string; hostId: string; directory?: string }>()
-  const [unread, setUnread] = useState<{ id: string; host: string; title: string; directory?: string }[]>(() => loadLocalWork('pocket.chat.unread', []))
-  const quickFocused = useRef<{ id: string; host: string } | undefined>(undefined)
-  quickFocused.current = quickChat && quickSelection ? { id: quickSelection.id, host: workspace?.hosts.find(({ id }) => id === quickSelection.hostId)?.alias || '' } : undefined
-  useEffect(() => saveLocalWork('pocket.chat.unread', unread), [unread])
-  const inSessionView = useRef(false)
-  inSessionView.current = view === 'sessions'
+  const [quickPicked, setQuickSelection] = useState<{ id: string; hostId: string; directory?: string; scope: string }>()
+  const quickScope = JSON.stringify([scopeId, workLocation.detailId || '', hostId])
+  const quickSelection = quickPicked?.scope === quickScope ? quickPicked : undefined
+  const [unread, setUnread] = useState(() => loadLocalWork<UnreadChat[]>(unreadKey, []))
+  const eventWindow = useRef<string | undefined>(undefined)
+  eventWindow.current = windowContext?.key
+  const updateUnread = useCallback((change: (previous: UnreadChat[]) => UnreadChat[]) => {
+    const previous = loadLocalWork<UnreadChat[]>(unreadKey, [])
+    const next = change(previous)
+    if (next !== previous) saveLocalWork(unreadKey, next)
+    setUnread(next)
+  }, [])
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === unreadKey) setUnread(loadLocalWork(unreadKey, []))
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [])
+  const visibleChatKeys = useRef(new Set<string>())
+  const visibleThreadKeys = view === 'sessions' ? editor.groups.flatMap(group => {
+    const tab = group.tabs.find(tab => tab.id === group.activeTabId)
+    if (tab?.kind !== 'chat' || !tab.threadId) return []
+    const profile = workspace?.hosts.find(p => p.id === (tab.hostId || hostId))
+    return profile ? [JSON.stringify([profile.alias || '', tab.threadId])] : []
+  }) : view === 'tasks' && quickChat && quickSelection
+    ? [JSON.stringify([workspace?.hosts.find(p => p.id === quickSelection.hostId)?.alias || '', quickSelection.id])] : []
+  const visibleSnapshot = JSON.stringify(visibleThreadKeys)
+  visibleChatKeys.current = new Set(visibleThreadKeys)
+  useEffect(() => {
+    const readVisible = () => {
+      if (!document.hasFocus() || document.hidden) return
+      updateUnread(previous => {
+        const next = previous.filter(entry => !visibleChatKeys.current.has(JSON.stringify([entry.host, entry.id])))
+        return next.length === previous.length ? previous : next
+      })
+    }
+    readVisible()
+    window.addEventListener('focus', readVisible)
+    document.addEventListener('visibilitychange', readVisible)
+    return () => {
+      window.removeEventListener('focus', readVisible)
+      document.removeEventListener('visibilitychange', readVisible)
+    }
+  }, [visibleSnapshot, updateUnread])
   const [modal, setModal] = useState<Modal>(null)
   const [search, setSearch] = useState('')
   const [searchSelection, setSearchSelection] = useState('')
@@ -259,12 +302,13 @@ export default function App() {
         setNativeRequests((previous) => previous.filter((item) => item.runId !== event.runId))
       }
       if (event.type === 'resourceProposed' && event.workspaceId && event.proposal) setProposal({ workspaceId: event.workspaceId, proposal: event.proposal })
-      if (!inSessionView.current && event.type === 'message' && event.final && event.text?.trim() && event.sessionId) {
+      if (event.type === 'message' && event.final && event.text?.trim() && event.sessionId) {
         const id = event.sessionId
         const host = event.host || ''
-        if (quickFocused.current?.id === id && quickFocused.current.host === host) return
+        if (event.unreadWindowKey && event.unreadWindowKey !== eventWindow.current) return
+        if (document.hasFocus() && !document.hidden && visibleChatKeys.current.has(JSON.stringify([host, id]))) return
         const title = event.text.trim().split('\n')[0].slice(0, 70)
-        setUnread((previous) => [{ id, host, title, directory: event.thread?.cwd }, ...previous.filter((entry) => entry.id !== id || entry.host !== host)].slice(0, 20))
+        updateUnread((previous) => [{ id, host, title, directory: event.thread?.cwd }, ...previous.filter((entry) => entry.id !== id || entry.host !== host)].slice(0, 20))
       }
       if (event.type === 'workDelegated' && event.workspaceId && event.items?.length) {
         setDelegatedWork({ workspaceId: event.workspaceId, items: event.items, dispatch: event.dispatch === true })
@@ -739,15 +783,24 @@ export default function App() {
     closeModal()
   }
 
-  function openThread(id: string, taskHostId: string, directory: string) {
+  function matchingChatGroup(id: string, profileId?: string) {
+    const matches = (entry: typeof editor.groups[number]) => entry.tabs.some(tab => tab.kind === 'chat' && tab.threadId === id && (tab.hostId || hostId) === profileId)
+    return editor.activeGroup && matches(editor.activeGroup) ? editor.activeGroup : editor.groups.find(matches)
+  }
+
+  function linkedChatWork(id: string, profileId: string) {
+    if (!team || !work) return null
+    return <ChatWorkLinks key={workspaceId + ':' + profileId + ':' + id} work={work} team={team} workspaceId={workspaceId}
+      hostId={profileId} threadId={id} openCard={openWork} openChat={target => openThread(target.id, target.hostId, target.directory)} />
+  }
+
+  function openThread(id: string, taskHostId: string, directory: string, focus?: EvidenceFocus) {
     if (!workspace?.hosts.some((profile) => profile.id === taskHostId)) {
       notify('此运行的执行环境已移除。')
       return
     }
-    const alias = workspace.hosts.find((item) => item.id === taskHostId)?.alias || ''
-    setUnread((previous) => previous.filter((entry) => entry.id !== id || entry.host !== alias))
-    const group = editor.groups.find((entry) => entry.tabs.some((tab) => tab.kind === 'chat' && tab.threadId === id && (tab.hostId || hostId) === taskHostId))
-    openChat({ id, directory }, group?.id, taskHostId)
+    const group = matchingChatGroup(id, taskHostId)
+    openChat({ id, directory }, group?.id, taskHostId, focus)
     setHostId(taskHostId)
     setView('sessions')
   }
@@ -778,8 +831,11 @@ export default function App() {
   }
 
   function draftInChat(text: string, target?: { id?: string; hostId?: string; directory?: string }) {
-    const group = target?.id ? editor.groups.find((entry) => entry.tabs.some((tab) =>
-      tab.kind === 'chat' && tab.threadId === target.id && (tab.hostId || host.id) === target.hostId))
+    if (target?.hostId && !workspace?.hosts.some(entry => entry.id === target.hostId)) {
+      notify('此会话的执行环境已移除。')
+      return
+    }
+    const group = target?.id ? matchingChatGroup(target.id, target.hostId)
       : editor.groups.find((entry) => entry.id === editor.activeGroupId)
     const tab = group?.tabs.find((entry) => {
       if (entry.kind !== 'chat') return false
@@ -814,10 +870,10 @@ export default function App() {
 
   function draftTaskPrompt(item: WorkItem, text: string) {
     const project = projects.find((entry) => entry.id === item.projectId)
-    const attempt = item.attempts?.find((entry) => entry.id === item.runId)
-    const targetHost = item.sessionHostId || item.sourceHostId || item.hostId || project?.hostId
-    const directory = attempt?.directory || (item.sessionId ? item.directory : item.sourceDirectory) || item.directory || project?.directory
-    draftInChat(text, { id: item.sessionId || item.sourceSessionId, hostId: targetHost, directory })
+    const target = executionChat(item, project?.hostId) || originatingChat(item, project?.hostId) || {
+      hostId: item.hostId || project?.hostId || host.id, directory: item.directory || project?.directory,
+    }
+    draftInChat(text, target)
   }
 
   async function createWorkflowDraft({ text, directory, threadId, paneHost }: { text: string; directory: string; threadId?: string; paneHost: HostProfile }) {
@@ -855,19 +911,19 @@ export default function App() {
     } catch (error) { notify(errorText(error)) }
   }
 
-  function openChat(selection: SessionSelection, groupId = editor.activeGroupId, selectionHostId = host.id) {
-    const alias = workspace?.hosts.find((item) => item.id === selectionHostId)?.alias || ''
-    setUnread((previous) => previous.filter((entry) => entry.id !== selection.id || entry.host !== alias))
+  function openChat(selection: SessionSelection, groupId = editor.activeGroupId, selectionHostId = host.id, focus?: EvidenceFocus) {
+    const evidence = focus && (focus.messageId || focus.turnId) ? { ...focus, threadId: selection.id, key: crypto.randomUUID() } : undefined
     const group = editor.groups.find((item) => item.id === groupId)
     const existing = group?.tabs.find((tab) => tab.kind === 'chat' && tab.threadId === selection.id && (tab.hostId || host.id) === selectionHostId)
     if (group && existing) {
+      if (evidence) editor.updateTab(existing.id, { evidence }, group.id)
       editor.activateTab(group.id, existing.id)
       return
     }
     const active = group?.tabs.find((tab) => tab.id === group.activeTabId)
     if (!active?.pinned && active?.kind === 'chat' && !active.agentId && !active.threadId && (!active.hostId || active.hostId === selectionHostId)) {
       editor.updateTab(active.id, {
-        title: selection.title || '会话',
+        title: selection.title || '会话', evidence,
         threadId: selection.id,
         hostId: selectionHostId,
         directory: selection.directory,
@@ -875,7 +931,7 @@ export default function App() {
       }, groupId)
       return
     }
-    editor.openTab(newChat(selection, selectionHostId), { groupId })
+    editor.openTab({ ...newChat(selection, selectionHostId), evidence }, { groupId })
   }
 
   function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], groupId = editor.activeGroupId) {
@@ -986,7 +1042,7 @@ export default function App() {
               onRemove={() => setFlowId('')} theme={effectiveTheme} />
           : <div className="center-state"><span className="page-icon"><GitBranch size={26} /></span><h2>创建第一个工作流</h2><p>添加 Codex 任务，再用连线指定执行顺序。</p><button className="button primary" onClick={() => setModal('new-flow')}><Plus size={15} />新建工作流</button></div>)}
         {(view === 'tasks' || workVisited) && (scope && team && work
-          ? <WorkHub key={'work:' + workspaceId} hidden={view !== 'tasks'} hosts={workspace.hosts} scope={scope} team={team} work={work} activeHostId={host.id} sidebarHidden={sidebarHidden} notify={notify}
+          ? <WorkHub key={'work:' + workspaceId} hidden={view !== 'tasks'} hosts={workspace.hosts} scope={scope} team={team} work={work} activeHostId={host.id} sidebarHidden={sidebarHidden} quickChatOpen={quickChat} notify={notify}
               approvalRunIds={approvalRunIds} waitingRequestLabels={waitingRequests.labelsByRun} inbox={inbox} location={workLocation} onLocationChange={setWorkLocation} selectionRevision={workSelectionRevision}
               workflowOptions={scopedWorkspace.workflows} workflowRuns={scopedWorkspace.runs}
               onOpenWorkflow={(id, runId) => openFlow(id, undefined, runId)}
@@ -1010,16 +1066,19 @@ export default function App() {
             }}>{entry.title}</button>)}</div>}
             {(() => {
               const task = work?.items.find((item) => item.id === workLocation.detailId)
-              const selectedTaskChat = task?.sessionId && (task.sessionHostId || task.hostId)
-                ? { id: task.sessionId, hostId: task.sessionHostId || task.hostId!, directory: task.directory } : undefined
-              const target = quickSelection || selectedTaskChat || (activeChat?.threadId ? { id: activeChat.threadId, hostId: activeChat.hostId || host.id, directory: activeChat.directory } : undefined)
-              const targetHost = workspace.hosts.find((item) => item.id === target?.hostId) || host
-              return <Sessions host={targetHost} paneId={'quick:' + (windowContext.key || 'primary')}
+              const projectHost = projects.find(p => p.id === task?.projectId)?.hostId
+              const selectedTaskChat = task && (executionChat(task, projectHost) || originatingChat(task, projectHost))
+              const target = quickSelection || selectedTaskChat || (!task && activeChat?.threadId ? { id: activeChat.threadId, hostId: activeChat.hostId || host.id, directory: activeChat.directory } : undefined)
+              const profileId = target?.hostId || task?.hostId || projectHost || host.id
+              const targetHost = workspace.hosts.find(item => item.id === profileId)
+              if (!targetHost) return <p>此会话的执行环境已移除。</p>
+              return <Sessions key={quickScope} host={targetHost} paneId={'quick:' + (windowContext.key || 'primary') + ':' + (task?.id || 'general')}
+                linkedWork={id => linkedChatWork(id, targetHost.id)} onOpenRelatedThread={(id,cwd) => openThread(id,targetHost.id,cwd)}
                 compact sidebarHidden catalogTarget={null} catalogAgents={catalogAgents}
-                openThreadId={target?.id} initialDirectory={target?.directory || targetHost.cwd}
+                openThreadId={target?.id} initialDirectory={target?.directory || task?.directory || targetHost.cwd}
                 workContext={{ workspaceId }} nativeRequests={nativeRequests}
                 onSelectionChange={(picked) => {
-                  if (picked && quickSelection?.id !== picked.id) setQuickSelection({ id: picked.id, hostId: targetHost.id, directory: picked.directory })
+                  if (picked && quickSelection?.id !== picked.id) setQuickSelection({ id: picked.id, hostId: targetHost.id, directory: picked.directory, scope: quickScope })
                 }}
                 onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }} />
             })()}
@@ -1086,6 +1145,9 @@ export default function App() {
               return <Sessions host={paneHost} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
                   compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request}
+                  requestedEvidence={active && view === 'sessions' ? tab.evidence : undefined}
+                  onEvidenceHandled={key => { if (tab.evidence?.key === key) editor.updateTab(tab.id, { evidence: undefined }, groupId) }}
+                  linkedWork={id => linkedChatWork(id, paneHost.id)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}
                   references={referenceItems}
                   wakes={(id) => <SessionWakes state={automationState} hostId={paneHost.id} sessionId={id} workspaceId={workspaceId}
                     onEdit={setWakeEdit} onRuns={(run) => { setWakeWorkId(undefined); setAutomationRun(run); setView('automations') }} />}
@@ -1262,13 +1324,14 @@ export default function App() {
     {delegatedWork ? <div className="toast" role="status">
       <ListChecks size={16} /><details open><summary>
         新建 {delegatedWork.items.filter((item) => !item.reused).length} 张 · 复用 {delegatedWork.items.filter((item) => item.reused).length} 张
-        {delegatedWork.dispatch && ' · 新卡已请求执行'}
+        {delegatedWork.items.some(item => item.dispatchError) && ' · 有任务未能派发'}
       </summary>
         <ul style={{ maxHeight: '30vh', overflow: 'auto', paddingLeft: 18 }}>{delegatedWork.items.map((item) => <li key={item.id}>
           <button className="button text-button compact" onClick={() => {
             if (delegatedWork.workspaceId !== workspaceId) selectWorkspace(delegatedWork.workspaceId)
             openWork(item.id)
-          }}>{item.number ? '#' + item.number + ' · ' : ''}{item.title}{item.reused ? ' · 复用' : ''}</button>
+          }}>{item.label || (item.number ? '#' + item.number : '')} · {item.title}{item.reused ? ' · 复用' : ''}</button>
+          <small>{item.dispatchError || (item.waitingFor?.length ? '等待 ' + item.waitingFor.map(dep => dep.number ? '#' + dep.number : dep.title || dep.id).join('、') : item.status ? collaborationStatus[item.status] : '')}</small>
         </li>)}</ul>
       </details>
       <button className="icon-button" aria-label="关闭任务通知" onClick={() => setDelegatedWork(undefined)}><X size={15} /></button>

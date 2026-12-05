@@ -1,12 +1,13 @@
 import { openKnowledgeEvent, resolveKnowledgeHref } from './knowledgeReference'
 import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
+import type { ChatEvidence } from './collaborationLinks'
 import {
-  ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
+  ArrowDown, ArrowLeft, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, ListOrdered, LoaderCircle, Maximize2,
   ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
 } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
@@ -61,6 +62,7 @@ type StoppedDraft = { id: string; text: string; attachments: Attachment[]; skill
 type SessionReference = { id: string; label: string; text: string }
 type ScrollPosition = { row?: string; offset: number; pages: number; scrollTop?: number }
 const LIVE_END_TOLERANCE = 4
+const MAX_EVIDENCE_PAGES = 40
 
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
@@ -75,6 +77,10 @@ type SessionsProps = {
   initialDirectory?: string
   openThreadId?: string | null
   openRequestId?: string | number
+  requestedEvidence?: ChatEvidence
+  onEvidenceHandled?: (key: string) => void
+  onOpenRelatedThread?: (id: string, directory: string) => void
+  linkedWork?: (id: string) => ReactNode
   nativeRequests?: Event[]
   paneId?: string
   compact?: boolean
@@ -638,11 +644,14 @@ function MessageImages({ images, openFile }: { images?: Image[]; openFile: (sour
   })}</div>
 }
 
-function ActivityCard({ message, openFile, rowId }: { message: Message; openFile: (path: string) => void; rowId?: string }) {
+function ActivityCard({ message, openFile, openRelated, rowId, focused }: {
+  message: Message; openFile: (path: string) => void; openRelated: (id: string) => void; rowId?: string; focused?: boolean
+}) {
   const failed = isActivityError(message)
   const title = message.kind === 'error' ? '错误' : activityLabel(message.kind) + (failed ? '失败' : '')
   const output = [message.text, message.detail].filter(Boolean).join('\n\n')
-  return <article tabIndex={failed ? -1 : undefined} className={`session-activity-item ${failed ? 'session-activity-error' : ''}`} data-session-row={rowId}>
+  return <article tabIndex={-1} className={`session-activity-item ${failed ? 'session-activity-error' : ''}`}
+    data-session-row={rowId} data-session-message={message.id} data-evidence-focused={focused || undefined}>
     <header>
       {failed ? <CircleAlert size={14} /> : <Terminal size={13} />}
       <strong>{title}</strong>
@@ -650,14 +659,16 @@ function ActivityCard({ message, openFile, rowId }: { message: Message; openFile
       <TranscriptClock timestamp={message.completedAt ?? message.startedAt} label="活动时间" />
       {output && <CopyButton value={output} title="复制活动输出" />}
     </header>
-    <NativeAgentBadges agents={message.nativeAgents} />
+    <NativeAgentBadges agents={message.nativeAgents} onOpen={openRelated} />
     {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={openFile} /></div>
       : output && <pre>{output}</pre>}
     <MessageImages images={message.images} openFile={openFile} />
   </article>
 }
 
-function ActivityGroup({ messages, openFile, rowId }: { messages: Message[]; openFile: (path: string) => void; rowId: string }) {
+function ActivityGroup({ messages, openFile, openRelated, rowId, focusedMessage }: {
+  messages: Message[]; openFile: (path: string) => void; openRelated: (id: string) => void; rowId: string; focusedMessage?: string
+}) {
   const kinds = [...new Set(messages.map(message => activityLabel(message.kind)))]
   const failures = messages.filter(isActivityError).length
   return <details className="session-activity" data-session-row={rowId}>
@@ -674,7 +685,8 @@ function ActivityGroup({ messages, openFile, rowId }: { messages: Message[]; ope
         failed?.focus({ preventScroll: true })
         failed?.scrollIntoView({ block: 'nearest' })
       }}>定位首个失败</button>}
-      {messages.map(message => <ActivityCard key={message.id} message={message} openFile={openFile} />)}
+      {messages.map(message => <ActivityCard key={message.id} message={message} focused={focusedMessage === message.id}
+        openFile={openFile} openRelated={openRelated} />)}
     </div>
   </details>
 }
@@ -743,6 +755,7 @@ export default function Sessions(props: SessionsProps) {
 
 function HostSessions({
   host, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
+  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
@@ -792,6 +805,9 @@ function HostSessions({
   const [hasCachedHistory, setHasCachedHistory] = useState(false)
   const [connectionError, setConnectionError] = useState('')
   const [historyBusy, setHistoryBusy] = useState(false)
+  const [historySettled, setHistorySettled] = useState(false)
+  const [evidenceFeedback, setEvidenceFeedback] = useState<{ threadId: string; text: string }>()
+  const [evidenceMarker, setEvidenceMarker] = useState<{ threadId: string; messageId: string }>()
   const [catalogError, setCatalogError] = useState('')
   const [chatError, setChatError] = useState('')
   const [notice, setNotice] = useState('')
@@ -856,6 +872,9 @@ function HostSessions({
   const olderAnchor = useRef<HistoryAnchor | null>(null)
   const consumedCursors = useRef(new Set<string>())
   const automaticCursor = useRef<string | null>(null)
+  const evidenceSearch = useRef<{ key: string; cursors: Set<string>; done: boolean }>(undefined)
+  const evidencePinned = useRef(false)
+  const historyReadFailed = useRef(false)
   const threadGeneration = useRef(0)
   const previewGeneration = useRef(0)
   const cacheGeneration = useRef(0)
@@ -866,7 +885,12 @@ function HostSessions({
   const draftStored = useRef(false)
 
   const thread = selectedThread?.id === selectedId ? selectedThread : threads.find(item => item.id === selectedId)
+  const parentThreadId = thread?.parentThreadId
   const cwd = thread?.cwd || directory
+  const evidence = requestedEvidence?.threadId === selectedId ? requestedEvidence : undefined
+  const focusMessage = evidenceMarker?.threadId === selectedId ? evidenceMarker.messageId : undefined
+  const evidenceText = evidenceFeedback?.threadId === selectedId ? evidenceFeedback.text
+    : evidence && (evidenceSearch.current?.key !== evidence.key || !evidenceSearch.current.done) ? '正在定位聊天记录…' : undefined
   const draftKey = selectedId || 'new'
   const draft = drafts[draftKey] || ''
   const chosenReferences = (referenceIds[draftKey] || []).flatMap((id) => references.find((entry) => entry.id === id) || [])
@@ -1051,6 +1075,7 @@ function HostSessions({
     try {
       const result = await pocket.readThread({ id, host: alias, cursor: older, limit: 70 })
       authoritative = true
+      if (currentRead()) historyReadFailed.current = false
       const messages = apply(result)
       if (messages && cacheVersion === cacheGeneration.current && (older || !isActive(result.thread.status))) {
         void disk.cacheWrite?.({ ...entry, value: { ...result, messages } }).catch(() => {})
@@ -1058,6 +1083,7 @@ function HostSessions({
     } catch (error) {
       await cached
       if (currentRead()) {
+        historyReadFailed.current = true
         setHasCachedHistory(hydrated || olderLoaded.current)
         if (alias && !older) setConnectionError(errorText(error))
         else setChatError(errorText(error))
@@ -1066,6 +1092,7 @@ function HostSessions({
       if (generation === historyGeneration.current && read === readGeneration.current) {
         olderLoading.current = false
         setHistoryBusy(false)
+        if (!older) setHistorySettled(true)
       }
     }
   }, [alias, host.id])
@@ -1088,12 +1115,17 @@ function HostSessions({
     olderAnchor.current = null
     consumedCursors.current.clear()
     automaticCursor.current = null
+    historyReadFailed.current = false
+    evidencePinned.current = false
     setSelectedId(id)
     setSelectedThread(null)
     setNativeDetails(undefined)
     setChatError('')
     setNotice('')
     setHistory([])
+    setHistorySettled(false)
+    setEvidenceFeedback(undefined)
+    setEvidenceMarker(undefined)
     setCursor(null)
     setArtifactCursor(undefined)
     setQueue([])
@@ -1104,6 +1136,11 @@ function HostSessions({
     transcriptInputUntil.current = 0
     setAtBottom(followsLiveEnd.current)
   }, [])
+
+  function openRelatedThread(id: string) {
+    if (onOpenRelatedThread) onOpenRelatedThread(id, cwd)
+    else select(id)
+  }
 
   useEffect(() => { if (openThreadId) select(openThreadId) }, [openThreadId, openRequestId, select])
   useEffect(() => { setListOpen(defaultListOpen) }, [isCompact, sidebarHidden, defaultListOpen])
@@ -1398,9 +1435,58 @@ function HostSessions({
   }, [history])
 
   useLayoutEffect(() => {
+    const view = transcript.current
+    if (!evidence || !view?.clientHeight || selection.current !== selectedId) return
+    if (evidenceSearch.current?.key !== evidence.key) {
+      evidenceSearch.current = { key: evidence.key, cursors: new Set(), done: false }
+      setEvidenceFeedback(undefined)
+      setEvidenceMarker(undefined)
+    }
+    const search = evidenceSearch.current
+    if (search.done) return
+    let messageId = evidence.messageId && allMessages.find(message => message.id === evidence.messageId)?.id
+    if (!messageId && (!historySettled || historyBusy || olderLoading.current)) return
+    const exhausted = search.cursors.size >= MAX_EVIDENCE_PAGES
+    const unableToRead = historyReadFailed.current || !!cursor && search.cursors.has(cursor)
+    const useTurn = !evidence.messageId || !cursor || exhausted || unableToRead
+    if (!messageId && useTurn && evidence.turnId) {
+      const turn = allMessages.filter(message => message.turnId === evidence.turnId)
+      messageId = turn.find(message => message.role === 'assistant' && message.phase === 'final_answer')?.id || turn[0]?.id
+    }
+    if (!messageId && cursor && !exhausted && !unableToRead) {
+      search.cursors.add(cursor)
+      void refreshHistory(selectedId, cursor)
+      return
+    }
+    const target = messageId && [...view.querySelectorAll<HTMLElement>('[data-session-message]')]
+      .find(row => row.dataset.sessionMessage === messageId)
+    search.done = true
+    if (target && messageId) {
+      const group = target.closest('details')
+      if (group) group.open = true
+      pendingPosition.current = undefined
+      evidencePinned.current = true
+      followsLiveEnd.current = false
+      setAtBottom(false)
+      target.focus({ preventScroll: true })
+      view.scrollTop += target.getBoundingClientRect().top - view.getBoundingClientRect().top - 16
+      lastTranscriptScroll.current = { top: view.scrollTop, end: view.scrollHeight - view.clientHeight }
+      setEvidenceMarker({ threadId: selectedId, messageId })
+      if (evidence.messageId && evidence.messageId !== messageId) {
+        setEvidenceFeedback({ threadId: selectedId, text: '已定位对应轮次，未找到指定消息。' })
+      }
+    } else {
+      const text = unableToRead ? '部分聊天记录读取失败，暂时无法定位。'
+        : exhausted ? '已搜索 40 页，仍未找到指定记录。可继续加载更早记录。' : '这段聊天中没有找到指定记录。'
+      setEvidenceFeedback({ threadId: selectedId, text })
+    }
+    onEvidenceHandled?.(evidence.key)
+  }, [allMessages, cursor, evidence, historyBusy, historySettled, onEvidenceHandled, refreshHistory, selectedId])
+
+  useLayoutEffect(() => {
     const saved = pendingPosition.current
     const view = transcript.current
-    if (!saved || !view || !view.clientHeight || historyBusy) return
+    if (!saved || !view || !view.clientHeight || historyBusy || evidence && !evidenceSearch.current?.done) return
     if (!allMessages.length) return
     const row = [...view.querySelectorAll<HTMLElement>('[data-session-row]')].find((element) => element.dataset.sessionRow === saved.row)
     if (saved.row && !row && cursor && pagesLoaded.current < Math.min(40, saved.pages + 5)) {
@@ -1412,7 +1498,7 @@ function HostSessions({
     pendingPosition.current = undefined
     if (row) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - saved.offset
     else view.scrollTop = saved.scrollTop ?? saved.offset
-  }, [allMessages, cursor, historyBusy, refreshHistory, selectedId])
+  }, [allMessages, cursor, evidence, historyBusy, refreshHistory, selectedId])
 
   useLayoutEffect(() => {
     const view = transcript.current
@@ -1454,6 +1540,7 @@ function HostSessions({
     if (!view) return
     pendingPosition.current = undefined
     olderAnchor.current = null
+    evidencePinned.current = false
     followsLiveEnd.current = true
     setAtBottom(true)
     view.scrollTop = view.scrollHeight
@@ -1484,6 +1571,7 @@ function HostSessions({
   }
 
   function markTranscriptInput() {
+    evidencePinned.current = false
     transcriptInputUntil.current = performance.now() + 300
   }
 
@@ -2231,6 +2319,8 @@ function HostSessions({
           <button type="button" title={cwd || '选择工作目录'} className="session-directory" disabled={!!selectedId}
             onClick={() => openDialog('directory', directory)}><Folder size={13} /><span>{cwd || '选择工作目录'}</span>{!selectedId && <ChevronDown size={12} />}</button>
           {selectedId && cwd && <CopyButton value={cwd} title="复制工作目录" />}
+          {parentThreadId && parentThreadId !== selectedId && <button type="button" className="session-inline-link session-parent-thread"
+            onClick={() => openRelatedThread(parentThreadId)}><ArrowLeft size={13} /> 返回父会话</button>}
           {thread?.titleState && <small className="session-title-state">{thread.titleState === 'preview' ? '暂用标题' : '已同步至 Codex'}</small>}
           </div>
         </div>
@@ -2255,6 +2345,11 @@ function HostSessions({
           </div>
         </div>}
       </header>
+      {selectedId && linkedWork?.(selectedId)}
+      {evidenceText && <div className="session-evidence-feedback" role="status">{evidenceText}
+        {evidenceFeedback?.threadId === selectedId && <button type="button" className="session-icon-button"
+          aria-label="关闭定位提示" onClick={() => setEvidenceFeedback(undefined)}><X size={13} /></button>}
+      </div>}
       {goal && <div className="session-goal"><Target size={15} /><strong>{goalLabels[goal.status] || goal.status}</strong><span title={goal.objective}>{goal.objective}</span>
         <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => openGoal()}>编辑</button>
         {goal.status === 'active' && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => void changeGoal('paused')}>暂停</button>}
@@ -2278,7 +2373,7 @@ function HostSessions({
           const nearEnd = end - view.scrollTop <= LIVE_END_TOLERANCE
           // A resize can clamp scrollTop before the new height settles. Treat
           // upward displacement during that shift as reading only after input.
-          const bottom = nearEnd || (followsLiveEnd.current && !movedUp)
+          const bottom = !evidencePinned.current && (nearEnd || (followsLiveEnd.current && !movedUp))
           followsLiveEnd.current = bottom
           setAtBottom(bottom)
           rememberTranscriptPosition(view, bottom)
@@ -2313,12 +2408,15 @@ function HostSessions({
             if (row.kind === 'turn') return <div className="session-turn-separator" key={row.id} data-session-row={row.id}>
               <span>{row.label}</span><TranscriptClock timestamp={row.time} label={row.label} />
             </div>
-            if (row.kind === 'activities') return <ActivityGroup key={row.id} rowId={row.id} messages={row.messages} openFile={path => void inspectFile(path)} />
+            if (row.kind === 'activities') return <ActivityGroup key={row.id} rowId={row.id} messages={row.messages}
+              focusedMessage={focusMessage} openRelated={openRelatedThread} openFile={path => void inspectFile(path)} />
             const message = row.message
-            if (message.role === 'activity') return <ActivityCard key={row.id} rowId={row.id} message={message} openFile={path => void inspectFile(path)} />
+            if (message.role === 'activity') return <ActivityCard key={row.id} rowId={row.id} message={message}
+              focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={path => void inspectFile(path)} />
             const user = message.role === 'user'
             const streaming = streamingIds.has(message.id) && !message.completedAt
-            return <article className={`session-message session-message-${message.role}`} key={message.id} data-session-row={row.id}>
+            return <article className={`session-message session-message-${message.role}`} key={message.id} tabIndex={-1}
+              data-session-row={row.id} data-session-message={message.id} data-evidence-focused={focusMessage === message.id || undefined}>
               {!user && <div className="session-message-author">
                 <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
                 <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}

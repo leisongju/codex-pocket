@@ -9,7 +9,7 @@ function squadTurnFor(item, selected, members) {
   const { squad } = selected
   if (item.squadCoordination?.squadId === squad.id) {
     return { squadId: squad.id, phase: 'synthesis', schema: workerResultSchema,
-      directive: '成员工作已经返回。请逐项对照父任务验收要求，核对各成员的结果、证据与交付路径，综合成一份结论。遇到缺失或不一致的关键证据，返回 blocked 并指出下一步。' }
+      directive: '成员工作已经返回。请逐项对照父任务验收要求，核对各成员的结果、证据与交付路径，综合成一份结论。分别填写每项检查，逐字引用验收条目并写清证据。遇到缺失或不一致的关键证据，返回 blocked 并指出下一步。' }
   }
   if (!members.length) throw new Error('小队缺少可派工的成员。请添加与此卡执行环境、项目匹配的成员，再重新派发。')
   return { squadId: squad.id, phase: 'planning', schema: planSchema,

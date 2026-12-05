@@ -1,3 +1,4 @@
+import type { BoardDisplay } from './WorkViews'
 import type { LocalProject, WorkItem, WorkPriority, WorkStatus } from './desktop'
 
 export const projectStates = { planned: '计划中', in_progress: '进行中', paused: '已暂停', completed: '已完成', canceled: '已取消' }
@@ -5,7 +6,9 @@ export const projectStates = { planned: '计划中', in_progress: '进行中', p
 export type ProjectState = keyof typeof projectStates
 export interface WorkFilters {
   view: string
-  format: 'board' | 'list'
+  format: 'board' | 'list' | 'table' | 'gantt'
+  display?: BoardDisplay
+  field?: string
   query: string
   priority: string
   assignee: string

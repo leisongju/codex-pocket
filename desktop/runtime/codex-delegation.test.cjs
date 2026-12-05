@@ -89,7 +89,7 @@ test('legacy sessions keep their current thread and accept a private final plan 
   const f = fixture(context, async (plan, scope) => { writes.push({ plan, scope }); return output; });
   const run = f.start('existing');
   const { turn, params } = await f.started;
-  assert.deepEqual(f.requests.find(({ method }) => method === 'thread/resume').params, { threadId: 'existing', excludeTurns: true });
+  assert.deepEqual(f.requests.find(({ method }) => method === 'thread/resume').params, { threadId: 'existing', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access' });
   assert.equal(f.requests.some(({ method }) => method === 'thread/start'), false);
   assert.equal(params.input[0].text, prompt);
   const contextText = params.additionalContext['codex-pocket-work-board'].value;

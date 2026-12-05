@@ -43,8 +43,8 @@ test('native planning requests a read-only structured response and only named re
   assert.equal(start.developerInstructions, 'Planning role.');
   assert.deepEqual(reads.find(({ method }) => method === 'turn/start').params.outputSchema, outputSchema);
   assert.deepEqual(reads.filter(({ method }) => method === 'thread/resume').map(({ params }) => params), [
-    { threadId: 'named-thread', excludeTurns: true, developerInstructions: 'Updated role.' },
-    { threadId: 'ordinary-thread', excludeTurns: true },
+    { threadId: 'named-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access', developerInstructions: 'Updated role.' },
+    { threadId: 'ordinary-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access' },
   ]);
 });
 

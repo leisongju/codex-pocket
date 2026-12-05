@@ -85,3 +85,13 @@
   .artifact-header { gap: 6px; padding-inline: 8px; }
   .artifact-header .artifact-external { min-height: 28px; gap: 5px; padding-inline: 6px; font-size: var(--text-micro, 11px); white-space: nowrap; }
 }
+
+.artifact-tools { display: flex; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
+.artifact-text-wrap { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.artifact-table { border-collapse: separate; border-spacing: 0; font-size: var(--text-caption, 12px); }
+.artifact-table :is(th, td) { padding: 6px 10px; border: solid var(--border); border-width: 0 1px 1px 0; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
+.artifact-table th { position: sticky; top: 0; background: var(--panel); }
+.artifact-table th div { resize: horizontal; overflow: hidden; min-width: 7rem; }
+.artifact-table th button { color: inherit; font: inherit; font-weight: 650; border: 0; background: none; cursor: pointer; }
+
+.artifact-navigation { display: flex; gap: 2px; }

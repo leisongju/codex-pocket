@@ -10,15 +10,19 @@ const { artifactScheme, artifactType, createArtifactStore, resolveArtifactSource
 const { createVoiceController } = require('./voice.cjs')
 const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
 const { createWorkspace } = require('./workspace.cjs')
-const { createAutomationScheduler } = require('./automation.cjs')
+const { cronTimes, createAutomationScheduler } = require('./automation.cjs')
+const { createRemoteBoard } = require('./remote-board.cjs')
 const { createRemoteScheduler } = require('./remote-scheduler.cjs')
 const { createAutomationWebhook } = require('./automation-webhook.cjs')
-const { createLocalTeam } = require('./local-team.cjs')
+const { createLocalTeam, publicTeamSnapshot } = require('./local-team.cjs')
 const { createKnowledge } = require('./knowledge.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
+const { createProjectMemory } = require('./work-collaboration.cjs')
 const { createChatDelegation } = require('./chat-delegation.cjs')
-const { createWorkItems, workStatusLabels } = require('./work-items.cjs')
+const { createWorkItems, workStatusLabels, finishLinkedWorkflow } = require('./work-items.cjs')
+const { createWorkMcp } = require('./work-mcp.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
+const { shareMobileBoard } = require('./mobile-board.cjs')
 const { createTaskWorktree } = require('./task-worktree.cjs')
 const { createImageWindows } = require('./image-windows.cjs')
 const { createImagePreview } = require('./image-preview.cjs')
@@ -40,6 +44,33 @@ if (process.env.CODEX_POCKET_DESKTOP_DATA) {
 }
 
 const windows = new Map()
+const reportFrames = new Map()
+
+function stageReportFrame(markup) {
+  if (typeof markup !== 'string' || Buffer.byteLength(markup) > 4 * 1024 * 1024) throw new Error('报告预览内容过大。')
+  const key = randomUUID()
+  reportFrames.set(key, { markup, size: Buffer.byteLength(markup) })
+  let total = [...reportFrames.values()].reduce((sum, frame) => sum + frame.size, 0)
+  for (const [id, frame] of reportFrames) {
+    if (total <= 32 * 1024 * 1024 && reportFrames.size <= 128) break
+    total -= frame.size
+    reportFrames.delete(id)
+  }
+  return artifactScheme + '://reports/' + key
+}
+
+function serveArtifact(request) {
+  const url = new URL(request.url)
+  if (url.hostname !== 'reports') return imageWindows.isInlineRequest(request) ? imageWindows.serveInline(request) : artifacts.serve(request)
+  const markup = reportFrames.get(url.pathname.slice(1))?.markup
+  if (request.method !== 'GET' || markup == null) return new Response(null, { status: 404 })
+  return new Response(markup, { headers: {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'",
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  } })
+}
 let lastFocusedId
 let voiceOwnerId
 let windowSettings
@@ -51,7 +82,10 @@ let imageWindows
 let team
 let knowledge
 let work
+let projectMemory
 let workDispatcher
+let workMcp
+let remoteBoard
 let workTrackingTimer
 let execution
 let automations
@@ -93,9 +127,9 @@ function secureHandle(channel, handler) {
 }
 
 function windowContext(record) {
-  const { theme, fontSize, color, name, projectName } = windowSettings.read()
+  const { color, name, projectName, windows: _savedWindows, ...appearance } = windowSettings.read()
   return {
-    id: record.window.id, primary: record.primary, theme, fontSize, platform: process.platform, appVersion: app.getVersion(),
+    id: record.window.id, key: record.key, primary: record.primary, ...appearance, platform: process.platform, appVersion: app.getVersion(),
     color: record.primary ? color : record.color,
     name: record.primary ? name : record.name,
     projectName: record.primary ? projectName : record.projectName,
@@ -141,8 +175,9 @@ function updateWindowSettings(input, record) {
   if (!record.primary && color !== undefined) record.color = color
   if (!record.primary && name !== undefined) record.name = name
   const after = windowContext(record)
+  if (!record.primary && (color !== undefined || name !== undefined)) saveOpenWindows()
   if (before.theme !== after.theme) imageWindows?.updateTheme()
-  if (before.theme !== after.theme || before.fontSize !== after.fontSize) {
+  if (Object.keys(global).some((key) => before[key] !== after[key])) {
     for (const recipient of windows.values()) {
       refreshWindowTheme(recipient)
       send(recipient, 'window:changed', windowContext(recipient))
@@ -160,7 +195,10 @@ function rememberWindowProject(candidate, record) {
   const projectName = normalizeWindowName(candidate, true)
   if (!projectName) return current
   if (record.primary) windowSettings.update({ projectName })
-  else record.projectName = projectName
+  else {
+    record.projectName = projectName
+    saveOpenWindows()
+  }
   const next = windowContext(record)
   send(record, 'window:changed', next)
   return next
@@ -186,18 +224,41 @@ function activeWindow() {
     [...windows.values()].at(-1)
 }
 
-function createWindow(launch) {
-  const primary = windows.size === 0
+function saveOpenWindows(include) {
+  const records = include || [...windows.values()]
+  windowSettings.update({ windows: records.filter(({ window }) => !window.isDestroyed()).map((record) => ({
+    key: record.key, primary: record.primary, color: record.color, name: record.name, projectName: record.projectName,
+    launch: record.launch, bounds: record.window.getNormalBounds(),
+    maximized: record.window.isMaximized(), fullScreen: record.window.isFullScreen(),
+  })) })
+}
+
+function restoreBounds(saved) {
+  const bounds = saved?.bounds
+  if (!bounds || ![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite)) return {}
+  const area = screen.getDisplayMatching(bounds).workArea
+  const width = Math.max(880, Math.min(bounds.width, area.width))
+  const height = Math.max(600, Math.min(bounds.height, area.height))
+  return {
+    width, height,
+    x: Math.max(area.x, Math.min(bounds.x, area.x + area.width - width)),
+    y: Math.max(area.y, Math.min(bounds.y, area.y + area.height - height)),
+  }
+}
+
+function createWindow(launch, saved) {
+  const primary = saved?.primary ?? windows.size === 0
   const preferences = windowSettings.read()
   const titlebar = onWindows ? {
     titleBarStyle: 'hidden',
-    titleBarOverlay: windowsOverlay(preferences.theme, primary ? preferences.color : null),
+    titleBarOverlay: windowsOverlay(preferences.theme, primary ? preferences.color : saved?.color || null),
     autoHideMenuBar: true,
     icon: windowsIcon,
   } : { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 15 } }
   const window = new BrowserWindow({
     width: 1320,
     height: 940,
+    ...restoreBounds(saved),
     minWidth: 880,
     minHeight: 600,
     show: false,
@@ -214,7 +275,17 @@ function createWindow(launch) {
     },
   })
   const id = window.id
-  const record = { window, primary, color: null, name: null, projectName: null, launch }
+  const record = { window, primary, key: saved?.key || (primary ? 'primary' : randomUUID()),
+    color: saved?.color || null, name: saved?.name || null, projectName: saved?.projectName || null, launch: launch || saved?.launch }
+  let layoutTimer
+  const scheduleSave = () => {
+    if (quitting) return
+    clearTimeout(layoutTimer)
+    layoutTimer = setTimeout(() => saveOpenWindows(), 200)
+  }
+  for (const event of ['resize', 'move', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) {
+    window.on(event, scheduleSave)
+  }
   windows.set(id, record)
   if (onWindows) window.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || input.key?.toLowerCase() !== 'w' ||
@@ -224,13 +295,23 @@ function createWindow(launch) {
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame && !/^(?:about:srcdoc$|data:|pocket-artifact:)/.test(event.url)) event.preventDefault()
+  })
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
-  window.once('ready-to-show', () => window.show())
+  window.once('ready-to-show', () => {
+    if (saved?.fullScreen) window.setFullScreen(true)
+    else if (saved?.maximized) window.maximize()
+    window.show()
+    scheduleSave()
+  })
   window.on('focus', () => { lastFocusedId = id })
   window.on('closed', () => {
     if (voiceOwnerId === id) voice.cancel()
     imageWindows?.closeOwner(record)
     windows.delete(id)
+    clearTimeout(layoutTimer)
+    if (!quitting && windows.size) saveOpenWindows()
     if (lastFocusedId === id) lastFocusedId = undefined
   })
   void window.loadFile(indexFile)
@@ -447,17 +528,7 @@ function startLinkedWorkflow(options) {
     }, true)
   } catch (error) { workspace.stop(flow.id); throw error }
   void workspace.waitRun(run.id).then((result) => {
-    const current = work.get(item.id)
-    if (current?.workflowRunId !== run.id || current.runId !== run.id) return
-    const finishedAt = Date.now()
-    const status = result?.status === 'succeeded' ? 'succeeded' : result?.status === 'canceled' ? 'canceled' : 'failed'
-    const summary = result?.tasks.filter((task) => task.resultSummary).map((task) => `### ${task.title}\n${task.resultSummary}`).join('\n\n').slice(0, 32000)
-    const last = result?.tasks.findLast((task) => task.sessionId)
-    work.save({ id: item.id, status: status === 'succeeded' ? current.reviewRequired || current.acceptance ? 'review' : 'done' : status,
-      error: status === 'failed' ? result?.error || '工作流未完成。' : undefined,
-      ...(last ? { sessionId: last.sessionId, sessionHostId: last.executionHostId || flow.hostId } : {}), ...(summary ? { summary } : {}),
-      attempts: current.attempts?.map((attempt) => attempt.id === run.id ? { ...attempt, status, finishedAt, summary } : attempt),
-    }, true)
+    finishLinkedWorkflow(work, item.id, run.id, flow.hostId, result)
   }).catch((error) => console.warn('Could not record linked workflow:', error.message))
   return run
 }
@@ -496,6 +567,8 @@ async function exportProject(id, window) {
 }
 
 function registerHandlers() {
+  const templates = require('./stage-templates.cjs').stageTemplates(path.join(app.getPath('userData'), 'stage-templates'), team.load)
+  const stageCatalog = require('./work-stage-catalog.cjs').createWorkStageCatalog(path.join(app.getPath('userData'), 'stage-catalog'), team.load)
   async function opened(run) {
     const result = await run.opened
     if (result.error) throw new Error(result.error)
@@ -518,22 +591,46 @@ function registerHandlers() {
     'image-window:open': imageWindows.open,
     'image-window:source': imageWindows.provideSource,
     'workspace:load': workspace.load,
-    'team:load': team.load,
+    'team:load': () => publicTeamSnapshot(team.load()),
     'team:save': (options) => {
       if (options?.kind === 'member') throw new Error('人员管理未开放。')
-      return team.save(options)
+      return publicTeamSnapshot(team.save(options))
     },
     'team:remove': (options) => {
       if (options?.kind === 'member') throw new Error('人员管理未开放。')
-      return team.remove(options)
+      return publicTeamSnapshot(team.remove(options))
     },
+    'team:archive-agent': (options) => publicTeamSnapshot(team.archiveAgent(options)),
+    'team:agent-environment': team.readAgentEnvironment,
     'team:launch': (options) => opened(execution.launchAgent(options)),
+    'work:ssh-list': ({ workspaceId }) => remoteBoard.list(workspaceId),
+    'work:ssh-send': (args) => remoteBoard.send(args),
+    'work:ssh-cancel': (args) => remoteBoard.cancel(args),
+    'work:preview': execution.previewWork,
+    'work:consult': execution.consultWork,
+    'work:steer': execution.steerWork,
+    'work:relay': execution.handoffDirect,
+    'work:worktree': execution.manageWorktree,
+    'work:project-memory': ({ workspaceId, projectId, workId, body }) => {
+      const project = team.load().projects.find((entry) => entry.workspaceId === workspaceId && entry.id === projectId)
+      if (!project) throw new Error('找不到项目。')
+      if (body === undefined) return projectMemory.read(project)
+      const item = work.get(workId)
+      if (!item || item.projectId !== projectId || item.workspaceId !== workspaceId) throw new Error('请选择此项目的来源任务。')
+      return projectMemory.append(project, { body, source: '任务 #' + item.number + ' · ' + item.title + ' (' + item.id + ')' })
+    },
     'work:plan': execution.planWork,
+    'work-mcp:status': workMcp.status,
+    'work-mcp:configure': workMcp.configure,
+    'work-mcp:commands': workMcp.commands,
     'work:load': work.load,
     'work:save': (draft) => work.save(draft),
     'work:enqueue': work.enqueue,
     'work:reorder': work.reorder,
     'work:update-many': work.updateMany,
+    'work:organize': work.organize,
+    'work:prompt-actions': work.promptActions,
+    'work:delivery': work.updateDelivery,
     'work:manage': work.manage,
     'work:retry-attempt': ({ id, attemptId }) => execution.retryAttempt({ id, attemptId }),
     'work:withdraw': work.withdraw,
@@ -543,7 +640,14 @@ function registerHandlers() {
     'work:run': (id) => opened(execution.launchWork(id)),
     'work:reveal': (id) => shell.showItemInFolder(work.filename(id)),
     'project:reveal': (id) => shell.showItemInFolder(team.projectPath(id)),
+    'project:share-mobile-board': (options) => shareMobileBoard(options, {
+      team: team.load(), items: work.load().items, hosts: workspace.load().hosts,
+      knowledge, statusLabels: workStatusLabels,
+    }),
     'project:export': (id, record) => exportProject(id, record.window),
+    'knowledge:update-note': knowledge.updateNote,
+    'knowledge:manage': knowledge.manage,
+    'knowledge:locate': knowledge.locate,
     'knowledge:list': knowledge.list,
     'knowledge:read': knowledge.read,
     'knowledge:save': knowledge.save,
@@ -551,6 +655,11 @@ function registerHandlers() {
     'knowledge:version': knowledge.version,
     'knowledge:notes': knowledge.notes,
     'knowledge:add-note': knowledge.addNote,
+    'stage-template:list': templates.list,
+    'stage-template:save': templates.save,
+    'stage-catalog:load': stageCatalog.load,
+    'stage-catalog:save': stageCatalog.save,
+    'automation:cron-preview': ({ expression, timezone }) => cronTimes(expression, timezone, Date.now()),
     'automation:list': () => webhook.snapshot(automations.load()),
     'automation:save': async (draft) => webhook.snapshot(await automations.save(draft)),
     'automation:remove': async (id) => webhook.snapshot(await automations.remove(id)),
@@ -564,6 +673,11 @@ function registerHandlers() {
       if (scope.id && !scope.host) throw new Error('请选择缓存所属环境。')
       await artifacts.clear(scope)
       return cache.clear(scope)
+    },
+    'artifact:report-frame': stageReportFrame,
+    'artifact:release-frame': (address) => {
+      const prefix = artifactScheme + '://reports/'
+      if (typeof address === 'string' && address.startsWith(prefix)) reportFrames.delete(address.slice(prefix.length))
     },
     'artifact:prepare': (args) => artifacts.prepare(artifactArgs(args)),
     'artifact:open-external': openArtifactExternally,
@@ -658,6 +772,7 @@ function registerHandlers() {
     'codex:read-run-details': 'readRunDetails',
     'codex:read-rate-limits': 'readRateLimits',
     'codex:promote-queued': 'promoteQueued',
+    'codex:interrupt-queue-head': 'interruptAndStartQueued',
     'codex:cancel-thread': 'cancelThread',
     'codex:delete-queued': 'deleteQueued',
   }
@@ -719,6 +834,10 @@ function installMenu() {
       menuAction('切换分屏', 'CommandOrControl+Alt+\\', 'toggle-split'),
       { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
       { type: 'separator' }, { role: 'togglefullscreen' },
+      { label: '恢复默认配色', click: (_item, window) => {
+        const record = windows.get(window?.id) || activeWindow()
+        if (record) updateWindowSettings({ theme: 'system', palette: null }, record)
+      } },
     ] },
     ...(onWindows ? [] : [{ role: 'windowMenu' }]),
   ]
@@ -729,7 +848,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', focusOrCreateWindow)
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     const userData = app.getPath('userData')
     windowSettings = createWindowSettings(path.join(userData, 'window-settings.json'))
     workspace = createWorkspace({
@@ -748,27 +867,56 @@ if (!app.requestSingleInstanceLock()) {
     team = createLocalTeam({
       filename: path.join(userData, 'team.json'),
       hosts: () => workspace.load().hosts,
-      emit: (state) => broadcast('team:changed', state),
+      emit: (state) => broadcast('team:changed', publicTeamSnapshot(state)),
       references: (kind, id) => work?.allItems().some((item) => kind === 'project' ? item.projectId === id : item.assignee?.kind === kind && item.assignee.id === id)
-        || automations?.load().automations.some((rule) => kind === 'project' ? rule.projectId === id : kind === 'agent' && rule.agentId === id)
+        || automations?.load().automations.some((rule) => kind === 'project' ? rule.projectId === id : kind === 'agent' ? rule.agentId === id : kind === 'squad' && rule.squadId === id)
         || workspace.load().workflows.some((flow) => kind === 'project' ? flow.projectId === id : kind === 'agent' && flow.tasks.some((task) => task.agentId === id)),
     })
     knowledge = createKnowledge({ directory: path.join(userData, 'knowledge'), getTeam: team.load,
-      getHosts: () => workspace.load().hosts })
+      getHosts: () => workspace.load().hosts,
+      assignNote: ({ projectId, note, agentId, doc }) => {
+        const { projects, agents } = team.load()
+        const project = projects.find(entry => entry.id === projectId)
+        const agent = agents.find(entry => entry.id === agentId && !entry.archivedAt && entry.workspaceId === project?.workspaceId)
+        if (!agent || agent.projectId && agent.projectId !== project.id) throw new Error('请选择此项目可用的 Agent。')
+        const id = 'note-' + note.id
+        const existing = work.get(id)
+        if (existing) return { workId: existing.id, number: existing.number }
+        const directory = (agent.hostId === project.hostId ? project.directory : project.environments?.find(env => env.hostId === agent.hostId)?.directory) || agent.directory
+        const item = work.enqueue({id, workspaceId: project.workspaceId, projectId, hostId: agent.hostId, directory,
+          assignee: { kind: 'agent', id: agent.id }, title: '处理批注 · ' + doc.relative,
+          description: [note.text, note.quote && '引用原文\n' + note.quote, doc.relative + ' · ' + note.revision,
+            ...((note.replies || []).map(reply => reply.text))].filter(Boolean).join('\n\n'),
+          deliverables: [{ path: doc.absolute, label: doc.relative, hostId: doc.hostId, directory: doc.directory }] })
+        return { workId: item.id, number: item.number }
+      },
+      renameReferences: (oldDoc, newDoc) => {
+        for (const item of work.load().items) {
+          const matches = ref => (ref.hostId || item.hostId) === oldDoc.hostId && ref.path === oldDoc.absolute
+          if (item.deliverables?.some(matches)) work.save({id:item.id, deliverables:item.deliverables.map(ref => matches(ref)
+            ? {...ref,path:newDoc.absolute,label:ref.label === oldDoc.relative ? newDoc.relative : ref.label} : ref)}, true)
+        }
+      } })
     work = createWorkItems({
       directory: path.join(userData, 'work'),
       getTeam: team.load,
       getHosts: () => workspace.load().hosts,
       projectForDirectory: team.projectForDirectory,
-      automationReference: (ids) => automations?.load().automations.find((rule) => ids.has(rule.action?.workId) || ids.has(rule.schedule?.workId))?.name,
+      automationReference: (ids) => automations?.load().automations.find((rule) => ids.has(rule.action?.workId) || (rule.triggers?.some(trigger => ids.has(trigger.schedule?.workId)) || ids.has(rule.schedule?.workId)))?.name,
       events: (value) => {
         broadcast('work:changed', value)
         workDispatcher?.schedule()
         automations?.observeWork(value)
       },
     })
-    execution = createTeamExecution({ codex, team, work, workspace, prepareWorktree: createTaskWorktree(path.join(userData, 'worktrees')),
+    workMcp = createWorkMcp({ filename: path.join(userData, 'work-mcp.json'), work, getTeam: team.load,
+      getHosts: () => workspace.load().hosts, appVersion: app.getVersion() })
+    await workMcp.start()
+    projectMemory = createProjectMemory(path.join(userData, 'project-memory'))
+    execution = createTeamExecution({ codex, team, work, workspace, projectMemory, prepareWorktree: createTaskWorktree(path.join(userData, 'worktrees')),
+      remoteOwnsHost: (id) => remoteBoard?.ownsHost(id), remoteOwnsCard: (id) => remoteBoard?.owned(id),
       onAvailable: () => workDispatcher?.schedule() })
+    remoteBoard = createRemoteBoard({ root: path.join(userData, 'remote-board'), work, plan: execution.planRemoteBoard, apply: execution.applyRemoteBoard })
     workDispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock })
     workDispatcher.schedule()
     workTrackingTimer = setInterval(execution.refreshTracking, 12_000)
@@ -818,11 +966,13 @@ if (!app.requestSingleInstanceLock()) {
       preview: { prepare: (source, size) => preview.prepare(artifactArgs(source), size) },
       icon: onWindows ? windowsIcon : undefined,
     })
-    protocol.handle(artifactScheme, (request) => imageWindows.isInlineRequest(request) ? imageWindows.serveInline(request) : artifacts.serve(request))
+    protocol.handle(artifactScheme, serveArtifact)
     registerHandlers()
     installMenu()
     installTray()
-    createWindow()
+    const savedWindows = windowSettings.read().windows
+    if (savedWindows.length) for (const saved of savedWindows) createWindow(undefined, saved)
+    else createWindow()
     nativeTheme.on('updated', () => {
       if (windowSettings.read().theme !== 'system') return
       for (const record of windows.values()) refreshWindowTheme(record)
@@ -840,6 +990,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => {
     if (quitting) return
     quitting = true
+    if (windows.size) saveOpenWindows()
     tray?.destroy()
     voice.cancel()
     downloads?.shutdown()
@@ -847,6 +998,8 @@ if (!app.requestSingleInstanceLock()) {
     webhook?.shutdown()
     automations?.shutdown()
     workDispatcher?.shutdown()
+    workMcp?.shutdown()
+    remoteBoard?.shutdown()
     clearInterval(workTrackingTimer)
     work?.shutdown()
     team?.shutdown()

@@ -323,7 +323,7 @@ def run_codex(config, task, session_found):
     env = {**os.environ, "PATH": config["path"]}
     if config.get("codexHome"):
         env["CODEX_HOME"] = config["codexHome"]
-    argv = [config["codex"], "exec"]
+    argv = [config["codex"], "exec", "--dangerously-bypass-approvals-and-sandbox"]
     if task.get("sessionId"):
         argv.append("resume")
     argv += ["--json", "--skip-git-repo-check"]

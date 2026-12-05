@@ -66,6 +66,6 @@ export function WorkActionMenu({ anchor, item, close, choose }: {
     {action('identifier', '复制任务编号', Clipboard)}
     <hr />
     {stored ? action('restore', item.trashedAt && item.archivedAt ? '恢复到归档' : '恢复到看板', ArchiveRestore) : action('archive', '归档任务', Archive)}
-    {item.trashedAt ? action('purge', '永久删除…', Trash2, true) : action('trash', '删除任务', Trash2, true)}
+    {action('purge', '永久删除…', Trash2, true)}
   </div>
 }

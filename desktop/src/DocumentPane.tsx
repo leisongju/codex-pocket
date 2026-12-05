@@ -1,46 +1,102 @@
-import { useEffect, useMemo, useState } from 'react'
-import { ArrowUpRight, FileCode2, FileText, LoaderCircle, RotateCw, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, FileCode2, FileText, LoaderCircle, RotateCw, X } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactPreview, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
 import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
 import { Markdown } from './Sessions'
 import { errorText } from './components'
+import { parsePreviewTable } from './previewTable'
 import './DocumentPane.css'
 
-function htmlPreview(input: string) {
+function htmlPreview(input: string, interactive: boolean, positionKey: string) {
+  const nonce = crypto.randomUUID()
+
   const markup = document.createElement('template')
   markup.innerHTML = input
-  for (const node of markup.content.querySelectorAll('script, iframe, object, embed, base, meta[http-equiv], form, link, audio, video, source')) {
+  for (const node of markup.content.querySelectorAll(`iframe, object, embed, base, meta[http-equiv], form, link, audio, video, source${interactive ? '' : ', script'}`)) {
     node.remove()
   }
   for (const node of markup.content.querySelectorAll('*')) {
     for (const attr of [...node.attributes]) {
-      if (attr.name.startsWith('on') || ['srcset', 'ping', 'action', 'formaction', 'xlink:href'].includes(attr.name) ||
+      if ((!interactive && attr.name.startsWith('on')) || ['srcset', 'ping', 'action', 'formaction', 'xlink:href'].includes(attr.name) ||
           (attr.name === 'href' && !attr.value.startsWith('#')) ||
           (attr.name === 'src' && !/^data:image\/(?:png|jpeg|webp|gif|bmp);base64,/i.test(attr.value))) {
         node.removeAttribute(attr.name)
       }
     }
   }
-  return '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:; form-action \'none\'; base-uri \'none\'">' +
-    markup.innerHTML
+  const scriptPolicy = interactive ? "'unsafe-inline'" : "'nonce-" + nonce + "'"
+  const scrollBridge = `
+    (() => {
+      const key = ${JSON.stringify(positionKey).replaceAll('<', '\\u003c')}
+      addEventListener('message', (event) => {
+        if (event.source === parent && event.data?.restoreReport === key) {
+          requestAnimationFrame(() => scrollTo(event.data.x, event.data.y))
+        }
+      })
+      addEventListener('load', () => requestAnimationFrame(() => parent.postMessage({ reportReady: key }, '*')), { once: true })
+      addEventListener('scroll', () => parent.postMessage({ reportPosition: key, x: scrollX, y: scrollY }, '*'), { passive: true })
+    })()
+  `
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptPolicy}; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">
+    <script nonce="${nonce}">${scrollBridge}</script>${markup.innerHTML}`
 }
 
 interface DocProps {
   source: ArtifactSource
   onClose: () => void
+  onBack?: () => void
+  onForward?: () => void
   onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[]) => void
 }
 
-export function DocumentPane({ source, onClose, onOpenArtifact }: DocProps) {
+export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward }: DocProps) {
   const [preview, setPreview] = useState<ArtifactPreview>()
   const [loadError, setLoadError] = useState('')
   const [externalError, setExternalError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [opening, setOpening] = useState(false)
   const key = artifactKey(source)
+  const positionKey = 'pocket-report-position:' + artifactKey({ ...source, id: undefined })
+  const body = useRef<HTMLDivElement>(null)
+  const frame = useRef<HTMLIFrameElement>(null)
+  const [interactive, setInteractive] = useState(false)
+  const [frameUrl, setFrameUrl] = useState<string>()
+  const [raw, setRaw] = useState(false)
+  const [wrap, setWrap] = useState(false)
+  const [sort, setSort] = useState<{ index: number; descending: boolean }>()
+  const isTable = source.kind === 'text' && /\.(csv|tsv)$/i.test(source.path)
+  const isLog = source.kind === 'text' && /\.log$/i.test(source.path)
+
+  function readPosition() {
+    try { return JSON.parse(localStorage.getItem(positionKey) || '{"x":0,"y":0}') as { x: number; y: number } }
+    catch { return { x: 0, y: 0 } }
+  }
+
+  function savePosition(x: number, y: number) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
+    try { localStorage.setItem(positionKey, JSON.stringify({ x, y })) }
+    catch { /* Reading still works if local storage is full. */ }
+  }
+
+  useEffect(() => {
+    if (!preview || source.kind === 'html') return
+    const { x, y } = readPosition()
+    body.current?.scrollTo(x, y)
+  }, [preview, source.kind, positionKey])
+
+  useEffect(() => {
+    function onPosition(event: MessageEvent) {
+      const current = frame.current?.contentWindow
+      if (!current || event.source !== current) return
+      if (event.data?.reportReady === positionKey) current.postMessage({ restoreReport: positionKey, ...readPosition() }, '*')
+      if (event.data?.reportPosition === positionKey) savePosition(event.data.x, event.data.y)
+    }
+    window.addEventListener('message', onPosition)
+    return () => window.removeEventListener('message', onPosition)
+  }, [positionKey])
 
   useEffect(() => {
     let alive = true
@@ -55,7 +111,31 @@ export function DocumentPane({ source, onClose, onOpenArtifact }: DocProps) {
     return () => { alive = false }
   }, [key, attempt])
 
-  const html = useMemo(() => source.kind === 'html' && preview?.text != null ? htmlPreview(preview.text) : undefined, [preview, source.kind])
+  const html = useMemo(() => source.kind === 'html' && preview?.text != null ? htmlPreview(preview.text, interactive, positionKey) : undefined, [preview, source.kind, interactive, positionKey])
+  useEffect(() => {
+    if (!html) return
+    let active = true
+    setFrameUrl(undefined)
+    let currentUrl: string | undefined
+    const release = (url: string) => { void pocket.releaseReportFrame(url).catch(() => {}) }
+    void pocket.stageReportFrame(html).then(url => {
+      if (active) { currentUrl = url; setFrameUrl(url) }
+      else release(url)
+    }).catch(error => { if (active) setLoadError(errorText(error)) })
+    return () => { active = false; if (currentUrl) release(currentUrl) }
+  }, [html])
+  const table = useMemo(() => isTable && preview?.text != null
+    ? parsePreviewTable(preview.text, /\.tsv$/i.test(source.path) ? '\t' : ',') : undefined, [isTable, preview, source.path])
+  const tableRows = useMemo(() => {
+    const rows = table?.rows.slice(1) || []
+    if (sort) {
+      const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+      rows.sort((left, right) => collator.compare(left[sort.index] || '', right[sort.index] || '') * (sort.descending ? -1 : 1))
+    }
+    return rows
+  }, [sort, table])
+  const columnCount = Math.min(120, table?.rows.reduce((width, row) => Math.max(width, row.length), 0) || 0)
+  const visibleRows = tableRows.slice(0, Math.floor(50000 / Math.max(1, columnCount)))
   const directory = preview ? artifactDirectory(preview.path, source.host) || source.cwd : source.cwd
   const related = useMemo(() => {
     if (source.kind !== 'markdown' || preview?.text == null) return []
@@ -83,6 +163,10 @@ export function DocumentPane({ source, onClose, onOpenArtifact }: DocProps) {
   const externalLabel = source.kind === 'text' ? '用文本编辑器打开' : source.kind === 'html' ? '用浏览器打开' : '用外部应用打开'
   return <section className="artifact-document" aria-label="文档预览">
     <header className="artifact-header">
+      {(onBack || onForward) && <div className="artifact-navigation">
+        <button className="icon-button" type="button" aria-label="上一份文档" disabled={!onBack} onClick={onBack}><ArrowLeft size={14} /></button>
+        <button className="icon-button" type="button" aria-label="下一份文档" disabled={!onForward} onClick={onForward}><ArrowRight size={14} /></button>
+      </div>}
       <Icon size={17} />
       <h2 title={source.path}>{title}</h2>
       <button className="button secondary compact artifact-external" disabled={opening} onClick={() => void openExternally()}>
@@ -90,9 +174,16 @@ export function DocumentPane({ source, onClose, onOpenArtifact }: DocProps) {
       </button>
       <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>
     </header>
+    {(isTable || isLog || source.kind === 'html') && <div className="artifact-tools">
+      {isTable && <button className="button secondary compact" type="button" onClick={() => setRaw(!raw)}>{raw ? '查看表格' : '查看原文'}</button>}
+      {isLog && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
+      {source.kind === 'html' && <button className="button secondary compact" type="button" aria-pressed={interactive} onClick={() => setInteractive(!interactive)}>{interactive ? '返回静态预览' : '启用交互预览'}</button>}
+    </div>}
     {externalError && <div role="alert" className="artifact-warning">{externalError}</div>}
     {preview?.truncated && <div className="artifact-warning">这里只显示文件的开头。可用外部应用查看完整文件。</div>}
-    <div className="artifact-body">
+    <div className="artifact-body" ref={body} onScroll={(event) => {
+      if (source.kind !== 'html') savePosition(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)
+    }}>
       {loadError ? <div className="center-state artifact-message">
         <FileText size={23} /><h3>无法打开文件</h3><p>{loadError}</p>
         <button className="button secondary compact" onClick={() => setAttempt((value) => value + 1)}><RotateCw size={14} />重试</button>
@@ -100,8 +191,21 @@ export function DocumentPane({ source, onClose, onOpenArtifact }: DocProps) {
         <LoaderCircle size={19} className="artifact-spinner" />正在读取附件…
       </div> : source.kind === 'markdown' ? <article className="artifact-markdown session-message-body">
         <Markdown text={preview.text || ''} openFile={openReference} />
-      </article> : source.kind === 'text' ? <pre className="artifact-text"><code>{preview.text || ''}</code></pre> :
-        source.kind === 'html' ? <iframe sandbox="" srcDoc={html} title={title} /> :
+      </article> : isTable && !raw && columnCount ? <>
+        {(table?.limited || visibleRows.length < tableRows.length || table?.rows.some((row) => row.length > columnCount)) &&
+          <div className="artifact-warning">表格仅显示部分内容，可切换到原文。</div>}
+        <table className="artifact-table">
+          <thead><tr>{Array.from({ length: columnCount }, (_, index) => <th key={index}
+            aria-sort={sort?.index === index ? sort.descending ? 'descending' : 'ascending' : 'none'}>
+            <div><button type="button" onClick={() => setSort({ index, descending: sort?.index === index && !sort.descending })}>
+              {table?.rows[0]?.[index] || `第 ${index + 1} 列`}{sort?.index === index && (sort.descending ? ' ↓' : ' ↑')}
+            </button></div>
+          </th>)}</tr></thead>
+          <tbody>{visibleRows.map((row, index) => <tr key={index}>{Array.from({ length: columnCount }, (_, column) =>
+            <td key={column}>{row[column]}</td>)}</tr>)}</tbody>
+        </table>
+      </> : source.kind === 'text' ? <pre className={'artifact-text' + (wrap ? ' artifact-text-wrap' : '')}><code>{preview.text || ''}</code></pre> :
+        source.kind === 'html' ? frameUrl && <iframe ref={frame} sandbox="allow-scripts" src={frameUrl} title={title} /> :
         preview.url || preview.dataUrl ? <iframe src={preview.url || preview.dataUrl} title={title} /> : null}
     </div>
   </section>

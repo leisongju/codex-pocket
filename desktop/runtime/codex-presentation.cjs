@@ -11,6 +11,7 @@ function describeThread(thread, host) {
     id: thread.id,
     host,
     title: nativeTitle(thread),
+    titleState: thread.name?.trim() ? 'synced' : 'preview',
     cwd: thread.cwd || '',
     createdAt: thread.createdAt ?? 0,
     updatedAt: thread.updatedAt ?? thread.createdAt ?? 0,

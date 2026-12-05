@@ -1,3 +1,4 @@
+const { workRunOwnsCard } = require('./work-items.cjs')
 const { realpath } = require('node:fs/promises')
 const { createHash, randomUUID } = require('node:crypto')
 const path = require('node:path')
@@ -6,12 +7,14 @@ const { runSshScript } = require('../runtime/codex-transport.cjs')
 const { connectionFailure } = require('../runtime/codex-extras.cjs')
 const { squadTurnFor, memberPlan } = require('./squad-work.cjs')
 const { createWorkBriefing, publicDiscussion } = require('./work-briefing.cjs')
+const { createChatDelegation } = require('./chat-delegation.cjs')
+const { nextHandoff, recordConsultation, recordSteering } = require('./work-collaboration.cjs')
 const { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult } = require('./work-planning.cjs')
 
 const directoryBusy = '等待同一工作目录空闲'
 const hostOffline = '等待 SSH 执行环境恢复'
 
-function createTeamExecution({ codex, team, work, workspace, prepareWorktree, onAvailable = () => {} }) {
+function createTeamExecution({ codex, team, work, workspace, prepareWorktree, projectMemory, remoteOwnsHost = () => false, remoteOwnsCard = () => false, onAvailable = () => {} }) {
   const workRunning = new Map()
   const plansRunning = new Map()
   const plannerTurns = new Map()
@@ -21,7 +24,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const data = team.load()
     const squad = squadId && data.squads.find(({ id }) => id === squadId)
     const agent = data.agents.find(({ id }) => id === (squad?.leadId || agentId))
-    if (!agent || (squadId && !squad)) throw new Error('找不到可运行的智能体。')
+    if (!agent || agent.archivedAt || (squadId && !squad)) throw new Error('找不到可运行的智能体。')
     return { agent, squad }
   }
 
@@ -33,12 +36,12 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
 
   function delegationRoster({ workspaceId, hostId, projectId, agentId }) {
     const state = team.load()
-    const eligible = state.agents.filter((agent) => agent.workspaceId === workspaceId && agent.hostId === hostId
+    const eligible = state.agents.filter((agent) => !agent.archivedAt && agent.workspaceId === workspaceId && agent.hostId === hostId
       && (!agent.projectId || agent.projectId === projectId))
     const ids = new Set(eligible.map((agent) => agent.id))
     const squads = (state.squads || []).filter((squad) => squad.workspaceId === workspaceId && ids.has(squad.leadId)
       && squad.agentIds.some((id) => id !== squad.leadId && ids.has(id)))
-    return [...eligible.filter((agent) => agent.id !== agentId).map(({ id, name, role, description }) => ({ id, name, role, description })),
+    return [...eligible.filter((agent) => agent.id !== agentId).map(({ id, name, role, description, skills }) => ({ id, name, role, description, skills: skills?.map((skill) => skill.name) })),
       ...squads.map(({ id, name, description }) => ({ id: 'squad:' + id, kind: 'squad', squadId: id, name, description }))]
   }
 
@@ -75,7 +78,71 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       sessionId: metadata.sessionId, sourceContext: metadata.sourceContext, items }
   }
 
-  function delegateFromChat({ workspaceId, projectId, hostId, directory, agentId, sourceSessionId, sourceTurnId, sourceRootTurnId,
+  function scopedCards({ workspaceId, projectId, hostId, directory }) {
+    return (work.load?.().items || []).filter((item) => item.workspaceId === workspaceId &&
+      (projectId ? item.projectId === projectId : !item.projectId && item.hostId === hostId && item.directory === directory))
+  }
+
+  function boardAction(scope, request, source, ownItem) {
+    const cards = scopedCards(scope)
+    if (ownItem && !cards.some((entry) => entry.id === ownItem.id)) cards.push(work.get(ownItem.id) || ownItem)
+    if (request.action === 'list') {
+      const query = String(request.query || '').trim().toLocaleLowerCase()
+      return { items: cards.filter((item) => !query || (item.number + ' ' + item.title + ' ' + item.description).toLocaleLowerCase().includes(query))
+        .slice(-40).map(({ id, number, title, status, assignee, dependencies }) => ({ id, number, title, status, assignee, dependencies })) }
+    }
+    const item = cards.find((entry) => entry.id === request.cardId)
+    if (request.action === 'remember') {
+      const project = team.load().projects.find((entry) => entry.id === scope.projectId && entry.workspaceId === scope.workspaceId)
+      if (!project || !projectMemory) throw new Error('当前会话不属于已登记的项目。')
+      projectMemory.append(project, { body: request.body, source: 'Codex ' + source.sessionId + ' / ' + source.turnId })
+      return { projectId: project.id, saved: true }
+    }
+    if (!item) throw new Error('找不到当前项目中的活动卡片。')
+    const { id, number, title } = item
+    if (request.action === 'read') {
+      return { id, number, title, status: item.status, description: item.description, acceptance: item.acceptance,
+        comments: (item.comments || []).slice(-12), deliverables: item.deliverables }
+    }
+    if (request.action === 'comment') {
+      work.discuss({ id, workspaceId: scope.workspaceId, entryId: randomUUID(), action: 'comment', body: request.body })
+    } else if (request.action === 'deliver') {
+      const deliverables = mergeReportedFiles(item, { hostId: scope.hostId, directory: scope.directory, sessionId: source.sessionId }, [request.file])
+      if (deliverables === item.deliverables || !deliverables?.length) throw new Error('请输入有效的交付路径。')
+      work.save({ id, deliverables }, true)
+    } else throw new Error('不支持该看板动作。')
+    return { id, number, title, saved: true }
+  }
+
+  function createChatItems(plan, scope, metadata, dispatch) {
+    const cards = scopedCards(scope).filter((item) => !['done', 'canceled'].includes(item.status) && !item.parentId)
+    const drafts = plannedDrafts(plan, scope, metadata)
+    const normalized = (title) => String(title || '').normalize('NFKC').toLocaleLowerCase().replace(/[\p{P}\s]+/gu, '')
+    const reused = new Map()
+    const byTitle = new Map(cards.map((item) => [normalized(item.title), item]))
+    const pending = []
+    for (const item of drafts) {
+      const key = normalized(item.title)
+      const match = key && byTitle.get(key)
+      if (match) reused.set(item.id, match)
+      else {
+        if (key) byTitle.set(key, item)
+        pending.push(item)
+      }
+    }
+    const created = pending.length ? work.createPlannedItems(pending.map((item, index) => ({
+      ...item, dependencies: [...new Set(item.dependencies.map((key) => reused.get(key)?.id || key).filter((key) => key !== item.id))],
+      planRequest: { ...item.planRequest, index, count: pending.length },
+    })), { dispatch }) : []
+    const saved = new Map(created.map((item) => [item.id, item]))
+    return { title: plan.title, items: [...new Map(drafts.map((item) => {
+      const prior = reused.get(item.id)
+      const row = saved.get(prior?.id || item.id) || prior
+      return [row.id, { ...row, reused: !!prior && !saved.has(row.id) }]
+    })).values()] }
+  }
+
+  function delegateFromChat({ workspaceId, projectId, hostId, directory, agentId, sourceSessionId, sourceTurnId, sourceRootTurnId, automationId, automationChain,
     requestId, plan, dispatch = true } = {}) {
     validatePlanKey(requestId)
     const state = team.load()
@@ -95,8 +162,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const completed = completedPlan(workspaceId, requestId, fingerprint)
     if (completed) return completed
     const validated = parseWorkPlan(plan, delegationRoster({ workspaceId, hostId, projectId, agentId }), agentId)
-    return savePlan(validated, { workspaceId, projectId: project?.id, hostId, directory: cwd,
-      sourceSessionId, sourceHostId: hostId, sourceDirectory: cwd },
+    return createChatItems(validated, { workspaceId, projectId: project?.id, hostId, directory: cwd,
+      sourceSessionId, sourceHostId: hostId, sourceDirectory: cwd, automationId, automationChain },
     { id: requestId, fingerprint, agentId, hostId, directory: cwd, sessionId: sourceSessionId, sourceTurnId, sourceRootTurnId }, dispatch === true)
   }
 
@@ -105,7 +172,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const setup = data.workspaces.find(({ id }) => id === workspaceId)?.context
     const { agent, squad } = selected ?? {}
     const roles = squad && data.agents.filter(({ id }) => squad.agentIds.includes(id))
-      .map((entry) => [entry.name, entry.role, entry.description].filter(Boolean).join(' · ')).join('\n')
+      .map((entry) => [entry.name, squad.memberRoles?.[entry.id] || entry.role, entry.description, entry.skills?.map((skill) => skill.name).join('、')].filter(Boolean).join(' · ')).join('\n')
     return [
       setup && '工作区背景\n' + setup,
       agent?.instructions && '智能体指令\n' + agent.instructions,
@@ -126,6 +193,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const ids = new Set(squad.agentIds)
     return delegationRoster({ workspaceId: item.workspaceId, projectId: item.projectId, hostId, agentId: squad.leadId })
       .filter((agent) => ids.has(agent.id))
+      .map((agent) => ({ ...agent, role: squad.memberRoles?.[agent.id] || agent.role }))
   }
 
   function acceptSquadPlan(item, attempt, result) {
@@ -187,7 +255,51 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     return merged
   }
 
-  function finishWork(item, result) {
+  function workTool(item, selected, host, directory) {
+    const squadId = selected?.squad?.id || item.squadOriginId || item.planRequest?.squadId
+    const own = team.load().squads.find((entry) => entry.id === squadId)
+    const scope = { workspaceId: item.workspaceId, projectId: item.projectId, hostId: host.id, directory }
+    return {
+      schema: { type: 'object', properties: {
+        action: { type: 'string', enum: ['list', 'read', 'consult', 'relay', 'comment', 'deliver', 'remember'] },
+        query: { type: 'string' }, cardId: { type: 'string' }, agentId: { type: 'string' }, squadId: { type: 'string' },
+        body: { type: 'string' }, file: { type: 'object', properties: { path: { type: 'string' }, label: { type: 'string' } }, required: ['path'] },
+      }, required: ['action'], additionalProperties: false },
+      instructions: [
+        '你正在执行 Pocket 任务 #' + item.number + '。cardId 可以省略以操作本卡。使用 list/read 查看卡片。可以用 comment 提交讨论、deliver登记产物、remember 记录已经确认的项目决定。',
+        own && 'consult 可在此卡请本队成员给出意见（agentId）或邀请另一支小队的队长（squadId），body 写清问题。调用会等到意见返回。同队成员与职责：' +
+          JSON.stringify(squadMembers(item, own, host.id)),
+        '可邀请的小队：' + JSON.stringify(team.load().squads.filter((entry) => entry.workspaceId === item.workspaceId && entry.id !== squadId).map(({ id, name }) => ({ id, name }))),
+        own?.directHandoff && '启用 relay 后，可指定同队成员 agentId 和交接说明 body。先完成本轮报告，随后 Pocket 将在本卡自动续跑。',
+      ].filter(Boolean).join('\n\n'),
+      async handle(request, event) {
+        const current = work.get(item.id)
+        const attempt = current?.attempts?.find((entry) => entry.id === current.runId)
+        if (!current || current.status !== 'running' || attempt?.sessionId !== event.sessionId || attempt?.turnId && attempt.turnId !== event.turnId) {
+          throw new Error('当前执行轮次已结束。')
+        }
+        if (request.action === 'consult') {
+          if (request.agentId === selected?.agent.id || !request.squadId && !own) throw new Error('请选择另一名可用咨询方。')
+          const result = await consultWork({ id: item.id, agentId: request.agentId, squadId: request.squadId, note: request.body })
+          return result?.consultations?.findLast((entry) => {
+            const target = request.squadId ? entry.squadId === request.squadId : entry.agentId === request.agentId
+            return target && entry.note === String(request.body || '').trim()
+          })
+        }
+        if (request.action === 'relay') {
+          if (!own?.directHandoff || selected?.squad) throw new Error('当前成员不能启动直传。')
+          const from = selected?.agent.id
+          const { target, limited } = nextHandoff(current, own, from, request.agentId, team.load().agents)
+          work.save({ id: item.id, nextRelay: { runId: current.runId, agentId: request.agentId, note: String(request.body || '').slice(0, 12000) } }, true)
+          return { queuedAfterRun: true, agent: target.name, returnedToLead: limited }
+        }
+        if (!['list', 'read', 'remember'].includes(request.action) && request.cardId && request.cardId !== item.id) throw new Error('执行会话只能修改本卡。')
+        return boardAction(scope, { ...request, cardId: request.cardId || item.id }, event, item)
+      },
+    }
+  }
+
+  function finishWork(item, result, remoteStatus) {
     const attempt = item.attempts?.find((entry) => entry.id === item.runId)
     if (attempt?.squadPhase === 'planning' && result.status === 'succeeded') {
       try { acceptSquadPlan(item, attempt, result); return result }
@@ -203,16 +315,26 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       : typeof result.output === 'string' ? result.output : '').trim().slice(0, 32000)
     const blocked = report && (report.outcome === 'blocked' || report.checks.some((check) => !check.passed))
     const review = synthesis || item.reviewRequired || (planned ? !report || item.acceptance && !checks.length : item.acceptance)
-    const status = result.status === 'succeeded' ? (blocked ? 'blocked' : review ? 'review' : 'done')
-      : result.status === 'canceled' ? 'canceled' : 'failed'
-    const error = result.status === 'succeeded' ? undefined : result.error || 'Codex 执行未完成。'
-    work.save({ id: item.id, status, error, tracking: undefined, queueReason: undefined,
+    const status = remoteStatus || (result.status === 'succeeded' ? (blocked ? 'blocked' : review ? 'review' : 'done')
+      : result.status === 'canceled' ? 'canceled' : 'failed')
+    const error = result.status === 'succeeded' ? result.error : result.error || 'Codex 执行未完成。'
+    const relay = item.nextRelay?.runId === item.runId && item.nextRelay
+    const saved = work.save({ id: item.id, status, error, tracking: undefined, queueReason: undefined, nextRelay: undefined,
+      ...(remoteStatus ? { remoteBoard: undefined } : {}),
       ...(summary ? { summary } : {}),
       ...(report?.deliverables?.length ? { deliverables: mergeReportedFiles(item, attempt, report.deliverables) } : {}),
       attempts: updateAttempt(item, item.runId, { status: result.status, error, finishedAt: Date.now(),
         ...(result.usage ? { usage: result.usage } : {}),
         ...(result.turnId ? { turnId: result.turnId } : {}), ...(summary ? { summary } : {}) }),
     }, true)
+    if (!remoteStatus && result.status !== 'canceled' && (relay || result.status === 'failed' && item.handoffs?.at(-1)?.direct)) {
+      const squad = team.load().squads.find((entry) => entry.id === (item.squadOriginId || item.planRequest?.squadId))
+      const recipient = result.status === 'failed' ? squad?.leadId : relay?.agentId
+      if (recipient && recipient !== saved.assignee?.id) {
+        try { handoffDirect({ id: saved.id, agentId: recipient, note: result.status === 'failed' ? error : relay?.note }) }
+        catch (cause) { work.save({ id: saved.id, error: [error, cause.message].filter(Boolean).join(' / ') }, true) }
+      }
+    }
     return result
   }
 
@@ -222,19 +344,23 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
     const record = (id, update) => {
-      if (agent) team.recordRun({ id, workspaceId: agent.workspaceId, agentId: agent.id, squadId, workId, hostId: host.id,
+      if (agent) team.recordRun({ id, workspaceId: agent.workspaceId, agentId: agent.id, environmentRevision: agent.environmentRevision, squadId, workId, hostId: host.id,
         directory, projectId, title: title || work.get(workId)?.title, startedAt, ...(chat ? { chat: true } : {}), ...update })
     }
+    const priorEnvironment = agent && sessionId && team.load().runs.find((entry) => entry.agentId === agent.id && entry.hostId === host.id &&
+      entry.sessionId === sessionId)?.environmentRevision
+    const forkEnvironment = !!(agent && sessionId && priorEnvironment !== agent.environmentRevision)
     const run = codex.startRun({
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning,
-      workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread,
+      workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, environment: agent?.environment, forkEnvironment,
     }, (event) => {
       if (!event.sessionId || (event.type !== 'thread' && (event.type !== 'status' || event.status !== 'running' || !event.turnId))) return
       if (workId) {
         const item = work.get(workId)
-        if (item?.runId === event.runId) work.save({ id: workId, sessionId: event.sessionId, sessionHostId: host.id,
+        if (workRunOwnsCard(item, event.runId)) work.save({ id: workId, sessionId: event.sessionId, sessionHostId: host.id,
           attempts: updateAttempt(item, event.runId, { sessionId: event.sessionId,
-            directory: event.thread?.cwd || event.cwd || directory, ...(event.turnId ? { turnId: event.turnId } : {}) }),
+            directory: event.thread?.cwd || event.cwd || directory, ...(event.turnId ? { turnId: event.turnId } : {}),
+            ...(event.continuity ? { continuity: event.continuity } : {}) }),
         }, true)
       }
       record(event.runId, { status: 'running', sessionId: event.sessionId, ...(event.turnId ? { turnId: event.turnId } : {}) })
@@ -257,7 +383,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const completion = run.completion.catch((error) => ({ status: 'failed', error: error.message })).then((result) => {
       const now = Date.now()
       const item = workId && work.get(workId)
-      if (item?.runId === run.id) {
+      if (workRunOwnsCard(item, run.id)) {
         const updated = result.sessionId && item.sessionId !== result.sessionId
           ? work.save({ id: workId, sessionId: result.sessionId, sessionHostId: host.id,
               attempts: updateAttempt(item, run.id, { sessionId: result.sessionId }) }, true) : item
@@ -273,6 +399,12 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
             attempts: (updated.attempts || []).filter((attempt) => attempt.id !== run.id),
           }, true)
         } else result = finishWork(updated, result)
+      } else if (item?.attempts?.some((attempt) => attempt.id === run.id && attempt.status === 'running')) {
+        work.save({ id: item.id, attempts: updateAttempt(item, run.id, {
+          status: result.connectionLost ? 'interrupted' : result.status, finishedAt: now, error: result.error,
+          ...(result.sessionId ? { sessionId: result.sessionId } : {}), ...(result.turnId ? { turnId: result.turnId } : {}),
+          ...(result.usage ? { usage: result.usage } : {}), ...(result.output ? { summary: String(result.output).slice(0, 32000) } : {}),
+        }) }, true)
       }
       const error = result.status === 'succeeded' ? undefined : result.error || 'Codex 执行未完成。'
       if (!dispatchRequestedAt || !['POCKET_OFFLINE_BEFORE_SUBMISSION', 'POCKET_SESSION_BUSY'].includes(result.code)) {
@@ -476,7 +608,12 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     const source = !attempts.length && !item.retryNewSession && item.reuseSourceSession && item.sourceHostId === host.id && !item.isolate
       ? item.sourceSessionId : undefined
     const sessionId = retry ? retry.sessionId : legacyPlannerAssignment ? undefined : previous?.sessionId || source
-    return { selected, project, host, directory, sessionId, workScope, retry }
+    const last = attempts.filter((attempt) => attempt.workScope === workScope).at(-1)
+    const continuity = !retry && last && (last.id !== previous?.id || !last.turnId || last.status === 'interrupted')
+      ? (previous?.turnId ? '从轮次 ' + previous.turnId + ' 恢复。' : '新建会话。') +
+        ' 上次执行 ' + (last.turnId || last.id) + ' 未确认完整继承，请从本卡简报重述目标和最新结果。'
+      : undefined
+    return { selected, project, host, directory, sessionId, workScope, retry, continuity }
   }
 
   function waitingOnPrerequisites(item) {
@@ -488,6 +625,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
 
   function dispatchBlock(item) {
     const { host, sessionId, selected, project } = targetFor(item)
+    if (remoteOwnsCard(item.id) || item.remoteBoard) return '任务由 SSH 常驻队列执行'
+    if (remoteOwnsHost(host.id)) return '等待 SSH 常驻看板队列完成'
     if (waitingOnPrerequisites(item)) return selected?.squad && item.squadCoordination?.squadId === selected.squad.id
       ? '等待小队成员交付' : '等待前置任务完成'
     const agentId = selected?.agent.id
@@ -515,6 +654,212 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     }
   }
 
+  function briefingFor(item, selected, project, extraPrompt, continuity) {
+    const teamData = team.load()
+    const squad = selected?.squad || teamData.squads.find((entry) => entry.id === (item.squadOriginId || item.planRequest?.squadId))
+    const role = selected ? [selected.agent.name, squad?.memberRoles?.[selected.agent.id] || selected.agent.role].filter(Boolean).join(' · ') : item.workerRole
+    const squadBrief = !selected?.squad && squad?.instructions
+    const related = (key) => {
+      const task = key && work.getDependency(key)
+      return task?.workspaceId === item.workspaceId ? task : undefined
+    }
+    const prompt = createWorkBriefing({ item, project, memory: project && projectMemory?.read(project), parent: related(item.parentId), extraPrompt,
+      prerequisites: (item.dependencies || []).map(related).filter(Boolean), hosts: workspace.load().hosts, agents: teamData.agents })
+    const workInstructions = contextPrompt(item.workspaceId, selected, [
+      continuity && '续接提醒\n' + continuity,
+      role && '当前执行角色\n' + role,
+      squadBrief && '小队协作约定\n' + squadBrief,
+      item.planRequest?.separateWorkers && '你负责本卡片的实际交付。先确认项目约定、输入与前置交付，完成适用的检查并记录证据。使用最终结构化报告给出实际结论。关键验收仍失败或无法继续时报告 blocked，说明阻塞和已尝试的恢复。任务完成时汇报改动或产物位置及可复核的结果。',
+    ].filter(Boolean).join('\n\n'))
+    return { prompt, instructions: workInstructions }
+  }
+
+  function planRemoteBoard({ workspaceId, ids }) {
+    const candidates = new Map(ids.map((id) => [id, work.get(id)]))
+    const cards = []
+    const visiting = new Set()
+    const prepared = new Set()
+    let host
+    function visit(id) {
+      if (prepared.has(id)) return
+      if (visiting.has(id)) throw new Error('任务依赖不能形成循环。')
+      const item = candidates.get(id)
+      if (!item || item.workspaceId !== workspaceId || !['backlog', 'queued', 'claimed'].includes(item.status) ||
+          item.remoteBoard || remoteOwnsCard(id) || item.workflowId || item.retryAttemptId || workRunning.has(id)) {
+        throw new Error('SSH 常驻队列仅接受同一工作区中尚未执行的普通任务卡。')
+      }
+      visiting.add(id)
+      const target = targetFor(item)
+      if (!target.host.alias || target.host.alias === 'pocket-demo' || host && host.id !== target.host.id) throw new Error('每个 SSH 队列中的任务必须使用同一 Linux SSH 环境。')
+      host = target.host
+      if (remoteOwnsHost(host.id) || (codex.activeRuns?.() || []).some((entry) => entry.host === host.alias) ||
+          [...workRunning.values()].some((entry) => entry.hostId === host.id) ||
+          work.load().items.some((entry) => entry.status === 'running' && entry.sessionHostId === host.id)) throw new Error('请等待此 SSH 环境中的桌面运行结束。')
+      if (target.selected?.squad && item.squadCoordination?.squadId !== target.selected.squad.id) {
+        throw new Error('请先让队长生成成员卡，再交给 SSH 队列执行。')
+      }
+      if (target.selected && target.selected.agent.hostId !== host.id) throw new Error('任务与指定智能体使用的执行环境不一致。')
+      const dependencies = []
+      for (const dependency of item.dependencies || []) {
+        const before = work.getDependency(dependency)
+        if (before?.status === 'done' || before?.status === 'canceled' && item.allowCanceledDependencies) continue
+        if (!candidates.has(dependency)) throw new Error('请同时选中所有尚未完成的依赖卡。')
+        visit(dependency)
+        dependencies.push(dependency)
+      }
+      const directory = validateDirectory(host, target.directory)
+      const context = briefingFor(item, target.selected, target.project, undefined, target.continuity)
+      const agent = target.selected?.agent
+      const coordination = target.selected?.squad && squadTurnFor(item, target.selected, [])
+      const schema = coordination?.schema || (item.planRequest?.separateWorkers ? workerResultSchema : undefined)
+      const skills = agent?.skills?.map((skill) => '按需读取 Skill ' + skill.name + '：' + skill.path).join('\n')
+      cards.push({
+        id, title: item.title, executionId: randomUUID(), directory, isolate: item.isolate, dependencies, prompt: context.prompt,
+        instructions: [context.instructions, coordination?.directive, skills].filter(Boolean).join('\n\n'), acceptance: item.acceptance,
+        environmentRevision: agent?.environmentRevision,
+        schema, review: !!(coordination || item.reviewRequired || item.acceptance && !schema), agentId: agent?.id,
+        squadId: target.selected?.squad?.id, squadPhase: coordination?.phase, workScope: target.workScope,
+        model: agent?.model, effort: agent?.effort, tier: agent?.tier,
+        environment: Object.fromEntries((agent?.environment || []).map(({ name, value }) => [name, value])),
+      })
+      visiting.delete(id)
+      prepared.add(id)
+    }
+    for (const id of ids) visit(id)
+    return { host, cards }
+  }
+
+  function applyRemoteBoard(card, record, result) {
+    const item = work.get(card.id)
+    if (!item) return
+    const existing = item.attempts?.find((entry) => entry.id === card.executionId)
+    if (existing && existing.status !== 'running') return
+    if (item.remoteBoard?.executionId !== card.executionId) throw new Error('本卡的 SSH 接管标识不一致。')
+    if (result.status === 'queued') return
+    const { directory, sessionId, turnId, startedAt, usage } = result
+    const attempt = { agentId: card.agentId, squadId: card.squadId, squadPhase: card.squadPhase, directory: directory || card.directory,
+      hostId: record.hostId, sessionId, turnId, startedAt: startedAt || result.finishedAt || record.createdAt,
+      status: 'running', workScope: card.workScope, prompt: card.prompt, instructions: card.instructions, usage,
+      model: card.model, effort: card.effort, tier: card.tier }
+    if (result.status === 'running' && existing?.sessionId === sessionId && existing?.directory === attempt.directory && item.status === 'running') return
+    const active = work.save({ id: item.id, status: 'running', runId: card.executionId, sessionId, sessionHostId: record.hostId,
+      startedAt: attempt.startedAt, tracking: undefined, queueReason: undefined, attempts: updateAttempt(item, card.executionId, attempt) }, true)
+    if (card.agentId) team.recordRun({ id: card.executionId, workspaceId: record.workspaceId, agentId: card.agentId,
+      environmentRevision: card.environmentRevision, squadId: card.squadId, workId: card.id, hostId: record.hostId,
+      directory: attempt.directory, sessionId, turnId, usage, title: card.title, startedAt: attempt.startedAt,
+      status: result.status === 'running' ? 'running' : ['done', 'review'].includes(result.status) ? 'succeeded' : result.status === 'canceled' ? 'canceled' : 'failed',
+      finishedAt: result.finishedAt, error: result.error })
+    if (result.status === 'running') return
+    const failed = ['failed', 'canceled'].includes(result.status)
+    const unstarted = result.status === 'blocked' && !result.output
+    finishWork(active, {
+      status: failed ? result.status : unstarted ? 'interrupted' : 'succeeded',
+      sessionId, turnId, usage, output: result.output, error: result.error,
+    }, result.status)
+  }
+
+  async function manageWorktree({ id, remove } = {}) {
+    const item = work.getDependency(id)
+    if (!item?.isolate || !prepareWorktree?.manage || item.remoteBoard || remoteOwnsCard(id)) throw new Error('此任务没有独立 Git 工作目录。')
+    if (!remove || !workRunning.has(id) && !['running', 'queued'].includes(item.status)) {
+      const { host, directory } = targetFor({ ...item, retryAttemptId: undefined })
+      return prepareWorktree.manage({ host, directory, id, remove })
+    }
+    throw new Error('运行和排队期间不能清理独立工作目录。')
+  }
+
+  function previewWork({ id, agentId, squadId } = {}) {
+    const item = work.get(id)
+    if (!item) throw new Error('任务已移除。')
+    const project = team.load().projects.find((entry) => entry.id === item.projectId)
+    if (!agentId && !squadId) {
+      const { selected, continuity, retry, host } = targetFor(item)
+      if (retry) return { prompt: retry.prompt, instructions: retry.instructions }
+      const result = briefingFor(item, selected, project, undefined, continuity)
+      const coordination = selected?.squad && squadTurnFor(item, selected, squadMembers(item, selected.squad, host.id))
+      return { ...result, instructions: [result.instructions, coordination?.directive].filter(Boolean).join('\n\n') }
+    }
+    const selected = lookupAgent(agentId, squadId)
+    if (selected.agent.workspaceId !== item.workspaceId) throw new Error('接收人不属于当前工作区。')
+    const result = briefingFor(item, selected, project)
+    const host = hostById(item.hostId || selected.agent.hostId)
+    const coordination = selected.squad && squadTurnFor(item, selected, squadMembers(item, selected.squad, host.id))
+    return { ...result, instructions: [result.instructions, coordination?.directive].filter(Boolean).join('\n\n') }
+  }
+
+  function handoffDirect({ id, agentId, note } = {}) {
+    const item = work.get(id)
+    if (!item || item.status === 'running' || item.remoteBoard || item.assignee?.kind !== 'agent') throw new Error('成员卡完成当前运行后才能接力。')
+    const data = team.load()
+    const squadId = item.squadOriginId || item.planRequest?.squadId || (item.assignee?.kind === 'squad' ? item.assignee.id : undefined)
+    const squad = data.squads.find((entry) => entry.id === squadId && entry.workspaceId === item.workspaceId)
+    const from = item.assignee?.kind === 'squad' ? squad?.leadId : item.assignee?.id
+    const { target, limited } = nextHandoff(item, squad, from, agentId, data.agents)
+    if (target.hostId !== (item.hostId || target.hostId) || (target.projectId && target.projectId !== item.projectId)) throw new Error('接手智能体与此任务的项目或执行环境不同。')
+    return work.save({ id, squadOriginId: squad.id, status: 'queued', assignee: { kind: 'agent', id: target.id },
+      sessionId: undefined, sessionHostId: undefined, runId: undefined, retryAttemptId: undefined, reuseSourceSession: false,
+      tracking: undefined, queueReason: undefined, error: undefined,
+      handoffs: [...(item.handoffs || []), { direct: true, agentId: target.id, agentName: target.name, fromAgentId: from, at: Date.now(),
+        sessionId: item.sessionId, hostId: item.sessionHostId, summary: item.summary, note: limited ? '达到接力上限，交还队长。' : String(note || '').slice(0, 12000) }],
+    }, true, true)
+  }
+
+  async function consultWork({ id, agentId, squadId, note } = {}) {
+    const item = work.get(id)
+    const message = typeof note === 'string' && note.trim()
+    if (!item || !message || message.length > 6000) throw new Error('请输入咨询问题。')
+    const { agent, squad } = lookupAgent(agentId, squadId)
+    const data = team.load()
+    const ownSquad = item.squadOriginId || item.planRequest?.squadId || (item.assignee?.kind === 'squad' ? item.assignee.id : undefined)
+    const own = data.squads.find((entry) => entry.id === ownSquad)
+    if (agent.workspaceId !== item.workspaceId || squad?.id === ownSquad && squadId ||
+        !squadId && !own?.agentIds.includes(agent.id)) throw new Error('请选择本队成员或另一支小队的队长。')
+    if ((item.consultations || []).some((entry) => entry.agentId === agent.id && ['running', 'succeeded'].includes(entry.status) && (squadId ? entry.squadId === squadId : entry.note === message))) {
+      throw new Error('此卡已有相同接收人的会诊记录。')
+    }
+    const host = hostById(agent.hostId)
+    const project = data.projects.find((entry) => entry.id === item.projectId)
+    const directory = agent.directory || host.cwd
+    const entry = { id: randomUUID(), agentId: agent.id, agentName: agent.name, squadId: squad?.id, note: message, status: 'running', at: Date.now(), hostId: host.id, directory }
+    recordConsultation(work, id, entry)
+    try {
+      const { prompt, instructions } = briefingFor(item, { agent, squad }, project)
+      const run = execute({ host, directory, agent, squadId, model: agent.model, effort: agent.effort, tier: agent.tier, skills: agent.skills, projectId: project?.id, titleText: '会诊 · ' + item.title,
+        prompt: prompt + '\n\n咨询问题\n' + message,
+        instructions: instructions + '\n\n你是本卡的咨询方。只给出意见、证据及风险，不交付代码、不改任务归属或状态。', planning: true })
+      const result = await run.completion
+      recordConsultation(work, id, { ...entry, sessionId: result.sessionId, status: result.status,
+        output: String(result.output || '').slice(0, 12000), error: result.error })
+    } catch (error) {
+      recordConsultation(work, id, { ...entry, status: 'failed', error: error.message })
+    }
+    return work.get(id)
+  }
+
+  async function steerWork({ id, entryId, body } = {}) {
+    const item = work.get(id)
+    const previous = item?.steering?.find((entry) => entry.id === entryId)
+    if (!item || typeof entryId !== 'string' || !/^[\w-]{1,128}$/.test(entryId) || previous && previous.status !== 'failed') {
+      throw new Error('此执行引导已发送或正在发送。')
+    }
+    const message = previous?.body || (typeof body === 'string' && body.trim())
+    const attempt = item.attempts?.find((entry) => entry.id === item.runId)
+    if (!message || message.length > 12000 || item.status !== 'running' || !attempt?.sessionId || !attempt.turnId) {
+      throw new Error('请等待 Codex 开始本卡的执行轮次，并填写引导内容。')
+    }
+    const host = hostById(attempt.hostId)
+    const entry = { id: entryId, at: Date.now(), body: message, runId: item.runId, turnId: attempt.turnId, status: 'sending' }
+    recordSteering(work, id, entry)
+    try {
+      const result = await codex.enqueueTurn({ id: attempt.sessionId, host: host.alias || undefined,
+        mode: 'steer', prompt: message, expectedTurnId: attempt.turnId })
+      return recordSteering(work, id, { ...entry, status: result.status === 'steered' ? 'delivered' : 'uncertain' })
+    } catch (error) {
+      const uncertain = /disconnect|timed out|timeout|closed|断开/i.test(error.message)
+      return recordSteering(work, id, { ...entry, status: uncertain ? 'uncertain' : 'failed', error: error.message })
+    }
+  }
+
   function launchWork(id, extraPrompt, automationId, automationChain) {
     let item = work.get(id)
     if (!item) throw new Error('任务已移除。')
@@ -523,22 +868,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
     if (blocked) throw new Error(blocked)
     if (hasLegacyPlannerAssignment(item)) item = work.save({ id, assignee: undefined, workerRole: '执行 Agent',
       sessionId: undefined, sessionHostId: undefined, reuseSourceSession: undefined, retryAttemptId: undefined }, true)
-    const { selected, project, host, directory, sessionId, workScope, retry } = targetFor(item)
-    const teamData = team.load()
-    const role = selected ? [selected.agent.name, selected.agent.role].filter(Boolean).join(' · ') : item.workerRole
-    const squadBrief = item.planRequest?.squadId && teamData.squads.find((entry) =>
-      entry.id === item.planRequest.squadId && entry.workspaceId === item.workspaceId)?.instructions
-    const related = (key) => {
-      const task = key && work.getDependency(key)
-      return task?.workspaceId === item.workspaceId ? task : undefined
-    }
-    const prompt = createWorkBriefing({ item, project, parent: related(item.parentId), extraPrompt,
-      prerequisites: (item.dependencies || []).map(related).filter(Boolean), hosts: workspace.load().hosts, agents: teamData.agents })
-    const workInstructions = contextPrompt(item.workspaceId, selected, [
-      role && '当前执行角色\n' + role,
-      squadBrief && '小队协作约定\n' + squadBrief,
-      item.planRequest?.separateWorkers && '你负责本卡片的实际交付。先确认项目约定、输入与前置交付，完成适用的检查并记录证据。使用最终结构化报告给出实际结论。关键验收仍失败或无法继续时报告 blocked，说明阻塞和已尝试的恢复。任务完成时汇报改动或产物位置及可复核的结果。',
-    ].filter(Boolean).join('\n\n'))
+    const { selected, project, host, directory, sessionId, workScope, retry, continuity } = targetFor(item)
+    const { prompt, instructions: workInstructions } = briefingFor(item, selected, project, extraPrompt, continuity)
     const execution = { hostId: host.id, agentId: selected?.agent.id, projectId: project?.id }
     workRunning.set(id, execution)
     function release() {
@@ -550,6 +881,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       const coordination = selected?.squad && squadTurnFor(item, selected, squadMembers(item, selected.squad, host.id))
       const sourceTurnId = !sessionId && !retry && item.planRequest?.sourceTurnId || undefined
       const run = execute({ host, directory: cwd, workId: id, workScope, agent: selected?.agent, squadId: selected?.squad?.id,
+        workDelegation: workTool(item, selected, host, cwd),
         automationId: automationId || item.automationId, automationChain: automationChain || item.automationChain,
         projectId: project?.id, directoryKey: execution.directoryKey, titleText: item.title,
         sessionId, replaceMissingWorkThread: !!sessionId && !retry && !!item.attempts?.length,
@@ -612,6 +944,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
   async function stopWork(id) {
     const item = work.get(id)
     if (!item) return false
+    if (item.remoteBoard || remoteOwnsCard(id)) throw new Error('请通过 SSH 看板队列撤回任务。')
     if (item.workflowRunId && item.runId === item.workflowRunId && item.status === 'running') return workspace.stop(item.workflowId)
     if (item.status === 'queued') {
       workRunning.get(id)?.controller?.abort()
@@ -629,7 +962,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
 
   async function refreshTracking() {
     if (refreshing || !codex.inspectExecution) return
-    const candidates = work.load().items.filter((item) => item.tracking && item.status === 'running' && item.sessionId)
+    const candidates = work.load().items.filter((item) => item.tracking && !item.remoteBoard && item.status === 'running' && item.sessionId)
     if (!candidates.length) return
     refreshing = true
     try {
@@ -639,7 +972,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
         let result = await codex.inspectExecution({ id: item.sessionId, host: host.alias || undefined, turnId: attempt?.turnId, executionId: item.runId })
           .catch(() => ({ status: 'offline' }))
         const current = work.get(item.id)
-        if (current?.runId !== item.runId || !current?.tracking) return
+        if (!workRunOwnsCard(current, item.runId) || !current.tracking) return
         if (['succeeded', 'canceled', 'failed'].includes(result.status)) {
           result = finishWork(current, result)
           if (attempt?.agentId && team.load().runs.some((run) => run.id === item.runId)) {
@@ -695,8 +1028,26 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       return enqueue({
         id: context.id, workspaceId, title: rule.name, description: action.prompt, projectId: rule.projectId,
         hostId: action.hostId, directory: action.cwd,
-        assignee: rule.agentId ? { kind: 'agent', id: rule.agentId } : undefined,
+        assignee: rule.squadId ? { kind: 'squad', id: rule.squadId } : rule.agentId ? { kind: 'agent', id: rule.agentId } : undefined,
       }, extra)
+    }
+    if (rule?.squadId) {
+      const { agent, squad } = lookupAgent(undefined, rule.squadId)
+      if (agent.workspaceId !== workspaceId || squad.workspaceId !== workspaceId) throw new Error('小队不属于当前工作区。')
+      const host = hostById(agent.hostId)
+      const directory = action.cwd || agent.directory || host.cwd
+      const projectId = rule.projectId || agent.projectId
+      const delegation = createChatDelegation({ options: {
+        agentId: agent.id, host: host.alias, cwd: directory, workContext: { workspaceId },
+        automation: { squadId: squad.id, projectId, id: rule.id, chain: context.automationChain },
+      }, team, workspace, execution: { delegationRoster, delegateFromChat, boardAction },
+      publish: (event) => {
+        if (event.type === 'workDelegated') context.report({ workId: event.items[0]?.id })
+      } })
+      return track(execute({ host, directory, sessionId: action.sessionId, prompt, workDelegation: delegation,
+        agent, squadId: squad.id, model: agent.model, effort: agent.effort, tier: agent.tier, skills: agent.skills,
+        instructions: contextPrompt(workspaceId, { agent, squad }, ''), projectId }))
+
     }
     if (rule?.agentId) {
       const { agent } = lookupAgent(rule.agentId)
@@ -709,8 +1060,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, on
       prompt: contextPrompt(workspaceId, null, prompt) }))
   }
 
-  return { launchAgent, launchAgentChat, planWork, delegationRoster, delegateFromChat,
-    launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt }
+  return { launchAgent, launchAgentChat, planWork, delegationRoster, delegateFromChat, boardAction,
+    launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt, previewWork, consultWork, steerWork, handoffDirect, manageWorktree, planRemoteBoard, applyRemoteBoard }
 }
 
 module.exports = { createTeamExecution }

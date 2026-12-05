@@ -788,3 +788,21 @@
 .run-inspector-event { padding: 9px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
 .run-inspector-event > small { display: block; color: var(--muted); margin-bottom: 5px; }
 .run-inspector-event pre { margin: 0; max-height: 280px; overflow: auto; white-space: pre-wrap; }
+
+.session-transcript .session-message-body, .session-composer textarea { font-size: var(--chat-font-size, 14px); }
+
+.session-title-state { color: var(--muted); font-size: var(--text-micro); }
+.session-connection-state, .session-queue-tools, .session-suggested-actions { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; color: var(--muted); font-size: var(--text-caption); }
+.session-connection-state { padding: 3px 4px; }
+.session-connection-state > span, .session-suggested-actions > button { border: 1px solid var(--border); border-radius: 6px; padding: 3px 7px; }
+.session-queue-tools { padding: 4px 9px; }
+.session-queue-tools button { margin-left: auto; }
+.session-wakes, .session-run-error { background: var(--panel); padding: 6px 9px; border: 1px solid var(--border); border-radius: 6px; font-size: var(--text-caption); }
+.session-wakes summary, .session-run-error summary { cursor: pointer; }
+.session-wakes summary svg, .session-run-error summary svg { vertical-align: -2px; margin-right: 4px; }
+.session-wake-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 4px 1px; }
+.session-wake-row > div { display: grid; margin-right: auto; }
+.session-wake-row small { color: var(--muted); }
+.session-run-error pre, .session-reference-picker pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
+.session-reference-picker { max-height: 60vh; overflow: auto; }
+.session-reference-picker summary { cursor: pointer; padding: 4px; }

@@ -108,3 +108,117 @@ test('deleting a queued task before dispatch cancels its intent, including after
   assert.equal(launches, 0)
   assert.equal(work.get(job.id).dispatchRequestedAt, undefined)
 })
+
+test('direct permanent deletion hides immediately, restores failed files, and keeps successful numbers retired', async (t) => {
+  const { work, open, draft } = fixture(t)
+  const first = work.save(draft('Delete successfully'))
+  const second = work.save(draft('Restore if unlink fails'))
+  const unlink = fs.promises.unlink.bind(fs.promises)
+  const mock = t.mock.method(fs.promises, 'unlink', async (target) => {
+    if (target === work.filename(second.id)) throw Object.assign(new Error('read-only volume'), { code: 'EACCES' })
+    return unlink(target)
+  })
+  const request = work.manage({ action: 'purge', workspaceId: 'personal', ids: [first.id, second.id], direct: true })
+  assert.equal(work.load().items.length, 0)
+  const { results } = await request
+  mock.mock.restore()
+  assert.deepEqual(results, [{ id: first.id, ok: true }, { id: second.id, ok: false, error: 'read-only volume' }])
+  assert.equal(work.get(second.id).title, 'Restore if unlink fails')
+  assert.equal(fs.existsSync(work.filename(first.id)), false)
+  const reopened = open()
+  assert.deepEqual(reopened.load().items.map(({ id }) => id), [second.id])
+  assert.throws(() => reopened.save(draft('Old number', { id: first.id })), /永久删除/)
+  assert.equal(reopened.save(draft('Next number')).number, 3)
+})
+
+test('label edits return per-card receipts without overwriting surviving labels', (t) => {
+  const { work, draft } = fixture(t)
+  const first = work.save(draft('Tags', { labels: ['existing', 'obsolete'] }))
+  const missing = 'no-longer-present'
+  const edit = { workspaceId: 'personal', perItem: true, ids: [missing, first.id], addLabels: ['new', 'existing'], removeLabels: ['obsolete'] }
+  const { results } = work.updateMany(edit)
+  assert.deepEqual(results.map(({ id, ok }) => [id, ok]), [[missing, false], [first.id, true]])
+  assert.deepEqual(work.get(first.id).labels, ['existing', 'new'])
+  work.updateMany({ ...edit, ids: [first.id] })
+  assert.deepEqual(work.get(first.id).labels, ['existing', 'new'])
+})
+
+test('batch dependency shorthand and duplicate consolidation preserve the Markdown source graph', (t) => {
+  const { work, open, draft } = fixture(t)
+  const primary = work.save(draft('Canonical', { customFields: { Iteration: 3, Review: true } }))
+  const duplicate = work.save(draft('Duplicate', { summary: 'Original delivery', sourceSessionId: 'original-session' }))
+  const current = work.save(draft('Parallel A', { parentId: duplicate.id }))
+  const parallel = work.save(draft('Parallel B', { parentId: primary.id }))
+  const reviewer = work.save(draft('Review both', { parentId: primary.id, dependencies: [duplicate.id] }))
+  work.organize({ workspaceId: 'personal', primaryId: primary.id, mergeIds: [duplicate.id] })
+  assert.equal(work.get(current.id).parentId, primary.id)
+  assert.deepEqual(work.get(reviewer.id).dependencies, [primary.id])
+  assert.equal(work.load().archived[0].sourceSessionId, 'original-session')
+  assert.equal(work.get(primary.id).mergedSources[0].id, duplicate.id)
+  work.organize({ workspaceId: 'personal', primaryId: primary.id, batches: [[current.id, parallel.id], [reviewer.id]] })
+  assert.deepEqual(work.get(reviewer.id).dependencies, [primary.id, current.id, parallel.id])
+  assert.throws(() => work.organize({ workspaceId: 'personal', primaryId: primary.id, batches: [[reviewer.id], [current.id]] }), /循环关联/)
+  assert.deepEqual(open().get(primary.id).customFields, { Iteration: 3, Review: true })
+})
+
+test('a workflow settling after phase remapping updates the old attempt without overwriting the current card', (t) => {
+  const { finishLinkedWorkflow, workRunOwnsCard } = require('./work-items.cjs')
+  const projects = [
+    { id: 'first', workspaceId: 'personal', customStages: [{ id: 'intake', status: 'queued' }, { id: 'next', status: 'queued' }] },
+    { id: 'second', workspaceId: 'personal', customStages: [{ id: 'new-stage', status: 'queued' }] },
+  ]
+  const { work, draft } = fixture(t, { getTeam: () => ({ workspaces: [{ id: 'personal' }], projects, agents: [], squads: [], members: [] }) })
+  const task = work.save(draft('Linked workflow', { projectId: 'first', customStageId: 'intake', summary: 'Current summary' }))
+  assert.equal(task.customStageId, 'intake')
+  const runId = 'work-flow'
+  const running = work.save({ id: task.id, status: 'running', runId, workflowRunId: runId,
+    attempts: [{ id: runId, status: 'running', startedAt: Date.now() }] }, true)
+  assert.equal(workRunOwnsCard(running, runId), true)
+  assert.equal(workRunOwnsCard({ ...running, customStageId: 'next' }, runId), false)
+  assert.equal(workRunOwnsCard({ ...running, projectId: 'second' }, runId), false)
+  assert.throws(() => work.save({ id: task.id, projectId: 'second', customStageId: 'new-stage' }), /停止|确认/)
+  const moved = work.save({ id: task.id, projectId: 'second', customStageId: 'new-stage', moveWhileRunning: true })
+  assert.equal(moved.status, 'queued')
+  assert.equal(moved.customStageId, 'new-stage')
+  const remapped = work.save({ id: task.id, projectId: 'first', customStageId: 'next' })
+  assert.equal(remapped.status, moved.status)
+  assert.notEqual(remapped.stageRevision, moved.stageRevision)
+  finishLinkedWorkflow(work, task.id, runId, 'local', { status: 'succeeded', tasks: [{ title: 'A step', resultSummary: 'Old result', sessionId: 'detached-session' }] })
+  const current = work.get(task.id)
+  assert.equal(current.status, 'queued')
+  assert.equal(current.projectId, 'first')
+  assert.equal(current.customStageId, 'next')
+  assert.equal(current.summary, 'Current summary')
+  assert.equal(current.sessionId, undefined)
+  assert.equal(current.attempts[0].status, 'succeeded')
+  assert.match(current.attempts[0].summary, /Old result/)
+})
+
+test('a native run keeps its late result in the original attempt after a move', async (t) => {
+  const { work, draft } = fixture(t)
+  const job = draft('Move while Codex runs')
+  const item = work.enqueue(job)
+  const host = { id: 'local', cwd: job.directory }
+  let complete
+  const runId = 'detached-native'
+  const execution = createTeamExecution({
+    work, workspace: { load: () => ({ hosts: [host] }) },
+    team: { load: () => ({ workspaces: [{ id: 'personal' }], projects: [], agents: [], squads: [], members: [] }) },
+    codex: { startRun(_options, emit) {
+      const completion = new Promise((resolve) => { complete = resolve })
+      queueMicrotask(() => emit({ type: 'thread', runId, sessionId: 'detached-thread' }))
+      return { id: runId, completion }
+    } },
+  })
+  const run = execution.launchWork(item.id)
+  await run.opened
+  work.save({ id: item.id, status: 'review', moveWhileRunning: true })
+  complete({ status: 'succeeded', output: 'Detached output', sessionId: 'detached-thread' })
+  await run.completion
+  const current = work.get(item.id)
+  assert.equal(current.status, 'review')
+  assert.equal(current.sessionId, undefined)
+  assert.equal(current.summary, undefined)
+  assert.equal(current.attempts[0].sessionId, 'detached-thread')
+  assert.equal(current.attempts[0].summary, 'Detached output')
+})

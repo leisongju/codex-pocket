@@ -77,3 +77,7 @@
 .knowledge-diff pre small { color: var(--subtle); margin-right: 9px; }
 .knowledge-diff .old { background: color-mix(in srgb, var(--danger) 14%, var(--panel)); }
 .knowledge-diff .new { background: color-mix(in srgb, var(--success) 14%, var(--panel)); }
+.knowledge-thread { padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.knowledge-thread-actions, .knowledge-thread form { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.knowledge-thread form input { flex: 1; min-width: 100px; }
+.knowledge-reply { margin-left: 12px; padding-left: 8px; border-left: 1px solid var(--border); }

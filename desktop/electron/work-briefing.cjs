@@ -22,7 +22,7 @@ function publicDiscussion(task, limit = 6000) {
   }).join('\n')
 }
 
-function createWorkBriefing({ item, project, parent, prerequisites, hosts, agents, extraPrompt }) {
+function createWorkBriefing({ item, project, parent, prerequisites, hosts, agents, extraPrompt, memory }) {
   const hostNames = new Map(hosts.map((host) => [host.id, host.alias || host.name || host.id]))
   const agentNames = new Map(agents.map((agent) => [agent.id, agent.name]))
   const hostLabel = (id) => hostNames.get(id) || id
@@ -60,13 +60,14 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
   const planned = item.planRequest && sessionLink(item.planRequest.sessionId, item.planRequest.hostId, item.planRequest.directory)
   return [
     item.description.startsWith(item.title.replace(/…$/, '')) ? '' : item.title, item.description,
-    section('验收要求', item.acceptance), section('项目说明', project?.description), section('项目目标', project?.goal),
+    section('验收要求', item.acceptance), section('项目说明', project?.description), section('项目目标', project?.goal), section('共享项目事实与来源', excerpt(memory, 8000)),
     section('整体目标与分工', item.planRequest?.summary), section('原始会话', origin),
     planned !== origin && section('规划会话', planned),
     parent && section('父任务', [parent.title, excerpt(parent.description, 1700), section('验收要求', excerpt(parent.acceptance, 900)),
       excerpt(parent.summary, 1200), publicDiscussion(parent, 1000)].filter(Boolean).join('\n')),
     section('阶段交接', item.stageHandoff?.instructions), section('资料与交付文件', excerpt(files(item), 8000)),
-    section('交接记录', handoffs), section('本卡已有执行结论', previous),
+    section('交接记录', handoffs),
+    section('会诊意见', (item.consultations || []).filter((entry) => entry.status === 'succeeded').slice(-6).map((entry) => entry.agentName + ' · ' + excerpt(entry.note, 300) + '\n' + excerpt(entry.output, 1000)).join('\n\n')), section('本卡已有执行结论', previous),
     item.summary !== latestSummary && section('本卡已记录的结论', excerpt(item.summary, 3200)),
     section('前置任务交付', upstream.join('\n\n')), section('本卡讨论与退回意见', publicDiscussion(item)),
     extraPrompt || item.dispatchPrompt,

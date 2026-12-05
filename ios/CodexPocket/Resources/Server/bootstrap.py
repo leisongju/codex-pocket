@@ -18,7 +18,7 @@ LEGACY_FILES = FILES - {'update_support.py', 'handoff.py'}
 # are never adopted just because they happen to be at the default path.
 LEGACY_DIGESTS = {'0349635c732296bdba883c1c3295241f0bf319199f76354769b564d9718beb55'}
 MAX_PACKAGE = 2 * 1024 * 1024
-REVISION = 2026112801
+REVISION = 2026120501
 MARKER = '# codex-pocket-managed: '
 
 

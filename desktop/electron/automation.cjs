@@ -1,8 +1,19 @@
 'use strict';
 
-const { randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
+const { createHmac, randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+
+const { CronExpressionParser } = require('cron-parser');
+
+function cronTimes(expression, timezone, after, count = 5) {
+  if (typeof expression !== 'string' || expression.trim().split(/\s+/).length !== 5) throw new Error('Cron 需要五个字段：分 时 日 月 周。');
+  try {
+    formatter(timezone);
+    const cursor = CronExpressionParser.parse(expression, { currentDate: new Date(after), tz: timezone });
+    return cursor.take(count).map(date => date.getTime());
+  } catch { throw new Error('Cron 表达式、时区或日期无效。'); }
+}
 
 const minuteMs = 60_000;
 const hourMs = 60 * minuteMs;
@@ -45,6 +56,7 @@ function fromWallTime(target, timeZone) {
 }
 
 function nextOccurrence(schedule, after) {
+  if (schedule.type === 'cron') return cronTimes(schedule.expression, schedule.timezone, after, 1)[0] ?? null;
   if (schedule.type === 'once') return schedule.at > after ? schedule.at : null;
   if (schedule.type === 'hourly') {
     const start = (Math.floor(after / minuteMs) + 1) * minuteMs;
@@ -84,6 +96,12 @@ function normalizeSchedule(schedule) {
   if (!schedule || typeof schedule !== 'object') throw new Error('请选择触发方式。');
   const { type } = schedule;
   if (type === 'manual' || type === 'webhook') return { type };
+  if (type === 'cron') {
+    const expression = requiredString(schedule.expression, 'Cron', 160);
+    const timezone = requiredString(schedule.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone, '时区');
+    cronTimes(expression, timezone, Date.now(), 1);
+    return { type, expression, timezone };
+  }
   if (type === 'once') {
     if (!Number.isSafeInteger(schedule.at) || schedule.at < 0 || schedule.at > 8_640_000_000_000_000) {
       throw new Error('请选择有效的唤醒时间。');
@@ -217,10 +235,16 @@ function workspaceEvents(workspace) {
 }
 
 function matches(automation, event) {
-  const { schedule } = automation;
+  return activeSchedules(automation).some(schedule => matchesEvent(schedule, event, automation.workspaceId));
+}
+
+function activeSchedules(rule) {
+  return rule.triggers ? rule.triggers.filter(entry => entry.enabled && !entry.consumed).map(entry => entry.schedule) : [rule.schedule];
+}
+function matchesEvent(schedule, event, workspaceId) {
   return schedule.type === event.type && (!schedule.status || schedule.status === event.status) &&
     (schedule.type !== 'work-field' || (schedule.field === event.field && schedule.value === event.fieldValue)) &&
-    automation.workspaceId === event.workspaceId &&
+    workspaceId === event.workspaceId &&
     (!schedule.workflowId || schedule.workflowId === event.workflowId) &&
     (!schedule.taskId || schedule.taskId === event.taskId) &&
     (!schedule.workId || schedule.workId === event.workId);
@@ -500,6 +524,21 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     timer.unref();
   }
 
+  function nextGroupTime(rule) {
+    rule.nextRunAt = rule.enabled ? Math.min(...rule.triggers.filter(t => t.enabled && !t.consumed && Number.isFinite(t.nextAt)).map(t => t.nextAt)) : null;
+    if (!Number.isFinite(rule.nextRunAt)) rule.nextRunAt = null;
+  }
+
+  function prepareTrigger(rule, entry, after) {
+    const schedule = entry.schedule;
+    if (schedule.type === 'work-due') {
+      const temp = { workspaceId: rule.workspaceId, schedule, armedAt: rule.armedAt };
+      updateDue(temp);
+      return temp.nextRunAt ?? null;
+    }
+    return schedule.type === 'once' ? schedule.at : nextOccurrence(schedule, after);
+  }
+
   function refresh() {
     if (closed) return;
     const at = now();
@@ -512,6 +551,21 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
         continue;
       }
       const scheduledAt = automation.nextRunAt;
+      if (automation.triggers) {
+        const due = automation.triggers.filter(t => t.enabled && !t.consumed && Number.isFinite(t.nextAt) && t.nextAt <= at);
+        for (const trigger of due) {
+          if (['once','work-due'].includes(trigger.schedule.type)) { trigger.consumed = true; trigger.nextAt = null; }
+          else trigger.nextAt = nextOccurrence(trigger.schedule, at);
+        }
+        if (due.length) {
+          const dateTrigger = due.find(t => t.schedule.type === 'work-due');
+          const source = dateTrigger && workItems.get(dateTrigger.schedule.workId);
+          queue(automation, source ? 'work-due' : 'schedule', scheduledAt, source && workEvent(source, 'work-due', scheduledAt));
+        }
+        nextGroupTime(automation);
+        changed = true;
+        continue;
+      }
       const isDueDate = automation.schedule.type === 'work-due';
       if (automation.schedule.type === 'once' || isDueDate) deactivate(automation);
       else automation.nextRunAt = nextOccurrence(automation.schedule, at);
@@ -543,8 +597,10 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
         queue(automation, event.type, event.time ?? now(), event);
         changed = true;
         if (!(automation.repeatEvents ?? automation.kind !== 'wake')) {
-          deactivate(automation);
-          break;
+          if (automation.triggers) {
+            for (const t of automation.triggers) if (t.enabled && matchesEvent(t.schedule, event, automation.workspaceId)) t.consumed = true;
+            nextGroupTime(automation);
+          } else { deactivate(automation); break; }
         }
       }
       automation.seenEvents = [...seen].slice(-1500);
@@ -588,7 +644,14 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     }
     if (observeSubtasks([...list, ...hiddenWork.values()], events)) changed = true;
     for (const rule of state.automations) {
-      if (rule.enabled && rule.schedule.type === 'work-due' && updateDue(rule)) changed = true;
+      if (!rule.enabled) continue;
+      if (rule.triggers) {
+        for (const entry of rule.triggers) if (entry.enabled && !entry.consumed && entry.schedule.type === 'work-due') {
+          const next = prepareTrigger(rule, entry, now());
+          if (next !== entry.nextAt) { entry.nextAt = next; changed = true; }
+        }
+        nextGroupTime(rule);
+      } else if (rule.schedule.type === 'work-due' && updateDue(rule)) changed = true;
     }
     const updatedRuns = reconcileWorkRuns(list);
     if (applyEvents(events) || changed || updatedRuns) publish();
@@ -613,8 +676,8 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   }
 
   function observeSubtasks(items, events) {
-    const parentIds = new Set(state.automations.filter((rule) => rule.enabled && rule.schedule.type === 'subtasks-completion')
-      .map((rule) => rule.schedule.workId));
+    const parentIds = new Set(state.automations.filter(rule => rule.enabled).flatMap(activeSchedules)
+      .filter(schedule => schedule.type === 'subtasks-completion').map(schedule => schedule.workId));
     if (!parentIds.size) return false;
     const children = new Map();
     for (const item of items) {
@@ -699,6 +762,12 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     const kind = input.kind === 'wake' ? 'wake' : 'automation';
     const schedule = normalizeSchedule(input.schedule);
     const action = normalizeAction(input.action, kind);
+    if (input.triggers !== undefined && (!Array.isArray(input.triggers) || !input.triggers.length || input.triggers.length > 30)) throw new Error('每条规则支持 1 至 30 个触发器。');
+    const triggers = input.triggers?.map(entry => ({ schedule: normalizeSchedule(entry.schedule), enabled: entry.enabled !== false }));
+    if (triggers && new Set(triggers.map(t => JSON.stringify(t.schedule))).size !== triggers.length) throw new Error('请移除重复触发条件。');
+    if (triggers && input.runner === 'ssh') throw new Error('组合触发器在桌面调度。');
+    const hasWebhook = (triggers || [{schedule}]).some(t => t.schedule.type === 'webhook');
+
     const enabled = input.enabled !== false;
     const at = now();
     const workspaceId = input.workspaceId || existing?.workspaceId || 'personal';
@@ -710,16 +779,24 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       execution: input.execution === 'task' ? 'task' : 'run',
       ...(typeof input.repeatEvents === 'boolean' ? { repeatEvents: input.repeatEvents } : {}),
       ...(input.runner === 'ssh' ? { runner: 'ssh' } : {}),
-      ...optional(input, ['projectId', 'agentId', 'description']),
+      ...optional(input, ['projectId', 'agentId', 'squadId', 'description']),
       createdAt: existing?.createdAt ?? at, updatedAt: at,
       ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
       armedAt: rearmed ? at : existing.armedAt,
       nextRunAt: !enabled ? null : rearmed ? schedule.type === 'once' ? schedule.at : nextOccurrence(schedule, at) : existing.nextRunAt,
       seenEvents: rearmed ? [] : existing.seenEvents || [],
-      ...(schedule.type === 'webhook' ? { webhookToken: existing?.webhookToken || randomBytes(32).toString('base64url') } : {}),
-      ...(schedule.type === 'webhook' && input.webhookFilter ? { webhookFilter: webhookFilter(input.webhookFilter) } : {}),
+      ...(hasWebhook && input.publicWebhook ? { publicWebhook: true } : {}),
+      ...(hasWebhook ? { webhookToken: existing?.webhookToken || randomBytes(32).toString('base64url') } : {}),
+      ...(hasWebhook && input.webhookFilter ? { webhookFilter: webhookFilter(input.webhookFilter) } : {}),
     };
-    if (enabled && schedule.type === 'work-due') updateDue(automation);
+    if (triggers) {
+      automation.triggers = triggers.map(entry => {
+        const old = existing?.triggers?.find(t => JSON.stringify(t.schedule) === JSON.stringify(entry.schedule));
+        if (old && existing.enabled && old.enabled === entry.enabled) return { ...old };
+        return { ...entry, nextAt: entry.enabled ? prepareTrigger(automation, entry, at) : null };
+      });
+      nextGroupTime(automation);
+    } else if (enabled && schedule.type === 'work-due') updateDue(automation);
     if (rearmed) {
       automation.seenEvents = workspaceEvents(currentWorkspace()).filter((event) => matches(automation, event)).map(({ key }) => key);
     }
@@ -766,7 +843,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     }
     if (existing) state.automations.splice(state.automations.indexOf(existing), 1, automation);
     else state.automations.push(automation);
-    if (schedule.type === 'subtasks-completion') observeSubtasks([...workItems.values(), ...hiddenWork.values()], []);
+    if (activeSchedules(automation).some(s => s.type === 'subtasks-completion')) observeSubtasks([...workItems.values(), ...hiddenWork.values()], []);
     publish();
     refresh();
     return load();
@@ -873,13 +950,17 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
 
   function triggerWebhook(id, token, details = {}) {
     if (closed) throw new Error('自动化已关闭。');
-    const automation = state.automations.find((value) => value.id === id && value.schedule.type === 'webhook');
+    const automation = state.automations.find((value) => value.id === id && (value.triggers || [{schedule: value.schedule}]).some(t => t.schedule.type === 'webhook'));
     const secret = automation?.webhookToken;
-    if (typeof token !== 'string' || !secret || Buffer.byteLength(token) !== Buffer.byteLength(secret) ||
-        !timingSafeEqual(Buffer.from(token), Buffer.from(secret))) {
+    const expected = secret && (details.external
+      ? 'sha256=' + createHmac('sha256', secret).update(details.rawBody || Buffer.alloc(0)).digest('hex') : secret);
+    const received = details.external ? details.signature : token;
+    if (typeof received !== 'string' || !expected || Buffer.byteLength(received) !== Buffer.byteLength(expected) ||
+        !timingSafeEqual(Buffer.from(received), Buffer.from(expected))) {
       throw Object.assign(new Error('Webhook 无效。'), { code: 'UNAUTHORIZED' });
     }
-    if (!automation.enabled) {
+    if (details.external && !automation.publicWebhook) throw Object.assign(new Error('未开启外部 Webhook。'), { code: 'UNAUTHORIZED' });
+    if (!automation.enabled || !activeSchedules(automation).some(s => s.type === 'webhook')) {
       deliver(automation, details, undefined, true);
       throw Object.assign(new Error('自动化已暂停。'), { code: 'DISABLED' });
     }
@@ -891,7 +972,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     const original = state.deliveries.find(({ id }) => id === deliveryId);
     if (!original || original.status !== 'accepted') throw new Error('只能重放已接收的投递。');
     const rule = get(original.automationId);
-    if (!rule.enabled || rule.schedule.type !== 'webhook') throw new Error('请先启用对应的 Webhook 规则。');
+    if (!rule.enabled || !activeSchedules(rule).some(s => s.type === 'webhook')) throw new Error('请先启用对应的 Webhook 规则。');
     return deliver(rule, original, original.id);
   }
 
@@ -922,4 +1003,4 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   return { load, observeWork, observeWorkspace, refresh, refreshRemote, remove, runNow, save, shutdown, triggerWebhook, replayWebhook };
 }
 
-module.exports = { createAutomationScheduler, nextOccurrence, normalizeSchedule };
+module.exports = { cronTimes, createAutomationScheduler, nextOccurrence, normalizeSchedule };

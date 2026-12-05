@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
-import { BookOpen, ChevronRight, ClipboardList, FileText, Folder, History, MessageSquare, Pencil, Plus, RefreshCw, Save, Search, X } from 'lucide-react'
+import { BookOpen, ChevronRight, ClipboardList, FileText, Folder, History, MessageSquare, Pencil, FolderInput, Trash2, Plus, RefreshCw, Save, Search, X } from 'lucide-react'
+import { KnowledgeThread } from './KnowledgeThread'
 import { pocket } from './desktop'
-import type { ArtifactSource, KnowledgeCatalog, KnowledgeDoc, KnowledgeNote, KnowledgePath, KnowledgeVersion, LocalProject, WorkItem } from './desktop'
+import type { ArtifactSource, KnowledgeCatalog, KnowledgeDoc, KnowledgeNote, KnowledgePath, KnowledgeVersion, LocalProject, TeamAgent, WorkItem } from './desktop'
 import { Markdown } from './Sessions'
 import { Dialog, errorText } from './components'
 import { artifactDirectory } from './artifactPaths'
@@ -9,12 +10,15 @@ import { artifactSources, createArtifactSource, prefetchArtifacts } from './sess
 import './KnowledgeScreen.css'
 
 interface Props {
+  target?: KnowledgePath & {key: number}
+  agents: TeamAgent[]
+  onWork: (id: string) => void
   projects: LocalProject[]
   projectId?: string
   workItems: WorkItem[]
   onProject: (id: string) => void
-  onUseInChat: (doc: KnowledgeDoc) => void
-  onUseInTask: (doc: KnowledgeDoc, project: LocalProject) => void
+  onUseInChat: (doc: KnowledgeDoc, path: KnowledgePath) => void
+  onUseInTask: (doc: KnowledgeDoc, path: KnowledgePath, project: LocalProject) => void
   onOpenFile: (source: ArtifactSource, gallery: ArtifactSource[]) => void
 }
 type Entry = KnowledgeCatalog['files'][number]
@@ -39,13 +43,24 @@ function makeTree(entries: Entry[]) {
   return root
 }
 
-function FileTree({ branch, selected, onOpen }: { branch: Branch; selected?: string; onOpen: (relative: string) => void }) {
+const fileMime = 'application/x-pocket-knowledge-file'
+function FileTree({ branch, selected, onOpen, prefix = '', onMove }: {
+  branch: Branch; selected?: string; onOpen: (relative: string) => void
+  prefix?: string; onMove: (source: string, destination: string) => void
+}) {
   return <div className="knowledge-tree-list">
     {[...branch.children.values()].map((child) => <details key={child.name} open>
-      <summary><ChevronRight size={12} /><Folder size={14} />{child.name}</summary>
-      <FileTree branch={child} selected={selected} onOpen={onOpen} />
+      <summary onDragOver={e => { if (e.dataTransfer.types.includes(fileMime)) e.preventDefault() }}
+        onDrop={e => {
+          const source = e.dataTransfer.getData(fileMime)
+          if (!source) return
+          e.preventDefault()
+          onMove(source, prefix + child.name + '/' + source.split('/').at(-1))
+        }}><ChevronRight size={12} /><Folder size={14} />{child.name}</summary>
+      <FileTree branch={child} selected={selected} onOpen={onOpen} prefix={prefix + child.name + '/'} onMove={onMove} />
     </details>)}
     {branch.files.map((entry) => <button key={entry.relative} aria-current={entry.relative === selected}
+      draggable onDragStart={e => { e.dataTransfer.setData(fileMime, entry.relative); e.dataTransfer.effectAllowed = 'move' }}
       title={entry.relative} onClick={() => onOpen(entry.relative)}>
       <FileText size={14} /><span>{entry.relative.split('/').at(-1)}{entry.snippet && <small>{entry.snippet}</small>}</span>
     </button>)}
@@ -77,7 +92,7 @@ function VersionDiff({ old, current }: { old: string; current: string }) {
   </div>
 }
 
-export function KnowledgeScreen({ projects, projectId, workItems, onProject, onUseInChat, onUseInTask, onOpenFile }: Props) {
+export function KnowledgeScreen({ target, agents, onWork, projects, projectId, workItems, onProject, onUseInChat, onUseInTask, onOpenFile }: Props) {
   const project = projects.find(({ id }) => id === projectId) || projects[0]
   const [location, setLocation] = useState('library')
   const [query, setQuery] = useState('')
@@ -91,6 +106,8 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
   const [loading, setLoading] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const [saving, setSaving] = useState(false)
+  const [operation, setOperation] = useState<{ action: 'move' | 'delete'; source: KnowledgeDoc; target: string }>()
+  const [notice, setNotice] = useState('')
   const [creating, setCreating] = useState(false)
   const [newPath, setNewPath] = useState('')
   const [createError, setCreateError] = useState('')
@@ -102,6 +119,17 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
   const [noting, setNoting] = useState(false)
   const [taskTarget, setTaskTarget] = useState<string>()
   const [taskError, setTaskError] = useState('')
+
+  useEffect(() => {
+    if (target && target.projectId === project?.id) {
+      setLocation(target.location)
+      let current = true
+      setRelative(target.relative)
+      setMode('read')
+      void pocket.locateKnowledge(target).then(path => { if (current) setRelative(path.relative) }).catch(cause => { if (current) setError(errorText(cause)) })
+      return () => { current = false }
+    }
+  }, [target, project?.id])
 
   const selectedLocation = location === 'main' && !project?.directory || location.startsWith('alt:') &&
     !project?.environments?.[Number(location.slice(4))] ? 'library' : location
@@ -220,6 +248,35 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
     finally { setSaving(false) }
   }
 
+  async function organize(file: string, target: string, action: 'move' | 'delete') {
+    if (saving) return
+    setError('')
+    if (drafts.has(JSON.stringify({ ...scope, relative: file }))) {
+      setError('请先保存这份资料的草稿。')
+      return
+    }
+    try {
+      const source = doc?.relative === file ? doc : await pocket.readKnowledge({ ...scope, relative: file })
+      setCreateError('')
+      setOperation({ source, action, target })
+    } catch (cause) { setError(errorText(cause)) }
+  }
+
+  async function applyOperation() {
+    if (saving || !operation) return
+    const { source, action } = operation
+    const target = operation.target.trim()
+    setSaving(true)
+    try {
+      const { warnings } = await pocket.manageKnowledge({ ...scope, relative: source.relative, revision: source.revision, action, target })
+      setOperation(undefined)
+      if (relative === source.relative || action === 'move') openDocument(action === 'move' ? target : '')
+      setRefresh(v => v + 1)
+      setNotice(warnings.join(' · '))
+    } catch (cause) { setCreateError(errorText(cause)) }
+    finally { setSaving(false) }
+  }
+
   async function compare(entry: KnowledgeVersion) {
     setSaving(true)
     setError('')
@@ -285,7 +342,7 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
         </div>
         <div className="knowledge-tree">
           {catalogError ? <p className="knowledge-error" role="alert">{catalogError}</p> : catalog.files.length ?
-            <FileTree branch={tree} selected={relative} onOpen={(path) => { if (!saving) openDocument(path) }} /> :
+            <FileTree branch={tree} onMove={(source,target) => void organize(source,target,'move')} selected={relative} onOpen={(path) => { if (!saving) openDocument(path) }} /> :
             <p className="knowledge-note">{query ? '没有匹配资料' : '暂无 Markdown 文件'}</p>}
           {catalog.truncated && <p className="knowledge-note">目录较大，当前仅索引部分文件</p>}
         </div>
@@ -294,7 +351,9 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
         {relative && <header className="knowledge-title"><FileText size={17} /><h3 title={relative}>{relative}</h3>
           {changed && <small>草稿</small>}
           {doc && <div className="knowledge-actions">
-            <button className="icon-button" title="引用到会话" aria-label="引用到会话" onClick={() => onUseInChat(doc)}><MessageSquare size={16} /></button>
+            <button className="icon-button" title="移动或重命名" aria-label="移动或重命名" disabled={saving} onClick={() => void organize(relative, relative, 'move')}><FolderInput size={16} /></button>
+            <button className="icon-button" title="删除资料" aria-label="删除资料" disabled={saving} onClick={() => void organize(relative, '', 'delete')}><Trash2 size={16} /></button>
+            <button className="icon-button" title="引用到会话" aria-label="引用到会话" onClick={() => onUseInChat(doc, documentPath)}><MessageSquare size={16} /></button>
             <button className="icon-button" title="引用到任务" aria-label="引用到任务" onClick={() => {
               setTaskError('')
               setTaskTarget('')
@@ -306,6 +365,7 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
             <button className="button primary compact" disabled={!changed || saving} onClick={() => void save()}><Save size={14} />保存</button>
           </div>}
         </header>}
+        {notice && <p className="knowledge-note" role="status">{notice}</p>}
         {error && <p className="knowledge-error" role="alert">{error}</p>}
         {doc && changed && drafts.get(draftKey)?.revision !== doc.revision && <div className="knowledge-conflict">
           <p role="status">磁盘版本已更新，草稿仍在。可以对照两份内容后继续编辑。</p>
@@ -337,10 +397,12 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
                 if (source) onOpenFile(source, related.filter((entry) => entry.kind === 'image'))
               }} />
             </article>}
-        {doc && mode !== 'history' && <details className="knowledge-notes" open={noting || undefined}>
+        {doc && mode !== 'history' && <details className="knowledge-notes" key={draftKey}>
           <summary>批注 {notes.length || ''}</summary>
-          {[...notes].sort((a, b) => b.at - a.at).map((note) => <div key={note.id}><small>{new Date(note.at).toLocaleString()}{note.revision !== doc.revision ? ' · 旧版本' : ''}</small>
-            {note.quote && <blockquote>{note.quote}</blockquote>}<p>{note.text}</p></div>)}
+          {[...notes].sort((a, b) => b.at - a.at).map(note => <KnowledgeThread key={note.id}
+            note={note} path={documentPath} revision={doc.revision} onWork={onWork}
+            agents={agents.filter(agent => !agent.archivedAt && agent.workspaceId === project.workspaceId && (!agent.projectId || agent.projectId === project.id))}
+            onChange={value => setNotes(prior => prior.map(entry => entry.id === value.id ? value : entry))} />)}
           {!noting ? <button className="button secondary compact" disabled={saving || changed} onClick={() => setNoting(true)}><Plus size={14} />新建批注</button> :
             <form onSubmit={(event) => { event.preventDefault(); void addNote() }}>
               {quote && <blockquote>{quote} <button type="button" className="icon-button" aria-label="清除选段" onClick={() => setQuote('')}><X size={13} /></button></blockquote>}
@@ -351,6 +413,15 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
         </details>}
       </section>
     </div>
+    {operation && <Dialog title={operation.action === 'move' ? '移动或重命名资料' : '删除资料'} onClose={() => { if (!saving) setOperation(undefined) }}>
+      <form className="form" onSubmit={e => { e.preventDefault(); void applyOperation() }}>
+        {operation.action === 'move' ? <label>新的相对路径<input autoFocus required value={operation.target}
+          onChange={e => setOperation({ ...operation, target:e.target.value })} /></label> : <p>确定删除「{operation.source.relative}」？</p>}
+        {createError && <p className="knowledge-error" role="alert">{createError}</p>}
+        <div className="form-actions"><button type="button" className="button secondary" disabled={saving} onClick={() => setOperation(undefined)}>取消</button>
+          <button className="button primary" disabled={saving || (operation.action === 'move' && (!operation.target.trim() || operation.target.trim() === operation.source.relative))}>
+            {operation.action === 'move' ? '移动并更新引用' : '删除资料'}</button></div>
+      </form></Dialog>}
     {creating && <Dialog title="新建 Markdown" onClose={() => { if (!saving) setCreating(false) }}><form className="form"
       onSubmit={(event) => { event.preventDefault(); void create() }}>
       <label>资料路径<input value={newPath} onChange={(event) => setNewPath(event.target.value)} placeholder="例如 交接/上下文.md" autoFocus required /></label>
@@ -365,7 +436,7 @@ export function KnowledgeScreen({ projects, projectId, workItems, onProject, onU
       </select></label>
       {taskError && <p className="knowledge-error" role="alert">{taskError}</p>}
       <div className="form-actions">
-        <button type="button" className="button secondary" disabled={saving} onClick={() => { setTaskTarget(undefined); onUseInTask(doc, project) }}>新建任务</button>
+        <button type="button" className="button secondary" disabled={saving} onClick={() => { setTaskTarget(undefined); onUseInTask(doc, documentPath, project) }}>新建任务</button>
         <button className="button primary" disabled={saving || !taskTarget}>添加引用</button>
       </div>
     </form></Dialog>}

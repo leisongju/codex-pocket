@@ -108,6 +108,19 @@ def run(request):
     existing = read_document(filename)
     if action == "read":
         return existing
+    if action in ("delete", "move"):
+        if not existing or existing["revision"] != request.get("revision"):
+            raise ValueError("资料已在其他位置修改。")
+        if action == "move":
+            dest = resolve_file(root, request["target"], create=True)
+            with open(dest, "xb") as output:
+                output.write(existing["text"].encode("utf-8"))
+            os.chmod(dest, os.stat(filename, follow_symlinks=False).st_mode & 0o777)
+            if read_document(filename)["revision"] != existing["revision"]:
+                os.unlink(dest)
+                raise ValueError("移动期间源文件有修改。")
+        os.unlink(filename)
+        return True
     if action != "save":
         raise ValueError("资料操作无效。")
     if (existing["revision"] if existing else None) != request["revision"]:

@@ -16,6 +16,7 @@ struct HomeView: View {
     @State private var newChat = false
     @State private var disconnect = false
     @State private var showAllProjects = false
+    @State private var showProjectBoard = false
     var filtered: [ThreadSummary] {
         let hidden = Set(model.hiddenThreads)
         return model.threads.filter {
@@ -119,6 +120,9 @@ struct HomeView: View {
                 }
             }
             Section {
+                if !model.demo {
+                    Button("项目看板", systemImage: "list.bullet.rectangle") { showProjectBoard = true }
+                }
                 NavigationLink { PanesView() } label: { Label("终端辅助", systemImage: "terminal") }
                 Button(role: .destructive) { disconnect = true } label: {
                     Label(model.demo ? "退出演示" : "断开当前服务器", systemImage: "network.slash")
@@ -139,6 +143,13 @@ struct HomeView: View {
             }
         }
         .refreshable { await model.refreshCatalogIfNeeded(force: true) }
+        .sheet(isPresented: $showProjectBoard) {
+            ProjectBoardSheet(initialDirectory: model.selectedProject.isEmpty ? model.projectPaths.first ?? "" : model.selectedProject) { task, session in
+                model.openBoardSession(session, title: task.title)
+                showProjectBoard = false
+                withAnimation { compactColumn = .detail; columns = .detailOnly }
+            }
+        }
     }
 
     @ViewBuilder private var detail: some View {
@@ -472,6 +483,148 @@ private struct SidebarChatStatus: View {
             } else {
                 Color.clear
             }
+        }
+    }
+}
+
+struct PocketBoardSnapshot: Decodable {
+    struct Session: Decodable {
+        let id: String
+        let directory: String
+    }
+    struct Card: Decodable, Identifiable {
+        let id: String
+        let number: String
+        let title: String
+        let status: String
+        let description: String
+        let session: Session?
+    }
+    let project: String
+    let updatedAt: Date
+    let tasks: [Card]
+
+    static func decode(_ file: Data) throws -> Self {
+        let marker = "<!-- codex-pocket-board:v1 "
+        guard file.count <= 1_048_576,
+              let firstLine = String(data: file, encoding: .utf8)?.split(separator: "\n", maxSplits: 1).first,
+              firstLine.hasPrefix(marker), firstLine.hasSuffix(" -->") else {
+            throw PocketError("此文件不是可读取的 Codex Pocket 看板快照。")
+        }
+        var encoded = firstLine.dropFirst(marker.count).dropLast(4)
+            .replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        encoded += String(repeating: "=", count: (4 - encoded.count % 4) % 4)
+        guard let data = Data(base64Encoded: encoded) else { throw PocketError("看板快照已损坏。") }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer().decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: value) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            guard let date = formatter.date(from: value) else { throw PocketError("看板快照日期无效。") }
+            return date
+        }
+        return try decoder.decode(Self.self, from: data)
+    }
+}
+
+private struct ProjectBoardSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var directory: String
+    @State private var snapshot: PocketBoardSnapshot?
+    @State private var statusFilter = ""
+    @State private var failure: String?
+    @State private var loading = false
+    @State private var cached = false
+    @State private var openedDirectory = ""
+    let onOpen: (PocketBoardSnapshot.Card, PocketBoardSnapshot.Session) -> Void
+
+    init(initialDirectory: String, onOpen: @escaping (PocketBoardSnapshot.Card, PocketBoardSnapshot.Session) -> Void) {
+        _directory = State(initialValue: initialDirectory)
+        self.onOpen = onOpen
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("SSH 项目目录") {
+                    if !model.projectPaths.isEmpty {
+                        Menu("选择项目") {
+                            ForEach(model.projectPaths, id: \.self) { path in
+                                Button(model.projectName(path)) {
+                                    directory = path
+                                    Task { await load() }
+                                }.disabled(loading)
+                            }
+                        }
+                    }
+                    TextField("/path/to/project", text: $directory)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .accessibilityLabel("SSH 项目绝对路径")
+                    Button("读取看板") { Task { await load() } }
+                        .disabled(loading || !directory.hasPrefix("/"))
+                    if loading { ProgressView("读取项目快照…") }
+                    if let failure { Text(failure).foregroundStyle(.secondary) }
+                    if cached { Label("正在查看本地缓存", systemImage: "internaldrive") }
+                }
+                if let snapshot, openedDirectory == directory {
+                    Section {
+                        Text(snapshot.updatedAt, format: .dateTime.year().month().day().hour().minute()).foregroundStyle(.secondary)
+                        Picker("任务状态", selection: $statusFilter) {
+                            Text("全部").tag("")
+                            ForEach(Set(snapshot.tasks.map(\.status)).sorted(), id: \.self) { Text($0).tag($0) }
+                        }
+                    } header: { Text(snapshot.project) } footer: { Text("只读快照由桌面手动共享。") }
+                    ForEach(snapshot.tasks.filter { statusFilter.isEmpty || $0.status == statusFilter }) { task in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(task.number + " · " + task.status).font(.caption).foregroundStyle(.secondary)
+                            Text(task.title).font(.headline)
+                            if !task.description.isEmpty { Text(task.description).font(.callout) }
+                            if let session = task.session,
+                               session.id.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil,
+                               session.directory.hasPrefix("/") {
+                                Button("打开执行会话", systemImage: "bubble.left") { onOpen(task, session) }
+                                    .buttonStyle(.borderless)
+                            }
+                        }.padding(.vertical, 4)
+                    }
+                }
+            }
+            .navigationTitle("项目看板")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+            .task { if directory.hasPrefix("/") { await load() } }
+            .refreshable { await load() }
+        }
+    }
+
+    private func load() async {
+        guard !loading, directory.hasPrefix("/") else { return }
+        let target = directory
+        loading = true
+        failure = nil
+        cached = false
+        statusFilter = ""
+        defer { loading = false }
+        do {
+            let next = try await model.loadProjectBoard(directory: target, refresh: true)
+            guard !Task.isCancelled, directory == target else { return }
+            snapshot = next
+            openedDirectory = target
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, directory == target else { return }
+            let url = URL(fileURLWithPath: target, isDirectory: true).appendingPathComponent("codex-pocket-board.md")
+            let scope = model.documentScope(thread: "project-board")
+            if let file = await DocumentCache.shared.cached(scope: scope, source: url.absoluteString),
+               let data = try? Data(contentsOf: file.url), let stored = try? PocketBoardSnapshot.decode(data) {
+                snapshot = stored
+                openedDirectory = target
+                cached = true
+            }
+            failure = "无法读取当前快照。" + error.localizedDescription
         }
     }
 }

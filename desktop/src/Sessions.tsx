@@ -1,3 +1,5 @@
+import { openKnowledgeEvent, resolveKnowledgeHref } from './knowledgeReference'
+import { KnowledgeMention } from './KnowledgeMention'
 import {
   Archive, ArchiveRestore, ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, LoaderCircle, MessageSquare,
@@ -20,6 +22,7 @@ import 'katex/dist/katex.min.css'
 import './Sessions.css'
 
 type Thread = {
+  titleState?: 'synced' | 'preview'
   id: string; title: string; cwd?: string; updatedAt?: number | string; status?: unknown
   canAcceptDirectInput?: boolean; access?: 'shared' | 'owned' | 'queueOnly'
   contextUsage?: ContextUsage | null
@@ -37,10 +40,11 @@ export type Request = { id: string; method: string; params: Record<string, unkno
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
 type Run = {
   id: string; threadId?: string; status: RunStatus; messages: Message[]; requests: Request[]
-  prompt?: Message; turnId?: string | null; confirmedIds?: Set<string>; pendingNew?: boolean; error?: string
+  prompt?: Message; previousSessionId?: string; continuity?: string; turnId?: string | null; confirmedIds?: Set<string>; pendingNew?: boolean; error?: string
 }
 type Event = {
   runId?: string | null; sessionId?: string | null; host?: string | null; type: string; thread?: Thread
+  continuity?: string; previousSessionId?: string
   item?: Record<string, unknown>; itemId?: string; text?: string; delta?: string | boolean; final?: boolean
   status?: RunStatus; error?: string; output?: string; id?: string | number; method?: string
   params?: Record<string, unknown>; phase?: string
@@ -51,11 +55,17 @@ type FilePreview = { name: string; path: string; mime: string; text?: string; da
 type FileSource = { path: string; cwd: string; host?: string }
 type DownloadState = Parameters<Parameters<typeof pocket.onDownload>[0]>[0]
 type Attachment = { name: string; source: string }
+type StoppedDraft = { id: string; text: string; attachments: Attachment[]; skills: SkillReference[]; references?: string[] }
+type SessionReference = { id: string; label: string; text: string }
+type ScrollPosition = { row?: string; offset: number; pages: number }
+
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
 type SessionsProps = {
   host: HostProfile
   agent?: TeamAgent
+  references?: SessionReference[]
+  wakes?: (threadId: string, directory: string) => React.ReactNode
   workContext?: ChatWorkContext
   externalDraft?: { id: string; text: string }
   onExternalDraftApplied?: (id: string) => void
@@ -76,6 +86,7 @@ type SessionsProps = {
   onCatalogNew?: () => void
   onToggleSidebar?: () => void
   onCreateWork?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
+  onSaveAgent?: (request: { title: string; text: string; directory: string }) => void
   onPlanWork?: (request: { text: string; directory: string; threadId?: string }) => void
   onCreateWorkflow?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
 }
@@ -209,7 +220,7 @@ function sessionScope(host: HostProfile, paneId?: string) {
   return JSON.stringify(paneId ? [host.id, host.alias || '', paneId] : [host.id, host.alias || ''])
 }
 
-type SessionPreference = 'drafts' | 'selection' | 'directory' | 'draft-inputs'
+type SessionPreference = 'drafts' | 'selection' | 'directory' | 'draft-inputs' | 'positions' | 'stopped' | 'references'
 
 function storageKey(scope: string, name: SessionPreference) {
   return 'codex-pocket.desktop.' + name + '.' + scope
@@ -221,6 +232,11 @@ function readPreference(scope: string, name: SessionPreference) {
 
 function writePreference(scope: string, name: SessionPreference, value: string) {
   try { window.localStorage.setItem(storageKey(scope, name), value); return true } catch { return false }
+}
+
+function readStored<T>(scope: string, name: SessionPreference, fallback: T): T {
+  try { return JSON.parse(readPreference(scope, name) || 'null') ?? fallback }
+  catch { return fallback }
 }
 
 function savedDraftInputs(scope: string): { attachments?: Record<string, Attachment[]>; skills?: Record<string, SkillReference[]> } {
@@ -395,7 +411,8 @@ function TranscriptClock({ timestamp, label }: { timestamp?: number | null; labe
 }
 
 function updateRun(previous: Run, event: Event): Run {
-  const run = { ...previous, threadId: event.sessionId || event.thread?.id || previous.threadId, turnId: event.turnId || previous.turnId }
+  const run = { ...previous, threadId: event.sessionId || event.thread?.id || previous.threadId, turnId: event.turnId || previous.turnId,
+    previousSessionId: event.previousSessionId || previous.previousSessionId, continuity: event.continuity || previous.continuity }
   const time: MessageTime = {
     turnId: run.turnId, startedAt: itemTime(event.startedAt), completedAt: itemTime(event.completedAt),
     turnStartedAt: event.turnStartedAt, turnCompletedAt: event.turnCompletedAt,
@@ -470,7 +487,9 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
   openReference.current = openFile
   const canOpenFile = !!openFile
   const components = useMemo<Components>(() => ({
-    a: ({ children, href }) => href && localPath(href) && canOpenFile
+    a: ({ children, href }) => resolveKnowledgeHref(href)
+      ? <a href="#" onClick={event => { event.preventDefault(); window.dispatchEvent(new CustomEvent(openKnowledgeEvent, { detail: resolveKnowledgeHref(href) })) }}>{children}</a>
+      : href && localPath(href) && canOpenFile
       ? <a href="#" onClick={event => { event.preventDefault(); openReference.current?.(href) }}>{children}</a>
       : <a href={href} target="_blank" rel="noreferrer" onClick={href && /^https?:\/\//i.test(href) ? event => {
         event.preventDefault()
@@ -499,7 +518,7 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
 
   return <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
     rehypePlugins={[[rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
-    urlTransform={(url, key) => (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
+    urlTransform={(url, key) => key === 'href' && resolveKnowledgeHref(url) ? url : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
     components={components}>{text}</ReactMarkdown>
 }
 
@@ -625,8 +644,8 @@ export default function Sessions(props: SessionsProps) {
 }
 
 function HostSessions({
-  host, agent, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onCreateWorkflow,
+  host, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
+  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
   const scope = sessionScope(host, paneId)
@@ -665,6 +684,12 @@ function HostSessions({
   const [cursor, setCursor] = useState<string | null>(null)
   const [artifactCursor, setArtifactCursor] = useState<string>()
   const [catalogBusy, setCatalogBusy] = useState(false)
+  const [showReferences, setShowReferences] = useState(false)
+  const [referenceQuery, setReferenceQuery] = useState('')
+  const [referenceIds, setReferenceIds] = useState(() => readStored<Record<string, string[]>>(scope, 'references', {}))
+  const [stoppedDrafts, setStoppedDrafts] = useState(() => readStored<Record<string, StoppedDraft[]>>(scope, 'stopped', {}))
+  const [hasCachedHistory, setHasCachedHistory] = useState(false)
+  const [connectionError, setConnectionError] = useState('')
   const [historyBusy, setHistoryBusy] = useState(false)
   const [catalogError, setCatalogError] = useState('')
   const [chatError, setChatError] = useState('')
@@ -675,13 +700,14 @@ function HostSessions({
   const [launching, setLaunching] = useState(false)
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [queuePending, setQueuePending] = useState<string>()
+  const [interruptTarget, setInterruptTarget] = useState<{ threadId: string; turnId: string; item: QueueItem }>()
   const [goal, setGoal] = useState<Goal | null>(null)
   const [goalBusy, setGoalBusy] = useState(false)
   const [goalDirectory, setGoalDirectory] = useState('')
   const [menu, setMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ thread: Thread; x: number; y: number } | null>(null)
   const [threadTarget, setThreadTarget] = useState<Thread | null>(null)
-  const [dialog, setDialog] = useState<'directory' | 'goal' | 'clear-goal' | 'rename' | 'archive' | 'delete' | 'image' | 'cache' | null>(null)
+  const [dialog, setDialog] = useState<'directory' | 'goal' | 'clear-goal' | 'rename' | 'archive' | 'delete' | 'image' | 'cache' | 'clear-queue' | null>(null)
   const [cacheUsage, setCacheUsage] = useState<{ current?: CacheUsage; all?: CacheUsage }>({})
   const [clearAll, setClearAll] = useState(false)
   const [dialogInput, setDialogInput] = useState('')
@@ -693,7 +719,7 @@ function HostSessions({
   const [savingFile, setSavingFile] = useState(false)
   const [download, setDownload] = useState<DownloadState | null>(null)
   const [listOpen, setListOpen] = useState(defaultListOpen)
-  const [atBottom, setAtBottom] = useState(true)
+  const [atBottom, setAtBottom] = useState(() => !readStored<Record<string, ScrollPosition>>(scope, 'positions', {})[selectedId])
   const catalogViewKey = 'pocket.chat.catalog-view:' + host.id
   const [listView, setListView] = useState<CatalogView>(() => window.sessionStorage.getItem(catalogViewKey) === 'archived' ? 'archived' : 'threads')
   const [dictation, setDictation] = useState<Dictation | null>(null)
@@ -711,6 +737,12 @@ function HostSessions({
   const historyGeneration = useRef(0)
   const readGeneration = useRef(0)
   const olderLoaded = useRef(false)
+  const pagesLoaded = useRef(0)
+  const readPositions = useRef(readStored<Record<string, ScrollPosition>>(scope, 'positions', {}))
+  const pendingPosition = useRef<ScrollPosition | undefined>(readPositions.current[selectedId])
+  const submitted = useRef(new Map<string, StoppedDraft>())
+  const stopped = useRef(new Set<string>())
+  const errorRow = useRef<HTMLDetailsElement>(null)
   const olderLoading = useRef(false)
   const olderAnchor = useRef<HistoryAnchor | null>(null)
   const consumedCursors = useRef(new Set<string>())
@@ -728,6 +760,8 @@ function HostSessions({
   const cwd = thread?.cwd || directory
   const draftKey = selectedId || 'new'
   const draft = drafts[draftKey] || ''
+  const chosenReferences = (referenceIds[draftKey] || []).flatMap((id) => references.find((entry) => entry.id === id) || [])
+  const recoverable = stoppedDrafts[draftKey]?.[0]
   const attached = attachments[draftKey] || []
   const images = attached.map(item => item.source)
   const skills = draftSkills[draftKey] || []
@@ -747,6 +781,7 @@ function HostSessions({
     : run.pendingNew && !run.threadId), [runs, selectedId])
   const running = openRuns.find(run => run.status === 'running')
   const externalActive = isActive(thread?.status)
+  const currentTurnId = running?.turnId || thread?.activeTurnId
   const busy = !!running || launching || externalActive
   const queueOnly = thread?.access === 'queueOnly'
   const canControl = thread?.canAcceptDirectInput !== false && !queueOnly
@@ -754,9 +789,9 @@ function HostSessions({
   const compactBusy = compacting === selectedId
   const canTune = canControl && !busy && !updatingSettings && !compactBusy
   const canCompact = !!selectedId && canTune
-  const canSubmit = thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
+  const canSubmit = !connectionError && thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
     (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length)
-  const hasDraft = !!draft.trim() || !!images.length || !!skills.length
+  const hasDraft = !!draft.trim() || !!images.length || !!skills.length || !!chosenReferences.length
   const offersQueue = !!selectedId && (busy || queueOnly)
   const requests = [...new Map([
     ...nativeRequests.filter(event => (event.host || undefined) === alias && event.sessionId === selectedId && event.id && event.method)
@@ -765,6 +800,17 @@ function HostSessions({
   ].map(request => [request.id, request])).values()]
   const latestRunError = openRuns.at(-1)?.error
   const allMessages = useMemo(() => openRuns.reduce(mergeRunMessages, history), [history, openRuns])
+  const latestResponse = !busy && allMessages.at(-1)?.role === 'assistant' && allMessages.at(-1)?.phase !== 'commentary' ? allMessages.at(-1) : undefined
+  const suggestions = useMemo(() => {
+    if (!latestResponse?.text) return []
+    const text = latestResponse.text
+    const nextSection = text.split(/^(?:#{1,6}\s*)?(?:\*\*)?(?:下一步|后续建议|Next steps?|Suggested follow-ups?)(?:\*\*)?[:：]?\s*$/im)[1]
+    const actions = nextSection?.split(/^#{1,6}\s+/m)[0].split('\n').flatMap((line) => {
+      const action = /^\s*(?:[-*+]|\d+[.)、])\s+(.{4,110})$/.exec(line)?.[1]
+      return action ? [action.replaceAll('**', '').trim()] : []
+    }) || []
+    return [...new Set(actions)].slice(0, 3)
+  }, [latestResponse])
   const transcriptRows = useMemo(() => timelineRows(allMessages), [allMessages])
   const { sourceFor, gallery } = useSessionArtifacts({
     messages: allMessages, cwd, host: alias, cacheHost: host.id, id: selectedId || undefined, olderCursor: artifactCursor,
@@ -824,12 +870,15 @@ function HostSessions({
         if (reconciled) setRuns({ ...runBook.current })
       }
       setSelectedThread(result.thread)
+      if (!older) setHasCachedHistory(fromCache)
+      if (!fromCache) setConnectionError('')
       if (!fromCache && !older && result.nextCursor) {
         setArtifactCursor(previous => previous || result.nextCursor || undefined)
       }
       if (older) {
         if (transcript.current && !olderAnchor.current) olderAnchor.current = captureHistoryAnchor(transcript.current)
         olderLoaded.current = true
+        pagesLoaded.current += 1
         consumedCursors.current.add(older)
         const nextCursor = result.nextCursor
         setCursor(nextCursor && !consumedCursors.current.has(nextCursor) ? nextCursor : null)
@@ -868,7 +917,11 @@ function HostSessions({
       }
     } catch (error) {
       await cached
-      if (currentRead()) setChatError(errorText(error) + (hydrated ? ' · 当前显示本地缓存。' : ''))
+      if (currentRead()) {
+        setHasCachedHistory(hydrated || olderLoaded.current)
+        if (alias && !older) setConnectionError(errorText(error))
+        else setChatError(errorText(error))
+      }
     } finally {
       if (generation === historyGeneration.current && read === readGeneration.current) {
         olderLoading.current = false
@@ -887,6 +940,10 @@ function HostSessions({
     selection.current = id
     historyGeneration.current += 1
     olderLoaded.current = false
+    pagesLoaded.current = 0
+    pendingPosition.current = readPositions.current[id]
+    setConnectionError('')
+    setHasCachedHistory(false)
     olderLoading.current = false
     olderAnchor.current = null
     consumedCursors.current.clear()
@@ -903,7 +960,7 @@ function HostSessions({
     setAttachMenu(false)
     setContextMenu(null)
     setGoal(null)
-    setAtBottom(true)
+    setAtBottom(!pendingPosition.current)
   }, [])
 
   useEffect(() => { if (openThreadId) select(openThreadId) }, [openThreadId, openRequestId, select])
@@ -1110,8 +1167,8 @@ function HostSessions({
         const id = incoming.sessionId
         const name = incoming.params?.threadName ?? incoming.params?.name
         if (typeof name === 'string' && name.trim()) {
-          setThreads(items => items.map(item => item.id === id ? { ...item, title: name } : item))
-          setSelectedThread(item => item?.id === id ? { ...item, title: name } : item)
+          setThreads(items => items.map(item => item.id === id ? { ...item, title: name, titleState: 'synced' } : item))
+          setSelectedThread(item => item?.id === id ? { ...item, title: name, titleState: 'synced' } : item)
         }
         setCatalogVersion(value => value + 1)
       }
@@ -1154,12 +1211,33 @@ function HostSessions({
     earlyEvents.current.delete(id)
     saveRun(run)
     if (run.pendingNew && run.threadId && !selection.current) select(run.threadId)
-    if (incoming.type === 'thread') setCatalogVersion(value => value + 1)
+    if (incoming.type === 'thread') {
+      setCatalogVersion(value => value + 1)
+      if (incoming.previousSessionId && run.threadId && (known?.prompt || submitted.current.has(run.id)) &&
+          incoming.previousSessionId === selection.current) {
+        select(run.threadId)
+        if (incoming.continuity) setNotice(incoming.continuity)
+      }
+    }
     if (run.status !== 'running' && incoming.type === 'status') {
+      const original = submitted.current.get(run.id)
+      const requested = stopped.current.delete(run.id)
+      if (original && requested && run.status === 'canceled' && !run.messages.some((message) => message.role === 'assistant' && message.text.trim())) {
+        const key = run.threadId || 'new'
+        setStoppedDrafts((old) => ({ ...old, [key]: [...(old[key] || []), original] }))
+      }
+      submitted.current.delete(run.id)
       setCatalogVersion(value => value + 1)
       if (run.threadId && selection.current === run.threadId) void refreshHistory(run.threadId)
     }
   }), [alias, observeThread, refreshHistory, refreshQueue, saveRun, select])
+
+  useEffect(() => { writePreference(scope, 'stopped', JSON.stringify(stoppedDrafts)) }, [scope, stoppedDrafts])
+  useEffect(() => { writePreference(scope, 'references', JSON.stringify(referenceIds)) }, [scope, referenceIds])
+  useEffect(() => {
+    if (!recoverable || draft || attached.length || skills.length || chosenReferences.length) return
+    restoreStopped(recoverable)
+  }, [recoverable, draft, attached.length, skills.length, chosenReferences.length, draftKey])
 
   useLayoutEffect(() => {
     const anchor = olderAnchor.current
@@ -1174,8 +1252,24 @@ function HostSessions({
     }
   }, [history])
 
+  useLayoutEffect(() => {
+    const saved = pendingPosition.current
+    const view = transcript.current
+    if (!saved || !view || !view.clientHeight || historyBusy || !allMessages.length) return
+    const row = [...view.querySelectorAll<HTMLElement>('[data-session-row]')].find((element) => element.dataset.sessionRow === saved.row)
+    if (!row && cursor && pagesLoaded.current < Math.min(40, saved.pages + 5)) {
+      if (automaticCursor.current === cursor) return
+      automaticCursor.current = cursor
+      void refreshHistory(selectedId, cursor)
+      return
+    }
+    pendingPosition.current = undefined
+    if (row) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - saved.offset
+    else view.scrollTop = Math.min(saved.offset, view.scrollHeight)
+  }, [allMessages, cursor, historyBusy, refreshHistory, selectedId])
+
   useEffect(() => {
-    if (atBottom && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
+    if (atBottom && !pendingPosition.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
   }, [atBottom, allMessages.length, allMessages.at(-1)?.text, requests.length, selectedId])
 
   function launchNew() {
@@ -1285,10 +1379,20 @@ function HostSessions({
     })
   }
 
-  async function submit(event?: FormEvent, mode: 'queue' | 'steer' = 'queue') {
+  function saveConversationAsAgent(seed?: string) {
+    if (!onSaveAgent) return
+    const excerpts = allMessages.filter((message) => ['user', 'assistant'].includes(message.role) && message.text.trim())
+      .slice(-12).map((message) => (message.role === 'user' ? '用户：' : 'Codex：') + message.text.trim().slice(0, 1600))
+    onSaveAgent({ title: thread?.title || '会话智能体', directory: cwd,
+      text: [seed || draft.trim(), excerpts.length ? '参考本次会话中已经明确的任务、约定与交付要求：\n\n' + excerpts.join('\n\n') : '']
+        .filter(Boolean).join('\n\n').slice(0, 24000) })
+  }
+
+  async function submit(event?: FormEvent, mode: 'queue' | 'steer' = 'queue', suggestedText?: string) {
     event?.preventDefault()
-    const prompt = draft.trim()
-    const command = /^\/([a-z][a-z\d-]*)(?:\s+([\s\S]*))?$/i.exec(prompt)
+    const draftText = (suggestedText ?? draft).trim()
+    const prompt = [draftText, ...chosenReferences.map(({ text }) => text)].filter(Boolean).join('\n\n')
+    const command = /^\/([a-z][a-z\d-]*)(?:\s+([\s\S]*))?$/i.exec(draftText)
     const name = command?.[1].toLowerCase()
     if (name === 'task' && onCreateWork) {
       await createWorkFromDraft(command?.[2] || '', true)
@@ -1298,6 +1402,7 @@ function HostSessions({
       onPlanWork({ text: command?.[2] || '', directory: cwd, threadId: selection.current || undefined })
       return
     }
+    if (name === 'agent' && onSaveAgent) { saveConversationAsAgent(command?.[2]); return }
     if (name === 'workflow' && onCreateWorkflow) {
       await createWorkflow(command?.[2] || '', true)
       return
@@ -1307,14 +1412,14 @@ function HostSessions({
       else if (await compact()) setDrafts(previous => previous[draftKey] === draft ? { ...previous, [draftKey]: '' } : previous)
       return
     }
-    if (!canSubmit || !hasDraft) return
+    if (!canSubmit || (!hasDraft && !suggestedText) || mode === 'steer' && (images.length || skills.length)) return
     if (name === 'goal') {
       openGoal(command?.[2] || goal?.objective || '')
       return
     }
     if (command) {
       if (name === 'help') setDraft('')
-      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task、/tasks 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容 和 /compact。')
+      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task、/tasks、/agent 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容 和 /compact。')
       return
     }
     if (!cwd && !selectedId) { openDialog('directory', directory); return }
@@ -1324,8 +1429,9 @@ function HostSessions({
     const promptItem: Message = { id: 'draft-' + crypto.randomUUID(), role: 'user', text: prompt,
       images: images.map(source => ({ source, kind: source.startsWith('data:') ? 'url' : 'local' })) }
     const clearSubmitted = () => {
-      setDrafts(old => ({ ...old, [draftKey]: old[draftKey] === draft ? '' : old[draftKey] || '' }))
+      if (!suggestedText) setDrafts(old => ({ ...old, [draftKey]: old[draftKey] === draft ? '' : old[draftKey] || '' }))
       setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(item => !images.includes(item.source)) }))
+      setReferenceIds(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter((id) => !chosenReferences.some((item) => item.id === id)) }))
       setDraftSkills(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => !skills.some((skill) => skill.path === item.path)) }))
       for (const [editId, entry] of pendingEdits.current) {
         if (entry.key !== draftKey) continue
@@ -1346,6 +1452,8 @@ function HostSessions({
       }
       const nextSettings = idOnStart ? {} : { model: model || undefined, effort: effort || undefined, tier: tier || undefined }
       const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images, skills, agentId: agent?.id, workContext })
+      submitted.current.set(result.id, { id: result.id, text: draftText, attachments: attached, skills,
+        references: chosenReferences.map(({ id }) => id) })
       const known = runBook.current[result.id]
       const initial: Run = {
         ...(known || { id: result.id, status: 'running', messages: [], requests: [] }), threadId: known?.threadId || idOnStart || undefined,
@@ -1355,7 +1463,10 @@ function HostSessions({
       earlyEvents.current.delete(result.id)
       saveRun(run)
       clearSubmitted()
-      if (!idOnStart && run.threadId && !selection.current) select(run.threadId)
+      if (run.threadId && run.previousSessionId && run.previousSessionId === selection.current) {
+        select(run.threadId)
+        if (run.continuity) setNotice(run.continuity)
+      } else if (!idOnStart && run.threadId && !selection.current) select(run.threadId)
       setAtBottom(true)
     } catch (error) {
       setChatError(errorText(error))
@@ -1576,6 +1687,27 @@ function HostSessions({
     setDialogError('')
     try {
       const input = dialogInput.trim()
+      if (dialog === 'clear-queue' && selectedId && canControl) {
+        const pending: QueueItem[] = []
+        const cursors = new Set<string>()
+        let after: string | undefined
+        do {
+          const page = await pocket.listQueue({ id: selectedId, host: alias, limit: 100, cursor: after })
+          pending.push(...page.items)
+          if (!page.nextCursor || cursors.has(page.nextCursor)) break
+          cursors.add(page.nextCursor)
+          after = page.nextCursor
+        } while (after)
+        let failed = 0
+        for (const item of new Map(pending.map((item) => [item.id, item])).values()) {
+          if (item.uncertain && !item.editable) continue
+          try { await pocket.deleteQueued({ id: selectedId, host: alias, queuedSubmissionId: item.id }) }
+          catch { failed += 1 }
+        }
+        await refreshQueue(selectedId)
+        if (failed) throw new Error(`${failed} 条消息暂未移除，请检查更新后的队列。`)
+        setNotice('已清除待发送消息。')
+      }
       if (dialog === 'directory') { selectDirectory(input); setFilterProject(false) }
       if (dialog === 'image') {
         if (!input.startsWith('/')) { setDialogError('请输入远程主机上的绝对路径。'); return }
@@ -1603,8 +1735,8 @@ function HostSessions({
       if (dialog === 'rename' && threadTarget) {
         const id = threadTarget.id
         await pocket.renameThread({ id, host: alias, title: input })
-        setThreads(items => items.map(item => item.id === id ? { ...item, title: input } : item))
-        if (id === selection.current) setSelectedThread(current => ({ ...(current?.id === id ? current : threadTarget), title: input }))
+        setThreads(items => items.map(item => item.id === id ? { ...item, title: input, titleState: 'synced' } : item))
+        if (id === selection.current) setSelectedThread(current => ({ ...(current?.id === id ? current : threadTarget), title: input, titleState: 'synced' }))
         setCatalogVersion(value => value + 1)
       }
       if ((dialog === 'archive' || dialog === 'delete') && threadTarget) {
@@ -1645,9 +1777,47 @@ function HostSessions({
 
   const projectPaths = [...new Set(threads.map(item => item.cwd).filter((path): path is string => !!path))]
   const stop = () => {
+    if (running) stopped.current.add(running.id)
     const result = running ? pocket.cancelRun(running.id) : selectedId && externalActive ? pocket.cancelThread({ id: selectedId, host: alias }) : null
-    if (result) void result.catch(error => setChatError(errorText(error)))
+    if (result) void result.then((accepted) => {
+      if (!accepted && running) stopped.current.delete(running.id)
+    }).catch((error) => {
+      if (running) stopped.current.delete(running.id)
+      setChatError(errorText(error))
+    })
   }
+
+  async function interruptForQueueHead() {
+    if (!interruptTarget || !canControl || queuePending || selectedId !== interruptTarget.threadId) return
+    const target = interruptTarget
+    setQueuePending(target.item.id)
+    setDialogError('')
+    const runningId = running?.turnId === target.turnId ? running.id : undefined
+    if (runningId) stopped.current.add(runningId)
+    try {
+      const response = await pocket.interruptAndStartQueued({ host: alias, id: target.threadId, expectedTurnId: target.turnId, queuedSubmissionId: target.item.id })
+      setNotice(response.note || (response.status === 'started' ? '当前轮次已停止，Codex 已开始处理队首消息。' : '队首消息已离开队列。'))
+      setInterruptTarget(undefined)
+    } catch (error) {
+      if (runningId) stopped.current.delete(runningId)
+      setDialogError(errorText(error))
+      await refreshQueue(target.threadId)
+    } finally {
+      setQueuePending(undefined)
+      void refreshQueue(target.threadId)
+      void refreshHistory(target.threadId)
+    }
+  }
+
+  function restoreStopped(entry: StoppedDraft) {
+    setDrafts(old => ({ ...old, [draftKey]: [old[draftKey], entry.text].filter(Boolean).join('\n\n') }))
+    setAttachments(old => ({ ...old, [draftKey]: [...(old[draftKey] || []), ...entry.attachments].filter((item, index, list) => list.findIndex(({ source }) => item.source === source) === index) }))
+    setDraftSkills(old => ({ ...old, [draftKey]: [...(old[draftKey] || []), ...entry.skills].filter((item, index, list) => list.findIndex(({ path }) => item.path === path) === index) }))
+    setReferenceIds(old => ({ ...old, [draftKey]: [...new Set([...(old[draftKey] || []), ...(entry.references || [])])] }))
+    setStoppedDrafts(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(({ id }) => id !== entry.id) }))
+    composer.current?.focus()
+  }
+
   async function editQueueItem(item: QueueItem) {
     if (!selectedId || queuePending || item.uncertain && !item.editable) return
     const id = selectedId
@@ -1706,7 +1876,7 @@ function HostSessions({
   const title = thread?.title || (selectedId ? 'Codex 会话' : '新建会话')
   const dialogTitle = dialog === 'directory' ? '工作目录' : dialog === 'goal' ? '设置目标' :
     dialog === 'clear-goal' ? '清除目标' : dialog === 'archive' ? '归档会话' : dialog === 'delete' ? '删除会话' :
-      dialog === 'image' ? '添加远程图片' : dialog === 'cache' ? '缓存管理' : '重命名会话'
+      dialog === 'clear-queue' ? '清空待发送消息' : dialog === 'image' ? '添加远程图片' : dialog === 'cache' ? '缓存管理' : '重命名会话'
 
   const catalogVisible = externalCatalog ? sidebarHidden !== true : listOpen
   const catalog = <aside className="session-list" id={listId} aria-label="会话列表" onKeyDown={event => {
@@ -1729,7 +1899,7 @@ function HostSessions({
           onClick={() => { selectDirectory(path); setFilterProject(true); chooseCatalog('threads') }}><Folder size={15} /><span>{shortPath(path)}</span><ChevronRight size={13} /></button>)
           : <>
             {listView !== 'archived' && filterProject && <button type="button" className="session-project-filter" onClick={() => setFilterProject(false)} title="清除项目筛选"><Folder size={12} /> <span>{shortPath(directory)}</span> <X size={12} /></button>}
-            {threads.map(item => <button type="button" className={`session-thread ${item.id === selectedId ? 'selected' : ''}`} title={item.title} key={item.id}
+            {threads.map(item => <button type="button" className={`session-thread ${item.id === selectedId ? 'selected' : ''}`} title={item.title + (item.titleState === 'preview' ? ' · 暂用标题' : item.titleState === 'synced' ? ' · 已同步至 Codex' : '')} key={item.id}
               aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)} onContextMenu={event => showThreadActions(event, item)}
               draggable={externalCatalog} onDragStart={event => {
                 event.dataTransfer.effectAllowed = 'copy'
@@ -1781,6 +1951,7 @@ function HostSessions({
           aria-controls={!externalCatalog || catalogTarget ? listId : undefined} aria-expanded={catalogVisible}
           onClick={() => externalCatalog ? onToggleSidebar?.() : setListOpen(value => !value)}><PanelLeft size={16} /></button>}
         <div className="session-header-text"><h1>{title}</h1>
+          {thread?.titleState && <small className="session-title-state">{thread.titleState === 'preview' ? '暂用标题' : '已同步至 Codex'}</small>}
           <button type="button" title={cwd || '选择工作目录'} className="session-directory" disabled={!!selectedId}
             onClick={() => openDialog('directory', directory)}><Folder size={13} /><span>{cwd || '选择工作目录'}</span>{!selectedId && <ChevronDown size={12} />}</button>
         </div>
@@ -1818,7 +1989,14 @@ function HostSessions({
         onScroll={event => {
           const view = event.currentTarget
           if (view.scrollTop > 1) automaticCursor.current = null
-          setAtBottom(view.scrollHeight - view.scrollTop - view.clientHeight < 56)
+          const bottom = view.scrollHeight - view.scrollTop - view.clientHeight < 56
+          setAtBottom(bottom)
+          if (!selectedId || pendingPosition.current || !view.clientHeight) return
+          const viewport = view.getBoundingClientRect()
+          const anchor = [...view.querySelectorAll<HTMLElement>('[data-session-row]')].find((row) => row.getBoundingClientRect().bottom > viewport.top)
+          if (bottom) delete readPositions.current[selectedId]
+          else readPositions.current[selectedId] = { row: anchor?.dataset.sessionRow, offset: anchor ? anchor.getBoundingClientRect().top - viewport.top : view.scrollTop, pages: pagesLoaded.current }
+          writePreference(scope, 'positions', JSON.stringify(readPositions.current))
         }}
         onWheel={event => {
           if (event.ctrlKey || event.metaKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
@@ -1839,14 +2017,14 @@ function HostSessions({
               {!selectedId && !cwd && <button type="button" className="session-quiet" onClick={() => openDialog('directory', directory)}><FolderOpen size={15} /> 选择工作目录</button>}
             </div>)}
           {transcriptRows.map(row => {
-            if (row.kind === 'turn') return <div className="session-turn-separator" key={row.id}>
+            if (row.kind === 'turn') return <div className="session-turn-separator" key={row.id} data-session-row={row.id}>
               <span>{row.label}</span><TranscriptClock timestamp={row.time} label={row.label} />
             </div>
             if (row.kind === 'activities') return <ActivityGroup key={row.id} messages={row.messages} openFile={path => void inspectFile(path)} />
             const message = row.message
             if (message.role === 'activity') return <ActivityCard key={row.id} message={message} openFile={path => void inspectFile(path)} />
             const user = message.role === 'user'
-            return <article className={`session-message session-message-${message.role}`} key={message.id}>
+            return <article className={`session-message session-message-${message.role}`} key={message.id} data-session-row={row.id}>
               {!user && <div className="session-message-author">
                 <div><Bot size={15} /></div><strong>Codex</strong>{message.phase === 'commentary' && <small>进度</small>}
                 <TranscriptClock timestamp={message.completedAt ?? message.startedAt} label={message.completedAt ? '回复完成' : '回复开始'} />
@@ -1863,23 +2041,58 @@ function HostSessions({
             const run = Object.values(runBook.current).find(item => item.requests.some(entry => entry.id === request.id))
             if (run) saveRun({ ...run, requests: run.requests.filter(item => item.id !== request.id) })
           }} />)}
-          {busy && <div className="session-working"><LoaderCircle size={15} className="session-spin" /> Codex 正在处理</div>}
+          {suggestions.length > 0 && <div className="session-suggested-actions" aria-label="回复建议的后续操作">{suggestions.map((action) =>
+            <button type="button" className="session-quiet" key={action} disabled={!canSubmit}
+              title="点击发送，Shift 点击先编辑" onClick={(event) => {
+                const text = '请继续处理这一步：' + action
+                if (event.shiftKey || hasDraft) {
+                  setDraft([draft, text].filter(Boolean).join('\n\n'))
+                  composer.current?.focus()
+                } else void submit(undefined, 'queue', text)
+              }}>{action}</button>)}</div>}
+          {busy && <div className="session-working"><LoaderCircle size={15} className="session-spin" /> {requests.length ? 'Codex 等待你的输入' : 'Codex 正在处理'}</div>}
+          {latestRunError && <button className="session-inline-link" type="button" onClick={() => { if (errorRow.current) { errorRow.current.open = true; errorRow.current.scrollIntoView({ block: 'nearest' }) } }}>查看执行错误</button>}
         </div>
       </div>
       {!atBottom && allMessages.length > 0 && <button type="button" className="session-to-bottom" title="回到最新消息" aria-label="回到最新消息" onClick={() => setAtBottom(true)}><ArrowDown size={16} /></button>}
       <div className="session-composer-area">
-        {(chatError || latestRunError) && <div className="session-error" role="alert"><CircleAlert size={15} /><span>{chatError || latestRunError}</span><button className="session-icon-button" type="button" aria-label="关闭错误"
+        {selectedId && wakes?.(selectedId, cwd)}
+        {(hasCachedHistory || connectionError || offersQueue) && <div className="session-connection-state" role="status">
+          {hasCachedHistory && <span>正在查看本地缓存</span>}
+          {connectionError && <span title={connectionError}>SSH 会话暂不可用，草稿会保留 <button className="session-inline-link" type="button" onClick={() => void refreshHistory(selectedId)}>重试</button></span>}
+          {offersQueue && <span>{queueOnly ? '可加入远端队列' : 'Codex 正忙，可排队'}</span>}
+        </div>}
+        {recoverable && <div className="session-error session-notice" role="status">
+          <span>尚未收到回复的消息可以恢复，当前草稿会保留。</span>
+          <button className="session-inline-link" type="button" onClick={() => restoreStopped(recoverable)}>合并到草稿</button>
+        </div>}
+        {latestRunError && <details className="session-run-error" ref={errorRow}>
+          <summary><CircleAlert size={14} /> 本轮执行失败</summary><pre>{latestRunError}</pre>
+        </details>}
+        {chatError && <div className="session-error" role="alert"><CircleAlert size={15} /><span>{chatError}</span><button className="session-icon-button" type="button" aria-label="关闭错误"
           onClick={() => { setChatError(''); const latest = openRuns.at(-1); if (latest?.error) saveRun({ ...latest, error: undefined }) }}><X size={14} /></button></div>}
         {notice && <div className="session-error session-notice" role="status"><Info size={15} /><span>{notice}</span><button className="session-icon-button" type="button" aria-label="关闭提示" onClick={() => setNotice('')}><X size={14} /></button></div>}
         {download && savingFile && !preview && !previewSource && !previewError && <DownloadProgress transfer={download} cancel={cancelDownload} />}
         {queue.length > 0 && <details className="session-queue">
           <summary><ListPlus size={14} /> 待处理消息 <strong>{queue.length}</strong></summary>
+          {canControl && <div className="session-queue-tools">
+            <small>排队等待当前轮次结束，立即引导会将纯文字送入当前轮次。</small>
+            <button type="button" className="session-inline-link" disabled={!!queuePending || !queue.some((item) => !item.uncertain || item.editable)}
+              onClick={() => openDialog('clear-queue', '')}>清空队列</button>
+            {busy && host.id !== 'demo' && queue[0] && !queue[0].uncertain && <button type="button" className="session-inline-link"
+              disabled={!currentTurnId || !!queuePending || !!connectionError}
+              onClick={() => {
+                if (!selectedId || !currentTurnId) return
+                setDialogError('')
+                setInterruptTarget({ threadId: selectedId, turnId: currentTurnId, item: queue[0] })
+              }}>停止本轮并执行队首</button>}
+          </div>}
           <div>{queue.map(item => <div key={item.id} className="session-queue-row">
             <span title={item.text}>{item.text || `${item.attachmentCount} 张图片`}</span>
             <div className="session-queue-actions">
               {item.uncertain && !item.editable ? <small role="status">发送待核对</small> : !item.uncertain && canControl && <button type="button" className="session-inline-link"
                 disabled={!!queuePending || updatingSettings || compactBusy} onClick={() => void updateQueued(item, true)}>
-                {busy ? '立即引导' : '立即开始'}
+                {busy ? '引导本轮' : '立即开始'}
               </button>}
               {(item.editable || !item.uncertain && canControl) && <button type="button" className="session-inline-link"
                 disabled={!!queuePending} onClick={() => void editQueueItem(item)}>{item.editable ? '恢复草稿' : '编辑'}</button>}
@@ -1910,6 +2123,10 @@ function HostSessions({
             {agent.starters.map((starter) => <button className="session-quiet" type="button" key={starter.label}
               title={starter.prompt} onClick={() => { setDraft([draft, starter.prompt].filter(Boolean).join('\n\n')); composer.current?.focus() }}>{starter.label}</button>)}
           </div>}
+          {!!chosenReferences.length && <div className="session-attachments">{chosenReferences.map((reference) => <span key={reference.id} title={reference.text}>
+            <FileText size={13} />{reference.label}<button className="session-icon-button" type="button" aria-label={'移除 ' + reference.label}
+              onClick={() => setReferenceIds((previous) => ({ ...previous, [draftKey]: (previous[draftKey] || []).filter((id) => id !== reference.id) }))}><X size={13} /></button>
+          </span>)}</div>}
           {!!skills.length && <div className="session-attachments">{skills.map((skill) => <span key={skill.path} title={skill.path}>
             <FileText size={13} /> {skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
               onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => item.path !== skill.path) }))}><X size={13} /></button></span>)}</div>}
@@ -1921,6 +2138,7 @@ function HostSessions({
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
             }} />
+          <KnowledgeMention value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />
           <div className="session-composer-controls">
             <div className="session-attach-anchor">
               <button type="button" className="session-icon-button" title="添加图片" aria-label="添加图片" aria-expanded={alias ? attachMenu : undefined}
@@ -1932,11 +2150,15 @@ function HostSessions({
             </div>
             <button type="button" className="session-icon-button" title="添加 Skill" aria-label="添加 Skill"
               disabled={queueOnly || !canControl} onClick={() => { setSkillQuery(''); setSkillOpen(true) }}><Layers3 size={16} /></button>
+            {references.length > 0 && <button className="session-icon-button" type="button" title="附上项目或任务资料" aria-label="附上项目或任务资料"
+              disabled={thread?.canAcceptDirectInput === false} onClick={() => { setReferenceQuery(''); setShowReferences(true) }}><ClipboardPlus size={16} /></button>}
             <button type="button" className={`session-icon-button ${dictation ? 'session-recording' : ''}`} title="听写" aria-label="听写" disabled={!!dictation} onClick={() => void startVoice()}><Mic size={17} /></button>
             <button type="button" className={`session-goal-button ${goal?.status === 'active' ? 'active' : ''}`}
               title="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /> Goal</button>
             {onCreateWork && <button type="button" className="session-task-button" title="创建任务" aria-label="创建任务"
               disabled={workComposerBusy} onClick={openWorkComposer}><ClipboardPlus size={15} /><span>创建任务</span></button>}
+            {onSaveAgent && <button type="button" className="session-task-button" title="从这次聊天保存为常驻 Agent"
+              disabled={!selectedId && !draft.trim()} onClick={() => saveConversationAsAgent()}>存为 Agent</button>}
             {onCreateWorkflow && <button type="button" className="session-icon-button" title="从草稿拟工作流" aria-label="从草稿拟工作流"
               disabled={workComposerBusy || !draft.trim()} onClick={() => { const command = /^\/workflow\s+([\s\S]+)$/i.exec(draft.trim()); void createWorkflow(command?.[1] || draft.trim(), !!command) }}><GitBranch size={15} /></button>}
             <span className="session-composer-divider" />
@@ -1972,12 +2194,26 @@ function HostSessions({
               {offersQueue && <button type="submit" className="session-send session-send-label session-queue-send"
                 title="排队发送，沿用当前会话设置" aria-label="排队发送" disabled={!canSubmit || !hasDraft}>排队</button>}
               {offersQueue && !queueOnly && <button type="button" className="session-send session-send-label"
-                title="将草稿加入当前 Codex 轮次" disabled={!canSubmit || !hasDraft} onClick={() => void submit(undefined, 'steer')}>立即引导</button>}
+                title="把纯文字发送给正在执行的 Codex，含图片或技能的消息可排队" disabled={!canSubmit || !hasDraft || !!images.length || !!skills.length} onClick={() => void submit(undefined, 'steer')}>立即引导</button>}
               {!offersQueue && !busy && <button className="session-send" type="submit" title="发送" aria-label="发送"
                 disabled={!canSubmit || !hasDraft}><ArrowUp size={18} /></button>}
             </div>
           </div>
         </form>
+        {showReferences && <Dialog title="引用项目或任务" onClose={() => setShowReferences(false)}>
+          <div className="form-stack session-reference-picker">
+            <input autoFocus aria-label="筛选可引用的项目或任务" placeholder="筛选项目或任务" value={referenceQuery} onChange={(event) => setReferenceQuery(event.target.value)} />
+            {references.filter(({ label }) => label.toLowerCase().includes(referenceQuery.trim().toLowerCase())).slice(0, 30).map((reference) => {
+              const chosen = referenceIds[draftKey]?.includes(reference.id)
+              return <details key={reference.id}>
+                <summary>{reference.label}</summary><pre>{reference.text}</pre>
+                <button className="button secondary compact" type="button" disabled={chosen} onClick={() =>
+                  setReferenceIds((previous) => ({ ...previous, [draftKey]: [...(previous[draftKey] || []), reference.id] }))}>{chosen ? '已引用' : '附上这段内容'}</button>
+              </details>
+            })}
+            <button className="button primary compact" type="button" onClick={() => setShowReferences(false)}>完成</button>
+          </div>
+        </Dialog>}
         {skillOpen && <Dialog title="添加 Codex Skill" onClose={() => setSkillOpen(false)}>
           <div className="form-stack session-skill-picker">
             <input type="search" autoFocus placeholder="搜索 Skill" aria-label="搜索 Skill" value={skillQuery}
@@ -2002,6 +2238,18 @@ function HostSessions({
         <div className="session-composer-footer"><span><Terminal size={12} /> {host.id === 'demo' ? '离线演示' : alias ? 'SSH · Codex CLI' : '本机 · Codex CLI'}</span><span><Command size={11} /> Enter 发送，Shift + Enter 换行</span></div>
       </div>
     </main>
+    {interruptTarget && <Dialog title="停止本轮并执行队首" onClose={() => { if (!queuePending) setInterruptTarget(undefined) }}>
+      <div className="form-stack">
+        <p>Codex 会停止当前轮次，并尝试开始处理这条已排队的消息。</p>
+        <blockquote>{interruptTarget.item.text || `含 ${interruptTarget.item.attachmentCount} 个附件的消息`}</blockquote>
+        {dialogError && <p role="alert">{dialogError}</p>}
+        <div className="form-actions">
+          <button type="button" className="button secondary" disabled={!!queuePending} onClick={() => setInterruptTarget(undefined)}>取消</button>
+          <button type="button" className="button primary" disabled={!!queuePending || selectedId !== interruptTarget.threadId}
+            onClick={() => void interruptForQueueHead()}>{queuePending ? '正在确认执行状态…' : '确认停止并执行'}</button>
+        </div>
+      </div>
+    </Dialog>}
     {dialog && <div className="session-dialog-overlay" onMouseDown={event => { if (event.target === event.currentTarget && !dialogBusy) setDialog(null) }}>
       <form className="session-dialog" role="dialog" aria-modal="true" aria-label={dialogTitle}
         onSubmit={event => void submitDialog(event)} onKeyDown={event => { if (event.key === 'Escape' && !dialogBusy) setDialog(null) }}>
@@ -2021,6 +2269,7 @@ function HostSessions({
           </section>}
         </div> : dialog === 'archive' ? <p>将「{threadTarget?.title}」移到归档，可在会话侧栏恢复。</p>
           : dialog === 'delete' ? <p>永久删除「{threadTarget?.title}」及其 Codex 子会话和聊天记录。删除后无法恢复。</p>
+          : dialog === 'clear-queue' ? <p>移除这段会话中所有待发送消息。当前轮次继续运行，发送结果待核对的记录会保留。</p>
           : dialog === 'clear-goal' ? <p>清除此会话的目标并停止后续目标推进。</p> : dialog === 'goal'
           ? <>
               {goal && <p>{[goalLabels[goal.status] || goal.status, goal.tokensUsed == null ? '' : `${goal.tokensUsed.toLocaleString('zh-CN')} Token`,
@@ -2041,8 +2290,8 @@ function HostSessions({
         <footer><button type="button" className="session-quiet" autoFocus={dialog === 'archive' || dialog === 'delete'}
           disabled={dialogBusy} onClick={() => setDialog(null)}>{dialog === 'cache' ? '完成' : '取消'}</button>
           {dialog !== 'cache' && <button type="submit" className={'session-primary' + (dialog === 'delete' ? ' session-danger' : '')}
-            disabled={dialogBusy || (!['archive', 'delete', 'clear-goal'].includes(dialog) && !dialogInput.trim())}>
-            {dialog === 'archive' ? '归档' : dialog === 'delete' ? '永久删除' : dialog === 'clear-goal' ? '清除' : dialog === 'goal' && !goal ? '创建并启用目标' : '保存'}
+            disabled={dialogBusy || (!['archive', 'delete', 'clear-goal', 'clear-queue'].includes(dialog) && !dialogInput.trim())}>
+            {dialog === 'archive' ? '归档' : dialog === 'delete' ? '永久删除' : dialog === 'clear-queue' ? '清空队列' : dialog === 'clear-goal' ? '清除' : dialog === 'goal' && !goal ? '创建并启用目标' : '保存'}
           </button>}</footer>
       </form>
     </div>}

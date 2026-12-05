@@ -6,6 +6,7 @@ const { promisify } = require('node:util')
 const { runSshScript } = require('../runtime/codex-transport.cjs')
 const execFileAsync = promisify(execFile)
 
+const { movedLinks } = require('./knowledge-links.cjs')
 const maxBytes = 1024 * 1024
 const maxFiles = 600
 const markdown = /\.(?:md|markdown)$/iu
@@ -59,7 +60,7 @@ async function readMarkdown(filename) {
   return { text: bytes.toString('utf8'), revision: digest(bytes) }
 }
 
-async function localOperation(root, operation, { relative, query, text, revision, commit } = {}) {
+async function localOperation(root, operation, { relative, query, text, revision, commit, target } = {}) {
   if (operation === 'list') {
     const results = []
     let visited = 0
@@ -106,12 +107,26 @@ async function localOperation(root, operation, { relative, query, text, revision
   const previous = await readMarkdown(filename)
   if (operation === 'read') return previous
   if ((previous?.revision || null) !== revision) throw new Error('资料已在其他位置修改。请对照最新版本后再保存。')
+  if (operation === 'move' || operation === 'delete') {
+    if (!previous) throw new Error('资料已被移除。')
+    if (operation === 'move') {
+      const destination = await ensureParent(root, safeRelative(target), true)
+      await fs.copyFile(filename, destination, require('node:fs').constants.COPYFILE_EXCL)
+      if ((await readMarkdown(filename))?.revision !== previous.revision) {
+        await fs.unlink(destination)
+        throw new Error('移动期间源资料有修改，请重试。')
+      }
+    }
+    await fs.unlink(filename)
+    return true
+  }
+  if (operation !== 'save') throw new Error('资料操作无效。')
   const mode = previous ? (await fs.lstat(filename)).mode & 0o777 : 0o600
   await atomicWrite(filename, text, mode)
   return { previous, document: { text, revision: digest(text) } }
 }
 
-function createKnowledge({ directory, getTeam, getHosts, ssh = runSshScript }) {
+function createKnowledge({ directory, getTeam, getHosts, assignNote, renameReferences = () => {}, ssh = runSshScript }) {
   let script
   const queued = new Map()
   async function resolve(scope) {
@@ -162,6 +177,84 @@ function createKnowledge({ directory, getTeam, getHosts, ssh = runSshScript }) {
     }))
   }
   return {
+    locate: (args) => documentOperation(args, async (source, original) => {
+      let relative = original
+      const visited = new Set()
+      while (!visited.has(relative)) {
+        visited.add(relative)
+        const target = await fs.readFile(path.join(historyDirectory(source, relative), 'moved-to'), 'utf8').catch(missing)
+        if (!target || await operation(source, 'read', { relative })) break
+        relative = safeRelative(target)
+      }
+      return { ...args, relative }
+    }),
+    manage: (args) => documentOperation(args, async (source, relative) => {
+      const current = await operation(source, 'read', { relative })
+      if (!current || args.revision !== current.revision) throw new Error('资料已在其他位置修改，请刷新后重试。')
+      const folder = historyDirectory(source, relative)
+      await snapshot(folder, current)
+      if (args.action === 'delete') {
+        await operation(source, 'delete', { relative, revision: current.revision })
+        return { warnings: [] }
+      }
+      if (args.action !== 'move') throw new Error('资料操作无效。')
+      const target = safeRelative(args.target)
+      if (target === relative) return { warnings: [] }
+      const base = path.posix.basename(relative)
+      const queries = [...new Set([fold(base),fold(encodeURIComponent(base))])]
+      const indexes = await Promise.all(queries.map(query => operation(source, 'list', { query })))
+      const candidates = new Set(indexes.flatMap(index => index.files.map(file => file.relative)))
+      candidates.add(relative)
+      await operation(source, 'move', {relative, target, revision: current.revision})
+      const warnings = []
+      if (indexes.some(i => i.truncated)) warnings.push('当前资料索引有数量限制，索引外的链接请手动检查。')
+      try { await fs.cp(folder, historyDirectory(source, target), { recursive:true, force:false }) }
+      catch (error) { warnings.push('版本历史：' + error.message) }
+      try {
+        await fs.rm(path.join(historyDirectory(source, target), 'moved-to'), { force: true })
+        await atomicWrite(path.join(folder, 'moved-to'), target)
+      } catch (error) { warnings.push('旧资料链接：' + error.message) }
+      for (const original of candidates) {
+        const file = original === relative ? target : original
+        try {
+          const doc = await operation(source,'read',{relative:file})
+          if (!doc) continue
+          const text = movedLinks(doc.text, original, relative, target)
+          if (text === doc.text) continue
+          await snapshot(historyDirectory(source,file), doc)
+          await operation(source,'save',{relative:file, text, revision:doc.revision})
+        } catch (error) { warnings.push(file + ' · ' + error.message) }
+      }
+      try { renameReferences(describe(source, relative, current), describe(source, target, current)) }
+      catch (error) { warnings.push('任务引用：' + error.message) }
+      return { warnings }
+    }),
+    updateNote: (args) => documentOperation(args, async (source, relative) => {
+      if (!/^[a-f0-9-]{36}$/.test(args.id)) throw new Error('批注编号无效。')
+      const folder = historyDirectory(source, relative)
+      const file = path.join(folder, 'note-' + args.id + '.md')
+      const prior = queued.get(file) || Promise.resolve()
+      const job = prior.catch(() => {}).then(async () => {
+        const current = (await notes(folder)).find(note => note.id === args.id)
+        if (!current) throw new Error('批注已被移除。')
+        const {text, ...meta} = current
+        if (typeof args.resolved === 'boolean') meta.resolved = args.resolved
+        if (args.agentId && !meta.assignment) {
+          const doc = await operation(source, 'read', { relative })
+          if (!doc) throw new Error('找不到批注资料。')
+          meta.assignment = await assignNote({ projectId: source.projectId, agentId: args.agentId, note: current, doc: describe(source, relative, doc) })
+        }
+        if (args.reply) {
+          const reply = String(args.reply).trim()
+          if (!reply || reply.length > 4000) throw new Error('回复长度应在 1 至 4000 字以内。')
+          meta.replies = [...(meta.replies || []), { id: randomUUID(), at: Date.now(), text: reply }]
+        }
+        await atomicWrite(file, '---\n' + JSON.stringify(meta) + '\n---\n' + text)
+        return { ...meta, text }
+      })
+      queued.set(file,job)
+      try { return await job } finally { if (queued.get(file) === job) queued.delete(file) }
+    }),
     list: async (args) => operation(await resolve(args), 'list', { query: fold(String(args.query || '').slice(0, 160).trim()) }),
     read: (args) => documentOperation(args, async (source, relative) => {
       const result = await operation(source, 'read', { relative })

@@ -110,3 +110,33 @@ test('loopback webhook authenticates a scheduler run and preserves its address o
   assert.equal((await post('same-delivery', 'passed')).status, 200);
   assert.equal(launches.length, 3);
 });
+
+test('external webhook authenticates the raw body, isolates rules and deduplicates deliveries', async context => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(),'pocket-external-hook-'))
+  const scheduler = createAutomationScheduler({filename:path.join(directory,'rules.json'), launch:async () => ({})})
+  const webhook = createAutomationWebhook({filename:path.join(directory,'port'), trigger:scheduler.triggerWebhook, changed() {}})
+  context.after(async () => { webhook.shutdown(); scheduler.shutdown(); await fs.rm(directory,{recursive:true,force:true}) })
+  const rule = {name:'Public', action:{type:'codex',hostId:'local',prompt:'Process the event'}, schedule:{type:'webhook'}}
+  scheduler.save({...rule,id:'private'})
+  scheduler.save({...rule,id:'public',publicWebhook:true})
+  let state
+  for (let i=0; i<80; i++) {
+    state = webhook.snapshot(scheduler.load()).automations
+    if (state.some(rule => rule.externalWebhookUrl)) break
+    await new Promise(r => setTimeout(r, 15))
+  }
+  const url = new URL(state.find(rule => rule.id === 'public').externalWebhookUrl)
+  url.hostname = '127.0.0.1'
+  assert.equal(url.pathname,'/events/public')
+  assert.equal(state.find(rule => rule.id === 'private').externalWebhookUrl,undefined)
+  const secret = id => scheduler.load().automations.find(rule => rule.id === id).webhookToken
+  const body = '{  "result": 1 }'
+  const sign = (id,text) => 'sha256=' + require('node:crypto').createHmac('sha256',secret(id)).update(text).digest('hex')
+  const post = (id, signature) => fetch(new URL('/events/'+id,url),{method:'POST',headers:{Connection:'close','Idempotency-Key':'event-1',...(signature && {'X-Hub-Signature-256':signature})},body})
+  assert.equal((await post('public')).status,404)
+  assert.equal((await post('public',sign('public','{"result":1}'))).status,404)
+  assert.equal((await post('private',sign('private',body))).status,404)
+  assert.equal((await post('public',sign('public',body))).status,202)
+  assert.equal((await post('public',sign('public',body))).status,200)
+  assert.equal(scheduler.load().runs.length,1)
+})

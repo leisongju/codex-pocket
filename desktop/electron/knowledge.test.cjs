@@ -75,3 +75,24 @@ test('SSH knowledge framing passes Markdown over stdin and round-trips the Pytho
   assert.equal((await knowledge.list({ ...args, query: '$home' })).files.length, 1)
   assert.deepEqual(calls, ['read', 'save', 'read', 'list'])
 })
+
+test('moving a document updates links, retains discussion and resolves previous chat references', async t => {
+  const { knowledge, args } = await fixture(t)
+  const first = await knowledge.save({...args, text:'[index](../index.md)', revision:null})
+  const index = {...args,relative:'index.md'}
+  await knowledge.save({...index, text:'[report](说明/交接.md#one)\n`[example](说明/交接.md)`', revision:null})
+  const note = await knowledge.addNote({...args, revision:first.revision, quote:'index', text:'复核'})
+  await Promise.all(['first','second'].map(reply => knowledge.updateNote({...args,id:note.id,reply})))
+  const target = 'archive/2026/report.md'
+  assert.deepEqual(await knowledge.manage({...args, action:'move', target, revision:first.revision}), {warnings:[]})
+  const moved = {...args,relative:target}
+  assert.equal((await knowledge.read(moved)).text,'[index](../../index.md)')
+  assert.equal((await knowledge.read(index)).text,'[report](archive/2026/report.md#one)\n`[example](说明/交接.md)`')
+  assert.equal((await knowledge.locate(args)).relative,target)
+  const resolved = await knowledge.updateNote({...moved,id:note.id,resolved:true})
+  assert.equal(resolved.replies.length,2)
+  assert.equal(resolved.resolved,true)
+  await assert.rejects(knowledge.manage({...moved, action:'delete',revision:first.revision}),/修改/)
+  await knowledge.manage({...moved, action:'delete',revision:(await knowledge.read(moved)).revision})
+  await assert.rejects(knowledge.read(moved),/不存在/)
+})

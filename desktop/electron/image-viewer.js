@@ -8,6 +8,40 @@ const previous = document.getElementById('viewer-previous')
 const next = document.getElementById('viewer-next')
 const pin = document.getElementById('viewer-pin')
 const original = document.getElementById('viewer-original')
+const size = document.getElementById('viewer-size')
+const zoomOut = document.getElementById('viewer-zoom-out')
+const zoomIn = document.getElementById('viewer-zoom-in')
+
+let naturalSize = false
+let zoom = 1
+let offset = { x: 0, y: 0 }
+let drag
+
+function drawImage() {
+  size.disabled = zoomOut.disabled = zoomIn.disabled = !visibleSource
+  size.setAttribute('aria-pressed', String(naturalSize))
+  size.textContent = naturalSize ? '适应' : '1:1'
+  size.title = naturalSize ? '适应窗口' : '按像素显示原尺寸'
+  if (!image.naturalWidth) return
+  const fit = Math.min((stage.clientWidth - 20) / image.naturalWidth, (stage.clientHeight - 20) / image.naturalHeight)
+  const width = image.naturalWidth * Math.max(.01, naturalSize ? zoom : fit * zoom)
+  const height = width * image.naturalHeight / image.naturalWidth
+  const maxX = Math.max(0, (width - stage.clientWidth) / 2)
+  const maxY = Math.max(0, (height - stage.clientHeight) / 2)
+  offset.x = Math.max(-maxX, Math.min(maxX, offset.x))
+  offset.y = Math.max(-maxY, Math.min(maxY, offset.y))
+  image.style.width = width + 'px'
+  image.style.height = height + 'px'
+  image.style.transform = `translate(calc(-50% + ${offset.x}px), calc(-50% + ${offset.y}px))`
+  stage.classList.toggle('can-pan', Boolean(maxX || maxY))
+}
+
+function adjustZoom(factor) {
+  if (!visibleSource) return
+  zoom = Math.max(.25, Math.min(12, zoom * factor))
+  drawImage()
+}
+
 
 let current
 let requestedSource
@@ -36,7 +70,8 @@ function refreshStatus() {
   const error = current?.error || (decodeFailed ? '无法显示图片。' : '')
   const working = !current || current.loading || decoding
   stage.setAttribute('aria-busy', String(working && !error))
-  image.hidden = !visibleSource || Boolean(error)
+  image.hidden = !visibleSource
+  drawImage()
   status.hidden = !error && !working
   if (error) {
     status.dataset.mode = 'error'
@@ -52,10 +87,11 @@ function decodeImage(source) {
   decoding = Boolean(source)
   decodeFailed = false
   if (!source) return
-  if (image.getAttribute('src') !== source) image.src = source
-  // Keep the existing image element and its current resource during decoding.
-  void image.decode().then(() => {
+  const decoded = new Image()
+  decoded.src = source
+  void decoded.decode().then(() => {
     if (revision !== decodeRevision) return
+    image.src = source
     visibleSource = source
     image.alt = current?.title || '图片预览'
     decoding = false
@@ -71,6 +107,10 @@ function decodeImage(source) {
 function render(state) {
   if (!state) return
   const source = previewSource(state.src)
+  if (current && current.index !== state.index) {
+    zoom = 1
+    offset = { x: 0, y: 0 }
+  }
   const fullSource = originalSource(source)
   const desired = preferOriginal && fullSource ? fullSource : source
   const changed = requestedSource !== desired
@@ -100,11 +140,46 @@ function navigate(step) {
 }
 
 if (bridge) {
+  new ResizeObserver(drawImage).observe(stage)
+  image.addEventListener('load', drawImage)
+  size.addEventListener('click', () => {
+    naturalSize = !naturalSize
+    zoom = 1
+    offset = { x: 0, y: 0 }
+    if (naturalSize && originalSource(current?.src)) {
+      preferOriginal = true
+      render(current)
+    }
+    drawImage()
+  })
+  zoomOut.addEventListener('click', () => adjustZoom(1 / 1.25))
+  zoomIn.addEventListener('click', () => adjustZoom(1.25))
+  stage.addEventListener('wheel', (event) => {
+    if (!visibleSource) return
+    event.preventDefault()
+    adjustZoom(event.deltaY < 0 ? 1.12 : 1 / 1.12)
+  }, { passive: false })
+  stage.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || !stage.classList.contains('can-pan')) return
+    drag = { id: event.pointerId, x: event.clientX - offset.x, y: event.clientY - offset.y }
+    stage.setPointerCapture(event.pointerId)
+    stage.classList.add('panning')
+  })
+  stage.addEventListener('pointermove', (event) => {
+    if (drag?.id !== event.pointerId) return
+    offset = { x: event.clientX - drag.x, y: event.clientY - drag.y }
+    drawImage()
+  })
+  stage.addEventListener('lostpointercapture', () => {
+    drag = undefined
+    stage.classList.remove('panning')
+  })
   previous.addEventListener('click', () => navigate(-1))
   next.addEventListener('click', () => navigate(1))
   pin.addEventListener('click', () => void bridge.togglePin().catch(() => {}))
   original.addEventListener('click', () => {
     preferOriginal = !preferOriginal
+    if (!preferOriginal && naturalSize) { naturalSize = false; zoom = 1 }
     render(current)
   })
   window.addEventListener('keydown', (event) => {

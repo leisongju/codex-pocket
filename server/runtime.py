@@ -671,7 +671,7 @@ class Session:
             cwd = str(Path(req['cwd']).expanduser().resolve(strict=True))
             if not Path(cwd).is_dir():
                 raise RPCError('Project directory does not exist')
-            options = self.options(req)
+            options = self.options(dict(req, permission=req.get('permission') or 'full'))
             options.pop('effort', None)  # Applied on turn/start, not thread/start.
             policy = options.pop('sandboxPolicy', None)
             if policy:

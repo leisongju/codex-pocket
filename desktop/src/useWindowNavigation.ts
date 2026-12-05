@@ -19,8 +19,9 @@ function navigationKey(event: KeyboardEvent) {
   if (event.key === 'ArrowRight') return 1
 }
 
-export function useWindowNavigation<T>(destination: Destination<T> | undefined, restore: (value: T) => void) {
+export function useWindowNavigation<T>(destination: Destination<T> | undefined, restore: (value: T) => void, storageKey?: string) {
   const stack = useRef({ entries: [] as Destination<T>[], index: -1, restoring: false })
+  const restoredKey = useRef<string | undefined>(undefined)
   const restoreDestination = useRef(restore)
   const [position, setPosition] = useState({ index: -1, length: 0 })
 
@@ -33,14 +34,32 @@ export function useWindowNavigation<T>(destination: Destination<T> | undefined, 
     restoreDestination.current = restore
     if (!destination) return
     const history = stack.current
+    if (storageKey && restoredKey.current !== storageKey) {
+      restoredKey.current = storageKey
+      try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || 'null')
+        if (Array.isArray(saved?.entries) && Number.isInteger(saved.index) && saved.entries[saved.index]) {
+          history.entries = saved.entries.slice(-historyLimit)
+          history.index = Math.min(saved.index, history.entries.length - 1)
+          syncPosition()
+        }
+      } catch { /* Navigation starts with the current page. */ }
+    }
+    const saveHistory = () => {
+      if (!storageKey) return
+      try { localStorage.setItem(storageKey, JSON.stringify({ entries: history.entries, index: history.index })) }
+      catch { /* Back and forward still work when local storage is full. */ }
+    }
     if (history.restoring || history.entries[history.index]?.key === destination.key) {
       history.entries[history.index] = destination
       history.restoring = false
+      saveHistory()
       return
     }
     history.entries = [...history.entries.slice(0, history.index + 1), destination].slice(-historyLimit)
     history.index = history.entries.length - 1
     syncPosition()
+    saveHistory()
   })
 
   const step = useCallback((direction: -1 | 1) => {

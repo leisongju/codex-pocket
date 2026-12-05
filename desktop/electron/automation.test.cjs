@@ -298,3 +298,32 @@ test('field, descendant closure, and due-date rules observe distinct work transi
   assert.deepEqual(triggers, ['work-field', 'subtasks-completion', 'work-due']);
   assert.equal(scheduler.load().automations.find(({ name }) => name === 'Before due').enabled, false);
 });
+
+test('cron and webhook triggers operate independently across saves and restarts', async context => {
+  const filename = path.join(await directoryFor(context), 'automations.json')
+  const start = Date.parse('2026-12-04T01:00:00Z')
+  let clock = start
+  const options = {filename, now: () => clock, launch: async () => ({})}
+  let scheduler = createAutomationScheduler(options)
+  context.after(() => scheduler.shutdown())
+  const schedule = {type: 'cron', expression: '30 9 * * 1-5', timezone: 'Asia/Shanghai'}
+  const {cronTimes} = require('./automation.cjs')
+  assert.equal(cronTimes(schedule.expression, schedule.timezone, start).length, 5)
+  assert.throws(() => cronTimes('61 2 * * *', schedule.timezone, start))
+  const draft = {id:'multi', name:'Team follow-up', action:followup, schedule,
+    triggers:[{schedule,enabled:true},{schedule:{type:'webhook'},enabled:false}]}
+  const rule = scheduler.save(draft).automations[0]
+  assert.equal(rule.nextRunAt, Date.parse('2026-12-04T01:30:00Z'))
+  assert.throws(() => scheduler.triggerWebhook(rule.id,rule.webhookToken), {code:'DISABLED'})
+  clock = rule.nextRunAt
+  scheduler.refresh()
+  await tick()
+  assert.equal(scheduler.load().runs.length, 1)
+  scheduler.shutdown()
+  scheduler = createAutomationScheduler(options)
+  const enabled = scheduler.save({...draft, triggers:[{schedule,enabled:false},{schedule:{type:'webhook'},enabled:true}]}).automations[0]
+  assert.equal(enabled.nextRunAt, null)
+  scheduler.triggerWebhook(enabled.id,enabled.webhookToken)
+  await tick()
+  assert.deepEqual(scheduler.load().runs.map(run => run.trigger).sort(), ['schedule','webhook'])
+})

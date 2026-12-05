@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowUpRight, ClipboardList, Copy, FileText, History, Image, Link, Plus, Trash2 } from 'lucide-react'
-import type { ArtifactSource, HostProfile, LocalProject, WorkItem, WorkStatus } from './desktop'
+import { type ArtifactSource, type HostProfile, type LocalProject, type WorkItem, type WorkStatus } from './desktop'
 import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
 import { workDate } from './workDates'
 import { artifactFileName, deliveryDisplayPath } from './artifactPaths'
@@ -62,7 +62,7 @@ export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProje
       return { cacheHost, host: host.alias || undefined, cwd: directory || item?.directory || project?.directory || host.cwd, id }
     }
     function add(source: ArtifactSource, label?: string, reference?: Delivery) {
-      const key = artifactKey(source)
+      const key = artifactKey(source) + (reference?.version ? ':' + reference.version : '')
       if (!byKey.has(key)) byKey.set(key, { key, label: label || artifactName(source), path: source.path, source, reference })
     }
     for (const reference of item.deliverables || []) {
@@ -72,7 +72,7 @@ export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProje
       else {
         const cwd = reference.directory || target?.cwd || item.directory || project?.directory || ''
         const path = deliveryDisplayPath(reference.path, cwd, target?.host)
-        const key = JSON.stringify([reference.hostId || item.hostId || 'local', path])
+        const key = JSON.stringify([reference.hostId || item.hostId || 'local', path, reference.version || ''])
         byKey.set(key, { key, path, reference, label: reference.label || artifactFileName(path, target?.host) })
       }
     }
@@ -94,17 +94,24 @@ export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProje
   return list
 }
 
-export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRemove, notify }: {
+export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRemove, notify, onSource, messages = [] }: {
   artifacts: readonly WorkArtifact[]
   canOpenImages: boolean
   onOpen: (source: ArtifactSource) => void
-  onAdd?: (path: string, label: string) => Promise<boolean>
+  onAdd?: (path: string, label: string, options: { version: string; snapshot: boolean; messageId?: string }) => Promise<boolean>
+  onSource?: (reference: Delivery) => void
+  messages?: { id: string; text: string }[]
   onRemove?: (reference: Delivery) => void
   notify: (message: string) => void
 }) {
   const [adding, setAdding] = useState(false)
   const [path, setPath] = useState('')
   const [label, setLabel] = useState('')
+  const [version, setVersion] = useState('')
+  const [capture, setCapture] = useState(false)
+  const [message, setMessage] = useState('')
+  const [compare, setCompare] = useState<string[]>([])
+  const selected = compare.flatMap((id) => artifacts.filter((artifact) => artifact.key === id && artifact.reference?.snapshot !== undefined))
   const [saving, setSaving] = useState(false)
   return <section className="work-detail-section">
     <div className="work-section-head"><h3><ClipboardList size={15} /> 交付文件</h3>
@@ -114,23 +121,35 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRe
       event.preventDefault()
       if (!path.trim() || saving) return
       setSaving(true)
-      void onAdd(path.trim(), label.trim()).then((saved) => {
-        if (saved) { setPath(''); setLabel(''); setAdding(false) }
+      void onAdd(path.trim(), label.trim(), { version: version.trim(), snapshot: capture, messageId: message || undefined }).then((saved) => {
+        if (saved) { setPath(''); setLabel(''); setVersion(''); setCapture(false); setMessage(''); setAdding(false) }
       }).finally(() => setSaving(false))
     }}>
       <label>文件路径<input value={path} onChange={(event) => setPath(event.target.value)} required placeholder="绝对路径或相对执行目录" /></label>
       <label>显示名称<input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="沿用文件名" /></label>
+      <label>版本名称<input value={version} maxLength={120} onChange={(event) => setVersion(event.target.value)} placeholder="例如验收稿 v2" /></label>
+      <label className="work-toggle"><input type="checkbox" checked={capture} onChange={(event) => setCapture(event.target.checked)} />保存文本快照</label>
+      {!!messages.length && <label>来源消息<select value={message} onChange={(event) => setMessage(event.target.value)}>
+        <option value="">不选择</option>{messages.map(({ id, text }) => <option key={id} value={id}>{text.replace(/\s+/g, ' ').slice(0, 100) || id}</option>)}
+      </select></label>}
       <button className="button secondary compact" disabled={saving}><Link size={14} />保存引用</button>
     </form>}
     {artifacts.length ? <div className="work-delivery-list">{artifacts.map(({ key, source, label: name, path, reference }) => <div key={key}>
       {source ? <button type="button" className="work-linked-task" disabled={source.kind === 'image' && !canOpenImages} title={source.path} onClick={() => onOpen(source)}>
-        {source.kind === 'image' ? <Image size={15} /> : <FileText size={15} />}<span>{name}</span><ArrowUpRight size={14} />
+        {source.kind === 'image' ? <Image size={15} /> : <FileText size={15} />}<span>{name}{reference?.version && ' · ' + reference.version}</span><ArrowUpRight size={14} />
       </button> : <>
-        <div className="work-delivery-path"><FileText size={15} /><span>{name}<code>{path}</code></span></div>
+        <div className="work-delivery-path"><FileText size={15} /><span>{name}{reference?.version && ' · ' + reference.version}<code>{path}</code></span></div>
         <button type="button" className="icon-button" title="复制文件路径" aria-label={'复制文件路径 ' + name}
           onClick={() => void navigator.clipboard.writeText(path).then(() => notify('已复制文件路径。')).catch(() => notify('复制失败，可直接选择文件路径复制。'))}><Copy size={14} /></button>
       </>}
+      {reference?.sessionId && onSource && <button type="button" className="button secondary compact"
+        title={reference.messageId ? '消息 ' + reference.messageId : '来源会话'} onClick={() => onSource(reference)}>来源</button>}
+      {reference?.snapshot !== undefined && <label><input type="checkbox" checked={compare.includes(key)}
+        onChange={(event) => setCompare(event.target.checked ? [...compare.slice(-1), key] : compare.filter((id) => id !== key))} />比较</label>}
       {reference && onRemove && <button type="button" className="icon-button" title="移除引用" aria-label={'移除引用 ' + name} onClick={() => onRemove(reference)}><Trash2 size={14} /></button>}
     </div>)}</div> : <p>暂无交付文件。</p>}
+    {!!selected.length && <section className="work-delivery-compare" aria-label="交付快照对照">{selected.map(({ key, label, reference }) => <div key={key}>
+      <h4>{label}{reference?.version && ' · ' + reference.version}</h4><pre>{reference?.snapshot}</pre>
+    </div>)}</section>}
   </section>
 }

@@ -29,6 +29,24 @@ function skillReferences(value, host) {
   })
 }
 
+function agentEnvironment(value) {
+  if (value == null) return undefined
+  if (!Array.isArray(value) || value.length > 32) throw new Error('每个智能体最多设置 32 个环境变量。')
+  const names = new Set()
+  return value.map(({ name, value }) => {
+    if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,95}$/.test(name) || names.has(name.toUpperCase()) ||
+        typeof value !== 'string' || value.length > 4000 || value.includes('\0')) throw new Error('环境变量名称或值无效，名称不能重复。')
+    names.add(name.toUpperCase())
+    return { name, value }
+  })
+}
+
+function publicTeamSnapshot(state) {
+  return { ...state, agents: state.agents.map(({ environment, ...agent }) => ({
+    ...agent, ...(environment?.length ? { environmentNames: environment.map(({ name }) => name) } : {}),
+  })) }
+}
+
 function workspaceOwner(workspaceId) {
   return { id: workspaceId + '-owner', workspaceId, name: '我', role: 'owner' }
 }
@@ -177,7 +195,23 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
               next: stages.has(rule.next) ? rule.next : undefined, returnTo: stages.has(rule.returnTo) ? rule.returnTo : undefined,
               autoDispatch: rule.autoDispatch === true && ['agent', 'squad'].includes(assignee?.kind) || undefined }
           }
-          result = { ...base, description, hostId, directory, color, defaultAgentId, goal: label(record.goal, 24000) || undefined,
+          const customStages = (Array.isArray(record.customStages) ? record.customStages : []).slice(0, 30).map((entry) => {
+            const id = identifier(entry.id)
+            const name = label(entry.name, 80).replace(/[\r\n]+/g, ' ')
+            const color = /^#[0-9a-f]{6}$/i.test(entry.color) ? entry.color : '#777777'
+            if (!name || !['backlog', 'queued', 'review', 'blocked', 'done', 'canceled'].includes(entry.status)) throw new Error('请输入有效的自定义阶段和执行行为。')
+            return { id, name, color, status: entry.status }
+          })
+          if (new Set(customStages.map(({ id }) => id)).size !== customStages.length) throw new Error('自定义阶段编号重复。')
+          let serviceUrl
+          if (record.serviceUrl) {
+            const url = new URL(label(record.serviceUrl, 3000))
+            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请输入不含凭据的 HTTP 或 HTTPS 服务地址。')
+            serviceUrl = url.href
+          }
+          result = { ...base, description, hostId, directory, color, serviceUrl, folder: label(record.folder, 100) || undefined,
+            pinned: record.pinned === true || undefined, archivedAt: Number.isSafeInteger(record.archivedAt) && record.archivedAt > 0 ? record.archivedAt : undefined,
+            customStages: customStages.length ? customStages : undefined, defaultAgentId, goal: label(record.goal, 24000) || undefined,
             dueAt: Number.isSafeInteger(record.dueAt) && record.dueAt > 0 ? record.dueAt : undefined,
             maxConcurrent: Number.isSafeInteger(record.maxConcurrent) && record.maxConcurrent >= 1 && record.maxConcurrent <= 64 ? record.maxConcurrent : undefined,
             status: projectStatuses.has(record.status) ? record.status : undefined,
@@ -198,10 +232,16 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
             label: label(entry?.label, 80), prompt: label(entry?.prompt, 16000),
           })).filter((entry) => entry.label && entry.prompt)
           const skills = skillReferences(record.skills, host)
+          if (Object.hasOwn(record, 'environment') && prior && record.environmentRevision !== prior.environmentRevision)
+            throw new Error('环境变量已被其他窗口更新，请重新打开设置。')
+          const environment = Object.hasOwn(record, 'environment') ? agentEnvironment(record.environment) : prior?.environment
+          const environmentRevision = JSON.stringify(environment || []) === JSON.stringify(prior?.environment || [])
+            ? prior?.environmentRevision : randomUUID()
           result = { ...base, description, hostId, directory, role: label(record.role), instructions: label(record.instructions, 30000),
             model: label(record.model) || undefined, effort: label(record.effort, 40) || undefined, tier: label(record.tier, 40) || undefined,
             starters: starters.length ? starters : undefined, skills: skills.length ? skills : undefined, ownerId, projectId,
-            chat: prior?.chat?.hostId === hostId ? prior.chat : undefined, planningSessions: prior?.planningSessions }
+            environment, environmentRevision,
+            archivedAt: prior?.archivedAt, chat: prior?.chat?.hostId === hostId ? prior.chat : undefined, planningSessions: prior?.planningSessions }
         }
       } else if (kind === 'squad') {
         const leadId = identifier(record.leadId)
@@ -209,7 +249,8 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
         if (!agentIds.every((agentId) => data.agents.some((agent) => agent.id === agentId && agent.workspaceId === workspaceId))) {
           throw new Error('小队成员必须属于此工作区。')
         }
-        result = { ...base, description, leadId, agentIds, instructions: label(record.instructions, 30000) || undefined }
+        const memberRoles = Object.fromEntries(agentIds.map((agentId) => [agentId, label(record.memberRoles?.[agentId], 240)]).filter(([, role]) => role))
+        result = { ...base, description, leadId, agentIds, memberRoles, directHandoff: record.directHandoff === true || undefined, instructions: label(record.instructions, 30000) || undefined }
       } else {
         const role = id === workspaceOwner(workspaceId).id ? 'owner' : record.role
         if (!roles.has(role)) throw new Error('请选择有效的成员角色。')
@@ -230,6 +271,20 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
       data[collection].push(result)
       if (kind === 'workspace') data.members.push(workspaceOwner(id))
     } else data[collection][index] = result
+    return publish()
+  }
+
+  function readAgentEnvironment({ id, workspaceId } = {}) {
+    const agent = data.agents.find((entry) => entry.id === id && entry.workspaceId === workspaceId)
+    if (!agent) throw new Error('找不到本工作区的智能体。')
+    return { revision: agent.environmentRevision, entries: agent.environment || [] }
+  }
+
+  function archiveAgent({ id, archived } = {}) {
+    const agent = data.agents.find((entry) => entry.id === id)
+    if (!agent) throw new Error('找不到智能体。')
+    if (archived && data.runs.some((run) => run.agentId === id && run.status === 'running')) throw new Error('请等待该智能体结束当前运行。')
+    agent.archivedAt = archived ? Date.now() : undefined
     return publish()
   }
 
@@ -260,7 +315,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     const current = data.runs[Math.max(0, index)]
     if (current.chat && current.sessionId && current.agentId && !current.workId && !current.squadId) {
       const agent = data.agents.find((entry) => entry.id === current.agentId && entry.hostId === current.hostId)
-      if (agent && current.startedAt >= (agent.chat?.startedAt || 0)) {
+      if (agent && current.environmentRevision === agent.environmentRevision && current.startedAt >= (agent.chat?.startedAt || 0)) {
         agent.chat = { sessionId: current.sessionId, hostId: current.hostId, directory: current.directory, startedAt: current.startedAt }
       }
     }
@@ -298,8 +353,8 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     return id
   }
 
-  return { load: () => data, save, remove, recordRun, readPlanningSession, savePlanningSession, projectForDirectory, projectPath, projectMarkdown,
+  return { load: () => data, save, remove, archiveAgent, readAgentEnvironment, recordRun, readPlanningSession, savePlanningSession, projectForDirectory, projectPath, projectMarkdown,
     shutdown() { clearTimeout(reloadTimer); watcher.close() } }
 }
 
-module.exports = { createLocalTeam, workspaceOwner }
+module.exports = { createLocalTeam, publicTeamSnapshot, workspaceOwner }

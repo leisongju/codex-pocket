@@ -1,38 +1,45 @@
+import { knowledgeHref, openKnowledgeEvent } from './knowledgeReference'
+import type { KnowledgePath } from './desktop'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent } from 'react'
 import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes, ChevronDown, Columns2, Layers3,
   CircleCheck, Command, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
   Settings2, Terminal, Users, X, Zap } from 'lucide-react'
 import { basename, pocket } from './desktop'
-import type { AppearancePatch, ArtifactSource, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
+import type { AppearancePatch, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
 import type { TaskComposerSeed } from './TaskComposer'
 import type { TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
 import Sessions from './Sessions'
+import { ResourceProposalDialog } from './ResourceProposal'
 import { Dialog, errorText } from './components'
 import { Appearance } from './Appearance'
 import { EditorWorkspace, useEditorWorkspace } from './EditorWorkspace'
 import { DocumentPane } from './DocumentPane'
 import { useImageWindows } from './ImageWindows'
 import { useResizableSidebar } from './ResizableSidebar'
-import { artifactKey, artifactName } from './sessionArtifacts'
+import { artifactKey, artifactName, createArtifactSource } from './sessionArtifacts'
 import { copyWorkflowFromTemplate, draftWorkflowFromChat } from './workflow'
 import { loadLocalWork, saveLocalWork, searchWorkItems } from './workFeatures'
-import { useWorkInbox } from './WorkInbox'
+import { nativeRequestLabel, useWorkInbox } from './WorkInbox'
 import { useWindowNavigation } from './useWindowNavigation'
+import { usePaletteSearch } from './usePaletteSearch'
+import { shortcutAction } from './Shortcuts'
+import { SessionWakes } from './SessionWakes'
 
 const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
 const WorkHub = lazy(() => import('./WorkHub').then(({ WorkHub }) => ({ default: WorkHub })))
 const TaskComposer = lazy(() => import('./TaskComposer').then(({ TaskComposer }) => ({ default: TaskComposer })))
 const TaskPlanner = lazy(() => import('./TaskPlanner').then(({ TaskPlanner }) => ({ default: TaskPlanner })))
+const WakeEditor = lazy(() => import('./Automations').then(({ AutomationEditor }) => ({ default: AutomationEditor })))
 const Automations = lazy(() => import('./Automations').then(({ Automations }) => ({ default: Automations })))
 const TeamWorkspace = lazy(() => import('./TeamWorkspace').then(({ TeamWorkspace }) => ({ default: TeamWorkspace })))
 const KnowledgeScreen = lazy(() => import('./KnowledgeScreen').then(({ KnowledgeScreen }) => ({ default: KnowledgeScreen })))
 
 type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'knowledge' | 'workspace' | 'hosts' | 'settings'
 type SessionSelection = { id: string; directory: string; title?: string }
-type ChatTab = { id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; restore?: boolean; agentId?: string; externalDraft?: { id: string; text: string } }
-type DocumentTab = { id: string; title: string; kind: 'document'; source: ArtifactSource }
+type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; restore?: boolean; agentId?: string; externalDraft?: { id: string; text: string } }
+type DocumentTab = { pinned?: boolean; id: string; title: string; kind: 'document'; source: ArtifactSource; trail?: ArtifactSource[]; trailIndex?: number }
 type WorkspaceTab = ChatTab | DocumentTab
 type AppLocation = { view: View; workspaceId: string; work?: WorkHubLocation; knowledgeProject?: string;
   flow?: { id?: string; taskId?: string; runId?: string };
@@ -43,6 +50,8 @@ type WorkComposerRequest = { workspaceId: string; seed: TaskComposerSeed; linkDi
 
 const starterChat: ChatTab = { id: 'primary-chat', title: '新建会话', kind: 'chat', restore: true }
 const noWork: WorkItem[] = []
+const noHosts: HostProfile[] = []
+const noProjects: LocalProject[] = []
 const defaultWorkLocation: WorkHubLocation = { view: 'all', format: 'board' }
 
 function projectDirectory(directory: string) {
@@ -98,7 +107,7 @@ export default function App() {
   const [work, setWork] = useState<WorkData>()
   const [workComposer, setWorkComposer] = useState<WorkComposerRequest>()
   const [taskPlanner, setTaskPlanner] = useState<TaskPlannerSeed>()
-  const [agentSetup, setAgentSetup] = useState<{ hostId?: string; projectId?: string }>()
+  const [agentSetup, setAgentSetup] = useState<{ hostId?: string; projectId?: string; draft?: Partial<TeamAgent> }>()
   const plannerAfterSetup = useRef<TaskPlannerSeed | undefined>(undefined)
   const workComposerRef = useRef<WorkComposerRequest | undefined>(undefined)
   const chatDirectory = useRef(new Map<string, string>())
@@ -120,13 +129,39 @@ export default function App() {
   const [selectedTask, setSelectedTask] = useState<string>()
   const [selectedFlowRun, setSelectedFlowRun] = useState<string>()
   const [workLocation, setWorkLocation] = useState(defaultWorkLocation)
+  const [workVisited, setWorkVisited] = useState(false)
+  useEffect(() => { if (view === 'tasks') setWorkVisited(true) }, [view])
   const [workSelectionRevision, setWorkSelectionRevision] = useState(0)
+  const [knowledgeTarget, setKnowledgeTarget] = useState<KnowledgePath & {key: number}>()
+  useEffect(() => {
+    const open = (event: Event) => {
+      const doc = (event as CustomEvent<KnowledgePath>).detail
+      const project = team?.projects.find(p => p.id === doc?.projectId)
+      if (!project) return
+      setScopeId(project.workspaceId)
+      setKnowledgeProject(project.id)
+      setKnowledgeTarget({ ...doc, key: Date.now() })
+      setView('knowledge')
+    }
+    window.addEventListener(openKnowledgeEvent, open)
+    return () => window.removeEventListener(openKnowledgeEvent, open)
+  }, [team])
   const [knowledgeProject, setKnowledgeProject] = useState<string>()
   const [automationState, setAutomationState] = useState<AutomationState>()
+  const [wakeEdit, setWakeEdit] = useState<AutomationDefinition>()
+  const [quickChat, setQuickChat] = useState(false)
+  const [quickSelection, setQuickSelection] = useState<{ id: string; hostId: string; directory?: string }>()
+  const [unread, setUnread] = useState<{ id: string; host: string; title: string }[]>(() => loadLocalWork('pocket.chat.unread', []))
+  const quickFocused = useRef<{ id: string; host: string } | undefined>(undefined)
+  quickFocused.current = quickChat && quickSelection ? { id: quickSelection.id, host: workspace?.hosts.find(({ id }) => id === quickSelection.hostId)?.alias || '' } : undefined
+  useEffect(() => saveLocalWork('pocket.chat.unread', unread), [unread])
+  const inSessionView = useRef(false)
+  inSessionView.current = view === 'sessions'
   const [modal, setModal] = useState<Modal>(null)
   const [search, setSearch] = useState('')
   const [hint, setHint] = useState('')
-  const [delegatedWork, setDelegatedWork] = useState<{ workspaceId: string; count: number; firstId: string; dispatch: boolean }>()
+  const [delegatedWork, setDelegatedWork] = useState<{ workspaceId: string; items: NonNullable<CodexEvent['items']>; dispatch: boolean }>()
+  const [proposal, setProposal] = useState<{ workspaceId: string; proposal: ResourceProposal }>()
   const [fatal, setFatal] = useState('')
   const [health, setHealth] = useState<CodexStatus>()
   const [sshHosts, setSshHosts] = useState<SshHost[]>([])
@@ -159,8 +194,19 @@ export default function App() {
     const unsubscribeWindow = pocket.onWindowChanged(setWindowContext)
     void pocket.getWindowContext().then((context) => {
       const launch = context.launch
-      setHostId(launch?.hostId || (context.primary ? window.localStorage.getItem('pocket.host') : '') || 'local')
-      if (launch?.threadId) editor.reset(newChat({ id: launch.threadId, directory: launch.directory || '' }, launch.hostId))
+      let saved: { editor?: typeof editor.state; view?: View; hostId?: string; scopeId?: string; work?: WorkHubLocation; knowledgeProject?: string; flowId?: string; automationRun?: string; sidebarHidden?: boolean } | undefined
+      try { saved = JSON.parse(localStorage.getItem('pocket.window:' + context.key) || 'null') }
+      catch { /* A new editor can open if a local snapshot is corrupt. */ }
+      setHostId(saved?.hostId || launch?.hostId || (context.primary ? window.localStorage.getItem('pocket.host') : '') || 'local')
+      if (saved?.editor) editor.restore(saved.editor)
+      else if (launch?.threadId) editor.reset(newChat({ id: launch.threadId, directory: launch.directory || '' }, launch.hostId))
+      if (saved?.view) setView(saved.view)
+      if (saved?.scopeId) setScopeId(saved.scopeId)
+      if (saved?.work) setWorkLocation(saved.work)
+      if (saved?.flowId) setFlowId(saved.flowId)
+      setAutomationRun(saved?.automationRun)
+      setKnowledgeProject(saved?.knowledgeProject)
+      setSidebarHidden(saved?.sidebarHidden)
       setWindowContext(context)
     }).catch((error) => setFatal(errorText(error)))
     const stopListening = pocket.onCodexEvent((event) => {
@@ -173,8 +219,16 @@ export default function App() {
       if (event.type === 'status' && event.status !== 'running') {
         setNativeRequests((previous) => previous.filter((item) => item.runId !== event.runId))
       }
+      if (event.type === 'resourceProposed' && event.workspaceId && event.proposal) setProposal({ workspaceId: event.workspaceId, proposal: event.proposal })
+      if (!inSessionView.current && event.type === 'message' && event.final && event.text?.trim() && event.sessionId) {
+        const id = event.sessionId
+        const host = event.host || ''
+        if (quickFocused.current?.id === id && quickFocused.current.host === host) return
+        const title = event.text.trim().split('\n')[0].slice(0, 70)
+        setUnread((previous) => [{ id, host, title }, ...previous.filter((entry) => entry.id !== id || entry.host !== host)].slice(0, 20))
+      }
       if (event.type === 'workDelegated' && event.workspaceId && event.items?.length) {
-        setDelegatedWork({ workspaceId: event.workspaceId, count: event.items.length, firstId: event.items[0].id, dispatch: event.dispatch === true })
+        setDelegatedWork({ workspaceId: event.workspaceId, items: event.items, dispatch: event.dispatch === true })
       }
     })
     void pocket.loadWorkspace().then(setWorkspace).catch((error) => setFatal(errorText(error)))
@@ -186,6 +240,15 @@ export default function App() {
     void pocket.listAutomations().then(setAutomationState).catch(() => {})
     return () => { unsubscribe(); unsubscribeWindow(); stopListening(); stopTeam(); stopWork(); stopAutomations() }
   }, [])
+
+  useEffect(() => {
+    if (!windowContext?.key) return
+    try {
+      localStorage.setItem('pocket.window:' + windowContext.key, JSON.stringify({
+        editor: editor.state, view, hostId, scopeId, work: workLocation, knowledgeProject, flowId, automationRun, sidebarHidden,
+      }))
+    } catch { /* The window can continue to operate without local placement state. */ }
+  }, [windowContext?.key, editor.state, view, hostId, scopeId, workLocation, knowledgeProject, flowId, automationRun, sidebarHidden])
 
   const activeHost = hostId === demoHost.id ? demoHost : workspace?.hosts.find((item) => item.id === hostId) ?? workspace?.hosts[0]
   useEffect(() => {
@@ -213,10 +276,17 @@ export default function App() {
   }, [])
   useEffect(() => {
     const size = windowContext?.fontSize ?? 14
-    document.documentElement.dataset.theme = effectiveTheme
+    const root = document.documentElement
+    root.dataset.theme = effectiveTheme
+    root.dataset.density = windowContext?.density || 'roomy'
+    root.dataset.chineseFont = windowContext?.chineseFont || 'system'
+    root.style.setProperty('--chat-font-size', (windowContext?.chatFontSize ?? 14) + 'px')
+    const colors = Object.entries(windowContext?.palette || {})
+    for (const [key, color] of colors) root.style.setProperty('--' + key, color)
     document.documentElement.style.fontSize = size + 'px'
     document.documentElement.style.setProperty('--font-scale', String(size / 14))
-  }, [effectiveTheme, windowContext?.fontSize])
+    return () => { for (const [key] of colors) root.style.removeProperty('--' + key) }
+  }, [effectiveTheme, windowContext?.fontSize, windowContext?.chatFontSize, windowContext?.density, windowContext?.chineseFont, windowContext?.palette])
 
   const activeChat = editor.activeTab?.kind === 'chat' ? editor.activeTab : undefined
   const openWindow = useCallback((selection?: SessionSelection, selectedHostId?: string) => {
@@ -240,6 +310,10 @@ export default function App() {
     const group = editor.groups.find(({ id }) => id === editor.activeGroupId && editor.activeTab)
       ?? editor.groups.find(({ tabs }) => tabs.length > 0)
     const tab = group?.activeTabId ?? group?.tabs[0]?.id
+    if (group?.tabs.find(({ id }) => id === tab)?.pinned) {
+      notify('请先取消固定此标签页。')
+      return
+    }
     if (tab && group) editor.closeTab(tab, group.id)
     else void pocket.closeWindow().catch((error) => notify(errorText(error)))
   }, [editor.groups, editor.activeGroupId, editor.activeTab, editor.closeTab, notify])
@@ -276,14 +350,22 @@ export default function App() {
         event.preventDefault()
         if (!event.repeat) closeActiveTab()
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        setModal('search')
+      const action = shortcutAction(event)
+      if (!action) return
+      event.preventDefault()
+      if (action === 'search') setModal('search')
+      if (action === 'new-chat') {
+        editor.openTab(newChat(undefined, activeHost?.id))
+        setView('sessions')
+      }
+      if (action === 'quick-chat') {
+        setView('tasks')
+        setQuickChat((value) => !value)
       }
     }
     window.addEventListener('keydown', shortcuts)
     return () => window.removeEventListener('keydown', shortcuts)
-  }, [closeActiveTab])
+  }, [activeHost?.id, closeActiveTab, editor.openTab])
 
   useEffect(() => {
     if (!hint) return
@@ -302,7 +384,7 @@ export default function App() {
       const editorHost = tab?.kind === 'chat' && tab.hostId || hostId
       value.editor = { groupId: editor.activeGroupId, hostId: editorHost,
         tab: tab?.kind === 'chat' ? { ...tab, externalDraft: undefined } : tab }
-      detail = [editorHost, editor.activeGroupId, tab?.id]
+      detail = [editorHost, editor.activeGroupId, tab?.id, tab?.kind === 'document' ? artifactKey(tab.source) : tab?.threadId]
     } else if (view === 'tasks') {
       value.work = workLocation
       detail = [workLocation.view, workLocation.detailId]
@@ -346,21 +428,47 @@ export default function App() {
       const formerGroup = editor.groups.find((group) => group.id === groupId)
       const openGroup = formerGroup?.tabs.some((item) => item.id === tab.id) ? formerGroup
         : editor.groups.find((group) => group.tabs.some((item) => item.id === tab.id))
-      if (openGroup) editor.activateTab(openGroup.id, tab.id)
+      if (openGroup) {
+        const current = openGroup.tabs.find((entry) => entry.id === tab.id)
+        if (tab.kind === 'document' && current?.kind === 'document' && artifactKey(current.source) !== artifactKey(tab.source)) {
+          editor.updateTab(tab.id, { source: tab.source, title: tab.title, trail: tab.trail, trailIndex: tab.trailIndex }, openGroup.id)
+        }
+        editor.activateTab(openGroup.id, tab.id)
+      }
       else editor.openTab(tab.kind === 'chat' ? { ...tab, restore: false, request: crypto.randomUUID() } : tab, { groupId: formerGroup?.id })
     }
-  })
-  const approvalIds = useMemo(() => {
-    const map = new Map<string, string[]>()
+  }, windowContext?.key && 'pocket.navigation:' + windowContext.key)
+  const waitingRequests = useMemo(() => {
+    const idsByRun = new Map<string, string[]>()
+    const labelsByRun = new Map<string, string>()
+    const requests = new Map<string, { label: string; actor?: string }>()
+    const byRequest = new Map<(typeof nativeRequests)[number], string>()
+    const active = work?.items.filter((item) => item.status === 'running' && item.runId) || []
     for (const request of nativeRequests) {
-      if (!request.runId) continue
-      const key = [request.host || 'local', request.sessionId, request.id ?? request.runId, request.receivedAt].join(':')
-      const ids = map.get(request.runId) || []
-      ids.push(key)
-      map.set(request.runId, ids)
+      const sessionId = request.sessionId || request.params?.threadId || request.thread?.id
+      const host = workspace?.hosts.find((entry) => request.host ? entry.alias === request.host : entry.id === 'local')
+      const key = [host?.id || request.host || 'local', sessionId, request.id ?? request.runId, request.receivedAt].join(':')
+      byRequest.set(request, key)
+      const label = nativeRequestLabel(request)
+      const workItem = request.runId ? active.find((item) => item.runId === request.runId) : active.find((item) => {
+        const attempt = item.attempts?.find(({ id }) => id === item.runId)
+        const itemHost = attempt?.hostId || item.sessionHostId || item.hostId || 'local'
+        return !!sessionId && item.sessionId === sessionId && !!host && host.id === itemHost &&
+          (!request.params?.turnId || !attempt?.turnId || request.params.turnId === attempt.turnId)
+      })
+      const runId = workItem?.runId || request.runId
+      const actorId = workItem?.attempts?.find(({ id }) => id === runId)?.agentId
+      const actor = team?.agents.find(({ id }) => id === actorId)?.name
+      requests.set(key, { label, actor })
+      if (!runId) continue
+      idsByRun.set(runId, [...(idsByRun.get(runId) || []), key])
+      const present = labelsByRun.get(runId)
+      const next = [actor, label].filter(Boolean).join(' · ')
+      if (!present || label === '等待人工输入') labelsByRun.set(runId, next)
     }
-    return map
-  }, [nativeRequests])
+    return { idsByRun, labelsByRun, requests, byRequest, linkedIds: new Set([...idsByRun].filter(([id]) => active.some((item) => item.runId === id)).flatMap(([, keys]) => keys)) }
+  }, [nativeRequests, team, work, workspace])
+  const approvalIds = waitingRequests.idsByRun
   const approvalRunIds = useMemo(() => new Set(approvalIds.keys()), [approvalIds])
   const inboxWorkflowRuns = useMemo(() => {
     const flows = new Set(workspace?.workflows.filter((item) => !item.template &&
@@ -368,22 +476,37 @@ export default function App() {
     return workspace?.runs.filter((entry) => flows.has(entry.workflowId))
   }, [workspace, workspaceId])
   const standaloneApprovals = useMemo(() => {
-    const workRuns = new Set(work?.items.flatMap((item) => item.runId ? [item.runId] : []))
     return nativeRequests.flatMap((request) => {
       const sessionId = request.sessionId || request.params?.threadId
-      if (typeof sessionId !== 'string' || (request.runId && workRuns.has(request.runId))) return []
+      const id = waitingRequests.byRequest.get(request)
+      if (typeof sessionId !== 'string' || !id || waitingRequests.linkedIds.has(id)) return []
       const profile = workspace?.hosts.find((entry) => request.host ? entry.alias === request.host : entry.id === 'local')
       if (!profile) return []
       const run = team?.runs.find((entry) => entry.id === request.runId || (!entry.workId && entry.sessionId === sessionId && entry.hostId === profile.id))
       const cwd = request.thread?.cwd || run?.directory || (typeof request.params?.cwd === 'string' ? request.params.cwd : undefined)
       const inferred = cwd ? team?.workspaces.find((space) => chatProject(team.projects, space.id, profile.id, cwd)) : undefined
       if ((run?.workspaceId || inferred?.id || 'personal') !== workspaceId) return []
-      return [{ id: [profile.id, sessionId, request.id, request.receivedAt].join(':'), sessionId, hostId: profile.id,
+      const project = cwd && team ? chatProject(team.projects, workspaceId, profile.id, cwd) : undefined
+      return [{ id, sessionId, hostId: profile.id, projectId: run?.projectId || project?.id,
         directory: cwd || profile.cwd, title: request.thread?.title || run?.title || '会话等待确认', at: request.receivedAt }]
     })
-  }, [nativeRequests, team, work, workspace, workspaceId])
+  }, [nativeRequests, team, workspace, workspaceId, waitingRequests])
   const inbox = useWorkInbox({ workspaceId, items: work?.items || noWork, approvalRunIds, approvalIds,
-    workflowRuns: inboxWorkflowRuns, automationRuns: automationState?.runs, standaloneApprovals })
+    workflowRuns: inboxWorkflowRuns, automationRuns: automationState?.runs, standaloneApprovals,
+    requests: waitingRequests.requests, projects: team?.projects.filter((entry) => entry.workspaceId === workspaceId) })
+
+  const paletteProjects = useMemo(() => team?.projects.filter((project) => project.workspaceId === workspaceId && !project.archivedAt) || noProjects, [team?.projects, workspaceId])
+  const palette = usePaletteSearch(modal === 'search', search, workspace?.hosts || noHosts, paletteProjects)
+  const referenceItems = useMemo(() => [
+    ...paletteProjects.map((project) => ({
+      id: 'project:' + project.id, label: '项目 · ' + project.name,
+      text: ['引用项目：' + project.name, project.goal, project.description].filter(Boolean).join('\n').slice(0, 12000),
+    })),
+    ...(work?.items || []).filter((item) => item.workspaceId === workspaceId && !item.trashedAt).map((item) => ({
+      id: 'task:' + item.id, label: (scope?.taskPrefix || 'CP') + '-' + item.number + ' · ' + item.title,
+      text: [`引用任务 ${scope?.taskPrefix || 'CP'}-${item.number}：${item.title}`, item.description, item.acceptance && '验收要求：' + item.acceptance, item.summary && '交付摘要：' + item.summary].filter(Boolean).join('\n').slice(0, 12000),
+    })),
+  ], [paletteProjects, work?.items, workspaceId, scope?.taskPrefix])
 
   if (!workspace || !windowContext) return <div className="initial-view"><Logo /><strong>Codex Pocket</strong><span>{fatal || '正在打开工作台…'}</span></div>
 
@@ -410,12 +533,12 @@ export default function App() {
 
   function navigate(next: View) {
     if (next === 'automations') { setWakeWorkId(undefined); setAutomationRun(undefined) }
-    if (next === 'tasks') setWorkLocation((current) => ({ view: 'all', format: current.format }))
+    if (next === 'tasks' && view === 'tasks') setWorkLocation((current) => ({ view: 'all', format: current.format }))
     if (next === 'knowledge') { openKnowledge(); return }
     setView(next)
   }
 
-  function openWorkComposer(options: { text?: string; directory?: string; project?: LocalProject; status?: WorkStatus; parentId?: string; threadId?: string; hostId?: string; deliverables?: WorkDeliverable[] } = {}) {
+  function openWorkComposer(options: { text?: string; directory?: string; project?: LocalProject; status?: WorkStatus; customStageId?: string; parentId?: string; threadId?: string; hostId?: string; deliverables?: WorkDeliverable[] } = {}) {
     if (workComposerRef.current) return Promise.resolve(false)
     if (!team) {
       notify(managementError || '工作区正在打开，请稍后再试。')
@@ -434,6 +557,7 @@ export default function App() {
       directory: options.project ? options.project.directory : executionHost ? directory || project?.directory || workspace?.hosts.find((entry) => entry.id === executionHost)?.cwd : undefined,
       projectId: project?.id,
       status: options.status,
+      customStageId: options.customStageId,
       parentId: options.parentId,
       sourceSessionId: options.threadId,
       sourceHostId: executionHost,
@@ -551,6 +675,8 @@ export default function App() {
       notify('此运行的执行环境已移除。')
       return
     }
+    const alias = workspace.hosts.find((item) => item.id === taskHostId)?.alias || ''
+    setUnread((previous) => previous.filter((entry) => entry.id !== id || entry.host !== alias))
     const group = editor.groups.find((entry) => entry.tabs.some((tab) => tab.kind === 'chat' && tab.threadId === id && (tab.hostId || hostId) === taskHostId))
     openChat({ id, directory }, group?.id, taskHostId)
     setHostId(taskHostId)
@@ -606,10 +732,10 @@ export default function App() {
     setView('sessions')
   }
 
-  function knowledgeReference(doc: KnowledgeDoc, targetHost: string) {
-    const link = `[${doc.relative.replace(/[\[\]]/g, '')}](<${doc.absolute.replaceAll('>', '%3E')}>)`
-    return targetHost === doc.hostId ? `参考资料 ${link}` :
-      `参考资料 ${doc.relative}\n\n${doc.text.slice(0, 32_000)}${doc.text.length > 32_000 ? '\n\n（仅引用开头 32,000 字符）' : ''}`
+  function knowledgeReference(doc: KnowledgeDoc, path: KnowledgePath, targetHost: string) {
+    const link = `[${doc.relative.replace(/[\[\]]/g, '')}](${knowledgeHref(path)})`
+    return targetHost === doc.hostId ? `参考资料 ${link} (\`${doc.absolute}\`)` :
+      `参考资料 ${link}\n\n${doc.text.slice(0, 32_000)}${doc.text.length > 32_000 ? '\n\n（仅引用开头 32,000 字符）' : ''}`
   }
 
   function openKnowledge(projectId?: string) {
@@ -661,6 +787,8 @@ export default function App() {
   }
 
   function openChat(selection: SessionSelection, groupId = editor.activeGroupId, selectionHostId = host.id) {
+    const alias = workspace?.hosts.find((item) => item.id === selectionHostId)?.alias || ''
+    setUnread((previous) => previous.filter((entry) => entry.id !== selection.id || entry.host !== alias))
     const group = editor.groups.find((item) => item.id === groupId)
     const existing = group?.tabs.find((tab) => tab.kind === 'chat' && tab.threadId === selection.id && (tab.hostId || host.id) === selectionHostId)
     if (group && existing) {
@@ -668,7 +796,7 @@ export default function App() {
       return
     }
     const active = group?.tabs.find((tab) => tab.id === group.activeTabId)
-    if (active?.kind === 'chat' && !active.agentId && !active.threadId && (!active.hostId || active.hostId === selectionHostId)) {
+    if (!active?.pinned && active?.kind === 'chat' && !active.agentId && !active.threadId && (!active.hostId || active.hostId === selectionHostId)) {
       editor.updateTab(active.id, {
         title: selection.title || '会话',
         threadId: selection.id,
@@ -788,18 +916,50 @@ export default function App() {
               onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }}
               onRemove={() => setFlowId('')} theme={effectiveTheme} />
           : <div className="center-state"><span className="page-icon"><GitBranch size={26} /></span><h2>创建第一个工作流</h2><p>添加 Codex 任务，再用连线指定执行顺序。</p><button className="button primary" onClick={() => setModal('new-flow')}><Plus size={15} />新建工作流</button></div>)}
-        {view === 'tasks' && (scope && team && work
-          ? <WorkHub key={workspaceId} hosts={workspace.hosts} scope={scope} team={team} work={work} activeHostId={host.id} sidebarHidden={sidebarHidden} notify={notify}
-              approvalRunIds={approvalRunIds} inbox={inbox} location={workLocation} onLocationChange={setWorkLocation} selectionRevision={workSelectionRevision}
+        {(view === 'tasks' || workVisited) && (scope && team && work
+          ? <WorkHub key={'work:' + workspaceId} hidden={view !== 'tasks'} hosts={workspace.hosts} scope={scope} team={team} work={work} activeHostId={host.id} sidebarHidden={sidebarHidden} notify={notify}
+              approvalRunIds={approvalRunIds} waitingRequestLabels={waitingRequests.labelsByRun} inbox={inbox} location={workLocation} onLocationChange={setWorkLocation} selectionRevision={workSelectionRevision}
               workflowOptions={scopedWorkspace.workflows} workflowRuns={scopedWorkspace.runs}
               onOpenWorkflow={(id, runId) => openFlow(id, undefined, runId)}
               onOpenDocuments={openKnowledge} onDraftPrompt={draftTaskPrompt}
               onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }}
               onOpenAutomation={(_id, runId) => { setWakeWorkId(undefined); setAutomationRun(runId); setView('automations') }}
-              onCreateTask={(status, project, parentId) => { void openWorkComposer({ status, project, parentId }) }}
+              onCreateTask={(status, project, parentId, customStageId) => { void openWorkComposer({ status, project, parentId, customStageId }) }}
               onPlanWork={planWorkForBoard}
               onOpenThread={openThread} onSchedule={(id) => { setAutomationRun(undefined); setWakeWorkId(id); setView('automations') }} />
-          : <div className="center-state">{managementError || '正在读取任务…'}</div>)}
+          : view === 'tasks' && <div className="center-state">{managementError || '正在读取任务…'}</div>)}
+        {view === 'tasks' && <div className="quick-chat-control">
+          {quickChat && <section className="quick-chat-panel" aria-label="看板快捷会话">
+            <header><strong>快捷会话</strong>
+              {quickSelection && <button className="button secondary compact" type="button" onClick={() => openThread(quickSelection.id, quickSelection.hostId, quickSelection.directory || '')}>完整会话</button>}
+              <button className="icon-button" type="button" aria-label="关闭快捷会话" onClick={() => setQuickChat(false)}><X size={15} /></button>
+            </header>
+            {!!unread.length && <div className="quick-chat-unread">{unread.map((entry) => <button className="button secondary compact" type="button" key={entry.host + entry.id} onClick={() => {
+              const selected = workspace.hosts.find((item) => (item.alias || '') === entry.host)
+              if (!selected) { notify('此会话的执行环境已移除。'); return }
+              setQuickSelection({ id: entry.id, hostId: selected.id })
+              setUnread((items) => items.filter((item) => item.id !== entry.id || item.host !== entry.host))
+            }}>{entry.title}</button>)}</div>}
+            {(() => {
+              const task = work?.items.find((item) => item.id === workLocation.detailId)
+              const selectedTaskChat = task?.sessionId && (task.sessionHostId || task.hostId)
+                ? { id: task.sessionId, hostId: task.sessionHostId || task.hostId!, directory: task.directory } : undefined
+              const target = quickSelection || selectedTaskChat || (activeChat?.threadId ? { id: activeChat.threadId, hostId: activeChat.hostId || host.id, directory: activeChat.directory } : undefined)
+              const targetHost = workspace.hosts.find((item) => item.id === target?.hostId) || host
+              return <Sessions host={targetHost} paneId={'quick:' + (windowContext.key || 'primary')}
+                compact sidebarHidden catalogTarget={null}
+                openThreadId={target?.id} initialDirectory={target?.directory || targetHost.cwd}
+                workContext={{ workspaceId }} nativeRequests={nativeRequests}
+                onSelectionChange={(picked) => {
+                  if (picked && quickSelection?.id !== picked.id) setQuickSelection({ id: picked.id, hostId: targetHost.id, directory: picked.directory })
+                }}
+                onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }} />
+            })()}
+          </section>}
+          <button className="button secondary" type="button" aria-expanded={quickChat} onClick={() => setQuickChat(!quickChat)}>
+            <MessageSquare size={15} />快捷会话{unread.length ? ' · ' + unread.length + ' 未读' : ''}
+          </button>
+        </div>}
         {view === 'automations' && (team && work
           ? <Automations key={workspaceId} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} notify={notify}
               tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} initialRunId={automationRun} onOpenThread={openThread}
@@ -819,9 +979,9 @@ export default function App() {
               onPlanWork={(agent) => openTaskPlanner({ agentId: agent.id, projectId: agent.projectId, hostId: agent.hostId, directory: agent.directory })}
               onLaunchAgent={launchAgent} onOpenAgentChat={openAgentChat} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
           : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
-        {view === 'knowledge' && <KnowledgeScreen key={workspaceId} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork} onProject={setKnowledgeProject}
-          onUseInChat={(doc) => draftInChat(knowledgeReference(doc, activeChat?.hostId || host.id))}
-          onUseInTask={(doc, project) => { void openWorkComposer({ project, text: knowledgeReference(doc, project.hostId), deliverables: [
+        {view === 'knowledge' && <KnowledgeScreen target={knowledgeTarget} key={workspaceId} agents={team?.agents || []} onWork={openWork} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork} onProject={setKnowledgeProject}
+          onUseInChat={(doc, path) => draftInChat(knowledgeReference(doc, path, activeChat?.hostId || host.id))}
+          onUseInTask={(doc, path, project) => { void openWorkComposer({ project, text: knowledgeReference(doc, path, project.hostId), deliverables: [
             { path: doc.absolute, label: doc.relative, hostId: doc.hostId, directory: doc.directory },
           ] }) }}
           onOpenFile={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }} />}
@@ -833,13 +993,31 @@ export default function App() {
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
           <EditorWorkspace workspace={editor} createTab={() => newChat(undefined, activeChat?.hostId || host.id)} resolveDroppedTab={droppedChat}
             renderTab={(tab, { groupId, active, groupActive }) => {
-              if (tab.kind === 'document') return <DocumentPane source={tab.source} onClose={() => editor.closeTab(tab.id, groupId)}
-                  onOpenArtifact={(source, gallery) => openArtifact(source, gallery, groupId)} />
+              if (tab.kind === 'document') {
+                const trail = tab.trail || [tab.source]
+                const index = tab.trailIndex ?? 0
+                const navigateDocument = (next: number) => {
+                  const source = trail[next]
+                  if (source) editor.updateTab(tab.id, { source, title: artifactName(source), trailIndex: next }, groupId)
+                }
+                return <DocumentPane key={artifactKey(tab.source)} source={tab.source} onClose={() => editor.closeTab(tab.id, groupId)}
+                  onBack={index > 0 ? () => navigateDocument(index - 1) : undefined}
+                  onForward={index < trail.length - 1 ? () => navigateDocument(index + 1) : undefined}
+                  onOpenArtifact={(source, gallery) => {
+                    if (source.kind === 'image' || tab.pinned) { openArtifact(source, gallery, groupId); return }
+                    if (artifactKey(source) === artifactKey(tab.source)) return
+                    const next = [...trail.slice(0, index + 1), source].slice(-40)
+                    editor.updateTab(tab.id, { source, title: artifactName(source), trail: next, trailIndex: next.length - 1 }, groupId)
+                  }} />
+              }
               const paneHost = tab.hostId === demoHost.id ? demoHost : tab.hostId ? workspace.hosts.find((profile) => profile.id === tab.hostId) : host
               if (!paneHost) return <div className="center-state">此会话的执行环境已移除。</div>
               return <Sessions host={paneHost} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
                   compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request}
+                  references={referenceItems}
+                  wakes={(id) => <SessionWakes state={automationState} hostId={paneHost.id} sessionId={id} workspaceId={workspaceId}
+                    onEdit={setWakeEdit} onRuns={(run) => { setWakeWorkId(undefined); setAutomationRun(run); setView('automations') }} />}
                   workContext={scope && paneHost.id !== demoHost.id ? { workspaceId } : undefined}
                   agent={team?.agents.find((entry) => entry.id === tab.agentId)} externalDraft={tab.externalDraft}
                   onExternalDraftApplied={(id) => { if (tab.externalDraft?.id === id) editor.updateTab(tab.id, { externalDraft: undefined }, groupId) }}
@@ -850,6 +1028,12 @@ export default function App() {
                     prompt: text, agentId: tab.agentId, directory, hostId: paneHost.id === demoHost.id ? undefined : paneHost.id,
                     source: threadId && paneHost.id !== demoHost.id ? { sessionId: threadId, hostId: paneHost.id, directory } : undefined,
                   })}
+                  onSaveAgent={scope && paneHost.id !== demoHost.id ? ({ title, text, directory }) => {
+                    const projectId = chatProject(team?.projects || [], workspaceId, paneHost.id, directory)?.id
+                    plannerAfterSetup.current = undefined
+                    setAgentSetup({ hostId: paneHost.id, projectId, draft: { name: title.slice(0, 100), instructions: text, directory } })
+                    navigate('team')
+                  } : undefined}
                   onCreateWorkflow={(request) => createWorkflowDraft({ ...request, paneHost })}
                   onDirectoryChange={(directory) => { chatDirectory.current.set(paneHost.id + ':' + tab.id, directory) }}
                   onToggleSidebar={active && groupActive ? () => setSidebarHidden((value) => !value) : undefined}
@@ -935,10 +1119,47 @@ export default function App() {
         <div className="form-actions"><button type="button" className="button secondary" onClick={closeModal}>取消</button><button className="button primary" type="submit"><Plus size={15} />创建</button></div>
       </form>
     </Dialog>}
+    {wakeEdit && team && work && <Dialog title={'编辑会话唤醒 · ' + wakeEdit.name} onClose={() => setWakeEdit(undefined)}>
+      <Suspense fallback={<p>正在打开规则…</p>}><WakeEditor kind={wakeEdit.kind} inputs={{ workspace: scopedWorkspace, workspaceId, team, work }}
+        definition={wakeEdit} cancel={() => setWakeEdit(undefined)} save={async (draft) => {
+          await pocket.saveAutomation({ ...draft, id: wakeEdit.id, workspaceId })
+          setWakeEdit(undefined)
+        }} /></Suspense>
+    </Dialog>}
     {modal === 'search' && <Dialog title="搜索工作台" onClose={closeModal}>
-      <div className="search-input"><Search size={16} /><input aria-label="搜索任务和工作流" autoFocus placeholder="搜索任务编号、标题、项目或工作流…" value={search}
+      <div className="search-input"><Search size={16} /><input aria-label="搜索任务和工作流" autoFocus placeholder="搜索任务、项目、Agent、文档和 SSH 会话…" value={search}
         onKeyDown={(event) => { if (event.key === 'Enter' && workMatches[0]) openWork(workMatches[0].item.id) }} onChange={(event) => setSearch(event.target.value)} /></div>
       <div className="search-results">
+        {!search.trim() || search.startsWith('>') ? <>
+          <div className="search-section-label">操作</div>
+          <button type="button" onClick={() => { closeModal(); editor.openTab(newChat(undefined, host.id)); setView('sessions') }}><Plus size={16} /><span>新建会话</span></button>
+          {workLocation.detailId && (() => {
+            const item = work?.items.find((entry) => entry.id === workLocation.detailId && entry.workspaceId === workspaceId)
+            if (!item) return null
+            const command = search.startsWith('>') ? search.slice(1).trim() : ''
+            return <button type="button" onClick={() => {
+              closeModal()
+              draftTaskPrompt(item, [command || '请分析这张任务卡并建议下一步', '任务：' + item.title, item.description].join('\n\n'))
+            }}><MessageSquare size={16} /><span>{command ? '在任务会话中准备指令' : '从当前任务起草指令'}</span><small>{item.title}</small></button>
+          })()}
+        </> : <>
+          {paletteProjects.filter((project) => [project.name, project.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((project) =>
+            <button key={project.id} onClick={() => { setWorkLocation((current) => ({ ...current, view: 'project:' + project.id, detailId: undefined })); setView('tasks'); closeModal() }}><Folder size={16} /><span>{project.name}</span><small>项目</small><ArrowRight size={14} /></button>)}
+          {team?.agents.filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && [agent.name, agent.role, agent.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((agent) =>
+            <button key={agent.id} onClick={() => { openAgentChat(agent); closeModal() }}><Users size={16} /><span>{agent.name}</span><small>Agent</small><ArrowRight size={14} /></button>)}
+          {palette.sessions.slice(0, 18).map(({ thread, host: source }) => <button key={source.id + thread.id} onClick={() => { openThread(thread.id, source.id, thread.cwd); closeModal() }}>
+            <MessageSquare size={16} /><span>{thread.title}</span><small>{source.name}</small><ArrowRight size={14} /></button>)}
+          {palette.documents.slice(0, 18).map((doc) => <button key={doc.projectId + doc.location + doc.relative} onClick={() => {
+            closeModal()
+            void pocket.readKnowledge(doc).then((file) => {
+              const source = createArtifactSource(file.absolute, { cwd: file.directory, host: file.host, cacheHost: file.hostId })
+              if (source) { openArtifact(source, []); setView('sessions') }
+              else openKnowledge(doc.projectId)
+            }).catch((error) => notify(errorText(error)))
+          }}><BookOpen size={16} /><span>{doc.relative}</span><small>文档</small><ArrowRight size={14} /></button>)}
+          {palette.loading && <p className="search-section-label" role="status">正在查询会话和项目资料…</p>}
+          {palette.unavailable > 0 && <p className="search-section-label" role="status">{palette.unavailable} 个来源暂不可用</p>}
+        </>}
         {!!workMatches.length && <div className="search-section-label">{search.trim() ? '任务' : '最近任务'}</div>}
         {workMatches.map(({ item, label, project, snippet }) => <button key={item.id} onClick={() => openWork(item.id)}>
           <ListChecks size={16} /><span className="search-work-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
@@ -951,13 +1172,20 @@ export default function App() {
         ])}
       </div>
     </Dialog>}
+    {proposal && team && <ResourceProposalDialog key={proposal.proposal.name} {...proposal} team={team}
+      close={() => setProposal(undefined)} onTeam={setTeam} notify={notify} />}
     {delegatedWork ? <div className="toast" role="status">
-      <ListChecks size={16} /><span>已创建 {delegatedWork.count} 张任务卡{delegatedWork.dispatch && '，已请求执行'}</span>
-      <button className="button secondary compact" onClick={() => {
-        if (delegatedWork.workspaceId !== workspaceId) selectWorkspace(delegatedWork.workspaceId)
-        openWork(delegatedWork.firstId)
-        setDelegatedWork(undefined)
-      }}>查看任务</button>
+      <ListChecks size={16} /><details open><summary>
+        新建 {delegatedWork.items.filter((item) => !item.reused).length} 张 · 复用 {delegatedWork.items.filter((item) => item.reused).length} 张
+        {delegatedWork.dispatch && ' · 新卡已请求执行'}
+      </summary>
+        <ul style={{ maxHeight: '30vh', overflow: 'auto', paddingLeft: 18 }}>{delegatedWork.items.map((item) => <li key={item.id}>
+          <button className="button text-button compact" onClick={() => {
+            if (delegatedWork.workspaceId !== workspaceId) selectWorkspace(delegatedWork.workspaceId)
+            openWork(item.id)
+          }}>{item.number ? '#' + item.number + ' · ' : ''}{item.title}{item.reused ? ' · 复用' : ''}</button>
+        </li>)}</ul>
+      </details>
       <button className="icon-button" aria-label="关闭任务通知" onClick={() => setDelegatedWork(undefined)}><X size={15} /></button>
     </div> : hint && <div className="toast" role="status"><Activity size={16} />{hint}<button className="icon-button" aria-label="关闭通知" onClick={() => setHint('')}><X size={15} /></button></div>}
   </div>

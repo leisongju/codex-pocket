@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { CalendarDays, ChevronRight, CircleAlert, CircleCheck, ClipboardCheck, Download, FileText, Folder, Plus, Zap } from 'lucide-react'
 import type { LocalProject, WorkItem, WorkPriority } from './desktop'
+import { groupedProjects } from './WorkViews'
 import { workDate } from './workDates'
 import { projectStates, unresolvedWorkDependencies, workBoardLane, type ProjectState } from './workFeatures'
 
@@ -13,15 +14,19 @@ interface Props {
   onReveal: (id: string) => void
   onExport: (id: string) => void
   onCreateProject: () => void
+  onDrill: (id: string, state: string, agent?: string) => void
+  owners: ReadonlyMap<string, string>
 }
 
-export function WorkOverview({ projects, items, prefix, onProject, onTask, onReveal, onExport, onCreateProject }: Props) {
+export function WorkOverview({ projects, items, prefix, onProject, onTask, onReveal, onExport, onCreateProject, onDrill, owners }: Props) {
   const [status, setStatus] = useState('')
+  const [presentation, setPresentation] = useState<'cards' | 'list'>('cards')
+  const [includeArchived, setIncludeArchived] = useState(false)
   const [priority, setPriority] = useState('')
   const now = Date.now()
   const priorities: Record<WorkPriority, string> = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
-  const visible = projects.filter((project) => (!status || (project.status || 'planned') === status) && (!priority || (project.priority || 'none') === priority))
-  const relevant = status || priority ? items.filter(({ projectId }) => visible.some(({ id }) => id === projectId)) : items
+  const visible = projects.filter((project) => (includeArchived || !project.archivedAt) && (!status || (project.status || 'planned') === status) && (!priority || (project.priority || 'none') === priority))
+  const relevant = items.filter(({ projectId }) => projectId ? visible.some(({ id }) => id === projectId) : !status && !priority)
   const itemsById = new Map(items.map((item) => [item.id, item]))
   const blocked = (item: WorkItem) => workBoardLane(item, unresolvedWorkDependencies(item, itemsById).length > 0) === 'blocked'
   const upcoming = relevant.filter((item) => item.dueAt && item.status !== 'done' && item.status !== 'canceled')
@@ -49,16 +54,28 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
           <select aria-label="按项目优先级筛选" value={priority} onChange={(event) => setPriority(event.target.value)}>
             <option value="">所有项目优先级</option>{Object.entries(priorities).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
+          <button className="button secondary compact" aria-pressed={presentation === 'list'} onClick={() => setPresentation(presentation === 'cards' ? 'list' : 'cards')}>{presentation === 'cards' ? '分组清单' : '卡片视图'}</button>
+          <label><input type="checkbox" checked={includeArchived} onChange={(event) => setIncludeArchived(event.target.checked)} />显示归档</label>
           <span>{visible.length} 个项目</span>
         </div>}
       </header>
-      {visible.length ? <div className="work-project-grid">
-        {visible.map((project) => {
+      {visible.length && presentation === 'list' ? <div className="work-project-list">{groupedProjects(visible).map(([group, members]) => <section key={group}>
+        <h3>{group}</h3><div className="work-data-scroll"><table className="work-data-table"><thead><tr><th>项目</th><th>状态</th><th>完成</th><th>阻塞</th><th>截止日期</th></tr></thead><tbody>
+          {members.map((project) => {
+            const tasks = items.filter(({ projectId }) => projectId === project.id)
+            return <tr key={project.id}><td><button className="button compact secondary" onClick={() => onProject(project.id)}>{project.name}</button></td>
+              <td>{projectStates[project.status || 'planned']}</td><td>{tasks.filter(({ status }) => status === 'done').length}/{tasks.filter(({ status }) => status !== 'canceled').length}</td>
+              <td><button className="button compact secondary" onClick={() => onDrill(project.id, 'blocked')}>{tasks.filter(blocked).length}</button></td>
+              <td>{project.dueAt ? workDate(project.dueAt) : '—'}</td></tr>
+          })}
+        </tbody></table></div></section>)}</div> : visible.length ? <div className="work-project-grid">
+        {groupedProjects(visible).flatMap(([, members]) => members).map((project) => {
           const tasks = items.filter(({ projectId, status }) => projectId === project.id && status !== 'canceled')
           const completed = tasks.filter(({ status }) => status === 'done').length
           const review = tasks.filter(({ status }) => status === 'review').length
           const active = tasks.filter(({ status }) => status === 'running').length
           const blockedCount = tasks.filter(blocked).length
+          const activeOwners = [...new Set(tasks.filter(({ status }) => status === 'running').flatMap(({ assignee }) => assignee ? [assignee.id] : []))]
           const projectState: ProjectState = project.status || 'planned'
           return <article key={project.id} className="work-project-card">
             <button type="button" className="work-project-open" onClick={() => onProject(project.id)}>
@@ -78,6 +95,13 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
               {!!project.dueAt && <time dateTime={new Date(project.dueAt).toISOString()}>{workDate(project.dueAt)} 截止</time>}
             </span>
             </button>
+            {(activeOwners.length > 0 || blockedCount > 0 || review > 0) && <div className="work-detail-actions">
+              {activeOwners.map((id) => <button className="button secondary compact" key={id} onClick={() => onDrill(project.id, 'running', id)}>
+                {owners.get(id) || '执行者'} · {tasks.filter(({ status, assignee }) => status === 'running' && assignee?.id === id).length} 项
+              </button>)}
+              {!!blockedCount && <button className="button secondary compact" onClick={() => onDrill(project.id, 'blocked')}>{blockedCount} 项阻塞</button>}
+              {!!review && <button className="button secondary compact" onClick={() => onDrill(project.id, 'review')}>{review} 项待审核</button>}
+            </div>}
             <div className="work-project-export">
               <button type="button" className="icon-button" title="定位项目 Markdown" aria-label={'定位项目 Markdown ' + project.name}
                 onClick={() => onReveal(project.id)}><FileText size={14} /></button>

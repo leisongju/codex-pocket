@@ -52,7 +52,7 @@ function executionState(workflows, hosts) {
       task.id, {
         signature: signature(workflow, task, hosts), status: task.status, attempts: task.attempts,
         runId: task.runId, sessionId: task.sessionId, error: task.error,
-        executionHostId: task.executionHostId, executionDirectory: task.executionDirectory,
+        executionHostId: task.executionHostId, executionDirectory: task.executionDirectory, environmentRevision: task.environmentRevision,
         turnId: task.turnId, usage: task.usage,
         resultSummary: task.resultSummary, finishedAt: task.finishedAt, workflowRunId: task.workflowRunId,
       },
@@ -211,7 +211,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
 
   function taskTarget(workflow, task) {
     const agent = task.agentId && resolveAgent(task.agentId)
-    if (task.agentId && (!agent || agent.workspaceId !== (workflow.workspaceId || 'personal'))) {
+    if (task.agentId && (!agent || agent.archivedAt || agent.workspaceId !== (workflow.workspaceId || 'personal'))) {
       throw new Error('任务「' + task.title + '」的智能体已移除或不属于当前工作区。')
     }
     const host = workspace.hosts.find(({ id }) => id === (task.hostId || agent?.hostId || workflow.hostId))
@@ -250,8 +250,8 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       if (!host.alias || (hostId && host.id !== hostId)) throw new Error('SSH 常驻工作流的节点必须在同一台 SSH 主机上。')
       if (!cwd.startsWith('/')) throw new Error('SSH 工作流节点应使用远端绝对路径。')
       if (!task.prompt?.trim()) throw new Error('请填写节点「' + task.title + '」的 Codex 指令。')
-      if (agent?.skills?.length || (agent?.tier && agent.tier !== 'default')) {
-        throw new Error('节点「' + task.title + '」配置了只能由桌面调用的技能或服务档。')
+      if (agent?.skills?.length || agent?.environment?.length || (agent?.tier && agent.tier !== 'default')) {
+        throw new Error('节点「' + task.title + '」配置了只能由桌面工作流调用的技能、环境变量或服务档。')
       }
       hostId = host.id
       hostAlias = host.alias
@@ -457,6 +457,8 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         effort: agent?.effort,
         tier: agent?.tier,
         skills: agent?.skills,
+        environment: agent?.environment,
+        forkEnvironment: Boolean(onSameTarget && task.sessionId && agent && task.environmentRevision !== agent.environmentRevision),
       }, (event) => {
         if (event.turnId && event.type === 'status' && event.status === 'running') report({ turnId: event.turnId })
         if (event.sessionId && event.sessionId !== task.sessionId && event.type === 'thread') {
@@ -476,7 +478,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         if (activity.length > 45) activity.shift()
         flushSoon()
       })
-      report({ runId: instance.id, executionHostId: target.id, executionDirectory: targetDirectory,
+      report({ runId: instance.id, executionHostId: target.id, executionDirectory: targetDirectory, environmentRevision: agent?.environmentRevision,
         ...(onSameTarget ? {} : { sessionId: undefined }) })
       const cancel = () => void Promise.resolve(codex.cancelRun(instance.id)).catch(() => {})
       signal.addEventListener('abort', cancel, { once: true })

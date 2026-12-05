@@ -17,6 +17,7 @@ export interface TaskRun {
   usage?: CodexRunUsage
   executionHostId?: string
   executionDirectory?: string
+  environmentRevision?: string
   resultSummary?: string
   finishedAt?: number
   workflowRunId?: string
@@ -135,7 +136,7 @@ export function resetWorkflowTask(task: WorkflowTask): WorkflowTask {
     ...task, status: task.dependencies.length ? 'backlog' : 'ready',
     error: undefined, runId: undefined, sessionId: undefined, attempts: undefined,
     resultSummary: undefined, finishedAt: undefined, workflowRunId: undefined,
-    executionHostId: undefined, executionDirectory: undefined, awaitingApproval: undefined,
+    executionHostId: undefined, executionDirectory: undefined, environmentRevision: undefined, awaitingApproval: undefined,
     turnId: undefined, usage: undefined,
   }
 }

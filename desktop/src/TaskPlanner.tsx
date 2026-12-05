@@ -24,7 +24,7 @@ interface Props {
 
 export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenTask, onOpenThread, onReport }: Props) {
   const project = team.projects.find(({ id }) => id === seed.projectId)
-  const agents = team.agents.filter((agent) => agent.workspaceId === seed.workspaceId
+  const agents = team.agents.filter((agent) => !agent.archivedAt && agent.workspaceId === seed.workspaceId
     && hosts.some(({ id }) => id === agent.hostId) && (!seed.hostId || agent.hostId === seed.hostId))
   const initial = agents.find(({ id }) => id === seed.agentId)
     || agents.find(({ id }) => id === project?.defaultAgentId)

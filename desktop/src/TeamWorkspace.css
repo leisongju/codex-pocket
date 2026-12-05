@@ -327,3 +327,5 @@
 .team-quota { padding: 8px; border: 1px solid var(--border); border-radius: 6px; }
 .team-quota-window { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--muted); }
 .team-quota-window progress { width: 100px; margin-left: auto; accent-color: var(--accent); }
+
+.team-header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }

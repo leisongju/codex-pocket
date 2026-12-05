@@ -5,6 +5,22 @@ import WebKit
 @testable import CodexPocket
 
 final class TranscriptTests: XCTestCase {
+    func testSharedMarkdownBoardPreservesUnicodeAndOptionalSession() throws {
+        let json = """
+        {"project":"示例","updatedAt":"2026-12-05T10:00:00.123Z","tasks":[
+          {"id":"t1","number":"CP-1","title":"核对结果","status":"审核中","description":"检查输出","session":{"id":"chat1","directory":"/srv/project"}},
+          {"id":"t2","number":"CP-2","title":"后续","status":"待规划","description":""}]}
+        """
+        let payload = Data(json.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let snapshot = try PocketBoardSnapshot.decode(Data("<!-- codex-pocket-board:v1 \(payload) -->\n# 示例".utf8))
+        XCTAssertEqual(snapshot.project, "示例")
+        XCTAssertEqual(snapshot.tasks.map(\.number), ["CP-1", "CP-2"])
+        XCTAssertEqual(snapshot.tasks[0].session?.directory, "/srv/project")
+        XCTAssertNil(snapshot.tasks[1].session)
+        XCTAssertThrowsError(try PocketBoardSnapshot.decode(Data("# 普通 Markdown".utf8)))
+    }
+
     @MainActor
     func testReplyTimestampUsesRecordedTimesAndConvertsUnits() throws {
         let data = try JSONSerialization.data(withJSONObject: DemoData.item("answer", text: "done"))

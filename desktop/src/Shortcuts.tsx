@@ -1,0 +1,100 @@
+import { useEffect, useState } from 'react'
+
+const keyName = 'pocket.shortcuts'
+const actions = [
+  { id: 'search', label: '搜索工作台', defaultKey: 'Mod+K' },
+  { id: 'new-chat', label: '新建会话标签页', defaultKey: 'Mod+Shift+T' },
+  { id: 'quick-chat', label: '打开看板快捷会话', defaultKey: 'Mod+Shift+M' },
+] as const
+export type ShortcutAction = typeof actions[number]['id']
+const reserved = new Set(['Mod+N', 'Mod+W', 'Mod+Shift+W', 'Mod+,', 'Mod+\\', 'Mod+Alt+\\', 'Mod+[', 'Mod+]', 'Mod+Q', 'Mod+C', 'Mod+V', 'Mod+X', 'Mod+A', 'Mod+Z', 'Mod+Shift+Z', 'Mod+R', 'Mod+F', 'Mod+H', 'Mod+M', 'Mod+Tab', 'Alt+F4'])
+const isMac = navigator.platform.startsWith('Mac')
+
+function shortcut(event: KeyboardEvent) {
+  if (event.isComposing || event.repeat || ['Alt', 'Shift', 'Meta', 'Control', 'Escape'].includes(event.key)) return ''
+  const mod = isMac ? event.metaKey : event.ctrlKey
+  const extra = isMac ? event.ctrlKey : event.metaKey
+  if (!mod && !extra && !event.altKey) return ''
+  return [mod && 'Mod', extra && (isMac ? 'Ctrl' : 'Meta'), event.altKey && 'Alt', event.shiftKey && 'Shift',
+    event.key.length === 1 ? event.key.toUpperCase() : event.key].filter(Boolean).join('+')
+}
+
+function load() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(keyName) || '{}') as Record<string, string>
+    return Object.fromEntries(actions.map((action) => [action.id, saved?.[action.id] || action.defaultKey])) as Record<ShortcutAction, string>
+  } catch {
+    return Object.fromEntries(actions.map((action) => [action.id, action.defaultKey])) as Record<ShortcutAction, string>
+  }
+}
+
+export function shortcutAction(event: KeyboardEvent): ShortcutAction | undefined {
+  if (event.defaultPrevented || document.querySelector('[data-shortcut-recording]')) return
+  const key = shortcut(event)
+  return actions.find(({ id }) => load()[id] === key)?.id
+}
+
+export function Shortcuts() {
+  const [keys, setKeys] = useState(load)
+  const [query, setQuery] = useState('')
+  const [recording, setRecording] = useState<ShortcutAction>()
+  const [error, setError] = useState('')
+  const label = (key: string) => key.replace('Mod', isMac ? '⌘' : 'Ctrl')
+
+  function write(next: Record<ShortcutAction, string>) {
+    try { localStorage.setItem(keyName, JSON.stringify(next)); setKeys(next) }
+    catch { setError('无法保存快捷键。') }
+  }
+
+  useEffect(() => {
+    if (!recording) return
+    function record(event: KeyboardEvent) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      if (event.key === 'Escape') { setRecording(undefined); return }
+      const key = shortcut(event)
+      if (!key) {
+        setError('请同时按下一个修饰键和另一个键。')
+        return
+      }
+      const conflict = actions.find(({ id }) => id !== recording && keys[id] === key)
+      if (reserved.has(key) || conflict) {
+        setError(conflict ? '已用于' + conflict.label + '。' : '此组合键已由系统或应用菜单使用。')
+        return
+      }
+      write({ ...keys, [recording!]: key })
+      setRecording(undefined)
+      setError('')
+    }
+    window.addEventListener('keydown', record, true)
+    return () => window.removeEventListener('keydown', record, true)
+  }, [recording, keys])
+
+  return <section className="settings-section shortcut-settings" aria-label="快捷键" data-shortcut-recording={recording || undefined}>
+    <div className="setting-row">
+      <div><h2>快捷键</h2><p>编辑常用操作的组合键</p></div>
+      <input aria-label="搜索快捷键" placeholder="搜索动作或按键" value={query} onChange={(event) => setQuery(event.target.value)} />
+      <button type="button" className="button secondary compact" onClick={() => {
+        setRecording(undefined)
+        setError('')
+        write(Object.fromEntries(actions.map(({ id, defaultKey }) => [id, defaultKey])) as Record<ShortcutAction, string>)
+      }}>全部恢复默认</button>
+    </div>
+    {actions.filter((action) => (action.label + label(keys[action.id])).toLowerCase().includes(query.trim().toLowerCase())).map((action) =>
+      <div className="setting-row" key={action.id}>
+        <div><h2>{action.label}</h2></div>
+        <button type="button" aria-pressed={recording === action.id} className="button secondary compact" onClick={() => {
+          setRecording(action.id); setError('')
+        }}>{recording === action.id ? '按下组合键，Esc 取消' : label(keys[action.id])}</button>
+        <button type="button" className="button secondary compact" disabled={keys[action.id] === action.defaultKey}
+          onClick={() => {
+            const conflict = actions.find(({ id }) => id !== action.id && keys[id] === action.defaultKey)
+            if (conflict) { setError('默认组合键已用于' + conflict.label + '。'); return }
+            setError('')
+            write({ ...keys, [action.id]: action.defaultKey })
+          }}>恢复默认</button>
+      </div>)}
+    <div className="setting-row"><div><h2>应用菜单快捷键</h2><p>{label('Mod+N')} 新建窗口 · {label('Mod+W')} 关闭标签页 · {label('Mod+,')} 设置</p></div></div>
+    {error && <p role="alert" className="appearance-theme-error">{error}</p>}
+  </section>
+}

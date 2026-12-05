@@ -46,8 +46,10 @@ button:focus-visible { outline: 2px solid var(--viewer-accent); outline-offset: 
 
 .viewer-image {
   display: block;
-  width: 100%;
-  height: 100%;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
   min-width: 0;
   min-height: 0;
   object-fit: contain;
@@ -78,7 +80,7 @@ button:focus-visible { outline: 2px solid var(--viewer-accent); outline-offset: 
 .viewer-toolbar {
   display: grid;
   flex: 0 0 auto;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 6px;
   min-height: 40px;
@@ -116,3 +118,7 @@ button:focus-visible { outline: 2px solid var(--viewer-accent); outline-offset: 
 .viewer-actions { display: flex; grid-column: 3; grid-row: 1; justify-self: end; align-items: center; gap: 5px; }
 .viewer-pin { padding: 0 7px; border-color: var(--viewer-border); font-size: 12px; white-space: nowrap; }
 .viewer-pin[aria-pressed='true'] { border-color: var(--viewer-accent); color: var(--viewer-accent); }
+
+.viewer-stage { touch-action: none; }
+.viewer-stage.can-pan { cursor: grab; }
+.viewer-stage.panning { cursor: grabbing; }

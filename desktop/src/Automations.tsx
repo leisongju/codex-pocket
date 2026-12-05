@@ -10,6 +10,7 @@ import type {
   CodexThread, TeamData, WorkData, Workspace,
 } from './desktop'
 import { Dialog, errorText } from './components'
+import { WakeQueue } from './WakeQueue'
 import './Automations.css'
 
 interface AutomationProps {
@@ -35,6 +36,7 @@ const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shang
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 const triggerNames: Record<AutomationSchedule['type'], string> = {
   manual: '手动',
+  cron: 'Cron',
   hourly: '每小时',
   daily: '每天',
   weekly: '每周',
@@ -79,6 +81,7 @@ function workName(id: string, work: WorkData) {
 
 function scheduleText(schedule: AutomationSchedule, inputs: Inputs) {
   switch (schedule.type) {
+    case 'cron': return schedule.expression + ' · ' + schedule.timezone
     case 'manual': return '手动运行'
     case 'hourly': return '每小时第 ' + schedule.minute + ' 分钟'
     case 'daily': return '每天 ' + schedule.time
@@ -137,7 +140,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const [state, setState] = useState<AutomationState>(emptyState)
   const [loading, setLoading] = useState(true)
   const [failure, setFailure] = useState('')
-  const [screen, setScreen] = useState<'definitions' | 'runs' | 'deliveries'>('definitions')
+  const [screen, setScreen] = useState<'definitions' | 'runs' | 'deliveries' | 'pending'>('definitions')
   const [selectedRun, setSelectedRun] = useState<string>()
   const [selectedId, setSelectedId] = useState('')
   const [query, setQuery] = useState('')
@@ -213,6 +216,14 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
     .filter((run) => (runFilter === 'all' || run.status === runFilter) &&
       (!term || [run.name, run.triggerDetail || ''].some((value) => value.toLocaleLowerCase().includes(term))))
   const selected = visible.find((rule) => rule.id === selectedId) ?? visible[0]
+  const [forwardHost, setForwardHost] = useState('')
+  const sshHosts = inputs.workspace.hosts.filter(host => host.alias)
+  const selectedSsh = sshHosts.find(host => host.id === forwardHost)
+    || sshHosts.find(host => selected?.action.type === 'codex' && host.id === selected.action.hostId) || sshHosts[0]
+  const webhookAddress = selected?.externalWebhookUrl ? new URL(selected.externalWebhookUrl) : undefined
+  const forwardCommand = selectedSsh?.alias && webhookAddress
+    ? 'ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:' + webhookAddress.port + ':127.0.0.1:' + webhookAddress.port + ' -- ' + "'" + selectedSsh.alias.replaceAll("'", "'\\''") + "'"
+    : ''
   const latest = selected ? runs.filter((run) => run.automationId === selected.id).slice(0, 4) : []
   const [selectedDelivery, setSelectedDelivery] = useState<string>()
   const deliveries = (state.deliveries || []).filter(({ workspaceId, event, action, automationId }) =>
@@ -265,6 +276,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
           onClick={() => { setMode('all'); setScreen('definitions') }}>全部自动化</button>
         <button type="button" className={screen === 'definitions' && mode === 'wakes' ? 'active' : ''} aria-pressed={screen === 'definitions' && mode === 'wakes'}
           onClick={() => { setMode('wakes'); setScreen('definitions') }}>任务唤醒</button>
+        <button type="button" className={screen === 'pending' ? 'active' : ''} onClick={() => setScreen('pending')}>待唤醒与接力</button>
         <button type="button" className={screen === 'runs' ? 'active' : ''} aria-pressed={screen === 'runs'}
           onClick={() => setScreen('runs')}><History size={14} />运行记录</button>
         <button type="button" className={screen === 'deliveries' ? 'active' : ''} aria-pressed={screen === 'deliveries'}
@@ -287,6 +299,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
       screen === 'runs' ? <RunHistory runs={visibleRuns} selectedRun={selectedRun} hosts={inputs.workspace.hosts}
         onOpenThread={onOpenThread} onOpenWorkflow={onOpenWorkflow} onOpenWork={onOpenWork}
         onOpenDelivery={(id) => { setSelectedDelivery(id); setQuery(''); setScreen('deliveries') }} /> :
+      screen === 'pending' ? <WakeQueue {...inputs} rules={state.automations} openCard={onOpenWork} edit={definition => setEditor({ definition })} notify={notify} /> :
       screen === 'deliveries' ? <DeliveryHistory deliveries={deliveries} rules={state.automations} selectedId={selectedDelivery}
         onOpenRun={openRun} busy={busy} onReplay={(id) => void perform(async () => {
           const result = await pocket.replayAutomationDelivery(id)
@@ -304,7 +317,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
             {visible.map((rule) => <button className={'automation-row' + (selected?.id === rule.id ? ' selected' : '')} type="button"
               key={rule.id} aria-pressed={selected?.id === rule.id} onClick={() => setSelectedId(rule.id)}>
               <span className="automation-name"><TriggerIcon schedule={rule.schedule} /><strong title={rule.name}>{rule.name}</strong></span>
-              <span title={scheduleText(rule.schedule, inputs)}>{triggerNames[rule.schedule.type]}</span>
+              <span title={scheduleText(rule.schedule, inputs)}>{rule.triggers ? rule.triggers.filter(t => t.enabled).length + ' 个触发器' : triggerNames[rule.schedule.type]}</span>
               <span>{date(rule.nextRunAt ?? rule.nextAt)}</span>
               <span className={rule.enabled ? 'automation-enabled' : 'automation-paused'}><i />{rule.enabled ? '已启用' : '已暂停'}</span>
             </button>)}
@@ -313,16 +326,29 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
             <div className="automation-detail-title"><h2>{selected.name}</h2><button type="button" className="icon-button" aria-label="编辑规则"
               title="编辑规则" onClick={() => setEditor({ definition: selected })}><Pencil size={15} /></button></div>
             <dl className="automation-details">
-              <div><dt>触发方式</dt><dd>{scheduleText(selected.schedule, inputs)}</dd></div>
+              <div><dt>触发方式</dt><dd>{selected.triggers?.map((t, i) => <div key={i}>{scheduleText(t.schedule, inputs)}{!t.enabled && ' · 已暂停'}</div>) ?? scheduleText(selected.schedule, inputs)}</dd></div>
               {'timezone' in selected.schedule && selected.schedule.timezone && <div><dt>时区</dt><dd>{selected.schedule.timezone}</dd></div>}
               {isRepeatable(selected.schedule.type) && <div><dt>重复</dt><dd>{(selected.repeatEvents ?? selected.kind !== 'wake') ? '每次状态变化均触发' : '首次匹配后关闭规则'}</dd></div>}
               <div><dt>执行目标</dt><dd>{actionText(selected.action, inputs)}</dd></div>
               <div><dt>调度位置</dt><dd>{selected.runner === 'ssh' ? 'SSH 主机 · 常驻' : '桌面应用'}</dd></div>
               {selected.execution === 'task' && <div><dt>执行方式</dt><dd>创建任务后执行</dd></div>}
               {selected.projectId && <div><dt>项目</dt><dd>{inputs.team.projects.find((project) => project.id === selected.projectId)?.name || '已移除'}</dd></div>}
-              {selected.schedule.type === 'webhook' && selected.webhookUrl && <div><dt>Webhook</dt><dd className="automation-url">
+              {selected.webhookUrl && <div><dt>Webhook</dt><dd className="automation-url">
                 <code title={selected.webhookUrl}>{selected.webhookUrl}</code><button className="icon-button" type="button" aria-label="复制 Webhook 地址"
                   onClick={() => void navigator.clipboard.writeText(selected.webhookUrl!).then(() => notify('已复制地址。')).catch((error) => notify(errorText(error)))}><Copy size={13} /></button>
+              </dd></div>}
+              {selected.externalWebhookUrl && <div><dt>外部接收地址</dt><dd><code>{selected.externalWebhookUrl}</code>
+                <button className="button secondary compact" onClick={() => void navigator.clipboard.writeText(selected.externalWebhookUrl!).then(() => notify('地址已复制。'))}>复制地址</button>
+                <button className="button secondary compact" onClick={() => void navigator.clipboard.writeText(selected.webhookUrl?.split('/').at(-1) || '').then(() => notify('签名密钥已复制。'))}>复制 HMAC 密钥</button>
+                <small>X-Hub-Signature-256 = sha256= 加上原始请求体的 HMAC-SHA256 十六进制摘要</small>
+                {forwardCommand && webhookAddress && <details><summary>通过 SSH 接收</summary>
+                  <label>远端主机<select aria-label="Webhook 转发主机" value={selectedSsh?.id} onChange={e => setForwardHost(e.target.value)}>
+                    {sshHosts.map(host => <option key={host.id} value={host.id}>{host.name}</option>)}</select></label>
+                  <p>在桌面终端保持此转发，远端服务即可向下方地址发送签名请求。</p>
+                  <code>{forwardCommand}</code>
+                  <button className="button secondary compact" onClick={() => void navigator.clipboard.writeText(forwardCommand).then(() => notify('SSH 转发命令已复制。')).catch(e => notify(errorText(e)))}>复制转发命令</button>
+                  <code>{'http://127.0.0.1:' + webhookAddress.port + webhookAddress.pathname}</code>
+                </details>}
               </dd></div>}
             </dl>
             {selected.remoteError && <p className="automation-error" role="status">{selected.remoteError}</p>}
@@ -436,6 +462,8 @@ interface FormValues {
   runner: 'desktop' | 'ssh'
   projectId: string
   agentId: string
+  cron: string
+  publicWebhook: boolean
   trigger: AutomationSchedule['type']
   time: string
   timezone: string
@@ -472,7 +500,9 @@ function initialValues(kind: AutomationKind, inputs: Inputs, rule?: AutomationDe
     name: rule?.name || '',
     enabled: rule?.enabled ?? true,
     projectId: rule?.projectId || '',
-    agentId: rule?.agentId || '',
+    agentId: rule?.squadId ? 'squad:' + rule.squadId : rule?.agentId || '',
+    cron: trigger?.type === 'cron' ? trigger.expression : '0 9 * * 1-5',
+    publicWebhook: rule?.publicWebhook || false,
     execution: rule?.execution || 'run',
     runner: rule?.runner || 'desktop',
     trigger: trigger?.type || (kind === 'wake' ? 'once' : 'manual'),
@@ -512,6 +542,7 @@ function serializeSchedule(values: FormValues): AutomationSchedule {
   switch (type) {
     case 'manual':
     case 'webhook': return { type }
+    case 'cron': return { type, expression: values.cron.trim(), timezone }
     case 'once': return { type, at: new Date(values.once).getTime() }
     case 'hourly': return { type, minute: Number(values.minute), timezone }
     case 'daily': return { type, time: values.time, timezone }
@@ -544,7 +575,7 @@ function eventOutcomes(trigger: AutomationSchedule['type']) {
   return ['done', 'failed', 'canceled']
 }
 
-function AutomationEditor({
+export function AutomationEditor({
   kind, inputs, definition, workId, save, cancel,
 }: {
   kind: AutomationKind
@@ -555,6 +586,10 @@ function AutomationEditor({
   cancel: () => void
 }) {
   const [values, setValues] = useState(() => initialValues(kind, inputs, definition, workId))
+  const [otherTriggers, setOtherTriggers] = useState(() => definition?.triggers?.slice(1) || [])
+  const [primaryEnabled, setPrimaryEnabled] = useState(definition?.triggers?.[0]?.enabled ?? true)
+  const [preview, setPreview] = useState('')
+  useEffect(() => { setPreview('') }, [values.cron, values.timezone])
   const draftId = useRef<string | undefined>(definition?.id)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState('')
@@ -565,7 +600,7 @@ function AutomationEditor({
   const workflows = inputs.workspace.workflows
   const workItems = inputs.work.items.filter((item) => item.workspaceId === inputs.workspaceId)
   const projects = inputs.team.projects.filter((project) => project.workspaceId === inputs.workspaceId)
-  const agents = inputs.team.agents.filter((agent) => agent.workspaceId === inputs.workspaceId)
+  const agents = inputs.team.agents.filter((agent) => !agent.archivedAt && agent.workspaceId === inputs.workspaceId)
   const triggerTasks = workflows.find((flow) => flow.id === values.triggerFlow)?.tasks ?? []
   const targetTasks = workflows.find((flow) => flow.id === values.flowId)?.tasks ?? []
   const hasOutcome = ['workflow-completion', 'task-completion', 'work-item-completion'].includes(values.trigger)
@@ -573,7 +608,7 @@ function AutomationEditor({
   const selectedWorkflow = workflows.find((flow) => flow.id === values.flowId)
   const scheduleTypes = Object.keys(triggerNames) as AutomationSchedule['type'][]
   const recurring = values.trigger === 'hourly' || values.trigger === 'daily' || values.trigger === 'weekly'
-  const canUseSshRunner = Boolean((recurring || values.trigger === 'once') && values.execution === 'run' && (
+  const canUseSshRunner = Boolean(!otherTriggers.length && (recurring || values.trigger === 'once') && values.execution === 'run' && (
     (values.target === 'codex' && host?.alias && !values.agentId && !values.projectId) ||
     (values.target === 'workflow' && selectedWorkflow && inputs.workspace.hosts.some((entry) => entry.id === selectedWorkflow.hostId && entry.alias))
   ))
@@ -612,9 +647,12 @@ function AutomationEditor({
       await save({
         id: draftId.current, name: values.name.trim(), kind, enabled: values.enabled, workspaceId: inputs.workspaceId,
         execution: kind === 'wake' ? 'run' : values.execution, projectId: values.projectId || undefined,
-        agentId: action.type === 'codex' ? values.agentId || undefined : undefined,
-        schedule, action, runner: values.runner, repeatEvents: isRepeatable(values.trigger) ? values.repeatEvents : undefined,
-        webhookFilter: values.trigger === 'webhook' ? {
+        agentId: action.type === 'codex' && !values.agentId.startsWith('squad:') ? values.agentId || undefined : undefined,
+        squadId: action.type === 'codex' && values.agentId.startsWith('squad:') ? values.agentId.slice(6) : undefined,
+        triggers: otherTriggers.length ? [{ schedule, enabled: primaryEnabled }, ...otherTriggers] : undefined,
+        publicWebhook: values.publicWebhook,
+        schedule, action, runner: values.runner, repeatEvents: isRepeatable(values.trigger) || otherTriggers.some(t => isRepeatable(t.schedule.type)) ? values.repeatEvents : undefined,
+        webhookFilter: values.trigger === 'webhook' || otherTriggers.some(t => t.schedule.type === 'webhook') ? {
           event: values.webhookEvent, action: values.webhookAction, jsonPath: values.webhookJsonPath, equals: values.webhookEquals,
         } : undefined,
       })
@@ -645,7 +683,8 @@ function AutomationEditor({
   }
 
   function changeAgent(agentId: string) {
-    const agent = agents.find((item) => item.id === agentId)
+    const squad = inputs.team.squads.find(item => 'squad:' + item.id === agentId)
+    const agent = agents.find((item) => item.id === (squad?.leadId || agentId))
     setValues((current) => ({
       ...current, agentId, hostId: agent?.hostId || current.hostId,
       directory: agent?.directory || current.directory,
@@ -668,6 +707,10 @@ function AutomationEditor({
       <label>触发方式<select value={values.trigger} onChange={(event) => preset(event.target.value as AutomationSchedule['type'])}>
         {scheduleTypes.map((type) => <option key={type} value={type}>{triggerNames[type]}</option>)}
       </select></label>
+      {values.trigger === 'cron' && <div className="automation-form-row"><label>Cron 表达式<input aria-label="Cron 表达式" required value={values.cron} onChange={e => change('cron', e.target.value)} placeholder="0 9 * * 1-5" /></label>
+        <label>时区<input required value={values.timezone} onChange={e => change('timezone', e.target.value)} /></label>
+        <button type="button" className="button secondary" onClick={async () => { try { const times = await pocket.previewCron({expression: values.cron, timezone: values.timezone}); setPreview(times.map(time => new Date(time).toLocaleString('zh-CN', { timeZone: values.timezone })).join(' · ')) } catch (error) { setPreview(errorText(error)) } }}>预览下五次</button>
+        {preview && <small role="status">{preview}</small>}</div>}
       {values.trigger === 'once' && <label>时间<input type="datetime-local" value={values.once} required onChange={(event) => change('once', event.target.value)} />
         <small>{timeZone}</small></label>}
       {recurring && <div className="automation-form-row">
@@ -715,9 +758,10 @@ function AutomationEditor({
       {values.trigger === 'subtasks-completion' && <p>所有层级的子任务均完成或取消后触发。</p>}
       {values.trigger === 'work-due' && <label>截止前分钟数<input type="number" min={0} max={525600} required value={values.offsetMinutes}
         onChange={(event) => change('offsetMinutes', event.target.value)} /></label>}
-      {isRepeatable(values.trigger) && <label className="automation-check"><input type="checkbox" checked={values.repeatEvents}
+      {(isRepeatable(values.trigger) || otherTriggers.some(t => isRepeatable(t.schedule.type))) && <label className="automation-check"><input type="checkbox" checked={values.repeatEvents}
         onChange={(event) => change('repeatEvents', event.target.checked)} />每次满足条件时触发</label>}
-      {values.trigger === 'webhook' && <>
+      {(values.trigger === 'webhook' || otherTriggers.some(t => t.schedule.type === 'webhook')) && <>
+        <label className="automation-check"><input type="checkbox" checked={values.publicWebhook} onChange={e => change('publicWebhook', e.target.checked)} />允许外部系统以 HMAC-SHA256 签名投递</label>
         <p>保存后可复制本机 Webhook 地址。发送方可用 Idempotency-Key 防止重试重复执行。</p>
         <div className="automation-form-row">
           <label>事件（可选）<input maxLength={200} value={values.webhookEvent} onChange={(event) => change('webhookEvent', event.target.value)} /></label>
@@ -729,6 +773,12 @@ function AutomationEditor({
           <label>等于<input maxLength={200} placeholder="success" value={values.webhookEquals} onChange={(event) => change('webhookEquals', event.target.value)} /></label>
         </div>
       </>}
+      {values.runner !== 'ssh' && <div>
+        {otherTriggers.length > 0 && <label className="automation-check"><input type="checkbox" checked={primaryEnabled} onChange={e => setPrimaryEnabled(e.target.checked)} />启用上方触发条件</label>}
+        {otherTriggers.map((entry,i) => <div className="automation-form-row" key={i}><label className="automation-check"><input type="checkbox" checked={entry.enabled} onChange={e => setOtherTriggers(list => list.map((t,n) => n === i ? {...t,enabled:e.target.checked}:t))} />{scheduleText(entry.schedule, inputs)}</label>
+        <button type="button" className="button secondary compact" onClick={() => setOtherTriggers(list => list.filter((_,n) => n !== i))}>移除</button></div>)}
+        {values.trigger !== 'manual' && <button type="button" className="button secondary compact" onClick={() => { const current = serializeSchedule(values); if (otherTriggers.some(t => JSON.stringify(t.schedule) === JSON.stringify(current))) return; setOtherTriggers(list => [...list,{schedule:current,enabled:primaryEnabled}]); setPrimaryEnabled(true); preset('manual') }}>保留此条件并添加触发器</button>}
+      </div>}
     </fieldset>
 
     <fieldset className="automation-fieldset">
@@ -744,6 +794,7 @@ function AutomationEditor({
         <label>分配给<select value={values.agentId} onChange={(event) => changeAgent(event.target.value)}>
           <option value="">未分配</option>
           {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            {inputs.team.squads.filter(squad => squad.workspaceId === inputs.workspaceId).map(squad => <option key={squad.id} value={'squad:' + squad.id}>小队 · {squad.name}</option>)}
         </select></label>
       </div>}
       {values.execution !== 'task' && <label>执行目标<select value={values.target} onChange={(event) => change('target', event.target.value as AutomationAction['type'])}>

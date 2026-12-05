@@ -2,7 +2,12 @@ const http = require('node:http')
 const fs = require('node:fs')
 const path = require('node:path')
 
-function createAutomationWebhook({ filename, trigger, changed }) {
+function webhookEnabled(rule) {
+  return (rule.triggers || [{schedule: rule.schedule}]).some(t => t.schedule.type === 'webhook');
+}
+
+function createAutomationWebhook({ filename, trigger, changed, external = false }) {
+  const externalListener = external ? null : createAutomationWebhook({ filename: filename + '-external', trigger, changed, external: true })
   let server
   let port
   let stopped = false
@@ -16,7 +21,7 @@ function createAutomationWebhook({ filename, trigger, changed }) {
     if (stopped) return
     const instance = http.createServer(async (request, response) => {
       if (request.method !== 'POST') { request.resume(); return respond(response, 405, { error: 'POST required' }) }
-      const match = /^\/automation\/([^/]+)\/([A-Za-z0-9_-]+)$/.exec(request.url)
+      const match = (external ? /^\/events\/([^/]+)$/ : /^\/automation\/([^/]+)\/([A-Za-z0-9_-]+)$/).exec(request.url)
       if (!match) { request.resume(); return respond(response, 404, { error: 'Webhook not found' }) }
       try {
         const bytes = await readPayload(request)
@@ -24,6 +29,7 @@ function createAutomationWebhook({ filename, trigger, changed }) {
         const payload = bytes.length ? JSON.parse(bytes.toString('utf8')) : undefined
         if (bytes.length && (!payload || typeof payload !== 'object')) return respond(response, 400, { error: 'Expected a JSON object or array' })
         const result = trigger(decodeURIComponent(match[1]), match[2], {
+          ...(external ? { external: true, rawBody: bytes, signature: request.headers['x-hub-signature-256'] } : {}),
           payload, key: request.headers['idempotency-key'] || request.headers['x-github-delivery'],
           event: request.headers['x-pocket-event'] || request.headers['x-github-event'] || request.headers['x-gitlab-event'],
           action: request.headers['x-pocket-action'],
@@ -38,11 +44,12 @@ function createAutomationWebhook({ filename, trigger, changed }) {
     })
     instance.requestTimeout = 10000
     instance.on('error', () => {
-      if (server === instance) server = undefined
+      if (server !== instance) return
+      server = undefined
       if (preferredPort) listen(0)
     })
-    instance.listen(preferredPort, '127.0.0.1', () => {
-      if (stopped) { instance.close(); return }
+    instance.listen(preferredPort, external ? '0.0.0.0' : '127.0.0.1', () => {
+      if (stopped || server !== instance) { instance.close(); return }
       port = instance.address().port
       try {
         fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
@@ -61,14 +68,19 @@ function createAutomationWebhook({ filename, trigger, changed }) {
   }
 
   function snapshot(state) {
-    if (state.automations.some(({ schedule }) => schedule.type === 'webhook')) start()
+    const requested = state.automations.some(rule => webhookEnabled(rule) && (!external || rule.publicWebhook && rule.enabled))
+    if (requested) start()
+    else if (external && server) { server.close(); server.closeAllConnections(); server = undefined; port = undefined }
+    if (!external) externalListener.snapshot(state)
+    const address = externalListener?.address()
     return { ...state, automations: state.automations.map(({ webhookToken, ...automation }) => ({
       ...automation,
+      ...(address && automation.publicWebhook && webhookToken ? { externalWebhookUrl: 'http://' + require('node:os').hostname() + ':' + address + '/events/' + encodeURIComponent(automation.id) } : {}),
       ...(port && webhookToken ? { webhookUrl: 'http://127.0.0.1:' + port + '/automation/' + encodeURIComponent(automation.id) + '/' + webhookToken } : {}),
     })) }
   }
 
-  return { snapshot, shutdown() { stopped = true; server?.close(); server?.closeAllConnections() } }
+  return { snapshot, address: () => port, shutdown() { externalListener?.shutdown(); stopped = true; server?.close(); server?.closeAllConnections() } }
 }
 
 async function readPayload(request) {

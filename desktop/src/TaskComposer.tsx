@@ -1,3 +1,5 @@
+import { KnowledgeMention } from './KnowledgeMention'
+import { VoiceInput } from './VoiceInput'
 import { useRef, useState } from 'react'
 import { Bot, ChevronRight, Folder, LoaderCircle, Server, SlidersHorizontal, Terminal } from 'lucide-react'
 import { Dialog, errorText } from './components'
@@ -12,6 +14,7 @@ export interface TaskComposerSeed {
   directory?: string
   projectId?: string
   status?: WorkStatus
+  customStageId?: string
   parentId?: string
   sourceSessionId?: string
   sourceHostId?: string
@@ -62,7 +65,7 @@ function assignmentKey(assignee: WorkAssignee) {
 
 export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit, onPlan }: TaskComposerProps) {
   const projects = team.projects.filter((project) => project.workspaceId === workspaceId)
-  const agents = team.agents.filter((agent) => agent.workspaceId === workspaceId)
+  const agents = team.agents.filter((agent) => !agent.archivedAt && agent.workspaceId === workspaceId)
   const squads = team.squads.filter((squad) => squad.workspaceId === workspaceId)
   const groups = [
     { label: '智能体', kind: 'agent', entries: agents },
@@ -74,6 +77,8 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const [location, setLocation] = useState(() => initialLocation(seed, hosts, projects))
   const [assignment, setAssignment] = useState<string>()
   const [priority, setPriority] = useState<WorkPriority>('normal')
+  const [plannedStart, setPlannedStart] = useState('')
+  const [customStageId, setCustomStageId] = useState(seed.customStageId || '')
   const [due, setDue] = useState('')
   const [acceptance, setAcceptance] = useState('')
   const [reviewRequired, setReviewRequired] = useState(false)
@@ -86,7 +91,8 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const project = projects.find(({ id }) => id === location.projectId)
   const directory = location.directory.trim() || host?.cwd || ''
   const inferredTitle = text.trim() ? titleFromText(text) : ''
-  const status = seed.status ?? 'queued'
+  const customStage = project?.customStages?.find(({ id }) => id === customStageId)
+  const status = customStage?.status ?? seed.status ?? 'queued'
   const inheritedAssignment = project?.defaultAgentId ? 'agent:' + project.defaultAgentId : ''
   const assignee = groups.flatMap(({ kind, entries }) => entries.map(({ id }) => ({ kind, id })))
     .find((candidate) => assignmentKey(candidate) === (assignment ?? inheritedAssignment))
@@ -96,6 +102,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   function chooseProject(id: string) {
     const selected = projects.find((entry) => entry.id === id)
     setAssignment(undefined)
+    setCustomStageId('')
     setLocation((previous) => {
       if (!selected) return { ...previous, projectId: '' }
       const nextHost = hosts.find((entry) => entry.id === selected.hostId)
@@ -147,7 +154,9 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
         directory: directory || undefined,
         assignee,
         parentId: seed.parentId,
+        plannedStartAt: plannedStart ? new Date(plannedStart + 'T00:00:00').getTime() : undefined,
         dueAt: taskDueAt(due),
+        customStageId: customStage?.id,
         acceptance: acceptance.trim() || undefined,
         reviewRequired: reviewRequired || undefined,
         isolate: isolate || undefined,
@@ -190,6 +199,8 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
           void submit(canDispatch)
         }}
       />
+      <KnowledgeMention value={text} change={setText} projectId={project?.id} workspaceId={workspaceId} hostId={host?.id} directory={directory} />
+      <VoiceInput label="听写任务描述" onAppend={(value) => setText((previous) => [previous, value].filter(Boolean).join(' ').slice(0, 120000))} />
       <div className="task-composer-context" aria-label="执行环境和目录">
         <span title={host?.name || '未选择执行环境'}><Server size={13} /><span>{host?.name || '未选择执行环境'}</span></span>
         <span title={directory || project?.name || '未指定目录'}><Folder size={13} /><span>{locationLabel}</span></span>
@@ -248,6 +259,10 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
               {Object.entries(priorities).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
           </label>
+          {!!project?.customStages?.length && <label>自定义阶段<select value={customStageId} onChange={(event) => setCustomStageId(event.target.value)}>
+            <option value="">使用内置状态</option>{project.customStages.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+          </select></label>}
+          <label>计划开始<input type="date" value={plannedStart} onChange={(event) => setPlannedStart(event.target.value)} /></label>
           <label>截止日期<input type="date" value={due} onChange={(event) => setDue(event.target.value)} /></label>
           <label className="task-composer-wide">验收标准
             <textarea rows={2} value={acceptance} maxLength={12000} placeholder="完成后要核对什么"

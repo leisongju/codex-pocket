@@ -1,5 +1,7 @@
 import { Check, Minus, Monitor, Moon, Plus, Sun } from 'lucide-react'
-import type { AppearancePatch, WindowContext } from './desktop'
+import { useState } from 'react'
+import { Shortcuts } from './Shortcuts'
+import type { AppearancePalette, AppearancePatch, WindowContext } from './desktop'
 
 const themes = [
   { id: 'light', label: '浅色', icon: Sun },
@@ -16,7 +18,15 @@ const colors = [
   { label: '玫红色', value: '#ba607d' },
 ] as const
 
+const palettes: { name: string; colors: AppearancePalette }[] = [
+  { name: '石墨蓝', colors: { background: '#171d25', 'sidebar-fill': '#121820', panel: '#222c38', surface: '#293546', text: '#edf3ff', 'body-text': '#dbe4f5', muted: '#a9bacf', accent: '#a4caff', 'work-lane-fill': '#1d2633' } },
+  { name: '暖纸', colors: { background: '#faf5eb', 'sidebar-fill': '#f0e7d9', panel: '#fffaf1', surface: '#f5ede2', text: '#302822', 'body-text': '#453a31', muted: '#69584b', accent: '#86522f', 'work-lane-fill': '#f4eada' } },
+]
+
 export function Appearance({ context, update }: { context: WindowContext; update: (patch: AppearancePatch) => void }) {
+  const [themeError, setThemeError] = useState('')
+  const [preview, setPreview] = useState<AppearancePalette>()
+  const [previewTheme, setPreviewTheme] = useState<'dark' | 'light'>('dark')
   return <div className="page-scroll settings-page">
     <div className="standard-hero"><div><h1>外观设置</h1>{context.appVersion && <p>Codex Pocket {context.appVersion}</p>}</div></div>
     <div className="settings-section">
@@ -37,13 +47,13 @@ export function Appearance({ context, update }: { context: WindowContext; update
         <div className="theme-picker" role="group" aria-label="主题">
           {themes.map(({ id, label, icon: Icon }) => <button
             type="button" key={id} className={context.theme === id ? 'selected' : ''}
-            aria-pressed={context.theme === id} onClick={() => update({ theme: id })}>
+            aria-pressed={context.theme === id} onClick={() => update({ theme: id, palette: null })}>
             <Icon size={15} />{label}
           </button>)}
         </div>
       </div>
       <div className="setting-row">
-        <div><h2>界面字号</h2><p>同步调整会话、任务和菜单文字</p></div>
+        <div><h2>界面字号</h2><p>调整任务、导航和菜单文字</p></div>
         <div className="font-picker" role="group" aria-label="界面字号">
           <button type="button" className="icon-button" aria-label="减小字号" disabled={context.fontSize <= 11} onClick={() => update({ fontSize: context.fontSize - 1 })}><Minus size={15} /></button>
           <select aria-label="选择字号" value={context.fontSize} onChange={(event) => update({ fontSize: Number(event.target.value) })}>
@@ -52,6 +62,62 @@ export function Appearance({ context, update }: { context: WindowContext; update
           <button type="button" className="icon-button" aria-label="增大字号" disabled={context.fontSize >= 24} onClick={() => update({ fontSize: context.fontSize + 1 })}><Plus size={15} /></button>
         </div>
       </div>
+      <div className="setting-row">
+        <div><h2>聊天字号</h2><p>应用于对话正文和输入框</p></div>
+        <select aria-label="聊天字号" value={context.chatFontSize ?? 14} onChange={(event) => update({ chatFontSize: Number(event.target.value) })}>
+          {Array.from({ length: 14 }, (_, index) => index + 11).map((size) => <option key={size} value={size}>{size} px</option>)}
+        </select>
+      </div>
+      <div className="setting-row">
+        <div><h2>中文字体</h2><p>适用于导航与阅读正文</p></div>
+        <select aria-label="中文字体" value={context.chineseFont ?? 'system'} onChange={(event) => update({ chineseFont: event.target.value as WindowContext['chineseFont'] })}>
+          <option value="system">跟随系统</option><option value="sans">黑体</option><option value="serif">宋体</option>
+        </select>
+      </div>
+      <div className="setting-row">
+        <div><h2>界面密度</h2><p>调整会话、侧栏与任务卡的间距</p></div>
+        <select aria-label="界面密度" value={context.density ?? 'roomy'} onChange={(event) => update({ density: event.target.value as WindowContext['density'] })}>
+          <option value="compact">紧凑</option><option value="roomy">宽松</option>
+        </select>
+      </div>
+      <div className="setting-row">
+        <div><h2>配色主题</h2><p>预览内置配色，或导入 JSON 颜色表</p></div>
+        <div className="appearance-palettes">
+          {palettes.map(({ name, colors }, index) => <button key={name} type="button" className="button secondary compact" onClick={() => {
+            setPreviewTheme(index === 0 ? 'dark' : 'light')
+            setPreview(colors)
+            setThemeError('')
+          }}>{name}</button>)}
+          <label className="button secondary compact">导入 JSON<input type="file" accept=".json,application/json" onChange={async (event) => {
+            const file = event.target.files?.[0]
+            event.target.value = ''
+            if (!file) return
+            setThemeError('')
+            try {
+              if (file.size > 16000) throw new Error('主题文件最多 16 KB。')
+              const value = JSON.parse(await file.text())
+              const keys = new Set(['background', 'sidebar-fill', 'panel', 'surface', 'text', 'body-text', 'muted', 'accent', 'work-lane-fill', 'work-card-fill'])
+              const colors = value.colors || value
+              if (Object.keys(colors).length === 0 || Object.entries(colors).some(([key, color]) => !keys.has(key) || typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) {
+                throw new Error('颜色表需使用受支持的名称和六位十六进制色值。')
+              }
+              setPreviewTheme(value.mode === 'light' ? 'light' : 'dark')
+              setPreview(colors)
+            } catch (error) { setThemeError(error instanceof Error ? error.message : '无法读取主题。') }
+          }} /></label>
+          {context.palette && <button type="button" className="button secondary compact" onClick={() => update({ palette: null })}>恢复默认配色</button>}
+        </div>
+      </div>
+      {themeError && <p role="alert" className="appearance-theme-error">{themeError}</p>}
+      {preview && <div className="setting-row">
+        <div className="appearance-sample" style={{ background: preview.background, borderColor: preview['sidebar-fill'], color: preview.text }}>
+          <strong>主题预览</strong><span style={{ background: preview.panel, color: preview.accent }}>当前选项</span>
+        </div>
+        <div className="appearance-palettes">
+          <button type="button" className="button secondary compact" onClick={() => setPreview(undefined)}>取消</button>
+          <button type="button" className="button primary compact" onClick={() => { update({ palette: preview, theme: previewTheme }); setPreview(undefined) }}>应用配色</button>
+        </div>
+      </div>}
       <div className="setting-row color-setting">
         <div><h2>窗口顶栏颜色</h2><p>仅应用到当前窗口</p></div>
         <div className="window-color-picker" role="group" aria-label="窗口顶栏颜色">
@@ -66,5 +132,6 @@ export function Appearance({ context, update }: { context: WindowContext; update
         </div>
       </div>
     </div>
+    <Shortcuts />
   </div>
 }

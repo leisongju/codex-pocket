@@ -143,7 +143,8 @@ function inspectTitlebarPalette() {
     const fill = luminance(searchFill)
     return {
       contrast: (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05),
-      sharedCanvas: style('.session-list').backgroundColor === style('.main-pane').backgroundColor,
+      sidebar: style('.session-list').backgroundColor,
+      canvas: style('.main-pane').backgroundColor,
     }
   } finally { probe.remove() }
 }
@@ -201,14 +202,16 @@ async function main() {
       const tools = document.querySelector('.titlebar-tools').getBoundingClientRect()
       return search.right <= tools.left && tools.right <= innerWidth - 140
     })()`), true, 'Title bar controls overlap one another or the Windows caption buttons.')
-    for (const [theme, color] of [['light', '#000000'], ['dark', '#ffffff']]) {
+    for (const [theme, color, expectedSidebar, expectedCanvas] of [['light', '#000000', 'rgb(244, 243, 246)', 'rgb(251, 251, 251)'], ['dark', '#ffffff', 'rgb(21, 21, 25)', 'rgb(17, 17, 20)']]) {
       await browser.evaluate(`window.pocket.updateAppearance(${JSON.stringify({ theme, color })})`)
       await until(() => browser.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(theme)} &&
         document.querySelector('.app-shell').style.getPropertyValue('--window-color') === ${JSON.stringify(color)}`),
         'Renderer did not apply the custom window tint.')
-      const { contrast, sharedCanvas } = await browser.evaluate(`(${inspectTitlebarPalette})()`)
+      const { contrast, sidebar, canvas } = await browser.evaluate(`(${inspectTitlebarPalette})()`)
       assert.ok(contrast >= 4.5, `Title bar text contrast under the ${theme} custom tint was ${contrast}.`)
-      assert.equal(sharedCanvas, true, 'The conversation list and page canvas should have the same background.')
+      assert.equal(sidebar, expectedSidebar, 'The conversation list should use the theme sidebar fill.')
+      assert.equal(canvas, expectedCanvas, 'The page should use the theme canvas fill.')
+      assert.notEqual(sidebar, canvas, 'The sidebar and canvas should have distinct surface colors.')
     }
     assert.equal(await browser.evaluate('window.pocket.status({}).then(value => value.version)'), 'codex-cli 0.172.0-pocket-smoke')
     assert.equal(await browser.evaluate("window.pocket.listSshHosts().then(hosts => hosts.find(host => host.alias === 'wgc')?.hostname)"), 'windows-smoke.invalid')
@@ -229,6 +232,19 @@ async function main() {
       { used: 1200, capacity: 4000 })
     assert.ok(task.events.some((event) => event.kind === 'dispatch'))
     assert.ok(task.events.some((event) => event.toStatus === 'done'))
+
+    await browser.evaluate(`document.querySelector('.rail-button[aria-label="工作"]').click()`)
+    await until(() => browser.evaluate('Boolean(document.querySelector(".work-card"))'), 'The task board did not render the completed task.')
+    for (const [theme, lane, card] of [['dark', 'rgb(23, 23, 27)', 'rgb(30, 30, 34)'], ['light', 'rgb(242, 241, 244)', 'rgb(255, 255, 255)']]) {
+      await browser.evaluate(`window.pocket.updateAppearance({ theme: ${JSON.stringify(theme)} })`)
+      await until(() => browser.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`), 'Board theme was not applied.')
+      assert.deepEqual(await browser.evaluate(`(() => ({
+        lane: getComputedStyle(document.querySelector('.work-column')).backgroundColor,
+        card: getComputedStyle(document.querySelector('.work-card')).backgroundColor,
+      }))()`), { lane, card }, 'Board columns and task cards should use their own theme fills.')
+    }
+    await browser.evaluate(`document.querySelector('.rail-button[aria-label="会话"]').click()`)
+    await until(() => browser.evaluate('Boolean(document.querySelector(".editor-tab-strip"))'), 'The conversation workspace did not reopen.')
 
     const projectId = 'windows-smoke-project'
     await browser.evaluate(`window.pocket.saveTeamRecord({

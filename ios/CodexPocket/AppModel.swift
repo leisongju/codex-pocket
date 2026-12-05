@@ -42,9 +42,10 @@ final class AppModel: ObservableObject {
             } while cursor.map { visited.insert($0).inserted } == true
         } catch { /* Preserve known state during a transient status read failure. */ }
     }
+    @Published private var boardThread: ThreadSummary?
     @Published var selectedThreadID: String? {
         didSet {
-            if let id = selectedThreadID, let thread = threads.first(where: { $0.id == id }) {
+            if let thread = selectedThread {
                 if !demo, !Self.isDemoThread(thread.id), let data = try? JSONEncoder().encode(thread) {
                     UserDefaults.standard.set(data, forKey: catalogCacheKey + ":lastChat")
                 }
@@ -61,7 +62,7 @@ final class AppModel: ObservableObject {
         "threadCatalog:v1:" + [serverLibrary.selectedID.uuidString, profile.host, profile.port, profile.username, profile.bridgePath, profile.hostPublicKey].joined(separator: "|")
     }
     func restoreThreadCatalog() {
-        threads = []; projectNames = [:]; nextCursor = nil
+        threads = []; boardThread = nil; projectNames = [:]; nextCursor = nil
         catalogUpdated = .distantPast
         guard !demo, let data = UserDefaults.standard.data(forKey: catalogCacheKey),
               let cache = try? JSONDecoder().decode(ThreadCatalogCache.self, from: data) else { return }
@@ -155,7 +156,22 @@ final class AppModel: ObservableObject {
             return $0.localizedStandardCompare($1) == .orderedAscending
         }
     }
-    var selectedThread: ThreadSummary? { threads.first { $0.id == selectedThreadID } }
+    var selectedThread: ThreadSummary? {
+        threads.first { $0.id == selectedThreadID } ?? (boardThread?.id == selectedThreadID ? boardThread : nil)
+    }
+    func openBoardSession(_ session: PocketBoardSnapshot.Session, title: String) {
+        boardThread = ThreadSummary(id: session.id, title: title, cwd: session.directory)
+        selectedThreadID = session.id
+        conversation(session.id).unreadCompletion = false
+    }
+    func loadProjectBoard(directory: String, refresh: Bool) async throws -> PocketBoardSnapshot {
+        guard directory.hasPrefix("/"), !demo else { throw PocketError("请选择 SSH 主机上的绝对项目目录。") }
+        let url = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("codex-pocket-board.md")
+        let document = RemoteDocument(source: url.absoluteString)
+        let scope = documentScope(thread: "project-board")
+        let file = try await documents.fetch(document, app: self, scope: scope, refresh: refresh, maxBytes: 1_048_576)
+        return try PocketBoardSnapshot.decode(Data(contentsOf: file.url))
+    }
 
     init() {
         let library = ServerLibrary.load()

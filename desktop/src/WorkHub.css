@@ -1,6 +1,6 @@
 .work-page {
-  --work-lane: color-mix(in srgb, var(--work-lane-fill, var(--hover)) 40%, var(--background));
-  --work-card: var(--panel);
+  --work-lane: var(--work-lane-fill, var(--surface));
+  --work-card: var(--work-card-fill, var(--panel));
   --work-hairline: var(--border);
   --work-active: var(--accent);
   --work-review: var(--warning, #d7af73);
@@ -8,7 +8,8 @@
   --work-blocked: var(--danger);
   position: relative; display: flex; flex: 1; min-width: 0; min-height: 0;
 }
-[data-theme='light'] .work-page { --work-lane-fill: var(--surface); --work-review: var(--warning, #8c5d22); }
+.work-page[inert] { position: absolute; inset: 0; visibility: hidden; }
+[data-theme='light'] .work-page { --work-review: var(--warning, #8c5d22); }
 .work-sidebar { flex: 0 0 192px; min-width: 0; padding: 0 8px 14px; border-right: 1px solid var(--border); background: var(--sidebar-fill, var(--panel)); overflow-y: auto; }
 .work-sidebar > header { display: flex; align-items: center; justify-content: space-between; min-height: 55px; padding: 0 8px; }
 .work-sidebar h2 { font-size: var(--text-label, .93rem); font-weight: 600; }
@@ -273,3 +274,41 @@
   .work-inbox-open time { display: none; }
   .work-overview-heading { flex-wrap: wrap; }
 }
+
+.work-data-scroll { overflow: auto; padding: 12px; min-height: 0; }
+.work-data-table { width: 100%; border-spacing: 0; }
+.work-data-table th, .work-data-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.work-data-table td:nth-child(2) { min-width: 210px; }
+.work-data-table input, .work-data-table select { width: 100%; min-width: fit-content; }
+.work-gantt { min-width: 0; }
+.work-gantt-row { min-width: 640px; display: grid; grid-template-columns: 145px minmax(450px, 1fr); align-items: center; gap: 8px; min-height: 33px; }
+.work-gantt-row > button { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
+.work-gantt-axis { display: flex; justify-content: space-between; gap: 6px; }
+.work-gantt-track { position: relative; min-height: 25px; background: color-mix(in srgb, currentColor 8%, transparent); }
+.work-gantt-track button { position: absolute; inset-block: 2px; border-radius: 4px; color: inherit; background: color-mix(in srgb, #6f90ff 38%, transparent); border: 1px solid #6f90ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 4px; padding-inline: 2px; }
+.work-page .work-column-stack { display: grid; align-content: start; gap: 8px; }
+.work-page .work-project-activity { padding: 16px; overflow: auto; }
+.work-project-activity li { padding-block: 6px; display: flex; gap: 8px; align-items: center; }
+.work-inspector.work-inspector-full { flex: 1; max-width: none; width: auto; }
+.work-page:has(.work-inspector-full) > .work-content { display: none; }
+.work-project-list { overflow: auto; }
+.work-project-list section { margin: 0 12px 14px; }
+.work-project-list h3, .work-project-group-title { padding: 3px 8px; }
+.work-board-display summary { cursor: pointer; }
+.work-board-display fieldset { display: flex; flex-wrap: wrap; gap: 7px; }
+
+.work-delivery-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.work-delivery-compare > div { min-width: 0; }
+.work-delivery-compare pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-page .work-inspector-full { min-width: 0; width: 100%; position: relative; inset: auto; }
+.work-page .work-inspector-full .work-detail { max-width: 1000px; margin: 0 auto; }
+.work-board-display > fieldset { margin: 4px 0; }
+.work-inbox li[data-cursor=true] { outline: 1px solid currentColor; outline-offset: -1px; }
+.work-inbox li:has(.work-reminder-form) { flex-wrap: wrap; }
+.work-inbox-undo, .work-reminder-form { padding: 5px 8px; display: flex; align-items: center; gap: 8px; }
+.work-format button[title='表格'], .work-format button[title='甘特'] { width: auto; padding-inline: 6px; white-space: nowrap; }
+.work-sidebar nav details button { width: 100%; }
+.work-project-group-title { cursor: pointer; font-size: var(--text-caption, .86rem); color: var(--muted); }
+.work-stage-directory-row { display: grid; grid-template-columns: minmax(105px, 1fr) minmax(50px, auto) minmax(125px, 1fr) repeat(3, 26px); gap: 5px; align-items: end; }
+.work-stage-directory-row label { min-width: 0; }
+.work-stage-directory-row input, .work-stage-directory-row select { min-width: 0; width: 100%; }

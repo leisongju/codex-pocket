@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Archive, ArrowUpRight, Bell, CheckCheck, ChevronRight, CircleAlert, ClipboardCheck, Clock, Inbox } from 'lucide-react'
-import type { AutomationRun, WorkItem, WorkflowRun } from './desktop'
+import type { AutomationRun, CodexEvent, WorkItem, WorkflowRun } from './desktop'
 import { loadLocalWork, saveLocalWork } from './workFeatures'
 import { workDate } from './workDates'
 
@@ -11,7 +11,9 @@ interface Sources {
   approvalIds?: ReadonlyMap<string, readonly string[]>
   workflowRuns?: readonly WorkflowRun[]
   automationRuns?: readonly AutomationRun[]
-  standaloneApprovals?: readonly { id: string; sessionId: string; hostId: string; directory?: string; title?: string; at: number }[]
+  requests?: ReadonlyMap<string, { label: string; actor?: string }>
+  standaloneApprovals?: readonly { id: string; sessionId: string; hostId: string; directory?: string; title?: string; at: number; projectId?: string }[]
+  projects?: readonly { id: string; name: string }[]
 }
 
 type InboxKind = 'approval' | 'review' | 'work' | 'workflow' | 'automation'
@@ -27,35 +29,49 @@ interface InboxRecord {
   read?: boolean
   archived?: boolean
   snoozedUntil?: number
+  snoozedRunId?: string
+  projectId?: string
+  runId?: string
 }
 
 const descriptions: Record<InboxKind, string> = {
   approval: 'Codex 等待确认', review: '任务等待验收', work: '任务执行异常', workflow: '工作流执行异常', automation: '自动化执行异常',
 }
 
-function recordsFrom({ workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals }: Sources) {
+export function nativeRequestLabel(request: CodexEvent) {
+  if (request.method?.includes('/permissions/')) return '等待权限审批'
+  if (request.method === 'mcpServer/elicitation/request' || request.method?.includes('requestUserInput') || Array.isArray(request.params?.questions)) return '等待人工输入'
+  return '等待操作确认'
+}
+
+function recordsFrom({ workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals, requests }: Sources) {
   const records: InboxRecord[] = []
   const linkedWork = new Set<string>()
+  const projectsByWork = new Map<string, string | undefined>()
   const workIds = new Set<string>()
   for (const item of items) {
     if (item.workspaceId !== workspaceId) continue
     workIds.add(item.id)
+    projectsByWork.set(item.id, item.projectId)
     const target: InboxTarget = { type: 'work', id: item.id }
     const at = item.updatedAt
+    const metadata = { projectId: item.projectId, runId: item.runId }
     if (item.status === 'running' && item.runId && approvalRunIds.has(item.runId)) {
       for (const approvalId of approvalIds?.get(item.runId) || [item.runId]) {
-        records.push({ id: 'approval:' + approvalId, title: item.title, at, target, kind: 'approval' })
+        const request = requests?.get(approvalId)
+        records.push({ id: 'approval:' + approvalId, title: item.title, at, target, ...metadata, kind: 'approval',
+          subTitle: request && [request.actor, request.label].filter(Boolean).join(' · ') })
       }
     }
     const lastAttempt = item.attempts?.at(-1)
     if (item.status === 'review') {
       const event = item.events?.slice().reverse().find((entry) => entry.toStatus === 'review')
-      records.push({ id: 'review:' + (event?.id || lastAttempt?.id || item.id + ':' + at), title: item.title, at: event?.at || lastAttempt?.finishedAt || at, target, kind: 'review' })
+      records.push({ id: 'review:' + (event?.id || lastAttempt?.id || item.id + ':' + at), title: item.title, at: event?.at || lastAttempt?.finishedAt || at, target, ...metadata, kind: 'review' })
     }
     if (item.status === 'failed' || (item.status === 'blocked' && item.error)) {
       const event = item.events?.slice().reverse().find((entry) => entry.toStatus === item.status)
       records.push({ id: 'work:' + (event?.id || lastAttempt?.id || item.id + ':' + at), title: item.title,
-        at: lastAttempt?.finishedAt || event?.at || at, subTitle: item.error, target, kind: 'work' })
+        at: lastAttempt?.finishedAt || event?.at || at, subTitle: item.error, target, ...metadata, kind: 'work' })
       linkedWork.add(item.id)
     }
   }
@@ -63,19 +79,19 @@ function recordsFrom({ workspaceId, items, approvalRunIds, approvalIds, workflow
   for (const item of standaloneApprovals || []) {
     const id = 'approval:' + item.id
     if (approvals.has(id)) continue
-    records.push({ id, title: item.title || 'Codex 会话', at: item.at, kind: 'approval',
+    records.push({ id, title: item.title || 'Codex 会话', at: item.at, kind: 'approval', projectId: item.projectId, subTitle: requests?.get(item.id)?.label,
       target: { type: 'chat', id: item.sessionId, hostId: item.hostId, directory: item.directory } })
   }
   for (const run of workflowRuns || []) {
     if ((run.status !== 'failed' && run.status !== 'interrupted') || (run.workId && linkedWork.has(run.workId))) continue
     records.push({ id: 'workflow:' + run.id, title: run.title, at: run.finishedAt || run.startedAt, subTitle: run.error,
-      kind: 'workflow', target: { type: 'workflow', id: run.workflowId, runId: run.id } })
+      kind: 'workflow', projectId: run.workId ? projectsByWork.get(run.workId) : undefined, target: { type: 'workflow', id: run.workflowId, runId: run.id } })
   }
   for (const run of automationRuns || []) {
     if ((run.workspaceId && run.workspaceId !== workspaceId) || (!run.workspaceId && (!run.workId || !workIds.has(run.workId)))) continue
     if ((run.status !== 'failed' && run.status !== 'interrupted') || (run.workId && linkedWork.has(run.workId))) continue
     records.push({ id: 'automation:' + run.id, title: run.name || '自动化执行', at: run.finishedAt || run.startedAt, subTitle: run.error,
-      kind: 'automation', target: run.workId && workIds.has(run.workId) ? { type: 'work', id: run.workId } : { type: 'automation', id: run.automationId, runId: run.id } })
+      kind: 'automation', projectId: run.workId ? projectsByWork.get(run.workId) : undefined, target: run.workId && workIds.has(run.workId) ? { type: 'work', id: run.workId } : { type: 'automation', id: run.automationId, runId: run.id } })
   }
   return records
 }
@@ -84,23 +100,35 @@ function mergeRecords(current: readonly InboxRecord[], incoming: readonly InboxR
   const merged = new Map(current.map((record) => [record.id, record]))
   for (const item of incoming) {
     const before = merged.get(item.id)
-    merged.set(item.id, { ...item, at: before?.at ?? item.at, read: before?.read, archived: before?.archived, snoozedUntil: before?.snoozedUntil })
+    merged.set(item.id, { ...item, at: before?.at ?? item.at, read: before?.read, archived: before?.archived, snoozedUntil: before?.snoozedUntil, snoozedRunId: before?.snoozedRunId })
   }
   return [...merged.values()].sort((a, b) => b.at - a.at).slice(0, 400)
 }
 
+type InboxPreferences = Record<string, InboxKind[]>
+const defaultKinds: InboxKind[] = ['approval', 'review']
+type InboxPatch = Pick<InboxRecord, 'read' | 'archived' | 'snoozedUntil' | 'snoozedRunId'>
+const isAction = (item: InboxRecord, active: ReadonlySet<string>) => !defaultKinds.includes(item.kind) || active.has(item.id) || !!item.snoozedUntil || !!item.snoozedRunId
+const snoozed = (item: InboxRecord, now: number, activeRuns: ReadonlySet<string>) =>
+  (item.snoozedUntil || 0) > now || (!!item.snoozedRunId && activeRuns.has(item.snoozedRunId))
+
 export function useWorkInbox(sources: Sources) {
   const key = 'pocket.work.inbox.' + sources.workspaceId
   const [snapshot, setSnapshot] = useState(() => ({ key, records: loadLocalWork<InboxRecord[]>(key, []) }))
+  const preferencesKey = key + '.subscriptions'
+  const [preferenceState, setPreferenceState] = useState(() => ({ key: preferencesKey, values: loadLocalWork<InboxPreferences>(preferencesKey, {}) }))
+  const preferences = preferenceState.key === preferencesKey ? preferenceState.values : loadLocalWork<InboxPreferences>(preferencesKey, {})
   const [now, setNow] = useState(Date.now)
-  const { workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals } = sources
-  const incoming = useMemo(() => recordsFrom({ workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals }),
-    [workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals])
+  const { workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals, requests } = sources
+  const incoming = useMemo(() => recordsFrom({ workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals, requests }),
+    [workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals, requests])
   const records = snapshot.key === key ? snapshot.records : loadLocalWork<InboxRecord[]>(key, [])
   const visible = mergeRecords(records, incoming)
   const active = new Set(incoming.map(({ id }) => id))
-  const unreadCount = visible.filter((item) => !item.read && !item.archived && (item.snoozedUntil || 0) <= now &&
-    ((item.kind !== 'approval' && item.kind !== 'review') || active.has(item.id))).length
+  const activeRuns = new Set(items.filter(({ status, runId }) => status === 'running' && runId).map(({ runId }) => runId!))
+  const eligible = (item: InboxRecord) => (preferences[item.projectId || ''] ?? preferences['*'] ?? defaultKinds).includes(item.kind)
+  const unread = (item: InboxRecord) => !item.read && !item.archived && !snoozed(item, now, activeRuns) && eligible(item) && isAction(item, active)
+  const unreadCount = visible.filter(unread).length
 
   useEffect(() => {
     setSnapshot((previous) => {
@@ -117,52 +145,149 @@ export function useWorkInbox(sources: Sources) {
   const wakeAt = Math.min(...visible.filter(({ snoozedUntil }) => (snoozedUntil || 0) > now).map(({ snoozedUntil }) => snoozedUntil!))
   useEffect(() => {
     if (!Number.isFinite(wakeAt)) return
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, wakeAt - Date.now()))
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(2 ** 31 - 1, Math.max(0, wakeAt - Date.now())))
     return () => clearTimeout(timer)
-  }, [wakeAt])
+  }, [wakeAt, now])
 
-  function update(id: string | undefined, patch: Pick<InboxRecord, 'read' | 'archived' | 'snoozedUntil'>) {
+  function update(ids: readonly string[] | undefined, patch: InboxPatch) {
+    const selected = ids ? new Set(ids) : undefined
     setSnapshot((previous) => ({ key, records: mergeRecords(previous.key === key ? previous.records : records, incoming).map((item) =>
-      (id ? item.id === id : !item.archived && (item.snoozedUntil || 0) <= now) ? { ...item, ...patch } : item) }))
+      (selected ? selected.has(item.id) : unread(item)) ? { ...item, ...patch } : item) }))
   }
 
-  return { records: visible, active, unreadCount, now, markRead: (id?: string) => update(id, { read: true }),
-    archive: (id: string, archived = true) => update(id, { read: true, archived, snoozedUntil: undefined }),
-    snooze: (id: string, snoozed = true) => update(id, { read: false, snoozedUntil: snoozed ? Date.now() + 3600000 : undefined }) }
+  function setSubscription(projectId: string, kind: InboxKind, checked: boolean) {
+    const current = preferences[projectId] ?? preferences['*'] ?? defaultKinds
+    const values = { ...preferences, [projectId]: checked ? [...new Set([...current, kind])] : current.filter((entry) => entry !== kind) }
+    setPreferenceState({ key: preferencesKey, values })
+    saveLocalWork(preferencesKey, values)
+  }
+
+  function archive(ids: string[], archived = true) {
+    const selected = new Set(ids)
+    const before = visible.filter(({ id }) => selected.has(id))
+    update(ids, { read: true, archived, snoozedUntil: undefined, snoozedRunId: undefined })
+    return () => setSnapshot((previous) => {
+      const originals = new Map(before.map((record) => [record.id, record]))
+      return { key, records: mergeRecords(previous.key === key ? previous.records : records, incoming).map((record) => {
+        const original = originals.get(record.id)
+        return original && record.archived === archived ? { ...record, archived: original.archived, read: original.read,
+          snoozedUntil: original.snoozedUntil, snoozedRunId: original.snoozedRunId } : record
+      }) }
+    })
+  }
+
+  return { records: visible, active, activeRuns, unreadCount, now, markRead: (id?: string) => update(id ? [id] : undefined, { read: true }),
+    archive, projects: sources.projects || [], preferences, setSubscription, eligible,
+    snooze: (id: string, until?: number, runId?: string) => {
+      setNow(Date.now())
+      update([id], { read: false, snoozedUntil: until, snoozedRunId: runId })
+    } }
 }
 
 export type WorkInboxModel = ReturnType<typeof useWorkInbox>
 
 export function WorkInbox({ inbox, onOpen }: { inbox: WorkInboxModel; onOpen: (target: InboxTarget) => void }) {
   const [tab, setTab] = useState<'unread' | 'all' | 'later' | 'archived'>('unread')
+  const [cursor, setCursor] = useState('')
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [undo, setUndo] = useState<{ run: () => void; count: number }>()
+  const [subscription, setSubscription] = useState('*')
+  const [settingReminder, setSettingReminder] = useState('')
+  const [customTime, setCustomTime] = useState('')
   const records = inbox.records.filter((item) => {
     if (tab === 'archived') return item.archived
-    const snoozed = (item.snoozedUntil || 0) > inbox.now
-    if (tab === 'later') return !item.archived && snoozed
-    return !item.archived && !snoozed && (tab === 'all' || (!item.read &&
-      ((item.kind !== 'approval' && item.kind !== 'review') || inbox.active.has(item.id))))
+    const waiting = snoozed(item, inbox.now, inbox.activeRuns)
+    if (tab === 'later') return !item.archived && waiting
+    return !item.archived && !waiting && (tab === 'all' || (!item.read && inbox.eligible(item) && isAction(item, inbox.active)))
   })
-  return <div className="work-inbox">
+  const selection = records.filter(({ id }) => selected.has(id))
+  function open(item: InboxRecord) {
+    const index = records.findIndex(({ id }) => id === item.id)
+    setCursor(tab === 'unread' ? records[index + 1]?.id || records[index - 1]?.id || '' : item.id)
+    inbox.markRead(item.id)
+    onOpen(item.target)
+  }
+  function archive(ids: string[], value = true) {
+    setUndo({ run: inbox.archive(ids, value), count: ids.length })
+    setSelected(new Set())
+  }
+  function snooze(item: InboxRecord, kind: string) {
+    if (kind === 'custom') { setSettingReminder(item.id); setCustomTime(''); return }
+    let until: number | undefined
+    if (kind === 'hour') until = Date.now() + 3600000
+    if (kind === 'tomorrow') {
+      const tomorrow = new Date()
+      tomorrow.setDate(tomorrow.getDate() + 1)
+      tomorrow.setHours(9, 0, 0, 0)
+      until = tomorrow.getTime()
+    }
+    inbox.snooze(item.id, until, kind === 'run' ? item.runId : undefined)
+    setSettingReminder('')
+  }
+  return <div className="work-inbox" tabIndex={0} aria-label="待处理箱，可使用 J、K、回车连续处理"
+    onKeyDown={(event) => {
+      if (event.altKey || event.metaKey || event.ctrlKey || event.defaultPrevented || !(event.target instanceof HTMLElement) ||
+          event.target.closest('input, select, textarea, [contenteditable]')) return
+      const index = records.findIndex(({ id }) => id === cursor)
+      if (['j', 'k'].includes(event.key)) {
+        const next = records[Math.min(records.length - 1, Math.max(0, index + (event.key === 'j' ? 1 : -1)))]
+        if (next) {
+          event.preventDefault()
+          setCursor(next.id)
+          document.getElementById('work-inbox-' + next.id)?.scrollIntoView({ block: 'nearest' })
+          event.currentTarget.focus({ preventScroll: true })
+        }
+      }
+      if (event.key === 'Enter' && event.target === event.currentTarget && records[index]) { event.preventDefault(); open(records[index]) }
+    }}>
     <div className="work-inbox-toolbar">
       <div className="work-format" role="group" aria-label="待处理筛选">
         {([['unread', '未读'], ['all', '全部'], ['later', '稍后处理'], ['archived', '已归档']] as const).map(([id, label]) =>
-          <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}{id === 'unread' && !!inbox.unreadCount && ` ${inbox.unreadCount}`}</button>)}
+          <button key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setSelected(new Set()); setCursor('') }}>{label}{id === 'unread' && !!inbox.unreadCount && ` ${inbox.unreadCount}`}</button>)}
       </div>
       <button className="button secondary compact" disabled={!inbox.unreadCount} onClick={() => inbox.markRead()}><CheckCheck size={14} />全部标为已读</button>
+      {tab !== 'archived' && !!selection.length && <button className="button secondary compact" onClick={() => archive(selection.map(({ id }) => id))}>归档所选 · {selection.length}</button>}
+      <details><summary>通知订阅</summary>
+        <select aria-label="通知订阅项目" value={subscription} onChange={(event) => setSubscription(event.target.value)}>
+          <option value="*">工作区默认</option><option value="">无项目事项</option>{inbox.projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select>
+        <fieldset><legend>计入未读和角标的事件</legend>{Object.entries(descriptions).map(([key, label]) => {
+          const kind = key as InboxKind
+          return <label key={kind} className="work-toggle"><input type="checkbox" checked={(inbox.preferences[subscription] ?? inbox.preferences['*'] ?? defaultKinds).includes(kind)}
+            onChange={(event) => inbox.setSubscription(subscription, kind, event.target.checked)} />{label}</label>
+        })}</fieldset>
+      </details>
     </div>
+    {undo && <div className="work-inbox-undo" role="status">已更新 {undo.count} 条事项 <button className="button secondary compact" onClick={() => { undo.run(); setUndo(undefined) }}>撤销</button></div>}
     {records.length ? <ul>{records.map((item) => {
       const Icon = item.kind === 'approval' ? Bell : item.kind === 'review' ? ClipboardCheck : CircleAlert
-      const pending = (item.kind !== 'approval' && item.kind !== 'review') || inbox.active.has(item.id)
-      return <li key={item.id} data-unread={!item.read && pending}>
-        <button className="work-inbox-open" onClick={() => { inbox.markRead(item.id); onOpen(item.target) }}>
+      const pending = isAction(item, inbox.active)
+      return <li key={item.id} id={'work-inbox-' + item.id} data-unread={!item.read && pending} data-cursor={cursor === item.id}>
+        {!item.archived && <input type="checkbox" aria-label={'选择 ' + item.title} checked={selected.has(item.id)} onChange={(event) => {
+          const checked = event.target.checked
+          setSelected((before) => new Set(checked ? [...before, item.id] : [...before].filter((id) => id !== item.id)))
+        }} />}
+        <button className="work-inbox-open" onClick={() => open(item)}>
           <span className={'work-inbox-icon kind-' + item.kind}><Icon size={17} /></span>
           <span><small>{descriptions[item.kind]}{!pending && ' · 已处理'}</small><strong>{item.title}</strong>{item.subTitle && <small title={item.subTitle}>{item.subTitle}</small>}</span>
-          <time dateTime={new Date(item.at).toISOString()}>{tab === 'later' && item.snoozedUntil ? workDate(item.snoozedUntil, true) : workDate(item.at, true)}</time><ChevronRight size={15} />
+          <time dateTime={new Date(item.at).toISOString()}>{tab === 'later' ? item.snoozedUntil ? workDate(item.snoozedUntil, true) : '本轮结束后' : workDate(item.at, true)}</time><ChevronRight size={15} />
         </button>
-        {!item.archived && <button className="icon-button" title={tab === 'later' ? '移出稍后处理' : '一小时后提醒'} aria-label={(tab === 'later' ? '移出稍后处理 ' : '稍后处理 ') + item.title}
-          onClick={() => inbox.snooze(item.id, tab !== 'later')}><Clock size={15} /></button>}
+        {!item.archived && (tab === 'later' ? <button className="icon-button" title="移出稍后处理" aria-label={'移出稍后处理 ' + item.title}
+          onClick={() => snooze(item, '')}><Clock size={15} /></button> : <select aria-label={'稍后提醒 ' + item.title} value="" onChange={(event) => snooze(item, event.target.value)}>
+          <option value="" disabled>稍后提醒</option><option value="hour">一小时后</option><option value="tomorrow">明早 9 点</option>
+          {item.runId && inbox.activeRuns.has(item.runId) && <option value="run">本轮执行结束后</option>}<option value="custom">选择日期时间…</option>
+        </select>)}
+        {settingReminder === item.id && <form className="work-reminder-form" onSubmit={(event) => {
+          event.preventDefault()
+          const stamp = new Date(customTime).getTime()
+          if (Number.isFinite(stamp) && stamp > Date.now()) { inbox.snooze(item.id, stamp); setSettingReminder('') }
+        }}>
+          <input autoFocus required type="datetime-local" aria-label="提醒日期与时间" value={customTime} onChange={(event) => setCustomTime(event.target.value)} />
+          <button className="button secondary compact" disabled={!customTime || new Date(customTime).getTime() <= Date.now()}>设置</button>
+          <button className="button secondary compact" type="button" onClick={() => setSettingReminder('')}>取消</button>
+        </form>}
         <button className="icon-button" title={item.archived ? '移出归档' : '归档'} aria-label={(item.archived ? '移出归档 ' : '归档 ') + item.title}
-          onClick={() => inbox.archive(item.id, !item.archived)}>{item.archived ? <ArrowUpRight size={15} /> : <Archive size={15} />}</button>
+          onClick={() => archive([item.id], !item.archived)}>{item.archived ? <ArrowUpRight size={15} /> : <Archive size={15} />}</button>
       </li>
     })}</ul> : <div className="center-state moderate"><Inbox size={24} /><h2>{tab === 'unread' ? '没有未读事项' : tab === 'later' ? '没有稍后处理的事项' : tab === 'archived' ? '没有归档事项' : '没有待处理事项'}</h2></div>}
   </div>

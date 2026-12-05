@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, KeyboardEvent, PointerEvent, ReactNode } from 'react'
-import { PanelBottomOpen, PanelRightOpen, Plus, X } from 'lucide-react'
+import { PanelBottomOpen, PanelRightOpen, Plus, Pin, X } from 'lucide-react'
 import './EditorWorkspace.css'
 
-export interface EditorTab { id: string; title: string }
+export interface EditorTab { id: string; title: string; pinned?: boolean }
 export type SplitDirection = 'left' | 'right' | 'top' | 'bottom'
 
 interface Group<T> {
@@ -92,6 +92,9 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
     const root = newGroup(crypto.randomUUID(), defaultTab)
     return { root, activeGroupId: root.id }
   })
+  const restore = useCallback((snapshot: WorkspaceState<T>) => {
+    if (snapshot?.root && collectGroups(snapshot.root).some((group) => group.id === snapshot.activeGroupId)) setState(snapshot)
+  }, [])
   const groups = useMemo(() => collectGroups(state.root), [state.root])
   const activeGroup = groups.find((group) => group.id === state.activeGroupId)
   const activeTab = activeGroup?.tabs.find((tab) => tab.id === activeGroup.activeTabId)
@@ -209,7 +212,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
 
   return {
     state, groups, workspaceId, activeGroup, activeGroupId: state.activeGroupId, activeTab,
-    openTab, closeTab, closeGroup, activateTab, updateTab, splitActive, moveTab, resize, reset,
+    openTab, closeTab, closeGroup, activateTab, updateTab, splitActive, moveTab, resize, reset, restore,
   }
 }
 
@@ -306,6 +309,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
   const surface = useRef<HTMLDivElement>(null)
   const cancelResize = useRef<(() => void) | undefined>(undefined)
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
+  const [tabMenu, setTabMenu] = useState<{ tab: T; group: Group<T> }>()
   const [dropTarget, setDropTarget] = useState<DropTarget>()
 
   useLayoutEffect(() => {
@@ -318,6 +322,20 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
     return () => observer.disconnect()
   }, [])
   useEffect(() => () => cancelResize.current?.(), [])
+  useEffect(() => {
+    if (!tabMenu) return
+    const close = (event: globalThis.PointerEvent) => {
+      if (event.target instanceof Element && !event.target.closest('.editor-tab-menu')) setTabMenu(undefined)
+    }
+    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') setTabMenu(undefined) }
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [tabMenu])
+
 
   const positions = useMemo(
     () => layout(workspace.state.root, { left: 0, top: 0, ...dimensions }),
@@ -438,6 +456,12 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                     className={'editor-tab' + (tab.id === group.activeTabId ? ' editor-tab-active' : '')
                       + (currentDrop?.zone === 'tabs' && currentDrop.index === index ? ' editor-tab-drop-before' : '')}
                     draggable
+                    onAuxClick={(event) => {
+                      if (event.button !== 1 || tab.pinned) return
+                      event.preventDefault()
+                      workspace.closeTab(tab.id, group.id)
+                    }}
+                    onContextMenu={(event) => { event.preventDefault(); setTabMenu({ tab, group }) }}
                     onDragStart={(event) => {
                       const source: DraggedTab = { workspaceId: workspace.workspaceId, groupId: group.id, tabId: tab.id }
                       event.dataTransfer.setData(tabDragType, JSON.stringify(source))
@@ -446,9 +470,13 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                     onDragEnd={() => setDropTarget(undefined)}
                   >
                     <button type="button" className="editor-tab-select" role="tab" aria-selected={tab.id === group.activeTabId}
-                      title={tab.title} onClick={() => workspace.activateTab(group.id, tab.id)}>{tab.title}</button>
-                    <button type="button" className="editor-tab-close" aria-label={'关闭 ' + tab.title}
-                      onClick={() => workspace.closeTab(tab.id, group.id)}><X size={13} /></button>
+                      title={tab.title} onClick={() => workspace.activateTab(group.id, tab.id)}
+                      onKeyDown={(event) => { if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') {
+                        event.preventDefault()
+                        setTabMenu({ tab, group })
+                      } }}>{tab.pinned && <Pin size={11} />}{tab.title}</button>
+                    {!tab.pinned && <button type="button" className="editor-tab-close" aria-label={'关闭 ' + tab.title}
+                      onClick={() => workspace.closeTab(tab.id, group.id)}><X size={13} /></button>}
                   </div>
                 ))}
               </div>
@@ -462,6 +490,22 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                   onClick={() => workspace.closeGroup(group.id)}><X size={15} /></button>}
               </div>
             </header>
+            {tabMenu?.group.id === group.id && <div className="editor-tab-menu" role="menu">
+              <button type="button" role="menuitem" onClick={() => {
+                workspace.updateTab(tabMenu.tab.id, { pinned: !tabMenu.tab.pinned } as TabPatch<T>, group.id)
+                setTabMenu(undefined)
+              }}>{tabMenu.tab.pinned ? '取消固定' : '固定标签页'}</button>
+              <button type="button" role="menuitem" onClick={() => {
+                const index = group.tabs.findIndex(({ id }) => id === tabMenu.tab.id)
+                for (const tab of group.tabs.slice(index + 1)) if (!tab.pinned) workspace.closeTab(tab.id, group.id)
+                setTabMenu(undefined)
+              }}>关闭右侧标签页</button>
+              <button type="button" role="menuitem" onClick={() => {
+                for (const tab of group.tabs) if (tab.id !== tabMenu.tab.id && !tab.pinned) workspace.closeTab(tab.id, group.id)
+                workspace.activateTab(group.id, tabMenu.tab.id)
+                setTabMenu(undefined)
+              }}>关闭其他标签页</button>
+            </div>}
             <div
               className="editor-group-content"
               onDragOver={(event) => hoverDrop(event, contentDropTarget(event, group.id))}

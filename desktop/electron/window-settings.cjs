@@ -4,10 +4,26 @@ const { randomUUID } = require('node:crypto');
 const { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 
-const defaults = { theme: 'dark', fontSize: 14, color: null, name: null, projectName: null };
+const defaults = { theme: 'dark', fontSize: 14, chatFontSize: 14, chineseFont: 'system', density: 'roomy', palette: null, color: null, name: null, projectName: null, windows: [] };
 const themes = new Set(['dark', 'light', 'system']);
 const validFontSize = (size) => Number.isInteger(size) && size >= 11 && size <= 24;
 const validColor = (color) => color === null || typeof color === 'string' && /^#[a-f0-9]{6}$/i.test(color);
+const paletteKeys = new Set(['background', 'sidebar-fill', 'panel', 'surface', 'text', 'body-text', 'muted', 'accent', 'work-lane-fill', 'work-card-fill']);
+const chineseFonts = new Set(['system', 'sans', 'serif']);
+const densities = new Set(['compact', 'roomy']);
+function normalizePalette(value) {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('主题须为颜色键值对象。');
+  const entries = Object.entries(value);
+  if (!entries.length || entries.some(([key, color]) => !paletteKeys.has(key) || !color || !validColor(color))) {
+    throw new Error('主题需使用受支持的颜色名称和六位十六进制色值。');
+  }
+  return Object.fromEntries(entries);
+}
+function storedPalette(value) {
+  try { return normalizePalette(value); }
+  catch { return null; }
+}
 const maximumNameLength = 80;
 
 function normalizeWindowName(value, truncate = false) {
@@ -31,6 +47,19 @@ function normalizeWindowPatch(input) {
     if (!validFontSize(input.fontSize)) throw new Error('字号应在 11 到 24 像素之间。');
     patch.fontSize = input.fontSize;
   }
+  if (Object.hasOwn(input, 'chatFontSize')) {
+    if (!validFontSize(input.chatFontSize)) throw new Error('聊天字号应在 11 到 24 像素之间。');
+    patch.chatFontSize = input.chatFontSize;
+  }
+  if (Object.hasOwn(input, 'chineseFont')) {
+    if (!chineseFonts.has(input.chineseFont)) throw new Error('请选择支持的中文字体。');
+    patch.chineseFont = input.chineseFont;
+  }
+  if (Object.hasOwn(input, 'density')) {
+    if (!densities.has(input.density)) throw new Error('请选择支持的界面密度。');
+    patch.density = input.density;
+  }
+  if (Object.hasOwn(input, 'palette')) patch.palette = normalizePalette(input.palette);
   if (Object.hasOwn(input, 'color')) {
     if (!validColor(input.color)) throw new Error('请选择有效的窗口颜色。');
     patch.color = input.color?.toLowerCase() ?? null;
@@ -50,9 +79,14 @@ function readPreferences(filename) {
     return {
       theme: themes.has(value?.theme) ? value.theme : defaults.theme,
       fontSize: validFontSize(value?.fontSize) ? value.fontSize : defaults.fontSize,
+      chatFontSize: validFontSize(value?.chatFontSize) ? value.chatFontSize : defaults.chatFontSize,
+      chineseFont: chineseFonts.has(value?.chineseFont) ? value.chineseFont : defaults.chineseFont,
+      density: densities.has(value?.density) ? value.density : defaults.density,
+      palette: storedPalette(value?.palette),
       color: validColor(value?.color) ? value.color?.toLowerCase() ?? null : defaults.color,
       name: storedName(value?.name),
       projectName: storedName(value?.projectName),
+      windows: Array.isArray(value?.windows) ? value.windows.filter((window) => window && typeof window.key === 'string').slice(0, 16) : [],
     };
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;

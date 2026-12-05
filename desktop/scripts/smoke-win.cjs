@@ -210,11 +210,14 @@ async function main() {
       await until(() => browser.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(theme)} &&
         document.querySelector('.app-shell').style.getPropertyValue('--window-color') === ${JSON.stringify(color)}`),
         'Renderer did not apply the custom window tint.')
-      const { contrast, sidebar, canvas } = await browser.evaluate(`(${inspectTitlebarPalette})()`)
-      assert.ok(contrast >= 4.5, `Title bar text contrast under the ${theme} custom tint was ${contrast}.`)
-      assert.equal(sidebar, expectedSidebar, 'The conversation list should use the theme sidebar fill.')
-      assert.equal(canvas, expectedCanvas, 'The page should use the theme canvas fill.')
-      assert.notEqual(sidebar, canvas, 'The sidebar and canvas should have distinct surface colors.')
+      await until(async () => {
+        const { contrast, sidebar, canvas } = await browser.evaluate(`(${inspectTitlebarPalette})()`)
+        assert.ok(contrast >= 4.5, `Title bar text contrast under the ${theme} custom tint was ${contrast}.`)
+        assert.equal(sidebar, expectedSidebar, 'The conversation list should use the theme sidebar fill.')
+        assert.equal(canvas, expectedCanvas, 'The page should use the theme canvas fill.')
+        assert.notEqual(sidebar, canvas, 'The sidebar and canvas should have distinct surface colors.')
+        return true
+      }, 'The conversation surfaces and title bar did not finish applying the ' + theme + ' palette.')
     }
     assert.equal(await browser.evaluate('window.pocket.status({}).then(value => value.version)'), 'codex-cli 0.172.0-pocket-smoke')
     assert.equal(await browser.evaluate("window.pocket.listSshHosts().then(hosts => hosts.find(host => host.alias === 'wgc')?.hostname)"), 'windows-smoke.invalid')

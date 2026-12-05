@@ -272,12 +272,17 @@ async function main() {
         input.closest('form').offsetHeight <= input.closest('.session-main').clientHeight / 2 + 1
     })()`), 'A long draft should grow the composer and then scroll inside it.')
     await replaceDraft('Short draft')
-    const restored = await browser.evaluate(`(() => {
-      const input = ${composer}
-      return { height: input.clientHeight, content: input.scrollHeight }
-    })()`)
-    assert.ok(Math.abs(restored.height - oneLine) <= 1 && restored.content <= restored.height + 1,
-      `Single-line draft should recover its original height. Before ${oneLine}, after ${JSON.stringify(restored)}.`)
+    await until(async () => {
+      const restored = await browser.evaluate(`(() => {
+        const input = ${composer}
+        const style = getComputedStyle(input)
+        const oneTextLine = parseFloat(style.lineHeight) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+        return { height: input.clientHeight, content: input.scrollHeight, oneTextLine }
+      })()`)
+      assert.ok(Math.abs(restored.height - restored.oneTextLine) <= 1 && restored.content <= restored.height + 1,
+        `Single-line draft must fit exactly one rendered line. ${JSON.stringify(restored)}`)
+      return true
+    }, 'Removing lines did not return the composer to one line.')
 
     const projectId = 'windows-smoke-project'
     await browser.evaluate(`window.pocket.saveTeamRecord({

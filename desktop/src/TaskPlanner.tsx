@@ -1,3 +1,4 @@
+import { AgentAvatar } from './AgentAvatar'
 import { useRef, useState, type FormEvent } from 'react'
 import { ArrowUpRight, Bot, Folder, LoaderCircle, Server } from 'lucide-react'
 import { Dialog, errorText } from './components'
@@ -94,7 +95,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
         <button className="button primary" onClick={close}>完成</button>
       </div>
     </section> : <form className="form-stack task-composer" onSubmit={(event) => void submit(event)}>
-      <label>规划 Agent<select value={agentId} disabled={planning || agents.length === 0} onChange={(event) => setAgentId(event.target.value)}>
+      <label><span className="task-planner-agent-label">{agent && <AgentAvatar identity={agent.id} icon={agent.icon} size={20} />}规划 Agent</span><select value={agentId} disabled={planning || agents.length === 0} onChange={(event) => setAgentId(event.target.value)}>
         {!agent && <option value="">暂无可用 Agent</option>}
         {agents.map((entry) => <option key={entry.id} value={entry.id}>{[entry.name, entry.role].filter(Boolean).join(' · ')}</option>)}
       </select></label>
@@ -116,7 +117,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
         <button className="button secondary" type="button" onClick={close}>{planning ? '转到后台' : '取消'}</button>
         {!agents.length ? <button className="button primary" type="button" onClick={() => { close(); onCreateAgent({ ...seed, prompt }) }}><Bot size={15} />新建 Agent</button>
           : <button className="button primary" disabled={planning || !agent || !prompt.trim()}>
-            {planning ? <LoaderCircle size={15} className="task-composer-spinner" /> : <Bot size={15} />}
+            {planning ? <LoaderCircle size={15} className="task-composer-spinner" /> : agent && <AgentAvatar identity={agent.id} icon={agent.icon} size={18} />}
             {planning ? '正在规划…' : '规划并创建'}
           </button>}
       </div>

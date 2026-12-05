@@ -288,6 +288,7 @@
 .team-metrics > div { display: flex; flex-direction: column; gap: 6px; min-height: 79px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
 .team-metrics span { color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); }
 .team-metrics strong { align-self: flex-start; color: var(--text); font-size: calc(23px * var(--font-scale, 1)); font-weight: 630; font-variant-numeric: tabular-nums; }
+.team-run-title .agent-avatar { margin-inline-end: 6px; }
 .team-run summary time { color: var(--muted); font: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .team-general { max-width: 680px; margin-inline: 0; padding: 0; gap: 14px; }
@@ -329,3 +330,6 @@
 .team-quota-window progress { width: 100px; margin-left: auto; accent-color: var(--accent); }
 
 .team-header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+
+.team-avatar-field { display: flex; align-items: center; gap: 7px; }
+.team-avatar-field input { flex: 1; min-width: 0; }

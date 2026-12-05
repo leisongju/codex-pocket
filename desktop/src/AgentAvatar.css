@@ -1,0 +1,28 @@
+.agent-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 50%;
+  line-height: 1;
+  background: color-mix(in oklch, currentColor 15%, var(--surface));
+  vertical-align: middle;
+}
+
+.agent-avatar > svg { display: block; }
+
+.run-inspector-event .agent-avatar { margin-inline-end: 5px; }
+
+.native-agent-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 5px; }
+.native-agent-badges > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 6px 2px 3px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: var(--text-micro, .79rem);
+  overflow-wrap: anywhere;
+}

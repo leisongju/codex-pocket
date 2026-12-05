@@ -1,8 +1,9 @@
 import { openKnowledgeEvent, resolveKnowledgeHref } from './knowledgeReference'
 import { KnowledgeMention } from './KnowledgeMention'
+import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import {
-  Archive, ArchiveRestore, ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
-  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, LoaderCircle, MessageSquare,
+  ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
+  Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, LoaderCircle,
   ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, X, Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent } from 'react'
@@ -12,7 +13,7 @@ import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import type { Processor } from 'unified'
-import { pocket, type ArtifactSource, type ChatWorkContext, type CodexSkill, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
+import { pocket, type ArtifactSource, type ChatWorkContext, type CodexSkill, type CodexMessage, type CodexThread, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
 import { Dialog } from './components'
 import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSettings } from './desktop'
 import { useResizableSidebar } from './ResizableSidebar'
@@ -20,21 +21,22 @@ import { artifactDirectory, isInlineArtifactReference, localReferencePath } from
 import { useSessionArtifacts } from './sessionArtifacts'
 import 'katex/dist/katex.min.css'
 import './Sessions.css'
+import './InboxRows.css'
+import './ChatTranscript.css'
 
 type Thread = {
-  titleState?: 'synced' | 'preview'
   id: string; title: string; cwd?: string; updatedAt?: number | string; status?: unknown
   canAcceptDirectInput?: boolean; access?: 'shared' | 'owned' | 'queueOnly'
   contextUsage?: ContextUsage | null
   activeTurnId?: string | null
   archived?: boolean
-} & ModelSettings
+} & ModelSettings & Pick<CodexThread, 'titleState' | 'preview' | 'agentNickname' | 'agentRole' | 'parentThreadId'>
 type Image = { source: string; kind: string }
 type MessageTime = { turnId?: string | null; startedAt?: number | null; completedAt?: number | null; turnStartedAt?: number | null; turnCompletedAt?: number | null }
 type Message = MessageTime & {
   id: string; role: string; text: string; kind?: string; images?: Image[]; phase?: string; detail?: string; clientId?: string
-  status?: string; exitCode?: number; failed?: boolean
-}
+  status?: string; exitCode?: number; failed?: boolean; streaming?: boolean
+} & Pick<CodexMessage, 'nativeAgents'>
 type Goal = { objective: string; status: string; tokensUsed?: number; timeUsedSeconds?: number }
 export type Request = { id: string; method: string; params: Record<string, unknown> }
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
@@ -82,6 +84,7 @@ type SessionsProps = {
   onDirectoryChange?: (directory: string) => void
   onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[]) => void
   catalogTarget?: HTMLElement | null
+  catalogAgents?: ReadonlyMap<string, TeamAgent>
   onCatalogOpen?: (item: { id: string; directory: string; title: string }) => void
   onCatalogNew?: () => void
   onToggleSidebar?: () => void
@@ -117,7 +120,7 @@ function captureHistoryAnchor(view: HTMLDivElement): HistoryAnchor {
 }
 
 type CatalogSnapshot = { threads: Thread[]; nextCursor?: string | null }
-type CatalogView = 'threads' | 'projects' | 'archived'
+type CatalogView = 'threads' | 'projects'
 type CacheScope = { host?: string; id?: string }
 type CacheEntry = { host: string; id: string; kind: 'history' | 'file' | 'image' | 'catalog'; key?: string }
 type CacheBucket = { count: number; bytes: number }
@@ -195,6 +198,13 @@ function ContextMeter({ usage }: { usage?: ContextUsage | null }) {
           : <span>Codex 暂未报告用量</span>}
     </div>
   </div>
+}
+
+function chatActor(thread?: Thread | null, agent?: TeamAgent) {
+  if (thread && (thread.agentNickname || thread.agentRole || thread.parentThreadId)) {
+    return { name: thread.agentNickname || thread.agentRole || 'Codex 子代理', identity: thread.id }
+  }
+  return { name: agent?.name || 'Codex', identity: agent?.id || 'Codex', icon: agent?.icon }
 }
 
 function threadTime(value?: number | string) {
@@ -410,6 +420,25 @@ function TranscriptClock({ timestamp, label }: { timestamp?: number | null; labe
   </time>
 }
 
+function ReplyFooter({ message, streaming, finalInTurn }: { message: Message; streaming: boolean; finalInTurn: boolean }) {
+  const itemStart = itemTime(message.startedAt)
+  const itemEnd = itemTime(message.completedAt)
+  const turnEnd = finalInTurn && !streaming ? itemTime(message.turnCompletedAt) : undefined
+  const useTurnDuration = !(itemStart && itemEnd) && !!turnEnd
+  const started = useTurnDuration ? itemTime(message.turnStartedAt) : itemStart
+  const completed = useTurnDuration ? turnEnd : itemEnd
+  const seconds = started && completed && completed >= started ? Math.round((completed - started) / 1000) : 0
+  const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`
+  const time = itemEnd ?? turnEnd ?? itemStart
+  if (!time && (streaming || !message.text.trim())) return null
+  return <footer className="session-message-actions">
+    {!streaming && seconds > 0 && <span>{useTurnDuration ? '本轮用时' : '用时'} {duration}</span>}
+    {!streaming && seconds > 0 && time && <span aria-hidden="true">·</span>}
+    <TranscriptClock timestamp={time} label={itemEnd ? '回复完成' : turnEnd ? '轮次结束' : '回复开始'} />
+    {!streaming && message.text.trim() && <CopyButton value={message.text} title="复制回复" />}
+  </footer>
+}
+
 function updateRun(previous: Run, event: Event): Run {
   const run = { ...previous, threadId: event.sessionId || event.thread?.id || previous.threadId, turnId: event.turnId || previous.turnId,
     previousSessionId: event.previousSessionId || previous.previousSessionId, continuity: event.continuity || previous.continuity }
@@ -427,14 +456,14 @@ function updateRun(previous: Run, event: Event): Run {
   }
   if (event.type === 'message' && event.itemId) {
     const text = event.text ?? (typeof event.delta === 'string' ? event.delta : '')
-    run.messages = upsertMessage(run.messages, { id: event.itemId, role: 'assistant', text, phase: event.phase, ...time }, event.text == null && !event.final && !!event.delta)
+    run.messages = upsertMessage(run.messages, { id: event.itemId, role: 'assistant', text, phase: event.phase, streaming: !event.final && !time.completedAt, ...time }, event.text == null && !event.final && !!event.delta)
   }
   if (event.type === 'status' && event.status) {
     run.status = event.status
     run.error = event.error
     if (event.status !== 'running') run.requests = []
     if (event.output && event.itemId) {
-      run.messages = upsertMessage(run.messages, { id: event.itemId, role: 'assistant', text: event.output, ...time })
+      run.messages = upsertMessage(run.messages, { id: event.itemId, role: 'assistant', text: event.output, streaming: false, ...time })
     }
   }
   return run
@@ -503,15 +532,17 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
     code: ({ className, children }) => !className && typeof children === 'string' && canOpenFile && isInlineArtifactReference(children)
       ? <button type="button" className="session-inline-link" onClick={() => openReference.current?.(children)}><code>{children}</code></button>
       : <code className={className}>{children}</code>,
-    pre: ({ children, node }) => {
-      const code = node?.children.find(child => child.type === 'element')
-      const first = code?.type === 'element' ? code.children[0] : undefined
-      const value = first?.type === 'text' ? first.value : ''
+    table: ({ children }) => <div className="session-table-scroll" tabIndex={0} role="region" aria-label="表格">
+      <table>{children}</table>
+    </div>,
+    pre: ({ node }) => {
+      const code = node?.children.find(child => child.type === 'element' && child.tagName === 'code')
+      const value = code?.type === 'element' ? code.children.flatMap(child => child.type === 'text' ? [child.value] : []).join('') : ''
       const classNames = code?.type === 'element' && Array.isArray(code.properties.className) ? code.properties.className : []
-      const language = classNames.find(item => typeof item === 'string' && item.startsWith('language-'))
+      const language = classNames.find(item => typeof item === 'string' && item.startsWith('language-'))?.toString().slice('language-'.length)
       return <div className="session-code">
-        <div className="session-code-label"><span>{String(language || '代码').replace('language-', '')}</span><CopyButton value={value} title="复制代码" /></div>
-        <pre>{children}</pre>
+        <div className="session-code-label"><span>{language || '代码'}</span><CopyButton value={value} title="复制代码" /></div>
+        <pre tabIndex={0} aria-label={language ? `${language} 代码` : '代码'}><code className={language ? `language-${language}` : undefined}>{value}</code></pre>
       </div>
     },
   }), [canOpenFile])
@@ -524,8 +555,15 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
 
 function CopyButton({ value, title }: { value: string; title: string }) {
   const [copied, setCopied] = useState(false)
-  return <button className="session-icon-button" type="button" title={title} aria-label={title} onClick={async () => {
-    try { await navigator.clipboard.writeText(value); setCopied(true); window.setTimeout(() => setCopied(false), 1200) } catch { setCopied(false) }
+  const reset = useRef<number>(undefined)
+  useEffect(() => () => window.clearTimeout(reset.current), [])
+  return <button className="session-icon-button session-copy-button" type="button" title={copied ? '已复制' : title} aria-label={copied ? '已复制' : title} onClick={async () => {
+    try {
+      await pocket.copyText(value)
+      setCopied(true)
+      window.clearTimeout(reset.current)
+      reset.current = window.setTimeout(() => setCopied(false), 1200)
+    } catch { setCopied(false) }
   }}>{copied ? <Check size={14} /> : <Copy size={14} />}</button>
 }
 
@@ -558,6 +596,7 @@ function ActivityCard({ message, openFile }: { message: Message; openFile: (path
       {failed && typeof message.exitCode === 'number' && <small>退出码 {message.exitCode}</small>}
       <TranscriptClock timestamp={message.completedAt ?? message.startedAt} label="活动时间" />
     </header>
+    <NativeAgentBadges agents={message.nativeAgents} />
     {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={openFile} /></div>
       : (message.text || message.detail) && <pre>{[message.text, message.detail].filter(Boolean).join('\n\n')}</pre>}
     <MessageImages images={message.images} openFile={openFile} />
@@ -645,7 +684,7 @@ export default function Sessions(props: SessionsProps) {
 
 function HostSessions({
   host, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
+  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
   const scope = sessionScope(host, paneId)
@@ -679,7 +718,7 @@ function HostSessions({
   const [skillQuery, setSkillQuery] = useState('')
   const [skillError, setSkillError] = useState('')
   const [skillLoading, setSkillLoading] = useState(false)
-  const [attachMenu, setAttachMenu] = useState(false)
+  const composerToolsId = useId()
   const [history, setHistory] = useState<Message[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [artifactCursor, setArtifactCursor] = useState<string>()
@@ -707,7 +746,7 @@ function HostSessions({
   const [menu, setMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ thread: Thread; x: number; y: number } | null>(null)
   const [threadTarget, setThreadTarget] = useState<Thread | null>(null)
-  const [dialog, setDialog] = useState<'directory' | 'goal' | 'clear-goal' | 'rename' | 'archive' | 'delete' | 'image' | 'cache' | 'clear-queue' | null>(null)
+  const [dialog, setDialog] = useState<'directory' | 'goal' | 'clear-goal' | 'rename' | 'delete' | 'image' | 'cache' | 'clear-queue' | null>(null)
   const [cacheUsage, setCacheUsage] = useState<{ current?: CacheUsage; all?: CacheUsage }>({})
   const [clearAll, setClearAll] = useState(false)
   const [dialogInput, setDialogInput] = useState('')
@@ -720,8 +759,7 @@ function HostSessions({
   const [download, setDownload] = useState<DownloadState | null>(null)
   const [listOpen, setListOpen] = useState(defaultListOpen)
   const [atBottom, setAtBottom] = useState(() => !readStored<Record<string, ScrollPosition>>(scope, 'positions', {})[selectedId])
-  const catalogViewKey = 'pocket.chat.catalog-view:' + host.id
-  const [listView, setListView] = useState<CatalogView>(() => window.sessionStorage.getItem(catalogViewKey) === 'archived' ? 'archived' : 'threads')
+  const [listView, setListView] = useState<CatalogView>('threads')
   const [dictation, setDictation] = useState<Dictation | null>(null)
   const transcript = useRef<HTMLDivElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
@@ -780,6 +818,7 @@ function HostSessions({
     ? run.threadId === selectedId
     : run.pendingNew && !run.threadId), [runs, selectedId])
   const running = openRuns.find(run => run.status === 'running')
+  const streamingIds = useMemo(() => new Set(running?.messages.filter(message => message.streaming).map(message => message.id)), [running])
   const externalActive = isActive(thread?.status)
   const currentTurnId = running?.turnId || thread?.activeTurnId
   const busy = !!running || launching || externalActive
@@ -800,6 +839,14 @@ function HostSessions({
   ].map(request => [request.id, request])).values()]
   const latestRunError = openRuns.at(-1)?.error
   const allMessages = useMemo(() => openRuns.reduce(mergeRunMessages, history), [history, openRuns])
+  const finalRepliesByTurn = useMemo(() => {
+    const replies = new Map<string, string>()
+    for (const message of allMessages) {
+      if (message.role === 'assistant' && message.turnId && message.phase !== 'commentary') replies.set(message.turnId, message.id)
+    }
+    return replies
+  }, [allMessages])
+  const replyActor = chatActor(thread, agent || (selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined))
   const latestResponse = !busy && allMessages.at(-1)?.role === 'assistant' && allMessages.at(-1)?.phase !== 'commentary' ? allMessages.at(-1) : undefined
   const suggestions = useMemo(() => {
     if (!latestResponse?.text) return []
@@ -957,7 +1004,6 @@ function HostSessions({
     setCursor(null)
     setArtifactCursor(undefined)
     setQueue([])
-    setAttachMenu(false)
     setContextMenu(null)
     setGoal(null)
     setAtBottom(!pendingPosition.current)
@@ -989,11 +1035,6 @@ function HostSessions({
       window.removeEventListener('keydown', escape)
     }
   }, [contextMenu])
-  useLayoutEffect(() => {
-    if (!catalogTarget) return
-    const archived = window.sessionStorage.getItem(catalogViewKey) === 'archived'
-    setListView(value => archived ? 'archived' : value === 'archived' ? 'threads' : value)
-  }, [catalogTarget, catalogViewKey])
   useEffect(() => {
     writePreference(scope, 'selection', selectedId)
   }, [scope, selectedId])
@@ -1009,11 +1050,9 @@ function HostSessions({
     const generation = ++threadGeneration.current
     const cacheVersion = cacheGeneration.current
     const term = query.trim()
-    const archived = listView === 'archived'
-    const projectFilter = filterProject && !archived
+    const projectFilter = filterProject
     const filtered = !!term || projectFilter
-    const key = archived ? ['archived', after].filter(Boolean).join(':') : after
-    const entry: CacheEntry = { host: host.id, id: 'catalog', kind: 'catalog', ...(key ? { key } : {}) }
+    const entry: CacheEntry = { host: host.id, id: 'catalog', kind: 'catalog', ...(after ? { key: after } : {}) }
     let authoritative = false
     const apply = (snapshot: CatalogSnapshot) => {
       if (generation !== threadGeneration.current) return
@@ -1039,7 +1078,7 @@ function HostSessions({
       } : snapshot)
     }, () => {}) : undefined
     try {
-      const result = await pocket.listThreads({ host: alias, archived, query: term || undefined, cwd: projectFilter ? directory : undefined, limit: 40, cursor: after })
+      const result = await pocket.listThreads({ host: alias, query: term || undefined, cwd: projectFilter ? directory : undefined, limit: 40, cursor: after })
       authoritative = true
       apply(result)
       if (!filtered && cacheVersion === cacheGeneration.current && generation === threadGeneration.current) {
@@ -1292,16 +1331,6 @@ function HostSessions({
     if (overlayList) closeList()
   }
 
-  function chooseCatalog(view: CatalogView) {
-    if (view === listView) return
-    if (view === 'archived' || listView === 'archived') {
-      setThreads([])
-      setThreadCursor(null)
-    }
-    window.sessionStorage.setItem(catalogViewKey, view)
-    setListView(view)
-  }
-
   function showThreadActions(event: MouseEvent<HTMLButtonElement>, thread: Thread) {
     event.preventDefault()
     const bounds = event.currentTarget.getBoundingClientRect()
@@ -1482,7 +1511,6 @@ function HostSessions({
   }
 
   async function chooseAttachments() {
-    setAttachMenu(false)
     try {
       const chosen = pocket.chooseImageAttachments ? await pocket.chooseImageAttachments() :
         (await pocket.chooseImages()).map(source => ({ name: shortPath(source), source }))
@@ -1582,22 +1610,10 @@ function HostSessions({
     setDialogError('')
   }
 
-  function openThreadDialog(action: 'rename' | 'archive' | 'delete', target: Thread) {
+  function openThreadDialog(action: 'rename' | 'delete', target: Thread) {
     setContextMenu(null)
     setThreadTarget(target)
     openDialog(action, action === 'rename' ? target.title : '')
-  }
-
-  async function restoreThread(target: Thread) {
-    setContextMenu(null)
-    setMenu(false)
-    try {
-      await pocket.unarchiveThread({ id: target.id, host: alias })
-      setThreads(items => listView === 'archived' ? items.filter(item => item.id !== target.id) : items)
-      if (selection.current === target.id) setSelectedThread(item => item?.id === target.id ? { ...item, archived: false } : item)
-      setCatalogVersion(value => value + 1)
-      setNotice('会话已从归档恢复。')
-    } catch (error) { setChatError(errorText(error)) }
   }
 
   function openGoal(objective = goal?.objective || '') {
@@ -1739,13 +1755,13 @@ function HostSessions({
         if (id === selection.current) setSelectedThread(current => ({ ...(current?.id === id ? current : threadTarget), title: input, titleState: 'synced' }))
         setCatalogVersion(value => value + 1)
       }
-      if ((dialog === 'archive' || dialog === 'delete') && threadTarget) {
+      if (dialog === 'delete' && threadTarget) {
         const id = threadTarget.id
-        await pocket[dialog === 'delete' ? 'deleteThread' : 'archiveThread']({ id, host: alias })
+        await pocket.deleteThread({ id, host: alias })
         setThreads(items => items.filter(item => item.id !== id))
         if (selection.current === id) select('')
         setCatalogVersion(value => value + 1)
-        setNotice(dialog === 'delete' ? '会话已永久删除。' : '会话已归档。')
+        setNotice('会话已永久删除。')
       }
       setDialog(null)
     } catch (error) { setDialogError(errorText(error)) }
@@ -1875,7 +1891,7 @@ function HostSessions({
   }
   const title = thread?.title || (selectedId ? 'Codex 会话' : '新建会话')
   const dialogTitle = dialog === 'directory' ? '工作目录' : dialog === 'goal' ? '设置目标' :
-    dialog === 'clear-goal' ? '清除目标' : dialog === 'archive' ? '归档会话' : dialog === 'delete' ? '删除会话' :
+    dialog === 'clear-goal' ? '清除目标' : dialog === 'delete' ? '删除会话' :
       dialog === 'clear-queue' ? '清空待发送消息' : dialog === 'image' ? '添加远程图片' : dialog === 'cache' ? '缓存管理' : '重命名会话'
 
   const catalogVisible = externalCatalog ? sidebarHidden !== true : listOpen
@@ -1890,25 +1906,34 @@ function HostSessions({
       </div>
       <label className="session-search"><Search size={15} /><input ref={listSearch} aria-label="搜索会话" placeholder="搜索会话…" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <div className="session-list-tabs">
-        <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => chooseCatalog('threads')}>最近</button>
-        <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => { chooseCatalog('projects'); setFilterProject(false) }}>项目</button>
-        <button type="button" className={listView === 'archived' ? 'selected' : ''} aria-pressed={listView === 'archived'} onClick={() => chooseCatalog('archived')}>归档</button>
+        <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => setListView('threads')}>最近</button>
+        <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => { setListView('projects'); setFilterProject(false) }}>项目</button>
       </div>
       <div className="session-list-scroll">
         {listView === 'projects' ? projectPaths.map(path => <button type="button" className="session-thread" key={path} title={path}
-          onClick={() => { selectDirectory(path); setFilterProject(true); chooseCatalog('threads') }}><Folder size={15} /><span>{shortPath(path)}</span><ChevronRight size={13} /></button>)
+          onClick={() => { selectDirectory(path); setFilterProject(true); setListView('threads') }}><Folder size={15} /><span>{shortPath(path)}</span><ChevronRight size={13} /></button>)
           : <>
-            {listView !== 'archived' && filterProject && <button type="button" className="session-project-filter" onClick={() => setFilterProject(false)} title="清除项目筛选"><Folder size={12} /> <span>{shortPath(directory)}</span> <X size={12} /></button>}
-            {threads.map(item => <button type="button" className={`session-thread ${item.id === selectedId ? 'selected' : ''}`} title={item.title + (item.titleState === 'preview' ? ' · 暂用标题' : item.titleState === 'synced' ? ' · 已同步至 Codex' : '')} key={item.id}
-              aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)} onContextMenu={event => showThreadActions(event, item)}
-              draggable={externalCatalog} onDragStart={event => {
-                event.dataTransfer.effectAllowed = 'copy'
-                event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: host.id }))
-              }}>
-              <MessageSquare size={15} /><span>{item.title}</span>{isActive(item.status) ? <span className="session-active-dot" title="进行中" /> : <small>{threadTime(item.updatedAt)}</small>}
-            </button>)}
+            {filterProject && <button type="button" className="session-project-filter" onClick={() => setFilterProject(false)} title="清除项目筛选"><Folder size={12} /> <span>{shortPath(directory)}</span> <X size={12} /></button>}
+            {threads.map(item => {
+              const catalogAgent = catalogAgents?.get(host.id + ':' + item.id)
+              const actor = chatActor(item, catalogAgent)
+              const snippet = [actor.identity !== 'Codex' ? actor.name : '', item.preview?.trim()].filter(Boolean).join(' · ')
+              return <button type="button" className={`session-thread session-inbox-row ${item.id === selectedId ? 'selected' : ''}`} title={item.title + ' · ' + actor.name} key={item.id}
+                aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)} onContextMenu={event => showThreadActions(event, item)}
+                draggable={externalCatalog} onDragStart={event => {
+                  event.dataTransfer.effectAllowed = 'copy'
+                  event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: host.id }))
+                }}>
+                <span className="session-inbox-avatar" aria-label={actor.name}>
+                  <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
+                  {isActive(item.status) && <span className="session-active-dot" aria-label="进行中" />}
+                </span>
+                <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
+                <time>{threadTime(item.updatedAt)}</time>
+              </button>
+            })}
           </>}
-        {!threads.length && !catalogBusy && !catalogError && <p className="session-list-note">{query ? '未找到匹配会话' : listView === 'archived' ? '暂无归档会话' : '暂无会话'}</p>}
+        {!threads.length && !catalogBusy && !catalogError && <p className="session-list-note">{query ? '未找到匹配会话' : '暂无会话'}</p>}
         {catalogBusy && <div className="session-list-note"><LoaderCircle size={14} className="session-spin" /> 读取会话…</div>}
         {catalogError && <div className="session-list-note session-error-text" role="alert"><span>{catalogError}</span><button type="button" className="session-inline-link" onClick={() => setCatalogVersion(value => value + 1)}>重试</button></div>}
         {threadCursor && !catalogBusy && listView !== 'projects' && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>加载更多</button>}
@@ -1937,10 +1962,6 @@ function HostSessions({
       style={{ left: contextMenu.x, top: contextMenu.y }}>
       <button type="button" role="menuitem" disabled={contextMenu.thread.access === 'queueOnly'}
         onClick={() => openThreadDialog('rename', contextMenu.thread)}><Pencil size={14} />重命名</button>
-      {contextMenu.thread.archived ? <button type="button" role="menuitem" disabled={contextMenu.thread.access === 'queueOnly'}
-        onClick={() => void restoreThread(contextMenu.thread)}><ArchiveRestore size={14} />恢复会话</button>
-        : <button type="button" role="menuitem" disabled={contextMenu.thread.access === 'queueOnly' || isActive(contextMenu.thread.status)}
-          onClick={() => openThreadDialog('archive', contextMenu.thread)}><Archive size={14} />归档会话</button>}
       <button type="button" role="menuitem" className="session-danger" disabled={contextMenu.thread.access === 'queueOnly' || isActive(contextMenu.thread.status)}
         onClick={() => openThreadDialog('delete', contextMenu.thread)}><Trash2 size={14} />删除会话</button>
     </div>, document.body)}
@@ -1950,10 +1971,18 @@ function HostSessions({
           title={catalogVisible ? '隐藏会话列表' : '显示会话列表'} aria-label={catalogVisible ? '隐藏会话列表' : '显示会话列表'}
           aria-controls={!externalCatalog || catalogTarget ? listId : undefined} aria-expanded={catalogVisible}
           onClick={() => externalCatalog ? onToggleSidebar?.() : setListOpen(value => !value)}><PanelLeft size={16} /></button>}
-        <div className="session-header-text"><h1>{title}</h1>
-          {thread?.titleState && <small className="session-title-state">{thread.titleState === 'preview' ? '暂用标题' : '已同步至 Codex'}</small>}
+        <div className="session-header-text">
+          <div className="session-heading-line">
+            {replyActor.identity !== 'Codex' && <span className="session-heading-actor" title={replyActor.name}>
+              <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={20} /><span>{replyActor.name}</span><ChevronRight size={12} />
+            </span>}
+            <h1 title={title}>{title}</h1>
+          </div>
+          <div className="session-heading-meta">
           <button type="button" title={cwd || '选择工作目录'} className="session-directory" disabled={!!selectedId}
             onClick={() => openDialog('directory', directory)}><Folder size={13} /><span>{cwd || '选择工作目录'}</span>{!selectedId && <ChevronDown size={12} />}</button>
+          {thread?.titleState && <small className="session-title-state">{thread.titleState === 'preview' ? '暂用标题' : '已同步至 Codex'}</small>}
+          </div>
         </div>
         {selectedId && <div className="session-top-actions">
           <CopyButton value={selectedId} title="复制会话 ID" />
@@ -1970,8 +1999,6 @@ function HostSessions({
               <button type="button" disabled={!canControl} onClick={() => openGoal()}><Target size={14} /> Goal · {goal ? '管理目标' : '设置目标'}</button>
               <button type="button" disabled={!canCompact} onClick={() => void compact()}><Minimize2 size={14} /> 压缩上下文 <small>/compact</small></button>
               {disk.cacheStats && <button type="button" onClick={openCacheManagement}><Database size={14} /> 缓存管理</button>}
-              {thread?.archived ? <button type="button" disabled={queueOnly} onClick={() => void restoreThread(thread)}><ArchiveRestore size={14} />恢复会话</button>
-                : <button type="button" disabled={!thread || busy || queueOnly} onClick={() => thread && openThreadDialog('archive', thread)}><Archive size={14} />归档会话</button>}
               <button type="button" className="session-danger" disabled={!thread || busy || queueOnly}
                 onClick={() => thread && openThreadDialog('delete', thread)}><Trash2 size={14} />删除会话</button>
             </div>}
@@ -2024,16 +2051,18 @@ function HostSessions({
             const message = row.message
             if (message.role === 'activity') return <ActivityCard key={row.id} message={message} openFile={path => void inspectFile(path)} />
             const user = message.role === 'user'
+            const streaming = streamingIds.has(message.id) && !message.completedAt
             return <article className={`session-message session-message-${message.role}`} key={message.id} data-session-row={row.id}>
               {!user && <div className="session-message-author">
-                <div><Bot size={15} /></div><strong>Codex</strong>{message.phase === 'commentary' && <small>进度</small>}
-                <TranscriptClock timestamp={message.completedAt ?? message.startedAt} label={message.completedAt ? '回复完成' : '回复开始'} />
+                <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
+                <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}
               </div>}
               <div className="session-message-body"><Markdown text={message.text || ''} openFile={path => void inspectFile(path)} />
                 <MessageImages images={message.images} openFile={source => void inspectFile(source)} />
               </div>
-              {user ? <TranscriptClock timestamp={message.startedAt ?? message.completedAt} label="消息时间" /> :
-                message.text && <div className="session-message-actions"><CopyButton value={message.text} title="复制回复" /></div>}
+              {user ? <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
+                label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} /> :
+                <ReplyFooter message={message} streaming={streaming} finalInTurn={!!message.turnId && finalRepliesByTurn.get(message.turnId) === message.id} />}
             </article>
           })}
           {requests.map(request => <RequestCard key={request.id} request={request} reply={async response => {
@@ -2133,34 +2162,36 @@ function HostSessions({
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          <textarea aria-label="消息" ref={composer} rows={2} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : agent ? '给 ' + agent.name + ' 发消息…' : '给 Codex 发消息…'}
+          <textarea aria-label="消息" ref={composer} rows={2} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
             }} />
           <KnowledgeMention value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />
           <div className="session-composer-controls">
-            <div className="session-attach-anchor">
-              <button type="button" className="session-icon-button" title="添加图片" aria-label="添加图片" aria-expanded={alias ? attachMenu : undefined}
-                disabled={queueOnly} onClick={() => alias ? setAttachMenu(value => !value) : void chooseAttachments()}><ImagePlus size={17} /></button>
-              {attachMenu && <div className="session-menu session-attach-menu">
-                <button type="button" onClick={() => void chooseAttachments()}>选择本机图片</button>
-                <button type="button" onClick={() => { setAttachMenu(false); openDialog('image', '') }}>输入远程图片路径</button>
-              </div>}
+            <button type="button" className="session-icon-button session-tools-trigger" title="附件与更多操作"
+              aria-label="附件与更多操作" popoverTarget={composerToolsId}><Plus size={18} /></button>
+            <div key={selectedId} id={composerToolsId} popover="auto" className="session-menu session-composer-tools"
+              aria-label="附件与更多操作" onClick={event => {
+                if ((event.target as HTMLElement).closest('button')) event.currentTarget.hidePopover()
+              }}>
+              <button type="button" disabled={queueOnly} onClick={() => void chooseAttachments()}><ImagePlus size={15} />添加本机图片</button>
+              {alias && <button type="button" disabled={queueOnly} onClick={() => openDialog('image', '')}><FolderOpen size={15} />输入远程图片路径</button>}
+              <button type="button" disabled={queueOnly || !canControl} onClick={() => { setSkillQuery(''); setSkillOpen(true) }}><Layers3 size={15} />添加 Skill</button>
+              {references.length > 0 && <button type="button" disabled={thread?.canAcceptDirectInput === false}
+                onClick={() => { setReferenceQuery(''); setShowReferences(true) }}><FileText size={15} />附上项目或任务资料</button>}
+              {(onCreateWork || onSaveAgent || onCreateWorkflow) && <hr />}
+              {onCreateWork && <button type="button" disabled={workComposerBusy} onClick={openWorkComposer}><ClipboardPlus size={15} />创建任务</button>}
+              {onSaveAgent && <button type="button" title="从这次聊天保存为常驻 Agent" disabled={!selectedId && !draft.trim()}
+                onClick={() => saveConversationAsAgent()}><Bot size={15} />存为常驻 Agent</button>}
+              {onCreateWorkflow && <button type="button" disabled={workComposerBusy || !draft.trim()} onClick={() => {
+                const command = /^\/workflow\s+([\s\S]+)$/i.exec(draft.trim())
+                void createWorkflow(command?.[1] || draft.trim(), !!command)
+              }}><GitBranch size={15} />从草稿创建工作流</button>}
             </div>
-            <button type="button" className="session-icon-button" title="添加 Skill" aria-label="添加 Skill"
-              disabled={queueOnly || !canControl} onClick={() => { setSkillQuery(''); setSkillOpen(true) }}><Layers3 size={16} /></button>
-            {references.length > 0 && <button className="session-icon-button" type="button" title="附上项目或任务资料" aria-label="附上项目或任务资料"
-              disabled={thread?.canAcceptDirectInput === false} onClick={() => { setReferenceQuery(''); setShowReferences(true) }}><ClipboardPlus size={16} /></button>}
-            <button type="button" className={`session-icon-button ${dictation ? 'session-recording' : ''}`} title="听写" aria-label="听写" disabled={!!dictation} onClick={() => void startVoice()}><Mic size={17} /></button>
+            <button type="button" className={`session-icon-button ${dictation ? 'session-recording' : ''}`} title="听写" aria-label="听写" disabled={!!dictation} onClick={() => void startVoice()}><Mic size={16} /></button>
             <button type="button" className={`session-goal-button ${goal?.status === 'active' ? 'active' : ''}`}
-              title="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /> Goal</button>
-            {onCreateWork && <button type="button" className="session-task-button" title="创建任务" aria-label="创建任务"
-              disabled={workComposerBusy} onClick={openWorkComposer}><ClipboardPlus size={15} /><span>创建任务</span></button>}
-            {onSaveAgent && <button type="button" className="session-task-button" title="从这次聊天保存为常驻 Agent"
-              disabled={!selectedId && !draft.trim()} onClick={() => saveConversationAsAgent()}>存为 Agent</button>}
-            {onCreateWorkflow && <button type="button" className="session-icon-button" title="从草稿拟工作流" aria-label="从草稿拟工作流"
-              disabled={workComposerBusy || !draft.trim()} onClick={() => { const command = /^\/workflow\s+([\s\S]+)$/i.exec(draft.trim()); void createWorkflow(command?.[1] || draft.trim(), !!command) }}><GitBranch size={15} /></button>}
+              title="Goal · 会话目标" aria-label="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /><span>Goal</span></button>
             <span className="session-composer-divider" />
             <label className="session-select" title="模型"><Cpu size={14} /><select aria-label="模型" value={modelValue} disabled={!models.length || !canTune}
               onChange={event => chooseModel(event.target.value)}>
@@ -2267,7 +2298,7 @@ function HostSessions({
             <button type="button" className="session-quiet" disabled={dialogBusy || !Object.values(cacheUsage.all).some(item => item.count)}
               onClick={() => void clearCache({})}>{clearAll ? '确认清除全部缓存' : '清除全部缓存'}</button>
           </section>}
-        </div> : dialog === 'archive' ? <p>将「{threadTarget?.title}」移到归档，可在会话侧栏恢复。</p>
+        </div>
           : dialog === 'delete' ? <p>永久删除「{threadTarget?.title}」及其 Codex 子会话和聊天记录。删除后无法恢复。</p>
           : dialog === 'clear-queue' ? <p>移除这段会话中所有待发送消息。当前轮次继续运行，发送结果待核对的记录会保留。</p>
           : dialog === 'clear-goal' ? <p>清除此会话的目标并停止后续目标推进。</p> : dialog === 'goal'
@@ -2287,11 +2318,11 @@ function HostSessions({
             placeholder={dialog === 'directory' ? '/path/to/project' : dialog === 'image' ? '/path/to/image.png' : '输入会话名称'} onChange={event => setDialogInput(event.target.value)} />
             {dialog === 'directory' && !alias && <button type="button" className="session-quiet" onClick={() => void pocket.chooseDirectory().then(result => { if (result) setDialogInput(result) }, error => setDialogError(errorText(error)))}><FolderOpen size={15} /> 浏览</button>}</div>}
         {dialogError && <p className="session-error-text" role="alert">{dialogError}</p>}
-        <footer><button type="button" className="session-quiet" autoFocus={dialog === 'archive' || dialog === 'delete'}
+        <footer><button type="button" className="session-quiet" autoFocus={dialog === 'delete'}
           disabled={dialogBusy} onClick={() => setDialog(null)}>{dialog === 'cache' ? '完成' : '取消'}</button>
           {dialog !== 'cache' && <button type="submit" className={'session-primary' + (dialog === 'delete' ? ' session-danger' : '')}
-            disabled={dialogBusy || (!['archive', 'delete', 'clear-goal', 'clear-queue'].includes(dialog) && !dialogInput.trim())}>
-            {dialog === 'archive' ? '归档' : dialog === 'delete' ? '永久删除' : dialog === 'clear-queue' ? '清空队列' : dialog === 'clear-goal' ? '清除' : dialog === 'goal' && !goal ? '创建并启用目标' : '保存'}
+            disabled={dialogBusy || (!['delete', 'clear-goal', 'clear-queue'].includes(dialog) && !dialogInput.trim())}>
+            {dialog === 'delete' ? '永久删除' : dialog === 'clear-queue' ? '清空队列' : dialog === 'clear-goal' ? '清除' : dialog === 'goal' && !goal ? '创建并启用目标' : '保存'}
           </button>}</footer>
       </form>
     </div>}

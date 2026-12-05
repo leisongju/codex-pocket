@@ -191,6 +191,9 @@ async function main() {
       'Windows shell and renderer did not start.')
     assert.equal(await browser.evaluate('window.pocket.getWindowContext().then(value => value.platform)'), 'win32')
     assert.equal(await browser.evaluate('window.pocket.getWindowContext().then(value => value.appVersion)'), require('../package.json').version)
+    await browser.evaluate("window.pocket.copyText('Pocket clipboard fixture')")
+    const clipboardText = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw'], { encoding: 'utf8' })
+    assert.equal(clipboardText.trimEnd(), 'Pocket clipboard fixture', 'The packaged app must copy chat text to the native clipboard.')
     assert.equal(await browser.evaluate(`window.pocket.updateAppearance({ theme: 'light', color: '#46345e' }).then(value => value.color)`), '#46345e')
     await until(() => browser.evaluate('document.documentElement.dataset.theme === "light"'), 'Windows renderer did not follow the selected theme.')
     assert.equal(await browser.evaluate(`(async () => {
@@ -235,6 +238,9 @@ async function main() {
 
     await browser.evaluate(`document.querySelector('.rail-button[aria-label="工作"]').click()`)
     await until(() => browser.evaluate('Boolean(document.querySelector(".work-card"))'), 'The task board did not render the completed task.')
+    assert.equal(await browser.evaluate("document.querySelector('.work-filter-toggle')?.getAttribute('aria-expanded')"), 'false')
+    await browser.evaluate("document.querySelector('.work-filter-toggle').click()")
+    await until(() => browser.evaluate("Boolean(document.querySelector('.work-filters select'))"), 'Board filters did not open.')
     for (const [theme, lane, card] of [['dark', 'rgb(23, 23, 27)', 'rgb(30, 30, 34)'], ['light', 'rgb(242, 241, 244)', 'rgb(255, 255, 255)']]) {
       await browser.evaluate(`window.pocket.updateAppearance({ theme: ${JSON.stringify(theme)} })`)
       await until(() => browser.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`), 'Board theme was not applied.')

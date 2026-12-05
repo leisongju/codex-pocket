@@ -7,11 +7,16 @@ const { nativeTitle } = require('./codex-session-titles.cjs');
 
 function describeThread(thread, host) {
   const rawStatus = thread.status;
+  const spawn = thread.source?.subAgent?.thread_spawn;
+  const preview = visibleDelegationText(thread.preview).trim().replace(/\s+/gu, ' ');
   return {
     id: thread.id,
     host,
     title: nativeTitle(thread),
     titleState: thread.name?.trim() ? 'synced' : 'preview',
+    preview: [...preview.slice(0, 512)].slice(0, 180).join(''),
+    agentNickname: thread.agentNickname || spawn?.agent_nickname || null,
+    agentRole: thread.agentRole || spawn?.agent_role || null,
     cwd: thread.cwd || '',
     createdAt: thread.createdAt ?? 0,
     updatedAt: thread.updatedAt ?? thread.createdAt ?? 0,
@@ -20,7 +25,7 @@ function describeThread(thread, host) {
     model: thread.model ?? null,
     effort: thread.reasoningEffort ?? null,
     canAcceptDirectInput: thread.canAcceptDirectInput ?? null,
-    parentThreadId: thread.parentThreadId ?? null,
+    parentThreadId: thread.parentThreadId || spawn?.parent_thread_id || null,
     archived: thread.archived === true || /(?:^|[/\\])archived_sessions(?:[/\\]|$)/u.test(thread.path || ''),
   };
 }

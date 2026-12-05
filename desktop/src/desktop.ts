@@ -77,6 +77,10 @@ export interface CodexThread extends CodexThreadSettings {
   id: string
   title: string
   titleState?: 'synced' | 'preview'
+  preview?: string
+  agentNickname?: string | null
+  agentRole?: string | null
+  parentThreadId?: string | null
   cwd: string
   updatedAt: number
   createdAt?: number
@@ -243,7 +247,7 @@ export interface LocalProject {
 export type SkillReference = { name: string; path: string }
 export type AgentStarter = { label: string; prompt: string }
 export type ResourceProposal = { kind: 'agent' | 'squad' | 'automation'; name: string; instructions: string; role?: string; hostId: string; directory?: string; projectId?: string; leadId?: string; agentIds?: string[] }
-export interface TeamAgent { archivedAt?: number; environmentRevision?: string; environmentNames?: string[]; id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; effort?: string; tier?: string; starters?: AgentStarter[]; skills?: SkillReference[]; ownerId?: string; projectId?: string; chat?: { hostId: string; sessionId: string; directory?: string; startedAt: number } }
+export interface TeamAgent { icon?: string; archivedAt?: number; environmentRevision?: string; environmentNames?: string[]; id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; effort?: string; tier?: string; starters?: AgentStarter[]; skills?: SkillReference[]; ownerId?: string; projectId?: string; chat?: { hostId: string; sessionId: string; directory?: string; startedAt: number } }
 export interface TeamSquad { memberRoles?: Record<string, string>; directHandoff?: boolean; id: string; workspaceId: string; name: string; description: string; leadId: string; agentIds: string[]; instructions?: string }
 export interface TeamMember { id: string; workspaceId: string; name: string; email?: string; role: 'owner' | 'admin' | 'member' }
 export interface CodexRunUsage { totalTokens: number; inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; reasoningOutputTokens?: number }
@@ -594,6 +598,7 @@ export interface PocketAPI {
   exportWorkflowMarkdown(id: string): Promise<boolean>
   showFile(args: FileArgs): Promise<boolean>
   openLink(url: string): Promise<void>
+  copyText(text: string): Promise<void>
   status(args?: HostArgs): Promise<CodexStatus>
   listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string; archived?: boolean }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>

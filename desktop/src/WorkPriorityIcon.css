@@ -1,0 +1,6 @@
+.work-priority { flex: none; vertical-align: middle; }
+.work-priority[data-priority="none"] { color: var(--muted); }
+.work-priority[data-priority="low"] { color: light-dark(#316ba2, #81b6e5); }
+.work-priority[data-priority="normal"] { color: light-dark(#876512, #e0ba58); }
+.work-priority[data-priority="high"] { color: light-dark(#b35118, #f39a60); }
+.work-priority[data-priority="urgent"] { color: var(--danger); }

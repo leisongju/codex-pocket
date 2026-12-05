@@ -1,3 +1,4 @@
+import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import { ArrowUpRight, CircleAlert, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Dialog, errorText } from './components'
@@ -7,7 +8,7 @@ import { Markdown } from './Sessions'
 
 export type RunInspectorTarget = {
   hostId: string; sessionId: string; turnId?: string; directory?: string; title?: string; running?: boolean
-  summary?: string; error?: string; usage?: CodexRunUsage
+  summary?: string; error?: string; usage?: CodexRunUsage; agentId?: string; agentName?: string; agentIcon?: string
 }
 
 export function RunInspector({ target, hosts, onClose, onOpenSession }: {
@@ -72,7 +73,8 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
       {(target.error || failure) && <p role="alert" className="run-inspector-error"><CircleAlert size={15} /> {failure || target.error}</p>}
       {cursor && <button className="button secondary compact" type="button" disabled={busy} onClick={() => load(cursor)}>加载本轮更早记录</button>}
       {messages.map((message) => <article key={message.id} className="run-inspector-event">
-        <small>{message.role === 'user' ? '任务输入' : message.role === 'assistant' ? 'Codex' : message.kind === 'commandExecution' ? '命令' : '活动'}</small>
+        <small>{message.role === 'assistant' && target.agentId && <AgentAvatar identity={target.agentId} icon={target.agentIcon} size={16} />}{message.role === 'user' ? '任务输入' : message.role === 'assistant' ? target.agentName || 'Codex' : message.kind === 'commandExecution' ? '命令' : '活动'}</small>
+        <NativeAgentBadges agents={message.nativeAgents} />
         {message.role === 'activity' ? <pre>{[message.text, (message as CodexMessage & { detail?: string }).detail].filter(Boolean).join('\n\n')}</pre>
           : <div className="session-message-body"><Markdown text={message.text} /></div>}
       </article>)}

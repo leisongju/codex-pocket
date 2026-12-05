@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, screen, shell, Tray } = require('electron')
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, screen, shell, Tray } = require('electron')
 const { execFile, spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const fs = require('node:fs/promises')
@@ -717,6 +717,10 @@ function registerHandlers() {
     'ssh:list-hosts': () => listSshHosts(),
     'ssh:connect': connectSshHost,
     'host:remove': workspace.removeHost,
+    'system:copy-text': (text) => {
+      if (typeof text !== 'string') throw new TypeError('复制内容必须为文本。')
+      clipboard.writeText(text)
+    },
     'system:directory': async (_options, record) => {
       const result = await dialog.showOpenDialog(record.window, { title: '选择项目目录', properties: ['openDirectory'] })
       return result.canceled ? null : result.filePaths[0]

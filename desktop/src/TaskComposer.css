@@ -158,3 +158,5 @@
 @media (prefers-reduced-motion: reduce) {
   .task-composer-spinner { animation: none; }
 }
+
+.task-planner-agent-label { display: inline-flex; align-items: center; gap: 6px; }

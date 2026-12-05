@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Archive, ArrowUpRight, Bell, CheckCheck, ChevronRight, CircleAlert, ClipboardCheck, Clock, Inbox } from 'lucide-react'
-import type { AutomationRun, CodexEvent, WorkItem, WorkflowRun } from './desktop'
+import type { AutomationRun, CodexEvent, TeamAgent, WorkItem, WorkflowRun } from './desktop'
 import { loadLocalWork, saveLocalWork } from './workFeatures'
 import { workDate } from './workDates'
+import { AgentAvatar } from './AgentAvatar'
+import './InboxRows.css'
 
 interface Sources {
   workspaceId: string
@@ -11,20 +13,22 @@ interface Sources {
   approvalIds?: ReadonlyMap<string, readonly string[]>
   workflowRuns?: readonly WorkflowRun[]
   automationRuns?: readonly AutomationRun[]
-  requests?: ReadonlyMap<string, { label: string; actor?: string }>
-  standaloneApprovals?: readonly { id: string; sessionId: string; hostId: string; directory?: string; title?: string; at: number; projectId?: string }[]
+  requests?: ReadonlyMap<string, { label: string; actor?: string; agentId?: string; chat?: InboxChatTarget }>
+  agents?: readonly TeamAgent[]
+  standaloneApprovals?: readonly { id: string; sessionId: string; hostId: string; directory?: string; title?: string; at: number; projectId?: string; agentId?: string }[]
   projects?: readonly { id: string; name: string }[]
 }
 
 type InboxKind = 'approval' | 'review' | 'work' | 'workflow' | 'automation'
-type InboxTarget = { type: 'work'; id: string } | { type: 'workflow'; id: string; runId: string } | { type: 'automation'; id: string; runId: string } |
-  { type: 'chat'; id: string; hostId: string; directory?: string }
+type InboxChatTarget = { type: 'chat'; id: string; hostId: string; directory?: string; workId?: string }
+export type InboxTarget = { type: 'work'; id: string } | { type: 'workflow'; id: string; runId: string } | { type: 'automation'; id: string; runId: string } | InboxChatTarget
 interface InboxRecord {
   id: string
   title: string
   at: number
   kind: InboxKind
   subTitle?: string
+  agentId?: string
   target: InboxTarget
   read?: boolean
   archived?: boolean
@@ -53,17 +57,25 @@ function recordsFrom({ workspaceId, items, approvalRunIds, approvalIds, workflow
     if (item.workspaceId !== workspaceId) continue
     workIds.add(item.id)
     projectsByWork.set(item.id, item.projectId)
-    const target: InboxTarget = { type: 'work', id: item.id }
+    const lastAttempt = item.runId ? item.attempts?.find(({ id }) => id === item.runId) : item.attempts?.at(-1)
+    const sessionId = lastAttempt?.sessionId || item.sessionId
+    const itemHostId = item.sessionHostId || item.hostId
+    const hostId = lastAttempt?.sessionId && lastAttempt.sessionId !== item.sessionId
+      ? lastAttempt.hostId : lastAttempt?.sessionId && lastAttempt.hostId || itemHostId
+    const directory = (lastAttempt?.hostId === hostId ? lastAttempt?.directory : undefined) || (itemHostId === hostId ? item.directory : undefined)
+    const target: InboxTarget = sessionId && hostId
+      ? { type: 'chat', id: sessionId, hostId, directory, workId: item.id }
+      : { type: 'work', id: item.id }
     const at = item.updatedAt
-    const metadata = { projectId: item.projectId, runId: item.runId }
+    const agentId = lastAttempt?.agentId || (item.assignee?.kind === 'agent' ? item.assignee.id : undefined)
+    const metadata = { projectId: item.projectId, runId: item.runId, agentId }
     if (item.status === 'running' && item.runId && approvalRunIds.has(item.runId)) {
       for (const approvalId of approvalIds?.get(item.runId) || [item.runId]) {
         const request = requests?.get(approvalId)
-        records.push({ id: 'approval:' + approvalId, title: item.title, at, target, ...metadata, kind: 'approval',
+        records.push({ id: 'approval:' + approvalId, title: item.title, at, ...metadata, kind: 'approval', target: request?.chat ? { ...request.chat, workId: item.id } : target, agentId: request?.agentId || metadata.agentId,
           subTitle: request && [request.actor, request.label].filter(Boolean).join(' · ') })
       }
     }
-    const lastAttempt = item.attempts?.at(-1)
     if (item.status === 'review') {
       const event = item.events?.slice().reverse().find((entry) => entry.toStatus === 'review')
       records.push({ id: 'review:' + (event?.id || lastAttempt?.id || item.id + ':' + at), title: item.title, at: event?.at || lastAttempt?.finishedAt || at, target, ...metadata, kind: 'review' })
@@ -79,19 +91,29 @@ function recordsFrom({ workspaceId, items, approvalRunIds, approvalIds, workflow
   for (const item of standaloneApprovals || []) {
     const id = 'approval:' + item.id
     if (approvals.has(id)) continue
-    records.push({ id, title: item.title || 'Codex 会话', at: item.at, kind: 'approval', projectId: item.projectId, subTitle: requests?.get(item.id)?.label,
+    records.push({ id, title: item.title || 'Codex 会话', at: item.at, kind: 'approval', projectId: item.projectId, agentId: item.agentId, subTitle: requests?.get(item.id)?.label,
       target: { type: 'chat', id: item.sessionId, hostId: item.hostId, directory: item.directory } })
   }
   for (const run of workflowRuns || []) {
     if ((run.status !== 'failed' && run.status !== 'interrupted') || (run.workId && linkedWork.has(run.workId))) continue
+    const taskId = run.taskId
+    const failed = run.tasks.filter((task) => task.status === 'failed' && task.sessionId)
+    const task = (taskId ? run.tasks.find(({ id }) => id === taskId) : undefined) || (failed.length === 1 ? failed[0] : undefined)
+    const target: InboxTarget = task?.sessionId
+      ? { type: 'chat', id: task.sessionId, hostId: task.executionHostId || task.hostId || run.hostId,
+          directory: task.executionDirectory || task.directory || run.directory, workId: run.workId }
+      : run.workId && workIds.has(run.workId) ? { type: 'work', id: run.workId } : { type: 'workflow', id: run.workflowId, runId: run.id }
     records.push({ id: 'workflow:' + run.id, title: run.title, at: run.finishedAt || run.startedAt, subTitle: run.error,
-      kind: 'workflow', projectId: run.workId ? projectsByWork.get(run.workId) : undefined, target: { type: 'workflow', id: run.workflowId, runId: run.id } })
+      kind: 'workflow', projectId: run.workId ? projectsByWork.get(run.workId) : undefined, target, agentId: task?.agentId })
   }
   for (const run of automationRuns || []) {
     if ((run.workspaceId && run.workspaceId !== workspaceId) || (!run.workspaceId && (!run.workId || !workIds.has(run.workId)))) continue
     if ((run.status !== 'failed' && run.status !== 'interrupted') || (run.workId && linkedWork.has(run.workId))) continue
+    const target: InboxTarget = run.sessionId && run.hostId
+      ? { type: 'chat', id: run.sessionId, hostId: run.hostId, directory: run.directory, workId: run.workId }
+      : run.workId && workIds.has(run.workId) ? { type: 'work', id: run.workId } : { type: 'automation', id: run.automationId, runId: run.id }
     records.push({ id: 'automation:' + run.id, title: run.name || '自动化执行', at: run.finishedAt || run.startedAt, subTitle: run.error,
-      kind: 'automation', projectId: run.workId ? projectsByWork.get(run.workId) : undefined, target: run.workId && workIds.has(run.workId) ? { type: 'work', id: run.workId } : { type: 'automation', id: run.automationId, runId: run.id } })
+      kind: 'automation', projectId: run.workId ? projectsByWork.get(run.workId) : undefined, target })
   }
   return records
 }
@@ -128,7 +150,8 @@ export function useWorkInbox(sources: Sources) {
   const activeRuns = new Set(items.filter(({ status, runId }) => status === 'running' && runId).map(({ runId }) => runId!))
   const eligible = (item: InboxRecord) => (preferences[item.projectId || ''] ?? preferences['*'] ?? defaultKinds).includes(item.kind)
   const unread = (item: InboxRecord) => !item.read && !item.archived && !snoozed(item, now, activeRuns) && eligible(item) && isAction(item, active)
-  const unreadCount = visible.filter(unread).length
+  const unreadRecords = visible.filter(unread)
+  const unreadCount = unreadRecords.length
 
   useEffect(() => {
     setSnapshot((previous) => {
@@ -176,7 +199,7 @@ export function useWorkInbox(sources: Sources) {
     })
   }
 
-  return { records: visible, active, activeRuns, unreadCount, now, markRead: (id?: string) => update(id ? [id] : undefined, { read: true }),
+  return { records: visible, active, activeRuns, unreadCount, unreadRecords, agents: sources.agents || [], now, markRead: (id?: string) => update(id ? [id] : undefined, { read: true }),
     archive, projects: sources.projects || [], preferences, setSubscription, eligible,
     snooze: (id: string, until?: number, runId?: string) => {
       setNow(Date.now())
@@ -185,6 +208,30 @@ export function useWorkInbox(sources: Sources) {
 }
 
 export type WorkInboxModel = ReturnType<typeof useWorkInbox>
+
+export function MiniWorkInbox({ inbox, selected, onShow, onOpen }: {
+  inbox: WorkInboxModel
+  selected: boolean
+  onShow: () => void
+  onOpen: (target: InboxTarget) => void
+}) {
+  return <nav className="work-mini-inbox" aria-label="待处理箱">
+    <button type="button" className={selected ? 'selected' : ''} aria-current={selected ? 'page' : undefined} onClick={onShow}>
+      <Inbox size={16} /><span>待处理箱</span>{inbox.unreadCount > 0 && <small>{inbox.unreadCount}</small>}
+    </button>
+    {inbox.unreadRecords.slice(0, 3).map((item) => {
+      const agent = inbox.agents.find(({ id }) => id === item.agentId)
+      return <button type="button" className="work-mini-inbox-entry" key={item.id} title={item.title} onClick={() => {
+        inbox.markRead(item.id)
+        onOpen(item.target)
+      }}>
+        <AgentAvatar identity={item.agentId || 'Codex'} icon={agent?.icon} size={20} />
+        <span className="inbox-row-copy"><strong>{item.title}</strong><small>{item.subTitle || descriptions[item.kind]}</small></span>
+        <span className="inbox-unread-dot" aria-label="未读" />
+      </button>
+    })}
+  </nav>
+}
 
 export function WorkInbox({ inbox, onOpen }: { inbox: WorkInboxModel; onOpen: (target: InboxTarget) => void }) {
   const [tab, setTab] = useState<'unread' | 'all' | 'later' | 'archived'>('unread')
@@ -261,6 +308,7 @@ export function WorkInbox({ inbox, onOpen }: { inbox: WorkInboxModel; onOpen: (t
     {undo && <div className="work-inbox-undo" role="status">已更新 {undo.count} 条事项 <button className="button secondary compact" onClick={() => { undo.run(); setUndo(undefined) }}>撤销</button></div>}
     {records.length ? <ul>{records.map((item) => {
       const Icon = item.kind === 'approval' ? Bell : item.kind === 'review' ? ClipboardCheck : CircleAlert
+      const agent = inbox.agents.find(({ id }) => id === item.agentId)
       const pending = isAction(item, inbox.active)
       return <li key={item.id} id={'work-inbox-' + item.id} data-unread={!item.read && pending} data-cursor={cursor === item.id}>
         {!item.archived && <input type="checkbox" aria-label={'选择 ' + item.title} checked={selected.has(item.id)} onChange={(event) => {
@@ -268,7 +316,7 @@ export function WorkInbox({ inbox, onOpen }: { inbox: WorkInboxModel; onOpen: (t
           setSelected((before) => new Set(checked ? [...before, item.id] : [...before].filter((id) => id !== item.id)))
         }} />}
         <button className="work-inbox-open" onClick={() => open(item)}>
-          <span className={'work-inbox-icon kind-' + item.kind}><Icon size={17} /></span>
+          <span className={'work-inbox-icon kind-' + item.kind}>{item.agentId ? <AgentAvatar identity={item.agentId} icon={agent?.icon} size={27} /> : <Icon size={17} />}</span>
           <span><small>{descriptions[item.kind]}{!pending && ' · 已处理'}</small><strong>{item.title}</strong>{item.subTitle && <small title={item.subTitle}>{item.subTitle}</small>}</span>
           <time dateTime={new Date(item.at).toISOString()}>{tab === 'later' ? item.snoozedUntil ? workDate(item.snoozedUntil, true) : '本轮结束后' : workDate(item.at, true)}</time><ChevronRight size={15} />
         </button>

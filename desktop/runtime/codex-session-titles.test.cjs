@@ -1,6 +1,22 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
+const { describeThread } = require('./codex-presentation.cjs');
+
+test('catalog rows preserve native sub-agent identity and compact the visible preview', () => {
+  const source = { subAgent: { thread_spawn: { parent_thread_id: 'parent', agent_nickname: 'Mira', agent_role: 'reviewer' } } };
+  const child = describeThread({ id: 'child', source, name: '核对结果', preview: '请核对\n\n结果。' }, 'local');
+  assert.equal(child.parentThreadId, 'parent');
+  assert.equal(child.agentNickname, 'Mira');
+  assert.equal(child.agentRole, 'reviewer');
+  assert.equal(child.preview, '请核对 结果。');
+  const explicit = describeThread({ id: 'child', source, agentNickname: 'Atlas', agentRole: 'planner' }, 'local');
+  assert.equal(explicit.agentNickname, 'Atlas');
+  assert.equal(explicit.agentRole, 'planner');
+  const regular = describeThread({ id: 'regular', source: 'cli', preview: '🌙'.repeat(200) }, 'local');
+  assert.equal(regular.agentNickname, null);
+  assert.equal(regular.preview, '🌙'.repeat(180));
+});
 
 test('a new Codex session gets a native title from an ephemeral structured turn', async () => {
   const calls = [];

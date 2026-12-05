@@ -1,3 +1,4 @@
+import { AgentAvatar } from './AgentAvatar'
 import { CodexConnectionPanel } from './CodexConnectionPanel'
 import {
   Activity, ArrowUpRight, Bot, ChevronRight, CircleAlert, Copy, FolderOpen,
@@ -61,10 +62,6 @@ const timeFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 
 const field = (values: FormData, key: string) => String(values.get(key) ?? '').trim()
 const runtimeName = (profile?: HostProfile) => profile?.name || '执行环境已移除'
 
-function Avatar() {
-  return <span className="team-avatar agent" aria-hidden="true"><Bot size={17} /></span>
-}
-
 function Empty({ icon, children }: { icon: ReactNode; children: ReactNode }) {
   return <div className="team-empty"><span>{icon}</span><p>{children}</p></div>
 }
@@ -99,6 +96,7 @@ function runLink(run: TeamRun, agents: TeamAgent[], items: WorkItem[]): RunLink 
   const attempt = task?.attempts?.find((item) => item.id === run.id)
   return { id: run.id, workId: task?.id, workNumber: task?.number, hostId: run.hostId, sessionId: run.sessionId,
     title: task?.title || run.title || agent?.name, directory: run.directory || task?.directory || agent?.directory,
+    agentId: run.agentId, agentName: agent?.name, agentIcon: agent?.icon,
     running: run.status === 'running', turnId: attempt?.turnId || run.turnId, summary: attempt?.summary,
     usage: attempt?.usage || run.usage, error: attempt?.error || run.error }
 }
@@ -154,7 +152,7 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, o
             const link = recent ? runLink(recent, agents, items) : null
             const location = agent.directory || host?.cwd
             return <article className="team-agent-card" key={agent.id}>
-              <header><Avatar /><div><h2>{agent.name}</h2>{agent.role && <p>{agent.role}</p>}</div>
+              <header><AgentAvatar identity={agent.id} icon={agent.icon} size={32} /><div><h2>{agent.name}</h2>{agent.role && <p>{agent.role}</p>}</div>
                 <EditButton label={'编辑 ' + agent.name} onClick={() => onEdit(agent)} />
               </header>
               {agent.description && <p className="team-agent-description">{agent.description}</p>}
@@ -283,7 +281,7 @@ function RunMonitor({ link, hosts, close, onOpenSession, onOpenWork }: {
       {agents.length ? <div className="team-list">
         {agents.map((agent) => <div className="team-native-agent" key={agent.id}>
           <div className="team-row">
-            <Avatar /><div className="team-row-title">
+            <AgentAvatar identity={agent.id} size={30} /><div className="team-row-title">
               <strong>{agent.name || '子代理 ' + agent.id.slice(0, 8)}</strong>{agent.model && <span>{agent.model}</span>}
             </div>
             <span className={'team-badge' + (agent.status === 'running' ? ' active' : agent.status === 'errored' ? ' error'
@@ -325,7 +323,7 @@ function SquadList({ squads, agents, items, onOpenWork, onEdit, onAdd, launch }:
           <div className="team-row-title"><strong>{squad.name}</strong>
             {squad.description && <span>{squad.description}</span>}
             <div className="team-squad-roles">
-              {configured.map((agent) => <span className="team-badge" key={agent.id}>{agent.id === squad.leadId ? '队长 · ' : ''}{agent.name}</span>)}
+              {configured.map((agent) => <span className="team-badge" key={agent.id}><AgentAvatar identity={agent.id} icon={agent.icon} size={16} />{agent.id === squad.leadId ? '队长 · ' : ''}{agent.name}</span>)}
             </div>
             <details className="team-squad-preview"><summary>预览交接上下文</summary>
               {squad.instructions && <p>{squad.instructions}</p>}
@@ -376,7 +374,7 @@ function Skills({ hosts, projects, notify }: { hosts: HostProfile[]; projects: L
   const filtered = skills.filter((skill) => [skill.name, skill.description, skill.path]
     .some((value) => value?.toLocaleLowerCase().includes(match)))
   async function copy(path: string) {
-    try { await navigator.clipboard.writeText(path); notify?.('技能路径已复制。') }
+    try { await pocket.copyText(path); notify?.('技能路径已复制。') }
     catch (failure) { setError(errorText(failure)) }
   }
   async function previewSkill(skill: CodexSkill) {
@@ -546,8 +544,9 @@ function Statistics({ runs, agents, hosts, projects, items, onInspect }: {
     {filtered.length ? <div className="team-list team-runs">
       {filtered.map((run) => {
         const link = runLink(run, agents, items)
+        const agent = agents.find((entry) => entry.id === run.agentId)
         return <details className="team-skill team-run" key={run.id}>
-        <summary><ChevronRight size={14} /><span>{link?.title || run.title || agents.find((agent) => agent.id === run.agentId)?.name || '已移除的智能体'}</span>
+        <summary><ChevronRight size={14} /><span className="team-run-title"><AgentAvatar identity={run.agentId} icon={agent?.icon} size={17} />{link?.title || run.title || agent?.name || '已移除的智能体'}</span>
           <time dateTime={new Date(run.startedAt).toISOString()}>{timeFormatter.format(run.startedAt)}</time>
           <span className={'team-badge ' + (run.status === 'succeeded' ? 'ok' : run.status === 'failed' || run.status === 'interrupted' ? 'error' : '')}>{runLabels[run.status]}</span>
         </summary>
@@ -573,8 +572,9 @@ function WorkspaceFields({ record }: { record?: LocalWorkspace }) {
   </>
 }
 
-function AgentFields({ record, hosts, projects, preferredHostId, preferredProjectId, fail }: {
+function AgentFields({ record, draft, hosts, projects, preferredHostId, preferredProjectId, fail }: {
   record?: TeamAgent
+  draft: boolean
   hosts: HostProfile[]
   projects: LocalProject[]
   preferredHostId?: string
@@ -584,6 +584,8 @@ function AgentFields({ record, hosts, projects, preferredHostId, preferredProjec
   const preferredProject = projects.find(({ id }) => id === preferredProjectId)
   const initialHost = hosts.find(({ id }) => id === (record?.hostId || preferredHostId || preferredProject?.hostId)) || hosts[0]
   const projectForHost = preferredProject?.hostId === initialHost?.id ? preferredProject : undefined
+  const [identity] = useState(() => (!draft && record?.id) || crypto.randomUUID())
+  const [icon, setIcon] = useState(record?.icon || '')
   const [hostId, setHostId] = useState(record?.hostId || initialHost?.id || '')
   const [directory, setDirectory] = useState(record?.directory || projectForHost?.directory || initialHost?.cwd || '')
   const [model, setModel] = useState(record?.model || '')
@@ -625,6 +627,17 @@ function AgentFields({ record, hosts, projects, preferredHostId, preferredProjec
       <label>名称<input name="name" defaultValue={record?.name} required maxLength={100} /></label>
       <label>角色<input name="role" defaultValue={record?.role} maxLength={100} placeholder="例如：研究工程师" /></label>
     </div>
+    <input name="agentId" type="hidden" value={identity} />
+    <label>头像
+      <span className="team-avatar-field">
+        <AgentAvatar identity={identity} icon={icon} size={27} />
+        <input name="icon" value={icon} maxLength={40} list="team-agent-avatars" placeholder="自动生成，也可输入表情"
+          onChange={(event) => setIcon(event.target.value)} />
+      </span>
+    </label>
+    <datalist id="team-agent-avatars">
+      {['🧭', '🔎', '🧪', '🛠️', '📚', '💡', '🎨', '📊'].map((emoji) => <option key={emoji} value={emoji} />)}
+    </datalist>
     <label>说明<textarea name="description" defaultValue={record?.description} rows={2} /></label>
     <label>固定 Prompt<textarea name="instructions" defaultValue={record?.instructions} rows={5} maxLength={64000}
       placeholder="这个 Agent 长期负责什么，工作时要遵循哪些原则，完成后应交付什么？" />
@@ -775,7 +788,7 @@ export function TeamWorkspace({
   function launch(agent: TeamAgent, squad?: TeamSquad) { begin({ type: 'launch', agent, squad }) }
 
   async function save(kind: RecordKind, values: FormData, record?: Entity) {
-    const nextId = record?.id || crypto.randomUUID()
+    const nextId = record?.id || (kind === 'agent' ? field(values, 'agentId') : crypto.randomUUID())
     const common = { id: nextId, name: field(values, 'name') }
     const description = field(values, 'description')
     let next: Entity & { environment?: { name: string; value: string }[] }
@@ -788,7 +801,7 @@ export function TeamWorkspace({
       const hostId = field(values, 'hostId')
       const host = workspace.hosts.find((profile) => profile.id === hostId)
       if (!host) throw new Error('请选择 Codex 执行环境。')
-      next = { ...common, workspaceId: id, description, role: field(values, 'role'), instructions: field(values, 'instructions'), hostId,
+      next = { ...common, workspaceId: id, description, icon: field(values, 'icon'), role: field(values, 'role'), instructions: field(values, 'instructions'), hostId,
         directory: field(values, 'directory') || host.cwd,
         projectId: field(values, 'projectId') || undefined, ownerId: (record as TeamAgent | undefined)?.ownerId, model: field(values, 'model') || undefined,
         effort: field(values, 'effort') || undefined, tier: field(values, 'tier') || undefined,
@@ -903,7 +916,7 @@ export function TeamWorkspace({
         </>}
         {editor.type === 'remove' && <p>确定删除「{editor.record.name}」{names[editor.kind]}？</p>}
         {editable && editor.kind === 'workspace' && <WorkspaceFields record={editor.record as LocalWorkspace | undefined} />}
-        {editable && editor.kind === 'agent' && <AgentFields record={editor.record as TeamAgent | undefined}
+        {editable && editor.kind === 'agent' && <AgentFields record={editor.record as TeamAgent | undefined} draft={!!editor.draft}
           hosts={workspace.hosts} projects={lists.projects} preferredHostId={agentDefaults?.hostId || preferredHostId}
           preferredProjectId={agentDefaults?.projectId} fail={setFailure} />}
         {editable && editor.kind === 'squad' && <SquadFields record={editor.record as TeamSquad | undefined} agents={lists.agents} />}

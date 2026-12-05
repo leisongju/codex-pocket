@@ -21,7 +21,7 @@ import { useResizableSidebar } from './ResizableSidebar'
 import { artifactKey, artifactName, createArtifactSource } from './sessionArtifacts'
 import { copyWorkflowFromTemplate, draftWorkflowFromChat } from './workflow'
 import { loadLocalWork, saveLocalWork, searchWorkItems } from './workFeatures'
-import { nativeRequestLabel, useWorkInbox } from './WorkInbox'
+import { nativeRequestLabel, useWorkInbox, type InboxTarget } from './WorkInbox'
 import { useWindowNavigation } from './useWindowNavigation'
 import { usePaletteSearch } from './usePaletteSearch'
 import { shortcutAction } from './Shortcuts'
@@ -151,7 +151,7 @@ export default function App() {
   const [wakeEdit, setWakeEdit] = useState<AutomationDefinition>()
   const [quickChat, setQuickChat] = useState(false)
   const [quickSelection, setQuickSelection] = useState<{ id: string; hostId: string; directory?: string }>()
-  const [unread, setUnread] = useState<{ id: string; host: string; title: string }[]>(() => loadLocalWork('pocket.chat.unread', []))
+  const [unread, setUnread] = useState<{ id: string; host: string; title: string; directory?: string }[]>(() => loadLocalWork('pocket.chat.unread', []))
   const quickFocused = useRef<{ id: string; host: string } | undefined>(undefined)
   quickFocused.current = quickChat && quickSelection ? { id: quickSelection.id, host: workspace?.hosts.find(({ id }) => id === quickSelection.hostId)?.alias || '' } : undefined
   useEffect(() => saveLocalWork('pocket.chat.unread', unread), [unread])
@@ -225,7 +225,7 @@ export default function App() {
         const host = event.host || ''
         if (quickFocused.current?.id === id && quickFocused.current.host === host) return
         const title = event.text.trim().split('\n')[0].slice(0, 70)
-        setUnread((previous) => [{ id, host, title }, ...previous.filter((entry) => entry.id !== id || entry.host !== host)].slice(0, 20))
+        setUnread((previous) => [{ id, host, title, directory: event.thread?.cwd }, ...previous.filter((entry) => entry.id !== id || entry.host !== host)].slice(0, 20))
       }
       if (event.type === 'workDelegated' && event.workspaceId && event.items?.length) {
         setDelegatedWork({ workspaceId: event.workspaceId, items: event.items, dispatch: event.dispatch === true })
@@ -441,7 +441,7 @@ export default function App() {
   const waitingRequests = useMemo(() => {
     const idsByRun = new Map<string, string[]>()
     const labelsByRun = new Map<string, string>()
-    const requests = new Map<string, { label: string; actor?: string }>()
+    const requests = new Map<string, { label: string; actor?: string; agentId?: string; chat?: Extract<InboxTarget, { type: 'chat' }> }>()
     const byRequest = new Map<(typeof nativeRequests)[number], string>()
     const active = work?.items.filter((item) => item.status === 'running' && item.runId) || []
     for (const request of nativeRequests) {
@@ -457,9 +457,13 @@ export default function App() {
           (!request.params?.turnId || !attempt?.turnId || request.params.turnId === attempt.turnId)
       })
       const runId = workItem?.runId || request.runId
-      const actorId = workItem?.attempts?.find(({ id }) => id === runId)?.agentId
-      const actor = team?.agents.find(({ id }) => id === actorId)?.name
-      requests.set(key, { label, actor })
+      const run = team?.runs.find((entry) => entry.id === runId && entry.hostId === host?.id)
+      const attempt = workItem?.attempts?.find(({ id }) => id === runId)
+      const agentId = run?.agentId || attempt?.agentId
+      const actor = team?.agents.find(({ id }) => id === agentId)?.name
+      const directory = request.thread?.cwd || run?.directory || (typeof request.params?.cwd === 'string' ? request.params.cwd : undefined) || attempt?.directory
+      const chat = host && typeof sessionId === 'string' ? { type: 'chat' as const, id: sessionId, hostId: host.id, directory } : undefined
+      requests.set(key, { label, actor, agentId, chat })
       if (!runId) continue
       idsByRun.set(runId, [...(idsByRun.get(runId) || []), key])
       const present = labelsByRun.get(runId)
@@ -477,23 +481,48 @@ export default function App() {
   }, [workspace, workspaceId])
   const standaloneApprovals = useMemo(() => {
     return nativeRequests.flatMap((request) => {
-      const sessionId = request.sessionId || request.params?.threadId
+      const sessionId = request.sessionId || request.params?.threadId || request.thread?.id
       const id = waitingRequests.byRequest.get(request)
       if (typeof sessionId !== 'string' || !id || waitingRequests.linkedIds.has(id)) return []
       const profile = workspace?.hosts.find((entry) => request.host ? entry.alias === request.host : entry.id === 'local')
       if (!profile) return []
-      const run = team?.runs.find((entry) => entry.id === request.runId || (!entry.workId && entry.sessionId === sessionId && entry.hostId === profile.id))
+      const run = team?.runs.find((entry) => entry.hostId === profile.id && (entry.id === request.runId || (!entry.workId && entry.sessionId === sessionId)))
       const cwd = request.thread?.cwd || run?.directory || (typeof request.params?.cwd === 'string' ? request.params.cwd : undefined)
       const inferred = cwd ? team?.workspaces.find((space) => chatProject(team.projects, space.id, profile.id, cwd)) : undefined
       if ((run?.workspaceId || inferred?.id || 'personal') !== workspaceId) return []
       const project = cwd && team ? chatProject(team.projects, workspaceId, profile.id, cwd) : undefined
       return [{ id, sessionId, hostId: profile.id, projectId: run?.projectId || project?.id,
-        directory: cwd || profile.cwd, title: request.thread?.title || run?.title || '会话等待确认', at: request.receivedAt }]
+        agentId: run?.agentId, directory: cwd || profile.cwd, title: request.thread?.title || run?.title || '会话等待确认', at: request.receivedAt }]
     })
   }, [nativeRequests, team, workspace, workspaceId, waitingRequests])
   const inbox = useWorkInbox({ workspaceId, items: work?.items || noWork, approvalRunIds, approvalIds,
     workflowRuns: inboxWorkflowRuns, automationRuns: automationState?.runs, standaloneApprovals,
-    requests: waitingRequests.requests, projects: team?.projects.filter((entry) => entry.workspaceId === workspaceId) })
+    requests: waitingRequests.requests, agents: team?.agents, projects: team?.projects.filter((entry) => entry.workspaceId === workspaceId) })
+
+  const catalogAgents = useMemo(() => {
+    const sessions = new Map<string, TeamAgent>()
+    const agents = new Map(team?.agents.map((agent) => [agent.id, agent]))
+    for (const agent of agents.values()) {
+      if (agent.chat) sessions.set(agent.chat.hostId + ':' + agent.chat.sessionId, agent)
+    }
+    for (const run of team?.runs || []) {
+      const agent = agents.get(run.agentId)
+      if (agent && run.sessionId) {
+        const key = run.hostId + ':' + run.sessionId
+        if (!sessions.has(key)) sessions.set(key, agent)
+      }
+    }
+    for (const card of work?.items || []) {
+      for (const attempt of card.attempts || []) {
+        const agent = attempt.agentId && agents.get(attempt.agentId)
+        const hostId = attempt.hostId || (attempt.sessionId === card.sessionId ? card.sessionHostId : undefined)
+        if (!agent || !attempt.sessionId || !hostId) continue
+        const key = hostId + ':' + attempt.sessionId
+        if (!sessions.has(key)) sessions.set(key, agent)
+      }
+    }
+    return sessions
+  }, [team, work?.items])
 
   const paletteProjects = useMemo(() => team?.projects.filter((project) => project.workspaceId === workspaceId && !project.archivedAt) || noProjects, [team?.projects, workspaceId])
   const palette = usePaletteSearch(modal === 'search', search, workspace?.hosts || noHosts, paletteProjects)
@@ -937,8 +966,7 @@ export default function App() {
             {!!unread.length && <div className="quick-chat-unread">{unread.map((entry) => <button className="button secondary compact" type="button" key={entry.host + entry.id} onClick={() => {
               const selected = workspace.hosts.find((item) => (item.alias || '') === entry.host)
               if (!selected) { notify('此会话的执行环境已移除。'); return }
-              setQuickSelection({ id: entry.id, hostId: selected.id })
-              setUnread((items) => items.filter((item) => item.id !== entry.id || item.host !== entry.host))
+              openThread(entry.id, selected.id, entry.directory || selected.cwd)
             }}>{entry.title}</button>)}</div>}
             {(() => {
               const task = work?.items.find((item) => item.id === workLocation.detailId)
@@ -947,7 +975,7 @@ export default function App() {
               const target = quickSelection || selectedTaskChat || (activeChat?.threadId ? { id: activeChat.threadId, hostId: activeChat.hostId || host.id, directory: activeChat.directory } : undefined)
               const targetHost = workspace.hosts.find((item) => item.id === target?.hostId) || host
               return <Sessions host={targetHost} paneId={'quick:' + (windowContext.key || 'primary')}
-                compact sidebarHidden catalogTarget={null}
+                compact sidebarHidden catalogTarget={null} catalogAgents={catalogAgents}
                 openThreadId={target?.id} initialDirectory={target?.directory || targetHost.cwd}
                 workContext={{ workspaceId }} nativeRequests={nativeRequests}
                 onSelectionChange={(picked) => {
@@ -989,7 +1017,7 @@ export default function App() {
         {view === 'sessions' && <div className="chat-workspace" style={{ '--sidebar-width': chatSidebar.width + 'px' } as CSSProperties}>
           {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
           {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} paneId="catalog-only"
-            catalogTarget={catalogTarget} onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
+            catalogTarget={catalogTarget} catalogAgents={catalogAgents} onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
           <EditorWorkspace workspace={editor} createTab={() => newChat(undefined, activeChat?.hostId || host.id)} resolveDroppedTab={droppedChat}
             renderTab={(tab, { groupId, active, groupActive }) => {
@@ -1021,7 +1049,7 @@ export default function App() {
                   workContext={scope && paneHost.id !== demoHost.id ? { workspaceId } : undefined}
                   agent={team?.agents.find((entry) => entry.id === tab.agentId)} externalDraft={tab.externalDraft}
                   onExternalDraftApplied={(id) => { if (tab.externalDraft?.id === id) editor.updateTab(tab.id, { externalDraft: undefined }, groupId) }}
-                  nativeRequests={nativeRequests} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
+                  nativeRequests={nativeRequests} catalogAgents={catalogAgents} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
                   onCatalogOpen={(selection) => openChat(selection, groupId, paneHost.id)} onCatalogNew={() => editor.openTab(newChat(undefined, paneHost.id), { groupId })}
                   onCreateWork={({ text, directory, threadId }) => openWorkComposer({ text, directory, threadId, hostId: paneHost.id })}
                   onPlanWork={({ text, directory, threadId }) => openTaskPlanner({

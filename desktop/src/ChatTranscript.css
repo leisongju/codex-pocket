@@ -1,0 +1,170 @@
+/* Keep the transcript, banners and composer aligned as the chat pane resizes. */
+.sessions {
+  --session-column: min(calc(100cqi - 2 * clamp(16px, 4.5cqi, 48px)), clamp(760px, 70cqi, 960px));
+}
+
+.session-transcript-inner { gap: 20px; }
+.session-message { min-width: 0; }
+.session-message-user {
+  align-self: flex-end;
+  width: fit-content;
+  max-width: 80%;
+}
+.session-message-user > .session-message-body {
+  padding: 8px 14px;
+  border-radius: 16px;
+  background: var(--session-surface);
+}
+.session-message-user > time {
+  display: block;
+  margin: 4px 3px 0;
+  text-align: end;
+}
+
+.session-message-author {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  color: var(--session-muted);
+  font-size: var(--text-caption, 12px);
+}
+.session-message-author strong { color: var(--session-text); font-weight: 600; }
+.session-message-author > div {
+  display: grid;
+  width: 21px;
+  height: 21px;
+  place-items: center;
+  border-radius: 6px;
+  background: var(--session-surface);
+}
+
+.session-message-body {
+  min-width: 0;
+  color: var(--body-text, var(--session-text));
+  font-size: calc(14px * var(--font-scale, 1));
+  font-weight: 400;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.session-transcript .session-message-body, .session-composer textarea {
+  font-size: var(--chat-font-size, 14px);
+}
+.session-message-body > :first-child { margin-block-start: 0; }
+.session-message-body > :last-child { margin-block-end: 0; }
+.session-message-body p { margin: .65em 0; }
+.session-message-body :is(p, li) { unicode-bidi: plaintext; text-align: start; }
+.session-message-user .session-message-body :is(p, li) { white-space: pre-line; }
+.session-message-body :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.25em 0 .52em;
+  color: var(--session-text);
+  font-size: 1em;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.session-message-body h1 { font-size: 1.32em; font-weight: 680; }
+.session-message-body h2 { font-size: 1.22em; }
+.session-message-body h3 { font-size: 1.08em; }
+.session-message-body strong { color: var(--session-text); font-weight: 620; }
+.session-message-body a { color: var(--session-accent); text-decoration: underline; text-underline-offset: .16em; }
+.session-message-body a:hover { text-decoration-thickness: 2px; }
+.session-message-body :is(ul, ol) { margin: .6em 0; padding-inline-start: 1.5em; }
+.session-message-body li + li { margin-block-start: .26em; }
+.session-message-body li > :is(ul, ol) { margin: .25em 0; }
+.session-message-body li > p { margin: .25em 0; }
+.session-message-body li::marker, .session-message-body del { color: var(--session-muted); }
+.session-message-body .contains-task-list { padding-inline-start: .25em; }
+.session-message-body .task-list-item { list-style: none; }
+.session-message-body .task-list-item input { margin-inline-end: .35em; vertical-align: -1px; accent-color: var(--session-accent); }
+.session-message-body img { display: block; max-width: 100%; max-height: 350px; object-fit: contain; border-radius: 8px; }
+.session-message-body hr { margin: 1.15em 0; border: 0; border-block-start: 1px solid var(--session-border); }
+.session-message-body blockquote {
+  margin: .65em 0;
+  padding: 0 .8em;
+  border-inline-start: 2px solid var(--field-border, var(--session-border));
+  color: var(--session-muted);
+  font-style: italic;
+}
+.session-message-body .katex-display { overflow: auto hidden; padding: .15em 0; }
+
+.session-table-scroll { max-width: 100%; margin: .8em 0; overflow-x: auto; }
+.session-message-body table { width: 100%; border-collapse: collapse; font-size: .94em; }
+.session-message-body th { color: var(--session-muted); font-weight: 600; text-align: start; }
+.session-message-body :is(th, td) {
+  min-width: 5ch;
+  padding: 6px 10px;
+  border-block-end: 1px solid var(--session-border);
+  vertical-align: top;
+}
+.session-message-body :is(th, td)[align="left"] { text-align: left; }
+.session-message-body :is(th, td)[align="center"] { text-align: center; }
+.session-message-body :is(th, td)[align="right"] { text-align: right; }
+.session-message-body :is(th, td):first-child { padding-inline-start: 5px; }
+
+.session-message-body :not(pre) > code {
+  padding: .12em .3em;
+  border-radius: 4px;
+  background: var(--session-surface);
+  color: var(--session-text);
+  font-size: .88em;
+}
+.session-message-user :not(pre) > code { background: var(--session-hover); }
+.session-code {
+  margin: .7em 0;
+  border: 1px solid var(--session-border);
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--session-panel);
+}
+.session-code-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 31px;
+  padding: 0 5px 0 11px;
+  border-bottom: 1px solid var(--session-border);
+  background: color-mix(in srgb, var(--session-surface) 68%, var(--session-panel));
+  color: var(--session-muted);
+  font-size: var(--text-micro, 11px);
+  font-weight: 600;
+  letter-spacing: .035em;
+  text-transform: uppercase;
+}
+.session-code pre {
+  max-width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--session-text);
+  font: .88em/1.6 var(--font-code, ui-monospace, monospace);
+  white-space: pre;
+  overflow-x: auto;
+}
+.session-code pre:focus-visible, .session-table-scroll:focus-visible {
+  outline: 1px solid var(--session-accent);
+  outline-offset: -1px;
+}
+
+.session-message-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-height: 22px;
+  margin-top: 4px;
+  color: var(--session-muted);
+  font-size: var(--text-micro, 11px);
+}
+.session-copy-button { width: 25px; height: 24px; }
+.session-copy-button[aria-label="已复制"] { color: var(--success); }
+
+.session-composer { border-radius: 13px; }
+.session-composer textarea {
+  padding: 11px 13px 5px;
+  line-height: 1.6;
+}
+
+@container (max-width: 420px) {
+  .session-message-user { max-width: 92%; }
+  .session-transcript-inner { gap: 16px; padding-block: 18px; }
+}

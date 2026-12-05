@@ -237,7 +237,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           const environment = Object.hasOwn(record, 'environment') ? agentEnvironment(record.environment) : prior?.environment
           const environmentRevision = JSON.stringify(environment || []) === JSON.stringify(prior?.environment || [])
             ? prior?.environmentRevision : randomUUID()
-          result = { ...base, description, hostId, directory, role: label(record.role), instructions: label(record.instructions, 30000),
+          result = { ...base, description, hostId, directory, icon: label(record.icon ?? prior?.icon, 40) || undefined, role: label(record.role), instructions: label(record.instructions, 30000),
             model: label(record.model) || undefined, effort: label(record.effort, 40) || undefined, tier: label(record.tier, 40) || undefined,
             starters: starters.length ? starters : undefined, skills: skills.length ? skills : undefined, ownerId, projectId,
             environment, environmentRevision,

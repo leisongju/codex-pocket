@@ -335,18 +335,18 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
               {selected.projectId && <div><dt>项目</dt><dd>{inputs.team.projects.find((project) => project.id === selected.projectId)?.name || '已移除'}</dd></div>}
               {selected.webhookUrl && <div><dt>Webhook</dt><dd className="automation-url">
                 <code title={selected.webhookUrl}>{selected.webhookUrl}</code><button className="icon-button" type="button" aria-label="复制 Webhook 地址"
-                  onClick={() => void navigator.clipboard.writeText(selected.webhookUrl!).then(() => notify('已复制地址。')).catch((error) => notify(errorText(error)))}><Copy size={13} /></button>
+                  onClick={() => void pocket.copyText(selected.webhookUrl!).then(() => notify('已复制地址。')).catch((error) => notify(errorText(error)))}><Copy size={13} /></button>
               </dd></div>}
               {selected.externalWebhookUrl && <div><dt>外部接收地址</dt><dd><code>{selected.externalWebhookUrl}</code>
-                <button className="button secondary compact" onClick={() => void navigator.clipboard.writeText(selected.externalWebhookUrl!).then(() => notify('地址已复制。'))}>复制地址</button>
-                <button className="button secondary compact" onClick={() => void navigator.clipboard.writeText(selected.webhookUrl?.split('/').at(-1) || '').then(() => notify('签名密钥已复制。'))}>复制 HMAC 密钥</button>
+                <button className="button secondary compact" onClick={() => void pocket.copyText(selected.externalWebhookUrl!).then(() => notify('地址已复制。'))}>复制地址</button>
+                <button className="button secondary compact" onClick={() => void pocket.copyText(selected.webhookUrl?.split('/').at(-1) || '').then(() => notify('签名密钥已复制。'))}>复制 HMAC 密钥</button>
                 <small>X-Hub-Signature-256 = sha256= 加上原始请求体的 HMAC-SHA256 十六进制摘要</small>
                 {forwardCommand && webhookAddress && <details><summary>通过 SSH 接收</summary>
                   <label>远端主机<select aria-label="Webhook 转发主机" value={selectedSsh?.id} onChange={e => setForwardHost(e.target.value)}>
                     {sshHosts.map(host => <option key={host.id} value={host.id}>{host.name}</option>)}</select></label>
                   <p>在桌面终端保持此转发，远端服务即可向下方地址发送签名请求。</p>
                   <code>{forwardCommand}</code>
-                  <button className="button secondary compact" onClick={() => void navigator.clipboard.writeText(forwardCommand).then(() => notify('SSH 转发命令已复制。')).catch(e => notify(errorText(e)))}>复制转发命令</button>
+                  <button className="button secondary compact" onClick={() => void pocket.copyText(forwardCommand).then(() => notify('SSH 转发命令已复制。')).catch(e => notify(errorText(e)))}>复制转发命令</button>
                   <code>{'http://127.0.0.1:' + webhookAddress.port + webhookAddress.pathname}</code>
                 </details>}
               </dd></div>}

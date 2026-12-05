@@ -1,6 +1,8 @@
+import { AgentAvatar } from './AgentAvatar'
+import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { useState } from 'react'
-import { CalendarDays, ChevronRight, CircleAlert, CircleCheck, ClipboardCheck, Download, FileText, Folder, Plus, Zap } from 'lucide-react'
-import type { LocalProject, WorkItem, WorkPriority } from './desktop'
+import { CalendarDays, ChevronRight, CircleAlert, CircleCheck, ClipboardCheck, Download, FileText, Folder, Plus } from 'lucide-react'
+import type { LocalProject, TeamAgent, WorkItem } from './desktop'
 import { groupedProjects } from './WorkViews'
 import { workDate } from './workDates'
 import { projectStates, unresolvedWorkDependencies, workBoardLane, type ProjectState } from './workFeatures'
@@ -16,15 +18,15 @@ interface Props {
   onCreateProject: () => void
   onDrill: (id: string, state: string, agent?: string) => void
   owners: ReadonlyMap<string, string>
+  agents: ReadonlyMap<string, TeamAgent>
 }
 
-export function WorkOverview({ projects, items, prefix, onProject, onTask, onReveal, onExport, onCreateProject, onDrill, owners }: Props) {
+export function WorkOverview({ projects, items, prefix, onProject, onTask, onReveal, onExport, onCreateProject, onDrill, owners, agents }: Props) {
   const [status, setStatus] = useState('')
   const [presentation, setPresentation] = useState<'cards' | 'list'>('cards')
   const [includeArchived, setIncludeArchived] = useState(false)
   const [priority, setPriority] = useState('')
   const now = Date.now()
-  const priorities: Record<WorkPriority, string> = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
   const visible = projects.filter((project) => (includeArchived || !project.archivedAt) && (!status || (project.status || 'planned') === status) && (!priority || (project.priority || 'none') === priority))
   const relevant = items.filter(({ projectId }) => projectId ? visible.some(({ id }) => id === projectId) : !status && !priority)
   const itemsById = new Map(items.map((item) => [item.id, item]))
@@ -83,7 +85,7 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
               <Folder size={16} style={{ color: project.color }} /><strong>{project.name}</strong><ChevronRight size={15} />
             </span>
             <span className="work-project-health"><span data-status={projectState}>{projectStates[projectState]}</span>
-              {project.priority && project.priority !== 'none' && <span><Zap size={12} />{priorities[project.priority]}优先级</span>}
+              {project.priority && project.priority !== 'none' && <span><WorkPriorityIcon priority={project.priority} />{priorities[project.priority]}优先级</span>}
             </span>
             {(project.goal || project.description) && <span className="work-project-goal">{project.goal || project.description}</span>}
             {tasks.length > 0 && <progress aria-label={project.name + '交付进度'} value={completed} max={tasks.length} />}
@@ -97,7 +99,7 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
             </button>
             {(activeOwners.length > 0 || blockedCount > 0 || review > 0) && <div className="work-detail-actions">
               {activeOwners.map((id) => <button className="button secondary compact" key={id} onClick={() => onDrill(project.id, 'running', id)}>
-                {owners.get(id) || '执行者'} · {tasks.filter(({ status, assignee }) => status === 'running' && assignee?.id === id).length} 项
+                {agents.has(id) && <AgentAvatar identity={id} icon={agents.get(id)?.icon} size={16} />}{owners.get(id) || '执行者'} · {tasks.filter(({ status, assignee }) => status === 'running' && assignee?.id === id).length} 项
               </button>)}
               {!!blockedCount && <button className="button secondary compact" onClick={() => onDrill(project.id, 'blocked')}>{blockedCount} 项阻塞</button>}
               {!!review && <button className="button secondary compact" onClick={() => onDrill(project.id, 'review')}>{review} 项待审核</button>}

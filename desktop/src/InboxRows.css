@@ -1,0 +1,61 @@
+.work-sidebar .work-mini-inbox {
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.work-sidebar .work-mini-inbox .work-mini-inbox-entry {
+  min-height: 46px;
+  padding: 5px 8px 5px 12px;
+  gap: 7px;
+}
+.inbox-row-copy {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+}
+.inbox-row-copy > :is(strong, small) {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inbox-row-copy > strong {
+  color: var(--text);
+  font-size: var(--text-label, 13px);
+  font-weight: 550;
+}
+.work-sidebar .work-mini-inbox-entry .inbox-row-copy small {
+  margin: 0;
+}
+.inbox-unread-dot {
+  flex: 0 0 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.session-thread.session-inbox-row {
+  min-height: 49px;
+  gap: 8px;
+  padding: 7px 6px;
+}
+.session-inbox-avatar {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.session-inbox-avatar > .session-active-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  outline: 2px solid var(--sidebar-fill, var(--panel));
+}
+.session-inbox-row .agent-avatar svg { color: inherit; }
+.session-inbox-row > time {
+  align-self: flex-start;
+  color: var(--session-subtle);
+  font-size: var(--text-micro, 11px);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

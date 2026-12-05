@@ -43,7 +43,7 @@ export function CodexConnectionPanel({ workspaceId, hosts, close }: { workspaceI
         ...(kind !== 'local' ? { hostId, remotePort: Number(remotePort) } : {}) })
       const command = commands[kind]
       if (!command) throw new Error('接入命令不可用。')
-      await navigator.clipboard.writeText(command)
+      await pocket.copyText(command)
       setNotice(kind === 'tunnel' ? '已复制 SSH 转发命令。' : '已复制含凭据的 Codex 接入命令。')
     } catch (error) { setError(errorText(error)) }
   }

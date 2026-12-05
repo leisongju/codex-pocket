@@ -100,6 +100,7 @@ const requests = {
   showWorkflowMarkdown: 'workflow:show-markdown',
   exportWorkflowMarkdown: 'workflow:export-markdown',
   openLink: 'system:open-link',
+  copyText: 'system:copy-text',
   status: 'codex:status',
   listThreads: 'codex:list-threads',
   readThread: 'codex:read-thread',

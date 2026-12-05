@@ -116,32 +116,36 @@ async function connect(url) {
 
 function inspectTitlebarPalette() {
   const style = (selector) => getComputedStyle(document.querySelector(selector))
+  const probe = document.createElement('span')
+  probe.hidden = true
+  document.body.append(probe)
   function parseColor(value) {
-    const srgb = value.match(/^color\(srgb\s+(.+)\)$/)
-    const components = srgb || value.match(/^rgba?\((.+)\)$/)
-    if (!components) throw new Error('Unexpected computed color: ' + value)
-    const [r, g, b, opacity = 1] = components[1].trim().split(/[\s,/]+/).map(Number)
-    const scale = srgb ? 255 : 1
-    return { rgb: [r * scale, g * scale, b * scale], opacity }
+    probe.style.color = `color(from ${value} srgb r g b / alpha)`
+    const normalized = getComputedStyle(probe).color.match(/^color\(srgb\s+(.+)\)$/)
+    if (!normalized) throw new Error('Cannot convert computed color to sRGB: ' + value)
+    const [r, g, b, opacity = 1] = normalized[1].trim().split(/[\s,/]+/).map(Number)
+    return { rgb: [r, g, b], opacity }
   }
   function composite(layer, under) {
     return layer.rgb.map((component, index) => component * layer.opacity + under[index] * (1 - layer.opacity))
   }
   function luminance(rgb) {
     return [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
-      const component = rgb[index] / 255
+      const component = rgb[index]
       return sum + weight * (component <= 0.04045 ? component / 12.92 : ((component + 0.055) / 1.055) ** 2.4)
     }, 0)
   }
-  const titlebar = parseColor(style('.titlebar').backgroundColor)
-  const search = style('.titlebar-search')
-  const searchFill = composite(parseColor(search.backgroundColor), titlebar.rgb)
-  const ink = luminance(composite(parseColor(search.color), searchFill))
-  const fill = luminance(searchFill)
-  return {
-    contrast: (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05),
-    sharedCanvas: style('.session-list').backgroundColor === style('.main-pane').backgroundColor,
-  }
+  try {
+    const titlebar = parseColor(style('.titlebar').backgroundColor)
+    const search = style('.titlebar-search')
+    const searchFill = composite(parseColor(search.backgroundColor), titlebar.rgb)
+    const ink = luminance(composite(parseColor(search.color), searchFill))
+    const fill = luminance(searchFill)
+    return {
+      contrast: (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05),
+      sharedCanvas: style('.session-list').backgroundColor === style('.main-pane').backgroundColor,
+    }
+  } finally { probe.remove() }
 }
 
 async function main() {

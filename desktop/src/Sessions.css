@@ -195,7 +195,7 @@
 .session-list-footer > svg { color: var(--session-subtle); }
 
 .session-main {
-  container-type: inline-size;
+  container-type: size;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -302,6 +302,7 @@
 .session-goal > span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-goal button { flex-shrink: 0; }
 .session-transcript { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; }
+.session-transcript[data-follow-live-end="true"] { overflow-anchor: none; }
 .session-transcript-inner {
   display: flex;
   flex-direction: column;
@@ -401,6 +402,9 @@
 
 .session-composer-area { flex: 0 0 auto; width: var(--session-column); margin: 0 auto; padding: 0 0 12px; }
 .session-composer {
+  display: flex;
+  flex-direction: column;
+  max-height: max(70px, min(24rem, 50cqh));
   border: 1px solid var(--session-border);
   border-radius: var(--radius-panel, 10px);
   background: var(--session-panel);
@@ -412,8 +416,8 @@
 .session-composer textarea {
   display: block;
   width: 100%;
-  min-height: 59px;
-  max-height: 180px;
+  field-sizing: content;
+  min-height: calc(1lh + 16px);
   padding: 10px 12px 5px;
   border: 0;
   outline: 0;
@@ -421,7 +425,15 @@
   background: transparent;
   font-size: calc(14px * var(--font-scale, 1));
   line-height: 1.5;
-  resize: vertical;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+.session-composer > :not(textarea) { flex-shrink: 0; }
+.session-composer[data-image-drop] {
+  border-color: var(--session-accent);
+  outline: 2px dashed var(--session-accent);
+  outline-offset: 2px;
 }
 .session-composer-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; margin: 0 6px; padding: 3px 1px 6px; }
 .session-goal-button,

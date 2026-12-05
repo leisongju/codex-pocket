@@ -1,7 +1,7 @@
 import { knowledgeHref, openKnowledgeEvent } from './knowledgeReference'
 import type { KnowledgePath } from './desktop'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, FormEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes, ChevronDown, Columns2, Layers3,
   CircleCheck, Command, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
   Settings2, Terminal, Users, X, Zap } from 'lucide-react'
@@ -159,6 +159,9 @@ export default function App() {
   inSessionView.current = view === 'sessions'
   const [modal, setModal] = useState<Modal>(null)
   const [search, setSearch] = useState('')
+  const [searchSelection, setSearchSelection] = useState('')
+  const searchListId = useId()
+  const searchList = useRef<HTMLDivElement>(null)
   const [hint, setHint] = useState('')
   const [delegatedWork, setDelegatedWork] = useState<{ workspaceId: string; items: NonNullable<CodexEvent['items']>; dispatch: boolean }>()
   const [proposal, setProposal] = useState<{ workspaceId: string; proposal: ResourceProposal }>()
@@ -171,7 +174,41 @@ export default function App() {
   const [nativeRequests, setNativeRequests] = useState<(CodexEvent & { receivedAt: number })[]>([])
   const notify = useCallback((message: string) => setHint(message), [])
   const openImage = useImageWindows(notify)
-  const closeModal = useCallback(() => { setModal(null); setSearch('') }, [])
+  const closeModal = useCallback(() => { setModal(null); setSearch(''); setSearchSelection('') }, [])
+
+  useLayoutEffect(() => {
+    if (!searchList.current) return
+    const choices = [...searchList.current.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+    if (!choices.some(({ id }) => id === searchSelection)) {
+      setSearchSelection(choices[0]?.id || '')
+      searchList.current.scrollTop = 0
+    }
+  })
+
+  function searchKey(event: ReactKeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || !searchList.current) return
+    const choices = [...searchList.current.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+    if (!choices.length) return
+    const current = choices.findIndex(({ id }) => id === searchSelection)
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      choices[Math.max(0, current)]?.click()
+      return
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    event.preventDefault()
+    const nextIndex = current < 0 ? (event.key === 'ArrowDown' ? 0 : choices.length - 1)
+      : (current + (event.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length
+    const next = choices[nextIndex]
+    setSearchSelection(next.id)
+    next.scrollIntoView({ block: 'nearest' })
+  }
+
+  function searchOption(key: string, action: () => void, content: ReactNode) {
+    const id = searchListId + '-' + key
+    return <button key={key} id={id} type="button" role="option" aria-selected={id === searchSelection}
+      tabIndex={-1} onPointerMove={() => setSearchSelection(id)} onClick={action}>{content}</button>
+  }
 
   const refreshSsh = useCallback(async () => {
     setSshLoading(true)
@@ -346,6 +383,7 @@ export default function App() {
 
   useEffect(() => {
     const shortcuts = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
       if (navigator.platform.startsWith('Mac') && event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'w') {
         event.preventDefault()
         if (!event.repeat) closeActiveTab()
@@ -1155,48 +1193,60 @@ export default function App() {
         }} /></Suspense>
     </Dialog>}
     {modal === 'search' && <Dialog title="搜索工作台" onClose={closeModal}>
-      <div className="search-input"><Search size={16} /><input aria-label="搜索任务和工作流" autoFocus placeholder="搜索任务、项目、Agent、文档和 SSH 会话…" value={search}
-        onKeyDown={(event) => { if (event.key === 'Enter' && workMatches[0]) openWork(workMatches[0].item.id) }} onChange={(event) => setSearch(event.target.value)} /></div>
-      <div className="search-results">
+      <div className="search-input"><Search size={16} aria-hidden="true" /><input aria-label="搜索工作台" role="combobox"
+        aria-expanded="true" aria-controls={searchListId} aria-activedescendant={searchSelection || undefined}
+        aria-autocomplete="list" autoFocus placeholder="搜索任务、项目、Agent、文档和 SSH 会话…" value={search}
+        onKeyDown={searchKey} onChange={(event) => { setSearch(event.target.value); setSearchSelection('') }} /></div>
+      <div className="search-results" ref={searchList} id={searchListId} role="listbox" aria-label="搜索结果">
         {!search.trim() || search.startsWith('>') ? <>
           <div className="search-section-label">操作</div>
-          <button type="button" onClick={() => { closeModal(); editor.openTab(newChat(undefined, host.id)); setView('sessions') }}><Plus size={16} /><span>新建会话</span></button>
+          {searchOption('action:new-chat', () => {
+            closeModal(); editor.openTab(newChat(undefined, host.id)); setView('sessions')
+          }, <><Plus size={16} /><span>新建会话</span></>)}
           {workLocation.detailId && (() => {
             const item = work?.items.find((entry) => entry.id === workLocation.detailId && entry.workspaceId === workspaceId)
             if (!item) return null
             const command = search.startsWith('>') ? search.slice(1).trim() : ''
-            return <button type="button" onClick={() => {
+            return searchOption('action:draft', () => {
               closeModal()
               draftTaskPrompt(item, [command || '请分析这张任务卡并建议下一步', '任务：' + item.title, item.description].join('\n\n'))
-            }}><MessageSquare size={16} /><span>{command ? '在任务会话中准备指令' : '从当前任务起草指令'}</span><small>{item.title}</small></button>
+            }, <><MessageSquare size={16} /><span>{command ? '在任务会话中准备指令' : '从当前任务起草指令'}</span><small>{item.title}</small></>)
           })()}
         </> : <>
           {paletteProjects.filter((project) => [project.name, project.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((project) =>
-            <button key={project.id} onClick={() => { setWorkLocation((current) => ({ ...current, view: 'project:' + project.id, detailId: undefined })); setView('tasks'); closeModal() }}><Folder size={16} /><span>{project.name}</span><small>项目</small><ArrowRight size={14} /></button>)}
+            searchOption('project:' + project.id, () => {
+              setWorkLocation((current) => ({ ...current, view: 'project:' + project.id, detailId: undefined })); setView('tasks'); closeModal()
+            }, <><Folder size={16} /><span>{project.name}</span><small>项目</small><ArrowRight size={14} /></>))}
           {team?.agents.filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && [agent.name, agent.role, agent.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((agent) =>
-            <button key={agent.id} onClick={() => { openAgentChat(agent); closeModal() }}><Users size={16} /><span>{agent.name}</span><small>Agent</small><ArrowRight size={14} /></button>)}
-          {palette.sessions.slice(0, 18).map(({ thread, host: source }) => <button key={source.id + thread.id} onClick={() => { openThread(thread.id, source.id, thread.cwd); closeModal() }}>
-            <MessageSquare size={16} /><span>{thread.title}</span><small>{source.name}</small><ArrowRight size={14} /></button>)}
-          {palette.documents.slice(0, 18).map((doc) => <button key={doc.projectId + doc.location + doc.relative} onClick={() => {
+            searchOption('agent:' + agent.id, () => { openAgentChat(agent); closeModal() },
+              <><Users size={16} /><span>{agent.name}</span><small>Agent</small><ArrowRight size={14} /></>))}
+          {palette.sessions.slice(0, 18).map(({ thread, host: source }) => searchOption('session:' + source.id + ':' + thread.id,
+            () => { openThread(thread.id, source.id, thread.cwd); closeModal() },
+            <><MessageSquare size={16} /><span>{thread.title}</span><small>{source.name}</small><ArrowRight size={14} /></>))}
+          {palette.documents.slice(0, 18).map((doc) => searchOption('doc:' + [doc.projectId, doc.location, doc.relative].map(encodeURIComponent).join(':'), () => {
             closeModal()
             void pocket.readKnowledge(doc).then((file) => {
               const source = createArtifactSource(file.absolute, { cwd: file.directory, host: file.host, cacheHost: file.hostId })
               if (source) { openArtifact(source, []); setView('sessions') }
               else openKnowledge(doc.projectId)
             }).catch((error) => notify(errorText(error)))
-          }}><BookOpen size={16} /><span>{doc.relative}</span><small>文档</small><ArrowRight size={14} /></button>)}
+          }, <><BookOpen size={16} /><span>{doc.relative}</span><small>文档</small><ArrowRight size={14} /></>))}
           {palette.loading && <p className="search-section-label" role="status">正在查询会话和项目资料…</p>}
           {palette.unavailable > 0 && <p className="search-section-label" role="status">{palette.unavailable} 个来源暂不可用</p>}
         </>}
         {!!workMatches.length && <div className="search-section-label">{search.trim() ? '任务' : '最近任务'}</div>}
-        {workMatches.map(({ item, label, project, snippet }) => <button key={item.id} onClick={() => openWork(item.id)}>
+        {workMatches.map(({ item, label, project, snippet }) => searchOption('work:' + item.id, () => openWork(item.id), <>
           <ListChecks size={16} /><span className="search-work-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
           <small>{[label, project].filter(Boolean).join(' · ')}</small><ArrowRight size={14} />
-        </button>)}
-        {navigation.filter(({ label }) => !search || label.includes(search)).map(({ id, label, icon: Icon }) => <button key={id} onClick={() => { navigate(id); closeModal() }}><Icon size={16} /><span>{label}</span><ArrowRight size={14} /></button>)}
+        </>))}
+        {navigation.filter(({ label }) => !search || label.includes(search)).map(({ id, label, icon: Icon }) =>
+          searchOption('view:' + id, () => { navigate(id); closeModal() }, <><Icon size={16} /><span>{label}</span><ArrowRight size={14} /></>))}
         {scopedWorkflows.flatMap((item) => [
-          ...(item.name.toLowerCase().includes(search.toLowerCase()) ? [<button key={item.id} onClick={() => openFlow(item.id)}><GitBranch size={16} /><span>{item.name}</span><ArrowRight size={14} /></button>] : []),
-          ...item.tasks.filter((task) => search && task.title.toLowerCase().includes(search.toLowerCase())).map((task) => <button key={item.id + task.id} onClick={() => openFlow(item.id, task.id)}><ListChecks size={16} /><span>{task.title}</span><small>{item.name}</small><ArrowDownRight size={14} /></button>),
+          ...(item.name.toLowerCase().includes(search.toLowerCase()) ? [searchOption('flow:' + item.id, () => openFlow(item.id),
+            <><GitBranch size={16} /><span>{item.name}</span><ArrowRight size={14} /></>)] : []),
+          ...item.tasks.filter((task) => search && task.title.toLowerCase().includes(search.toLowerCase())).map((task) =>
+            searchOption('flow-task:' + item.id + ':' + task.id, () => openFlow(item.id, task.id),
+              <><ListChecks size={16} /><span>{task.title}</span><small>{item.name}</small><ArrowDownRight size={14} /></>)),
         ])}
       </div>
     </Dialog>}

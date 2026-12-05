@@ -581,6 +581,7 @@ export interface PocketAPI {
   chooseDirectory(): Promise<string | null>
   chooseImages(): Promise<string[]>
   chooseImageAttachments(): Promise<{ name: string; source: string }[]>
+  importImageAttachment(input: { name: string; bytes: Uint8Array }): Promise<{ name: string; source: string }>
   previewFile(args: FileArgs): Promise<FilePreview>
   releaseReportFrame(url: string): Promise<void>
   stageReportFrame(markup: string): Promise<string>

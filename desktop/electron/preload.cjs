@@ -84,6 +84,7 @@ const requests = {
   chooseDirectory: 'system:directory',
   chooseImages: 'system:images',
   chooseImageAttachments: 'system:image-attachments',
+  importImageAttachment: 'system:import-image',
   previewFile: 'system:preview',
   stageReportFrame: 'artifact:report-frame',
   releaseReportFrame: 'artifact:release-frame',

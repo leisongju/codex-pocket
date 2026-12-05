@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { pocket, type KnowledgePath } from './desktop'
 import { knowledgeHref } from './knowledgeReference'
 
@@ -16,12 +16,28 @@ const normalize = (path: string) => path.replaceAll('\\', '/').replace(/\/$/, ''
 
 export function KnowledgeMention({ value, change, projectId, workspaceId, hostId, directory }: Props) {
   const query = /(?:^|\s)@([^\s@]{0,80})$/u.exec(value)?.[1]
-  const [items, setItems] = useState<Suggestion[]>([])
+  const requestKey = JSON.stringify([query, projectId, hostId, directory, workspaceId])
+  const listId = useId()
+  const anchor = useRef<HTMLDivElement>(null)
+  const [result, setResult] = useState<{ key: string; items: Suggestion[] }>()
   const [error, setError] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [dismissed, setDismissed] = useState(false)
+  const read = useRef<symbol | null>(null)
+  const items = result?.key === requestKey ? result.items : []
+  const expanded = query !== undefined && !dismissed && !!(items.length || error)
+
+  useLayoutEffect(() => {
+    setActiveIndex(0)
+    setDismissed(false)
+    setError('')
+    return () => { read.current = null }
+  }, [value, requestKey])
+
+  useLayoutEffect(() => { setResult(undefined) }, [requestKey])
+
   useEffect(() => {
     let live = true
-    setItems([])
-    setError('')
     if (query === undefined) return
     const timer = window.setTimeout(async () => {
       try {
@@ -45,34 +61,85 @@ export function KnowledgeMention({ value, change, projectId, workspaceId, hostId
         }))
         if (!live) return
         const suggestions = lists.flatMap(list => list.status === 'fulfilled' ? list.value : [])
-        setItems(suggestions.filter(doc => doc.relative.toLocaleLowerCase().includes(query.toLocaleLowerCase()) || doc.title).slice(0, 8))
+        setResult({ key: requestKey, items: suggestions.filter(doc => doc.relative.toLocaleLowerCase().includes(query.toLocaleLowerCase()) || doc.title).slice(0, 8) })
         if (lists.every(list => list.status === 'rejected')) setError('暂时无法读取项目资料。')
       } catch (cause) {
         if (live) setError(String(cause))
       }
     }, 200)
     return () => { live = false; window.clearTimeout(timer) }
-  }, [query, projectId, hostId, directory, workspaceId])
+  }, [query, projectId, hostId, directory, workspaceId, requestKey])
 
   async function insert(item: Suggestion) {
-    if (query === undefined) return
+    if (query === undefined || read.current) return
+    const editor = anchor.current?.previousElementSibling
+    if (!(editor instanceof HTMLTextAreaElement) || editor.readOnly || editor.disabled) return
+    const token = Symbol()
+    read.current = token
+    editor.focus()
     try {
       const doc = await pocket.readKnowledge(item)
+      if (read.current !== token || !editor.isConnected || editor.value !== value) return
       const title = (item.title || doc.text.match(/^#\s+(.+)$/m)?.[1] || doc.relative).replace(/[[\]]/g, '')
       const link = '[' + title + '](' + knowledgeHref(item) + ')'
       const reference = hostId && doc.hostId !== hostId
         ? link + '\n\n' + doc.text.slice(0, 8000)
         : link + ' (`' + doc.absolute + '`)'
       change(value.slice(0, -query.length - 1) + reference + ' ')
-    } catch (cause) { setError(String(cause)) }
+    } catch (cause) {
+      if (read.current === token) setError(String(cause))
+    } finally {
+      if (read.current === token) read.current = null
+    }
   }
 
-  if (query === undefined || (!items.length && !error)) return null
-  return <div className="knowledge-mention" aria-label="引用项目资料">
-    {items.map(item => <button type="button" key={item.location + '/' + item.relative}
-      className="button secondary compact" onMouseDown={event => event.preventDefault()} onClick={() => void insert(item)}>
-      {item.location === 'library' ? '资料库' : '项目'} · {item.title && item.title + ' · '}{item.relative}
-    </button>)}
+  useLayoutEffect(() => {
+    const editor = anchor.current?.previousElementSibling
+    if (!expanded || !(editor instanceof HTMLTextAreaElement) || editor.readOnly || editor.disabled) return
+    const activeId = listId + '-' + activeIndex
+    if (items[activeIndex]) {
+      editor.setAttribute('aria-controls', listId)
+      editor.setAttribute('aria-activedescendant', activeId)
+      document.getElementById(activeId)?.scrollIntoView({ block: 'nearest' })
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        read.current = null
+        setDismissed(true)
+        return
+      }
+      if (!(editor instanceof HTMLTextAreaElement) || editor.selectionStart !== editor.value.length || editor.selectionEnd !== editor.value.length) return
+      if (!items.length || !['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key)) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.key === 'Enter') {
+        const item = items[activeIndex]
+        if (item) void insert(item)
+      } else {
+        const direction = event.key === 'ArrowUp' ? -1 : 1
+        setActiveIndex((index) => (index + direction + items.length) % items.length)
+      }
+    }
+    editor.addEventListener('keydown', onKeyDown)
+    return () => {
+      editor.removeEventListener('keydown', onKeyDown)
+      editor.removeAttribute('aria-controls')
+      editor.removeAttribute('aria-activedescendant')
+    }
+  })
+
+  if (!expanded) return <div ref={anchor} hidden />
+  return <div ref={anchor} className="knowledge-mention">
+    <div id={listId} role="listbox" aria-label="引用项目资料" className="knowledge-mention-options">
+      {items.map((item, index) => <button type="button" key={item.location + '/' + item.relative}
+        id={listId + '-' + index} role="option" aria-selected={index === activeIndex} tabIndex={-1}
+        className="button secondary compact" onMouseDown={event => event.preventDefault()} onClick={() => void insert(item)}>
+        {item.location === 'library' ? '资料库' : '项目'} · {item.title && item.title + ' · '}{item.relative}
+      </button>)}
+    </div>
     {error && <small role="alert">{error}</small>}
   </div>
 }

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Archive, ArrowUpRight, Bell, CheckCheck, ChevronRight, CircleAlert, ClipboardCheck, Clock, Inbox } from 'lucide-react'
+import { useEffect, useId, useMemo, useState } from 'react'
+import { Archive, ArrowUpRight, Bell, CheckCheck, ChevronRight, CircleAlert, ClipboardCheck, Clock, Inbox, Mail, MailOpen } from 'lucide-react'
 import type { AutomationRun, CodexEvent, TeamAgent, WorkItem, WorkflowRun } from './desktop'
 import { loadLocalWork, saveLocalWork } from './workFeatures'
 import { workDate } from './workDates'
@@ -199,7 +199,8 @@ export function useWorkInbox(sources: Sources) {
     })
   }
 
-  return { records: visible, active, activeRuns, unreadCount, unreadRecords, agents: sources.agents || [], now, markRead: (id?: string) => update(id ? [id] : undefined, { read: true }),
+  return { records: visible, active, activeRuns, unreadCount, unreadRecords, isUnread: unread, agents: sources.agents || [], now, markRead: (id?: string) => update(id ? [id] : undefined, { read: true }),
+    toggleRead: (id: string, read: boolean) => update([id], { read }),
     archive, projects: sources.projects || [], preferences, setSubscription, eligible,
     snooze: (id: string, until?: number, runId?: string) => {
       setNow(Date.now())
@@ -209,32 +210,46 @@ export function useWorkInbox(sources: Sources) {
 
 export type WorkInboxModel = ReturnType<typeof useWorkInbox>
 
-export function MiniWorkInbox({ inbox, selected, onShow, onOpen }: {
+export function MiniWorkInbox({ inbox, selected, expanded, onExpanded, onShow, onOpen }: {
   inbox: WorkInboxModel
   selected: boolean
-  onShow: () => void
+  expanded: boolean
+  onExpanded: (expanded: boolean) => void
+  onShow: (all?: boolean) => void
   onOpen: (target: InboxTarget) => void
 }) {
+  const previewId = useId()
+  const recent = inbox.records.filter((item) => !item.archived && !snoozed(item, inbox.now, inbox.activeRuns))
   return <nav className="work-mini-inbox" aria-label="待处理箱">
-    <button type="button" className={selected ? 'selected' : ''} aria-current={selected ? 'page' : undefined} onClick={onShow}>
-      <Inbox size={16} /><span>待处理箱</span>{inbox.unreadCount > 0 && <small>{inbox.unreadCount}</small>}
-    </button>
-    {inbox.unreadRecords.slice(0, 3).map((item) => {
-      const agent = inbox.agents.find(({ id }) => id === item.agentId)
-      return <button type="button" className="work-mini-inbox-entry" key={item.id} title={item.title} onClick={() => {
-        inbox.markRead(item.id)
-        onOpen(item.target)
-      }}>
-        <AgentAvatar identity={item.agentId || 'Codex'} icon={agent?.icon} size={20} />
-        <span className="inbox-row-copy"><strong>{item.title}</strong><small>{item.subTitle || descriptions[item.kind]}</small></span>
-        <span className="inbox-unread-dot" aria-label="未读" />
+    <div className="work-mini-inbox-heading">
+      <button type="button" className={selected ? 'selected' : ''} aria-current={selected ? 'page' : undefined} onClick={() => onShow()}>
+        <Inbox size={16} /><span>待处理箱</span>{inbox.unreadCount > 0 && <small>{inbox.unreadCount}</small>}
       </button>
-    })}
+      <button type="button" className="icon-button work-mini-inbox-toggle" aria-controls={previewId}
+        aria-expanded={expanded} aria-label={expanded ? '折叠最近待处理事项' : '展开最近待处理事项'}
+        onClick={() => onExpanded(!expanded)}><ChevronRight size={14} /></button>
+    </div>
+    <div className="work-mini-inbox-preview" id={previewId} hidden={!expanded}>
+      {recent.slice(0, 3).map((item) => {
+        const agent = inbox.agents.find(({ id }) => id === item.agentId)
+        const destination = item.target.type === 'chat' ? '打开关联会话' : '打开关联事项'
+        return <button type="button" className="work-mini-inbox-entry" key={item.id} title={destination + ' · ' + item.title} onClick={() => {
+          inbox.markRead(item.id)
+          onOpen(item.target)
+        }}>
+          <AgentAvatar identity={item.agentId || 'Codex'} icon={agent?.icon} size={20} />
+          <span className="inbox-row-copy"><strong>{item.title}</strong><small>{item.subTitle || descriptions[item.kind]}</small></span>
+          {inbox.isUnread(item) && <span className="inbox-unread-dot" aria-label="未读" />}
+        </button>
+      })}
+      {!recent.length && <p className="work-mini-inbox-empty">暂无最近事项</p>}
+      {recent.length > 3 && <button type="button" className="work-mini-inbox-more" onClick={() => onShow(true)}>更多待处理事项<ChevronRight size={13} /></button>}
+    </div>
   </nav>
 }
 
-export function WorkInbox({ inbox, onOpen }: { inbox: WorkInboxModel; onOpen: (target: InboxTarget) => void }) {
-  const [tab, setTab] = useState<'unread' | 'all' | 'later' | 'archived'>('unread')
+export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxModel; onOpen: (target: InboxTarget) => void; all?: boolean }) {
+  const [tab, setTab] = useState<'unread' | 'all' | 'later' | 'archived'>(all ? 'all' : 'unread')
   const [cursor, setCursor] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [undo, setUndo] = useState<{ run: () => void; count: number }>()
@@ -320,6 +335,16 @@ export function WorkInbox({ inbox, onOpen }: { inbox: WorkInboxModel; onOpen: (t
           <span><small>{descriptions[item.kind]}{!pending && ' · 已处理'}</small><strong>{item.title}</strong>{item.subTitle && <small title={item.subTitle}>{item.subTitle}</small>}</span>
           <time dateTime={new Date(item.at).toISOString()}>{tab === 'later' ? item.snoozedUntil ? workDate(item.snoozedUntil, true) : '本轮结束后' : workDate(item.at, true)}</time><ChevronRight size={15} />
         </button>
+        {!item.archived && pending && inbox.eligible(item) && <button type="button" className="icon-button"
+          title={item.read ? '标为未读' : '标为已读'} aria-label={(item.read ? '标为未读 ' : '标为已读 ') + item.title}
+          onClick={(event) => {
+            if (tab === 'unread') {
+              const index = records.indexOf(item)
+              setCursor(records[index + 1]?.id || records[index - 1]?.id || '')
+              event.currentTarget.closest<HTMLElement>('.work-inbox')?.focus({ preventScroll: true })
+            }
+            inbox.toggleRead(item.id, !item.read)
+          }}>{item.read ? <Mail size={15} /> : <MailOpen size={15} />}</button>}
         {!item.archived && (tab === 'later' ? <button className="icon-button" title="移出稍后处理" aria-label={'移出稍后处理 ' + item.title}
           onClick={() => snooze(item, '')}><Clock size={15} /></button> : <select aria-label={'稍后提醒 ' + item.title} value="" onChange={(event) => snooze(item, event.target.value)}>
           <option value="" disabled>稍后提醒</option><option value="hour">一小时后</option><option value="tomorrow">明早 9 点</option>

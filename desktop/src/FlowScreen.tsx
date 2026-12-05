@@ -72,6 +72,10 @@ function position(task: WorkflowTask, index: number) {
   return task.position ?? { x: 34 + (index % 3) * 266, y: 70 + Math.floor(index / 3) * 176 }
 }
 
+function taskDefinition({ prompt, agentId, hostId, directory, model, handoff, deliverables, execution }: WorkflowTask) {
+  return JSON.stringify([prompt.trim(), agentId, hostId, directory, model, handoff || 'none', deliverables || [], execution || 'codex'])
+}
+
 interface FlowProps {
   flow: WorkspaceWorkflow
   workspace: Workspace
@@ -105,6 +109,10 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
   const projects = team?.projects.filter((project) => project.workspaceId === (flow.workspaceId || 'personal')) ?? []
   const project = projects.find((entry) => entry.id === flow.projectId)
   const taskAgent = agents.find((agent) => agent.id === task?.agentId)
+  const savedTask = draft && flow.tasks.find(({ id }) => id === draft.id)
+  const definitionChanged = Boolean(savedTask && draft && taskDefinition(savedTask) !== taskDefinition(draft))
+  const draftChanged = Boolean(draft && (!savedTask || draft.title.trim() !== savedTask.title.trim() || definitionChanged))
+  const canSaveTask = Boolean(canEdit && draftChanged && draft?.title.trim() && draft.prompt.trim())
 
   useEffect(() => { if (initialTask) { setTaskId(initialTask); setTab('canvas') } }, [initialTask])
   useEffect(() => { if (initialRunId) { setSelectedRunId(initialRunId); setTab('runs') } }, [initialRunId])
@@ -149,14 +157,10 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
 
   async function saveTask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft || !draft.title.trim() || !draft.prompt.trim()) return
-    const prior = flow.tasks.find(({ id }) => id === draft.id)
-    const definition = ({ prompt, agentId, hostId, directory, model, handoff, deliverables, execution }: WorkflowTask) =>
-      JSON.stringify([prompt, agentId, hostId, directory, model, handoff, deliverables, execution])
-    const changed = prior && definition(prior) !== definition(draft)
+    if (!draft || !canSaveTask) return
     const edited = { ...draft, title: draft.title.trim(), prompt: draft.prompt.trim() }
-    const tasks = prior ? flow.tasks.map((item) => item.id === draft.id ? edited : item) : [...flow.tasks, edited]
-    if (await update({ ...flow, tasks: changed ? resetDownstream(tasks, draft.id) : tasks })) {
+    const tasks = savedTask ? flow.tasks.map((item) => item.id === draft.id ? edited : item) : [...flow.tasks, edited]
+    if (await update({ ...flow, tasks: definitionChanged ? resetDownstream(tasks, draft.id) : tasks })) {
       setTaskId(draft.id)
       setDialog(null)
     }
@@ -301,7 +305,7 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
         onSelect={setSelectedRunId} onOpenThread={onOpenThread} onOpenArtifact={onOpenArtifact} />}
     </div>
 
-    {dialog === 'task' && draft && <Dialog title={flow.tasks.some(({ id }) => id === draft.id) ? '编辑任务' : '添加 Codex 任务'} onClose={closeDialog}>
+    {dialog === 'task' && draft && <Dialog title={savedTask ? '编辑任务' : '添加 Codex 任务'} onClose={closeDialog}>
       <form className="form-stack" onSubmit={saveTask}>
         <label>任务名称<input autoFocus required maxLength={80} value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} placeholder="例：核对评估脚本" /></label>
         <label>节点类型<select value={draft.execution || 'codex'} onChange={(event) => setDraft({ ...draft, execution: event.target.value === 'manual' ? 'manual' : 'codex' })}>
@@ -329,7 +333,11 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
               onChange={(event) => setDraft({ ...draft, deliverables: event.target.value.split('\n').map((line) => line.trim()).filter(Boolean) })} /></label>
           </div>
         </details>}
-        <div className="form-actions"><button className="button secondary" type="button" onClick={closeDialog}>取消</button><button disabled={busy} className="button primary" type="submit">保存任务</button></div>
+        <div className="form-actions">
+          {savedTask && draftChanged && <span className="quiet" role="status">有未保存的更改</span>}
+          <button className="button secondary" type="button" onClick={closeDialog}>取消</button>
+          <button disabled={!canSaveTask} aria-busy={busy} className="button primary" type="submit">保存任务</button>
+        </div>
       </form>
     </Dialog>}
     {dialog === 'template' && <Dialog title="保存为模板" onClose={closeDialog}>

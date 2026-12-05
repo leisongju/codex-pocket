@@ -1,4 +1,5 @@
 import { AgentAvatar } from './AgentAvatar'
+import { AgentAvatarPicker } from './AgentAvatarPicker'
 import { CodexConnectionPanel } from './CodexConnectionPanel'
 import {
   Activity, ArrowUpRight, Bot, ChevronRight, CircleAlert, Copy, FolderOpen,
@@ -585,7 +586,6 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
   const initialHost = hosts.find(({ id }) => id === (record?.hostId || preferredHostId || preferredProject?.hostId)) || hosts[0]
   const projectForHost = preferredProject?.hostId === initialHost?.id ? preferredProject : undefined
   const [identity] = useState(() => (!draft && record?.id) || crypto.randomUUID())
-  const [icon, setIcon] = useState(record?.icon || '')
   const [hostId, setHostId] = useState(record?.hostId || initialHost?.id || '')
   const [directory, setDirectory] = useState(record?.directory || projectForHost?.directory || initialHost?.cwd || '')
   const [model, setModel] = useState(record?.model || '')
@@ -628,16 +628,7 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
       <label>角色<input name="role" defaultValue={record?.role} maxLength={100} placeholder="例如：研究工程师" /></label>
     </div>
     <input name="agentId" type="hidden" value={identity} />
-    <label>头像
-      <span className="team-avatar-field">
-        <AgentAvatar identity={identity} icon={icon} size={27} />
-        <input name="icon" value={icon} maxLength={40} list="team-agent-avatars" placeholder="自动生成，也可输入表情"
-          onChange={(event) => setIcon(event.target.value)} />
-      </span>
-    </label>
-    <datalist id="team-agent-avatars">
-      {['🧭', '🔎', '🧪', '🛠️', '📚', '💡', '🎨', '📊'].map((emoji) => <option key={emoji} value={emoji} />)}
-    </datalist>
+    <AgentAvatarPicker identity={identity} initialIcon={record?.icon} randomizeInitial={draft || !record} />
     <label>说明<textarea name="description" defaultValue={record?.description} rows={2} /></label>
     <label>固定 Prompt<textarea name="instructions" defaultValue={record?.instructions} rows={5} maxLength={64000}
       placeholder="这个 Agent 长期负责什么，工作时要遵循哪些原则，完成后应交付什么？" />

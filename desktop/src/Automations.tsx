@@ -49,6 +49,12 @@ const triggerNames: Record<AutomationSchedule['type'], string> = {
   'subtasks-completion': '所有子任务关闭',
   'work-due': '任务到期提醒',
 }
+const triggerGroups = {
+  schedule: { label: '定时', types: ['cron', 'hourly', 'daily', 'weekly', 'once'] },
+  webhook: { label: 'Webhook', types: ['webhook'] },
+  event: { label: '任务或工作流事件', types: ['workflow-completion', 'task-completion', 'work-item-completion', 'work-field', 'subtasks-completion', 'work-due'] },
+  manual: { label: '手动', types: ['manual'] },
+} satisfies Record<string, { label: string; types: AutomationSchedule['type'][] }>
 const fields = { status: '状态', priority: '优先级', assignee: '负责人' } as const
 const fieldStatuses = { backlog: '待规划', queued: '待办', running: '进行中', review: '审核中', blocked: '已阻塞', done: '已完成', failed: '失败', canceled: '已取消' }
 const fieldPriorities = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
@@ -145,6 +151,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const [selectedId, setSelectedId] = useState('')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
+  const [triggerFilter, setTriggerFilter] = useState<keyof typeof triggerGroups | ''>('')
   const [runFilter, setRunFilter] = useState('all')
   const [busy, setBusy] = useState(false)
   const [editor, setEditor] = useState<{ definition?: AutomationDefinition; workId?: string } | null>(null)
@@ -208,9 +215,14 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const runs = state.runs.filter((run) => ruleIds.has(run.automationId) ||
     (run.workspaceId === inputs.workspaceId && run.kind === kind))
   const term = query.trim().toLocaleLowerCase()
-  const visible = definitions.filter((rule) => (filter === 'all' || (filter === 'enabled') === rule.enabled) &&
-    (!term || [rule.name, scheduleText(rule.schedule, inputs), actionText(rule.action, inputs)]
-      .some((value) => value.toLocaleLowerCase().includes(term))))
+  const triggerTypes: AutomationSchedule['type'][] | undefined = triggerFilter ? triggerGroups[triggerFilter].types : undefined
+  const visible = definitions.filter((rule) => {
+    if (filter !== 'all' && (filter === 'enabled') !== rule.enabled) return false
+    const schedules = rule.triggers?.length ? rule.triggers.map(({ schedule }) => schedule) : [rule.schedule]
+    if (triggerTypes && !schedules.some(({ type }) => triggerTypes.includes(type))) return false
+    return !term || [rule.name, ...schedules.map((schedule) => scheduleText(schedule, inputs)), actionText(rule.action, inputs)]
+      .some((value) => value.toLocaleLowerCase().includes(term))
+  })
   const visibleRuns = runs.map((run) => ({ ...run, name: run.name ||
     definitions.find((rule) => rule.id === run.automationId)?.name || '已移除的规则' }))
     .filter((run) => (runFilter === 'all' || run.status === runFilter) &&
@@ -285,9 +297,15 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
       <div className="automation-filters">
         <label className="automation-search"><Search size={14} /><input type="search" aria-label="搜索自动化" value={query}
           onChange={(event) => setQuery(event.target.value)} placeholder="搜索名称" /></label>
-        {screen === 'definitions' && <select aria-label="按状态筛选" value={filter} onChange={(event) => setFilter(event.target.value)}>
-          <option value="all">所有状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option>
-        </select>}
+        {screen === 'definitions' && <>
+          <select aria-label="按状态筛选" value={filter} onChange={(event) => setFilter(event.target.value)}>
+            <option value="all">所有状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option>
+          </select>
+          <select aria-label="按触发方式筛选" value={triggerFilter} onChange={(event) => setTriggerFilter(event.target.value as typeof triggerFilter)}>
+            <option value="">所有触发方式</option>
+            {Object.entries(triggerGroups).map(([id, group]) => <option key={id} value={id}>{group.label}</option>)}
+          </select>
+        </>}
         {screen === 'runs' && <select aria-label="筛选运行结果" value={runFilter} onChange={(event) => setRunFilter(event.target.value)}>
           <option value="all">所有运行结果</option>
           {Object.entries(runStatus).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
@@ -309,6 +327,8 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
         visible.length === 0 ? <div className="center-state">
           {kind === 'wake' ? <BellRing size={24} /> : <CalendarDays size={24} />}
           <h2>{definitions.length ? '没有匹配的规则' : kind === 'wake' ? '还没有唤醒规则' : '还没有自动化'}</h2>
+          {!!definitions.length && <button type="button" className="button secondary compact"
+            onClick={() => { setQuery(''); setFilter('all'); setTriggerFilter('') }}>清除筛选</button>}
           {!definitions.length && <p>{kind === 'wake' ? '在指定时间或任务完成后继续现有工作。' : '按时间、完成事件或手动启动 Codex 和工作流。'}</p>}
           {!definitions.length && <button type="button" className="button secondary" onClick={() => setEditor({})}><Plus size={14} />{createLabel}</button>}
         </div> : <div className="automation-workbench">

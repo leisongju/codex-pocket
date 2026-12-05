@@ -19,6 +19,7 @@ async function main() {
     ignore: [/^\/(src|release|scripts|vite\.config\.ts|tsconfig\.json|README\.md)(\/|$)/, /\.test\.cjs$/],
     electronZipDir: values['electron-zip-dir'],
   })
+  if (!packages.length) throw new Error('macOS packaging did not produce an application.')
   for (const directory of packages) {
     const application = path.join(directory, 'Codex Pocket.app')
     execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', '--timestamp=none', application], { stdio: 'inherit' })

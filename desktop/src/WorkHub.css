@@ -20,8 +20,26 @@
 .work-sidebar nav button:hover { background: var(--hover); color: var(--text); }
 .work-sidebar nav button.selected { background: var(--selected); color: var(--text); font-weight: 550; }
 .work-sidebar nav button.selected svg { color: var(--accent); }
-.work-project-heading { display: flex; min-height: 41px; align-items: center; justify-content: space-between; padding: 4px 6px 0; color: var(--muted); }
-.work-project-heading h3 { font-size: var(--text-caption, .86rem); font-weight: 550; }
+.work-sidebar-section + .work-sidebar-section { margin-top: 8px; }
+.work-project-heading { display: flex; min-height: 32px; align-items: center; gap: 4px; color: var(--muted); }
+.work-sidebar-disclosure {
+  display: flex;
+  min-height: 30px;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: var(--radius-control);
+  color: var(--muted);
+  font-size: var(--text-caption);
+  font-weight: 550;
+  text-align: left;
+}
+.work-sidebar-disclosure:hover { background: var(--hover); color: var(--text); }
+.work-sidebar-disclosure[aria-expanded="true"] svg { transform: rotate(90deg); }
+.work-sidebar-project { display: flex; align-items: center; }
+.work-sidebar-project > button:first-child { flex: 1; }
+.work-sidebar nav .work-sidebar-project-add { width: 25px; min-height: 26px; flex: 0 0 auto; justify-content: center; padding: 0; }
 .work-content { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
 .work-header { display: flex; flex-wrap: wrap; min-height: 55px; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 9px 18px; border-bottom: 1px solid var(--border); }
 .work-header > div:first-child { min-width: 0; }
@@ -68,8 +86,20 @@
 .work-column > header > button { margin-left: auto; width: 25px; height: 25px; flex-shrink: 0; }
 .work-column-rows { display: grid; align-content: start; flex: 1; min-height: 0; gap: 7px; padding: 2px 6px 8px; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; }
 .work-card { position: relative; min-width: 0; border: 1px solid var(--work-hairline); border-radius: var(--radius-control, 7px); background: var(--work-card); color: var(--text); box-shadow: var(--panel-shadow, 0 1px 3px #0001); cursor: default; }
-.work-card-main { display: grid; width: 100%; min-width: 0; gap: 6px; padding: 9px 9px 10px; border-radius: inherit; text-align: left; }
-.work-card[draggable='true'] .work-card-main { cursor: grab; }
+.work-card-main { display: grid; width: 100%; min-width: 0; gap: 6px; padding: 9px 9px 10px; text-align: left; pointer-events: none; }
+.work-card-open { position: absolute; inset: 0; width: 100%; padding: 0; border-radius: inherit; }
+.work-card[draggable='true'] .work-card-open { cursor: grab; }
+.work-card-picker {
+  position: relative;
+  pointer-events: auto;
+  border-radius: 4px;
+}
+.work-card-priority { display: inline-grid; width: 20px; height: 20px; place-items: center; }
+.work-card-picker:hover { background: var(--selected); }
+.work-card-picker:focus-within { outline: 2px solid var(--accent); }
+.work-card-picker select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.work-card-picker select:disabled { cursor: default; }
+.work-card-footer label.work-card-picker { padding-inline: 2px; }
 .work-card.is-dragging { opacity: .45; }
 .work-card .work-card-meta { padding-right: 22px; }
 .work-card:has(.work-card-chat) .work-card-meta { padding-right: 44px; }

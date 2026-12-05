@@ -330,6 +330,3 @@
 .team-quota-window progress { width: 100px; margin-left: auto; accent-color: var(--accent); }
 
 .team-header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-
-.team-avatar-field { display: flex; align-items: center; gap: 7px; }
-.team-avatar-field input { flex: 1; min-width: 0; }

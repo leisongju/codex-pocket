@@ -8,6 +8,18 @@
   padding: 5px 8px 5px 12px;
   gap: 7px;
 }
+.work-mini-inbox-heading { display: flex; align-items: center; gap: 2px; }
+.work-mini-inbox-heading > button:first-child { flex: 1; }
+.work-sidebar .work-mini-inbox .work-mini-inbox-toggle { min-height: 26px; padding: 0; justify-content: center; }
+.work-mini-inbox-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.work-mini-inbox-preview:not([hidden]) { display: grid; gap: 3px; }
+.work-mini-inbox-empty { padding: 3px 12px; color: var(--subtle); font-size: var(--text-caption); }
+.work-sidebar .work-mini-inbox .work-mini-inbox-more {
+  justify-content: space-between;
+  min-height: 28px;
+  padding-inline-start: 12px;
+  font-size: var(--text-caption);
+}
 .inbox-row-copy {
   display: grid;
   flex: 1;
@@ -39,6 +51,23 @@
   min-height: 49px;
   gap: 8px;
   padding: 7px 6px;
+}
+.session-catalog-row { position: relative; }
+.session-catalog-row:has(.session-catalog-actions) .session-inbox-row { padding-inline-end: 30px; }
+.session-catalog-actions {
+  position: absolute;
+  inset-inline-end: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  opacity: 0;
+}
+.session-catalog-row:hover .session-catalog-actions,
+.session-catalog-row:focus-within .session-catalog-actions,
+.session-catalog-actions[aria-expanded="true"] { opacity: 1; }
+@media (hover: none) {
+  .session-catalog-actions { opacity: 1; }
 }
 .session-inbox-avatar {
   position: relative;

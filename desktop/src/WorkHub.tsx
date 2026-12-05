@@ -185,6 +185,20 @@ interface Props {
   onSchedule: (id: string) => void
 }
 
+function WorkSidebarSection({ label, expanded, onExpanded, action, children }: PropsWithChildren<{
+  label: string; expanded: boolean; onExpanded: (value: boolean) => void; action?: PropsWithChildren['children']
+}>) {
+  const id = useId()
+  return <section className="work-sidebar-section">
+    <div className="work-project-heading">
+      <button type="button" className="work-sidebar-disclosure" aria-expanded={expanded} aria-controls={id}
+        onClick={() => onExpanded(!expanded)}><ChevronRight size={13} />{label}</button>
+      {action}
+    </div>
+    <div id={id} hidden={!expanded}>{children}</div>
+  </section>
+}
+
 export function WorkHub({
   hidden, hosts, scope, team, work, activeHostId, approvalRunIds, waitingRequestLabels, sidebarHidden, notify, onCreateTask, onOpenThread, onSchedule,
   workflowOptions = [], workflowRuns = [], location, onLocationChange, selectionRevision, inbox,
@@ -217,6 +231,10 @@ export function WorkHub({
   const [dueFilter, setDueFilter] = useState('')
   const [sort, setSort] = useState<WorkFilters['sort']>('manual')
   const viewKey = 'pocket.work.views.' + scope.id
+  const sidebarKey = 'pocket.work.sidebar.' + scope.id
+  const [sidebarSections, setSidebarSections] = useState(() => loadLocalWork<Partial<Record<'inbox' | 'views' | 'saved' | 'projects', boolean>>>(sidebarKey, {}))
+  const [inboxShowAll, setInboxShowAll] = useState(false)
+  useEffect(() => { saveLocalWork(sidebarKey, sidebarSections) }, [sidebarKey, sidebarSections])
   const [savedViews, setSavedViews] = useState(() => loadLocalWork<SavedWorkView[]>(viewKey, []))
   const [activeSavedView, setActiveSavedView] = useState('')
   const [saveViewName, setSaveViewName] = useState<string>()
@@ -384,6 +402,15 @@ export function WorkHub({
     onCreateTask(status, project, undefined, customStageId)
   }
 
+  function expandSidebar(section: keyof typeof sidebarSections, expanded: boolean) {
+    setSidebarSections((previous) => ({ ...previous, [section]: expanded }))
+  }
+
+  function showInbox(all = false) {
+    setInboxShowAll(all)
+    changeView('inbox')
+  }
+
   function openTaskThread(item: WorkItem) {
     if (!item.sessionId) return
     const attempt = item.attempts?.find((entry) => entry.id === item.runId && entry.sessionId === item.sessionId)
@@ -406,9 +433,13 @@ export function WorkHub({
   function openInboxTarget(target: InboxTarget) {
     if (target.type === 'chat') {
       const host = hosts.find(({ id }) => id === target.hostId)
-      if (!host && target.workId) showDetail(target.workId)
-      else onOpenThread(target.id, target.hostId, target.directory || host?.cwd || '')
-    } else if (target.type === 'work') showDetail(target.id)
+      if (host) onOpenThread(target.id, target.hostId, target.directory || host.cwd || '')
+      else if (target.workId && allById.has(target.workId)) showDetail(target.workId)
+      else notify('关联会话的执行环境已移除。')
+    } else if (target.type === 'work') {
+      if (allById.has(target.id)) showDetail(target.id)
+      else notify('找不到关联任务。')
+    }
     else if (target.type === 'workflow') onOpenWorkflow?.(target.id, target.runId)
     else onOpenAutomation?.(target.id, target.runId)
   }
@@ -711,16 +742,57 @@ export function WorkHub({
     return <UserRound size={size} aria-hidden="true" />
   }
 
+  function cardAssignee(item: WorkItem, owner: string) {
+    const id = item.assignee?.id || ''
+    const canAssign = !item.remoteBoard && !item.archivedAt && !item.trashedAt &&
+      !(item.status === 'running' && item.runId)
+    const content = <>{assigneeIcon(item, 16)}<span>{owner}</span></>
+    if (!canAssign) return <span className="work-card-context" title={owner}>{content}</span>
+    return <label className="work-card-context work-card-picker" title={'更换执行者 · ' + owner}>
+      {content}
+      <select value={id} disabled={!!launching} aria-label={taskNumber(item) + ' 更换执行者 · ' + owner}
+        onChange={(event) => {
+          const selected = assigneeOptions.find((row) => row.id === event.target.value)
+          const assignee = selected ? { kind: selected.kind, id: selected.id } : undefined
+          void perform(item, () => pocket.saveWorkItem({ id: item.id, workspaceId: item.workspaceId, assignee }))
+        }}>
+        <option value="">默认 Codex</option>
+        {id && !assigneeOptions.some((row) => row.id === id) && <option value={id} disabled>{owner}</option>}
+        {assigneeOptions.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
+      </select>
+    </label>
+  }
+
+  function cardPriority(item: WorkItem) {
+    const label = '更改优先级 · ' + priorities[item.priority]
+    const icon = <WorkPriorityIcon priority={item.priority} />
+    if (item.remoteBoard || item.archivedAt || item.trashedAt) return icon
+    return <label className="work-card-picker work-card-priority" title={label}>
+      {icon}
+      <select value={item.priority} disabled={!!launching} aria-label={taskNumber(item) + ' ' + label}
+        onChange={(event) => {
+          const priority = event.target.value as WorkPriority
+          void perform(item, () => pocket.saveWorkItem({ id: item.id, workspaceId: item.workspaceId, priority }))
+        }}>
+        {Object.entries(priorities).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+      </select>
+    </label>
+  }
+
   function showCard(item: WorkItem) {
     const show = (field: keyof typeof cardFields) => !display.fields || display.fields.includes(field)
     const projectName = show('project') && !project && item.projectId ? projectMap.get(item.projectId)?.name : undefined
-    const owner = show('assignee') && (item.assignee ? ownerMap.get(item.assignee.id) || '成员' : item.workerRole)
+    const owner = show('assignee') && (item.assignee ? ownerMap.get(item.assignee.id) || '成员' : item.workerRole || '默认 Codex')
     const overdue = item.dueAt && item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled'
     const lane = boardLane(item, blocked(item))
     return <article key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)} data-insert={insert?.id === item.id ? (insert.after ? 'after' : 'before') : undefined}
       onContextMenu={(event) => showMenu(item, event, event.currentTarget.querySelector<HTMLButtonElement>('.work-actions-trigger') || event.currentTarget)}
       className={'work-card' + (draggingId === item.id ? ' is-dragging' : '')} draggable={!display.group && !bulkMode && !(item.status === 'running' && (item.runId || item.workflowRunId))}
       onDragStart={(event) => {
+        if (event.target instanceof Element && event.target.closest('.work-card-picker')) {
+          event.preventDefault()
+          return
+        }
         event.dataTransfer.setData(itemMime, item.id)
         event.dataTransfer.effectAllowed = 'move'
         setDraggingId(item.id)
@@ -734,20 +806,22 @@ export function WorkHub({
         setInsert((previous) => previous?.id === item.id && previous.after === after ? previous : { id: item.id, after })
       }} onDrop={(event) => drop(event, lane, item.id, insert?.id === item.id ? insert.after : false)}>
       {selectionButton(item)}
-      <button type="button" className="work-card-main" title={item.sessionId ? '双击打开执行会话' : undefined}
-        onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
-        <span className="work-card-meta"><span className="work-card-id">{show('priority') && <WorkPriorityIcon priority={item.priority} />}{taskNumber(item)}</span>
+      <button type="button" className="work-card-open" aria-label={taskNumber(item) + ' ' + item.title}
+        title={item.sessionId ? '双击打开执行会话' : undefined}
+        onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)} />
+      <div className="work-card-main">
+        <span className="work-card-meta"><span className="work-card-id">{show('priority') && cardPriority(item)}{taskNumber(item)}</span>
           <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} inLane />
         </span>
         <strong>{item.title}</strong>
         {(projectName || owner || show('due') && item.dueAt || show('labels') && item.labels.length > 0) &&
           <span className="work-card-footer">
             {projectName && <span className="work-card-context" title={projectName}><Folder size={11} /><span>{projectName}</span></span>}
-            {owner && <span className="work-card-context" title={owner}>{assigneeIcon(item, 16)}<span>{owner}</span></span>}
+            {owner && cardAssignee(item, owner)}
             {show('due') && !!item.dueAt && <span className={overdue ? 'work-overdue' : undefined}><CalendarDays size={11} />{workDate(item.dueAt)}</span>}
             {show('labels') && item.labels.slice(0, 2).map((label) => <span key={label} className="work-card-tag" title={label}>{label}</span>)}
           </span>}
-      </button>
+      </div>
       {item.sessionId && <button type="button" className="icon-button work-card-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
         onClick={() => openTaskThread(item)}><ArrowUpRight size={15} /></button>}
       {menuButton(item, 'work-card-menu')}
@@ -877,30 +951,40 @@ export function WorkHub({
     {shareBoard && <BoardShare project={shareBoard} hosts={hosts} close={() => setShareBoard(undefined)} />}
     {!sidebarHidden && <aside className="work-sidebar" aria-label="工作侧栏">
       <header><h2>工作</h2><button className="icon-button" aria-label="新建任务" title="新建任务" onClick={() => createTask()}><Plus size={17} /></button></header>
-      {inbox && <MiniWorkInbox inbox={inbox} selected={showingInbox} onShow={() => changeView('inbox')} onOpen={openInboxTarget} />}
-      <nav aria-label="任务视图">
-        {views.map(({ id, title, icon: Icon }) => <button key={id} className={selectedView === id && !activeSavedView ? 'selected' : ''} onClick={() => changeView(id)}>
-          <Icon size={16} />{title}{(id === 'running' || id === 'review') && !!items.filter((item) => item.status === id).length &&
-            <small>{items.filter((item) => item.status === id).length}</small>}
-          {id === 'trash' && trash.length > 0 && <small>{trash.length}</small>}
-          {id === 'archive' && archived.length > 0 && <small>{archived.length}</small>}
-        </button>)}
-      </nav>
-      {!!savedViews.length && <><div className="work-project-heading"><h3>已保存视图</h3></div>
-        <nav aria-label="已保存视图">{savedViews.map((row) => <button key={row.id} className={activeSavedView === row.id ? 'selected' : ''} onClick={() => applySaved(row)}><Bookmark size={15} /><span>{row.name}</span></button>)}</nav></>}
-      <div className="work-project-heading"><h3>项目</h3><button className="icon-button" aria-label="新建项目" onClick={createProject}><Plus size={15} /></button></div>
-      <nav aria-label="项目列表">
-        {groupedProjects(projects).map(([group, members]) => <details key={group} open={group !== '已归档' || members.some(({ id }) => id === project?.id)}><summary className="work-project-group-title">{group}</summary>{members.map((row) => <button key={row.id} className={project?.id === row.id && !activeSavedView ? 'selected' : ''} onClick={() => changeView('project:' + row.id)}>
-          <Folder size={16} style={{ color: row.color }} /><span>{row.name}</span>
-        </button>)}</details>)}
-        <button onClick={createProject}><Plus size={15} />新建项目</button>
-      </nav>
+      {inbox && <MiniWorkInbox inbox={inbox} selected={showingInbox} expanded={sidebarSections.inbox !== false}
+        onExpanded={(expanded) => expandSidebar('inbox', expanded)} onShow={showInbox} onOpen={openInboxTarget} />}
+      <WorkSidebarSection label="任务视图" expanded={sidebarSections.views !== false} onExpanded={(expanded) => expandSidebar('views', expanded)}>
+        <nav aria-label="任务视图">
+          {views.map(({ id, title, icon: Icon }) => <button key={id} className={selectedView === id && !activeSavedView ? 'selected' : ''} onClick={() => changeView(id)}>
+            <Icon size={16} />{title}{(id === 'running' || id === 'review') && !!items.filter((item) => item.status === id).length &&
+              <small>{items.filter((item) => item.status === id).length}</small>}
+            {id === 'trash' && trash.length > 0 && <small>{trash.length}</small>}
+            {id === 'archive' && archived.length > 0 && <small>{archived.length}</small>}
+          </button>)}
+        </nav>
+      </WorkSidebarSection>
+      {!!savedViews.length && <WorkSidebarSection label="已保存视图" expanded={sidebarSections.saved !== false} onExpanded={(expanded) => expandSidebar('saved', expanded)}>
+        <nav aria-label="已保存视图">{savedViews.map((row) => <button key={row.id} className={activeSavedView === row.id ? 'selected' : ''} onClick={() => applySaved(row)}><Bookmark size={15} /><span>{row.name}</span></button>)}</nav>
+      </WorkSidebarSection>}
+      <WorkSidebarSection label="项目" expanded={sidebarSections.projects !== false} onExpanded={(expanded) => expandSidebar('projects', expanded)}
+        action={<button type="button" className="icon-button" title="新建项目" aria-label="新建项目" onClick={createProject}><Plus size={15} /></button>}>
+        <nav aria-label="项目列表">
+          {groupedProjects(projects).map(([group, members]) => <details key={group} open={group !== '已归档' || members.some(({ id }) => id === project?.id)}><summary className="work-project-group-title">{group}</summary>
+            {members.map((row) => <div className="work-sidebar-project" key={row.id}>
+              <button type="button" className={project?.id === row.id && !activeSavedView ? 'selected' : ''} onClick={() => changeView('project:' + row.id)}>
+                <Folder size={16} style={{ color: row.color }} /><span>{row.name}</span>
+              </button>
+              {!row.archivedAt && <button type="button" className="icon-button work-sidebar-project-add" title={'在 ' + row.name + ' 新建任务'}
+                aria-label={'在 ' + row.name + ' 新建任务'} onClick={() => onCreateTask('queued', row)}><Plus size={14} /></button>}
+            </div>)}</details>)}
+        </nav>
+      </WorkSidebarSection>
     </aside>}
     <section className="work-content" aria-label={title}>
       <header className="work-header">
         <div><h1>{title}</h1>{project && (project.goal || project.description) && <p>{project.goal || project.description}</p>}</div>
         <div className="work-header-actions">
-          {sidebarHidden && inbox && !showingInbox && <button className="button secondary compact" onClick={() => changeView('inbox')}><Inbox size={15} />待处理箱{!!inbox.unreadCount && ` ${inbox.unreadCount}`}</button>}
+          {sidebarHidden && inbox && !showingInbox && <button className="button secondary compact" onClick={() => showInbox()}><Inbox size={15} />待处理箱{!!inbox.unreadCount && ` ${inbox.unreadCount}`}</button>}
           {overview ? <>
             <button className="button secondary compact" onClick={() => setShowStageDirectory(true)}><Columns3 size={15} />阶段目录</button>
             <button className="button secondary compact" onClick={createProject}><Folder size={15} />新建项目</button>
@@ -1023,7 +1107,7 @@ export function WorkHub({
         {bulkReceipts.rows.some(({ ok }) => !ok) && <button className="button secondary compact" disabled={bulkRunning} onClick={() => void applyBulk(bulkReceipts.rows.filter(({ ok }) => !ok).map(({ id }) => id), bulkReceipts.action, bulkReceipts.value)}>重试失败项</button>}
         <button className="button secondary compact" onClick={() => setBulkReceipts(undefined)}>关闭回执</button>
       </details>}
-      {showingInbox && inbox ? <WorkInbox inbox={inbox} onOpen={openInboxTarget} /> : overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
+      {showingInbox && inbox ? <WorkInbox key={inboxShowAll ? 'all' : 'unread'} inbox={inbox} all={inboxShowAll} onOpen={openInboxTarget} /> : overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
         onProject={(id) => changeView('project:' + id)} onTask={showDetail} onReveal={revealProject} onExport={exportProject}
         onCreateProject={createProject} onDrill={drillProject} owners={ownerMap} agents={agentMap} /> : activityShowing ? <ProjectActivity items={[...items, ...archived]} projectId={project.id} open={showDetail} statuses={statuses} />
       : !shelf && format === 'table' ? <WorkInspectorTable rows={rows} assignees={[...assigneeOptions, ...team.members.filter(({ workspaceId }) => workspaceId === scope.id).map((row) => ({ ...row, kind: 'member' as const }))]} number={taskNumber} change={change} open={showDetail}

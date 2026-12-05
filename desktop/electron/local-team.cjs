@@ -1,4 +1,5 @@
-const { randomUUID } = require('node:crypto')
+const { randomUUID, randomInt } = require('node:crypto')
+const avatarDefaults = require('./agent-avatar-defaults.json')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -18,6 +19,23 @@ function label(value, length = 120) {
 function identifier(value) {
   if (typeof value !== 'string' || !safeId.test(value)) throw new Error('标识格式无效。')
   return value
+}
+
+function agentIcon(record, prior) {
+  const value = record.icon ?? (prior && (prior.icon || 'auto:classic'))
+  const prefix = 'data:image/webp;base64,'
+  if (typeof value === 'string' && value.startsWith('data:')) {
+    if (value.startsWith(prefix) && value.length <= prefix.length + 4 * Math.ceil(32768 / 3)) {
+      const image = Buffer.from(value.slice(prefix.length), 'base64')
+      if (image.length >= 20 && image.length <= 32768 && image.toString('ascii', 0, 4) === 'RIFF' &&
+          image.toString('ascii', 8, 12) === 'WEBP' && image.readUInt32LE(4) + 8 === image.length) {
+        return prefix + image.toString('base64')
+      }
+    }
+    throw new Error('头像图片无效，请重新选择。')
+  }
+  const icon = label(value, 40)
+  return icon && icon !== 'auto:v2' ? icon : 'emoji:' + avatarDefaults[randomInt(avatarDefaults.length)]
 }
 
 function skillReferences(value, host) {
@@ -43,7 +61,8 @@ function agentEnvironment(value) {
 
 function publicTeamSnapshot(state) {
   return { ...state, agents: state.agents.map(({ environment, ...agent }) => ({
-    ...agent, ...(environment?.length ? { environmentNames: environment.map(({ name }) => name) } : {}),
+    ...agent, icon: agent.icon || 'auto:classic',
+    ...(environment?.length ? { environmentNames: environment.map(({ name }) => name) } : {}),
   })) }
 }
 
@@ -237,7 +256,8 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           const environment = Object.hasOwn(record, 'environment') ? agentEnvironment(record.environment) : prior?.environment
           const environmentRevision = JSON.stringify(environment || []) === JSON.stringify(prior?.environment || [])
             ? prior?.environmentRevision : randomUUID()
-          result = { ...base, description, hostId, directory, icon: label(record.icon ?? prior?.icon, 40) || undefined, role: label(record.role), instructions: label(record.instructions, 30000),
+          const icon = agentIcon(record, prior)
+          result = { ...base, description, hostId, directory, icon, role: label(record.role), instructions: label(record.instructions, 30000),
             model: label(record.model) || undefined, effort: label(record.effort, 40) || undefined, tier: label(record.tier, 40) || undefined,
             starters: starters.length ? starters : undefined, skills: skills.length ? skills : undefined, ownerId, projectId,
             environment, environmentRevision,

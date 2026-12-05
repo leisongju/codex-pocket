@@ -3,7 +3,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
-const { createLocalTeam } = require('./local-team.cjs')
+const { createLocalTeam, publicTeamSnapshot } = require('./local-team.cjs')
+const avatarDefaults = require('./agent-avatar-defaults.json')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
 const { createCodexRuntime } = require('../runtime/codex.cjs')
@@ -26,6 +27,27 @@ function fixture() {
   const remove = () => { team.shutdown(); fs.rmSync(root, { recursive: true, force: true }) }
   return { openTeam, openWork, host, team, workspace, remove }
 }
+
+test('assigned avatars survive reopening, renaming and editing a legacy Agent', (context) => {
+  const { team, openTeam, remove } = fixture()
+  context.after(remove)
+  const author = team.load().agents.find(({ id }) => id === 'author')
+  assert.ok(avatarDefaults.some(emoji => author.icon === 'emoji:' + emoji))
+  const { icon, ...record } = author
+  team.save({ kind: 'agent', record: { ...record, name: '改名' } })
+  const reopened = openTeam()
+  try {
+    assert.equal(reopened.load().agents.find(({ id }) => id === author.id).icon, icon)
+  } finally { reopened.shutdown() }
+  const image = 'data:image/webp;base64,UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA='
+  for (const custom of ['👩🏽‍💻', 'glyph:brain', image]) {
+    const updated = team.save({ kind: 'agent', record: { ...record, icon: custom } })
+    assert.equal(publicTeamSnapshot(updated).agents.find(({ id }) => id === author.id).icon, custom)
+  }
+  assert.throws(() => team.save({ kind: 'agent', record: { ...record, icon: 'data:image/webp;base64,broken' } }), /头像图片无效/)
+  assert.equal(team.load().agents.find(({ id }) => id === author.id).icon, image)
+  assert.equal(publicTeamSnapshot({ agents: [record] }).agents[0].icon, 'auto:classic')
+})
 
 test('Codex planning saves dependency-ordered Markdown cards without replacing the source or Agent chat', async (context) => {
   const { openWork, team, workspace, host, remove } = fixture()

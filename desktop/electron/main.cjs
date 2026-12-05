@@ -408,14 +408,24 @@ async function chooseImageAttachments(window) {
   return Promise.all(files.map(async (filename) => {
     const stat = await fs.stat(filename)
     if (stat.size > 32 * 1024 * 1024) throw new Error('图片过大，请选择小于 32 MB 的原图。')
-    let image = nativeImage.createFromPath(filename)
-    if (image.isEmpty()) throw new Error('无法读取图片 ' + path.basename(filename))
-    const { width, height } = image.getSize()
-    if (Math.max(width, height) > 2048) {
-      image = image.resize(width >= height ? { width: 2048 } : { height: 2048 })
-    }
-    return { name: path.basename(filename), source: 'data:image/jpeg;base64,' + image.toJPEG(86).toString('base64') }
+    return imageAttachment(nativeImage.createFromPath(filename), path.basename(filename))
   }))
+}
+
+function imageAttachment(image, name) {
+  if (image.isEmpty()) throw new Error('无法读取图片 ' + name)
+  const { width, height } = image.getSize()
+  if (Math.max(width, height) > 2048) {
+    image = image.resize(width >= height ? { width: 2048 } : { height: 2048 })
+  }
+  return { name, source: 'data:image/jpeg;base64,' + image.toJPEG(86).toString('base64') }
+}
+
+function importImageAttachment({ bytes, name }) {
+  if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 32 * 1024 * 1024)
+    throw new Error('请选择不超过 32 MB 的图片。')
+  return imageAttachment(nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)),
+    typeof name === 'string' && name.trim() ? path.basename(name).slice(0, 255) : '粘贴的图片')
 }
 
 async function downloadFile(args, window) {
@@ -727,6 +737,7 @@ function registerHandlers() {
     },
     'system:images': (_options, record) => chooseImages(record.window),
     'system:image-attachments': (_options, record) => chooseImageAttachments(record.window),
+    'system:import-image': importImageAttachment,
     'system:preview': previewFile,
     'system:save-file': (options, record) => downloadFile(options, record.window),
     'system:cancel-download': downloads.cancel,

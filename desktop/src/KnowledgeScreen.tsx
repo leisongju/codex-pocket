@@ -23,7 +23,25 @@ interface Props {
 }
 type Entry = KnowledgeCatalog['files'][number]
 interface Branch { name: string; files: Entry[]; children: Map<string, Branch> }
-const drafts = new Map<string, { text: string; revision: string }>()
+type KnowledgeDraft = { text: string; revision: string }
+const draftFallbacks = new Map<string, KnowledgeDraft | null>()
+const draftStorageKey = (key: string) => 'pocket.knowledge.draft.' + key
+
+function readDraft(key: string): KnowledgeDraft | undefined {
+  if (draftFallbacks.has(key)) return draftFallbacks.get(key) || undefined
+  try {
+    const value = JSON.parse(localStorage.getItem(draftStorageKey(key)) || 'null')
+    if (typeof value?.text === 'string' && typeof value.revision === 'string') return value
+  } catch { /* Storage can be unavailable or an old record malformed. */ }
+}
+
+function storeDraft(key: string, value?: KnowledgeDraft) {
+  try {
+    if (value) localStorage.setItem(draftStorageKey(key), JSON.stringify(value))
+    else localStorage.removeItem(draftStorageKey(key))
+    draftFallbacks.delete(key)
+  } catch { draftFallbacks.set(key, value || null) }
+}
 const emptyCatalog: KnowledgeCatalog = { files: [], truncated: false }
 
 function makeTree(entries: Entry[]) {
@@ -100,6 +118,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const [relative, setRelative] = useState('')
   const [doc, setDoc] = useState<KnowledgeDoc>()
   const [draft, setDraft] = useState('')
+  const [draftRevision, setDraftRevision] = useState<string>()
   const [mode, setMode] = useState<'read' | 'edit' | 'history'>('read')
   const [error, setError] = useState('')
   const [catalogError, setCatalogError] = useState('')
@@ -167,8 +186,11 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     void pocket.readKnowledge(documentPath).then((result) => {
       if (!current) return
       setDoc(result)
-      setDraft(drafts.get(draftKey)?.text ?? result.text)
-      if (drafts.has(draftKey)) setMode('edit')
+      const pending = readDraft(draftKey)
+      if (pending?.text === result.text) storeDraft(draftKey)
+      setDraft(pending?.text ?? result.text)
+      setDraftRevision(pending?.revision ?? result.revision)
+      if (pending && pending.text !== result.text) setMode('edit')
     }).catch((value) => { if (current) setError(errorText(value)) })
       .finally(() => { if (current) setLoading(false) })
     void pocket.listKnowledgeNotes(documentPath).then((value) => { if (current) setNotes(value) })
@@ -204,8 +226,9 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
 
   function edit(text: string) {
     setDraft(text)
-    if (text === doc?.text) drafts.delete(draftKey)
-    else if (doc) drafts.set(draftKey, { text, revision: drafts.get(draftKey)?.revision || doc.revision })
+    if (text === doc?.text) storeDraft(draftKey)
+    else if (doc) storeDraft(draftKey, { text, revision: draftRevision || doc.revision })
+    if (doc && text === doc.text) setDraftRevision(doc.revision)
   }
 
   async function save() {
@@ -213,9 +236,10 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     setSaving(true)
     setError('')
     try {
-      const result = await pocket.saveKnowledge({ ...documentPath, text: draft, revision: drafts.get(draftKey)?.revision || doc.revision })
+      const result = await pocket.saveKnowledge({ ...documentPath, text: draft, revision: draftRevision || doc.revision })
       setDoc(result)
-      drafts.delete(draftKey)
+      setDraftRevision(result.revision)
+      if (readDraft(draftKey)?.text === draft) storeDraft(draftKey)
       setMode('read')
     } catch (value) { setError(errorText(value)) }
     finally { setSaving(false) }
@@ -229,7 +253,9 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     try {
       const result = await pocket.readKnowledge(documentPath)
       setDoc(result)
-      setDraft(drafts.get(draftKey)?.text ?? result.text)
+      const pending = readDraft(draftKey)
+      setDraft(pending?.text ?? result.text)
+      setDraftRevision(pending?.revision ?? result.revision)
     } catch (value) { setError(errorText(value)) }
   }
 
@@ -251,7 +277,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   async function organize(file: string, target: string, action: 'move' | 'delete') {
     if (saving) return
     setError('')
-    if (drafts.has(JSON.stringify({ ...scope, relative: file }))) {
+    if (readDraft(JSON.stringify({ ...scope, relative: file }))) {
       setError('请先保存这份资料的草稿。')
       return
     }
@@ -362,16 +388,18 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
               onClick={() => { setMode(mode === 'history' ? 'read' : 'history'); setVersion(undefined) }}><History size={17} /></button>
             <button className="icon-button" title={mode === 'edit' ? '预览 Markdown' : '编辑 Markdown'} aria-label={mode === 'edit' ? '预览 Markdown' : '编辑 Markdown'}
               disabled={saving} onClick={() => setMode(mode === 'edit' ? 'read' : 'edit')}>{mode === 'edit' ? <BookOpen size={16} /> : <Pencil size={16} />}</button>
+            {changed && <small className="knowledge-draft-status" role="status">未保存</small>}
             <button className="button primary compact" disabled={!changed || saving} onClick={() => void save()}><Save size={14} />保存</button>
           </div>}
         </header>}
         {notice && <p className="knowledge-note" role="status">{notice}</p>}
         {error && <p className="knowledge-error" role="alert">{error}</p>}
-        {doc && changed && drafts.get(draftKey)?.revision !== doc.revision && <div className="knowledge-conflict">
+        {doc && changed && draftRevision !== doc.revision && <div className="knowledge-conflict">
           <p role="status">磁盘版本已更新，草稿仍在。可以对照两份内容后继续编辑。</p>
           <VersionDiff old={draft} current={doc.text} />
           <button className="button secondary compact" onClick={() => {
-            drafts.set(draftKey, { text: draft, revision: doc.revision })
+            storeDraft(draftKey, { text: draft, revision: doc.revision })
+            setDraftRevision(doc.revision)
             setError('')
             setMode('edit')
           }}>用草稿继续编辑</button>

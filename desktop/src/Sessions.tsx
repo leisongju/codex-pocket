@@ -4,9 +4,9 @@ import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import {
   ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, LoaderCircle,
-  ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, X, Zap,
+  ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
 } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
@@ -59,7 +59,8 @@ type DownloadState = Parameters<Parameters<typeof pocket.onDownload>[0]>[0]
 type Attachment = { name: string; source: string }
 type StoppedDraft = { id: string; text: string; attachments: Attachment[]; skills: SkillReference[]; references?: string[] }
 type SessionReference = { id: string; label: string; text: string }
-type ScrollPosition = { row?: string; offset: number; pages: number }
+type ScrollPosition = { row?: string; offset: number; pages: number; scrollTop?: number }
+const LIVE_END_TOLERANCE = 4
 
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
@@ -540,10 +541,7 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
       const value = code?.type === 'element' ? code.children.flatMap(child => child.type === 'text' ? [child.value] : []).join('') : ''
       const classNames = code?.type === 'element' && Array.isArray(code.properties.className) ? code.properties.className : []
       const language = classNames.find(item => typeof item === 'string' && item.startsWith('language-'))?.toString().slice('language-'.length)
-      return <div className="session-code">
-        <div className="session-code-label"><span>{language || '代码'}</span><CopyButton value={value} title="复制代码" /></div>
-        <pre tabIndex={0} aria-label={language ? `${language} 代码` : '代码'}><code className={language ? `language-${language}` : undefined}>{value}</code></pre>
-      </div>
+      return <ChatCodeBlock value={value} language={language} />
     },
   }), [canOpenFile])
 
@@ -551,6 +549,42 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
     rehypePlugins={[[rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
     urlTransform={(url, key) => key === 'href' && resolveKnowledgeHref(url) ? url : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
     components={components}>{text}</ReactMarkdown>
+}
+
+function ChatCodeBlock({ value, language }: { value: string; language?: string }) {
+  const [wrapped, setWrapped] = useState(true)
+  const block = useRef<HTMLPreElement>(null)
+  const [highlight, setHighlight] = useState<{ source: string; language: string; html: string }>()
+  useEffect(() => {
+    if (!language || /^(?:text|plain(?:text)?)$/i.test(language) || value.length > 48000 || !block.current) return
+    let active = true
+    let timer: number | undefined
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return
+      observer.disconnect()
+      timer = window.setTimeout(() => {
+        void import('highlight.js/lib/common').then(({ default: highlighter }) => {
+          if (active && highlighter.getLanguage(language)) {
+            const html = highlighter.highlight(value, { language, ignoreIllegals: true }).value
+            setHighlight({ source: value, language, html })
+          }
+        }).catch(() => { /* The original code remains readable. */ })
+      }, 150)
+    })
+    observer.observe(block.current)
+    return () => { active = false; observer.disconnect(); window.clearTimeout(timer) }
+  }, [value, language])
+  const html = highlight?.source === value && highlight.language === language ? highlight.html : undefined
+  return <div className="session-code">
+    <div className="session-code-label"><span>{language || '代码'}</span>
+      <button type="button" className="session-icon-button" aria-label="代码自动换行" aria-pressed={wrapped}
+        title={wrapped ? '按原始行宽显示' : '自动换行'} onClick={() => setWrapped(!wrapped)}><WrapText size={14} /></button>
+      <CopyButton value={value} title="复制代码" />
+    </div>
+    <pre ref={block} tabIndex={0} data-wrap={wrapped} aria-label={language ? `${language} 代码` : '代码'}>{html === undefined
+      ? <code className={language ? `language-${language}` : undefined}>{value}</code>
+      : <code className={`language-${language}`} dangerouslySetInnerHTML={{ __html: html }} />}</pre>
+  </div>
 }
 
 function CopyButton({ value, title }: { value: string; title: string }) {
@@ -586,10 +620,10 @@ function MessageImages({ images, openFile }: { images?: Image[]; openFile: (sour
   })}</div>
 }
 
-function ActivityCard({ message, openFile }: { message: Message; openFile: (path: string) => void }) {
+function ActivityCard({ message, openFile, rowId }: { message: Message; openFile: (path: string) => void; rowId?: string }) {
   const failed = isActivityError(message)
   const title = message.kind === 'error' ? '错误' : activityLabel(message.kind) + (failed ? '失败' : '')
-  return <article className={`session-activity-item ${failed ? 'session-activity-error' : ''}`}>
+  return <article className={`session-activity-item ${failed ? 'session-activity-error' : ''}`} data-session-row={rowId}>
     <header>
       {failed ? <CircleAlert size={14} /> : <Terminal size={13} />}
       <strong>{title}</strong>
@@ -603,10 +637,10 @@ function ActivityCard({ message, openFile }: { message: Message; openFile: (path
   </article>
 }
 
-function ActivityGroup({ messages, openFile }: { messages: Message[]; openFile: (path: string) => void }) {
+function ActivityGroup({ messages, openFile, rowId }: { messages: Message[]; openFile: (path: string) => void; rowId: string }) {
   const kinds = [...new Set(messages.map(message => activityLabel(message.kind)))]
   const failures = messages.filter(isActivityError).length
-  return <details className="session-activity">
+  return <details className="session-activity" data-session-row={rowId}>
     <summary>
       <ChevronRight size={13} />
       <Terminal size={13} />
@@ -711,6 +745,8 @@ function HostSessions({
   const [compacting, setCompacting] = useState<string>()
   const [drafts, setDrafts] = useState(() => readDrafts(scope))
   const [attachments, setAttachments] = useState<Record<string, Attachment[]>>(() => savedDraftInputs(scope).attachments || {})
+  const [importingImages, setImportingImages] = useState<Record<string, number>>({})
+  const [imageDrag, setImageDrag] = useState(false)
   const [draftSkills, setDraftSkills] = useState<Record<string, SkillReference[]>>(() =>
     savedDraftInputs(scope).skills || { new: agent?.skills || [] })
   const [skillOpen, setSkillOpen] = useState(false)
@@ -737,6 +773,7 @@ function HostSessions({
   const [catalogVersion, setCatalogVersion] = useState(0)
   const [runs, setRuns] = useState<Record<string, Run>>({})
   const [launching, setLaunching] = useState(false)
+  const submittingMessage = useRef(false)
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [queuePending, setQueuePending] = useState<string>()
   const [interruptTarget, setInterruptTarget] = useState<{ threadId: string; turnId: string; item: QueueItem }>()
@@ -744,7 +781,7 @@ function HostSessions({
   const [goalBusy, setGoalBusy] = useState(false)
   const [goalDirectory, setGoalDirectory] = useState('')
   const [menu, setMenu] = useState(false)
-  const [contextMenu, setContextMenu] = useState<{ thread: Thread; x: number; y: number } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ thread: Thread; x: number; y: number; trigger: HTMLButtonElement } | null>(null)
   const [threadTarget, setThreadTarget] = useState<Thread | null>(null)
   const [dialog, setDialog] = useState<'directory' | 'goal' | 'clear-goal' | 'rename' | 'delete' | 'image' | 'cache' | 'clear-queue' | null>(null)
   const [cacheUsage, setCacheUsage] = useState<{ current?: CacheUsage; all?: CacheUsage }>({})
@@ -759,9 +796,13 @@ function HostSessions({
   const [download, setDownload] = useState<DownloadState | null>(null)
   const [listOpen, setListOpen] = useState(defaultListOpen)
   const [atBottom, setAtBottom] = useState(() => !readStored<Record<string, ScrollPosition>>(scope, 'positions', {})[selectedId])
+  const followsLiveEnd = useRef(atBottom)
+  const lastTranscriptScroll = useRef({ top: 0, end: 0 })
+  const transcriptInputUntil = useRef(0)
   const [listView, setListView] = useState<CatalogView>('threads')
   const [dictation, setDictation] = useState<Dictation | null>(null)
   const transcript = useRef<HTMLDivElement>(null)
+  const transcriptInner = useRef<HTMLDivElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
   const listSearch = useRef<HTMLInputElement>(null)
   const listToggle = useRef<HTMLButtonElement>(null)
@@ -828,7 +869,7 @@ function HostSessions({
   const compactBusy = compacting === selectedId
   const canTune = canControl && !busy && !updatingSettings && !compactBusy
   const canCompact = !!selectedId && canTune
-  const canSubmit = !connectionError && thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
+  const canSubmit = !connectionError && !importingImages[draftKey] && thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
     (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length)
   const hasDraft = !!draft.trim() || !!images.length || !!skills.length || !!chosenReferences.length
   const offersQueue = !!selectedId && (busy || queueOnly)
@@ -923,9 +964,11 @@ function HostSessions({
         setArtifactCursor(previous => previous || result.nextCursor || undefined)
       }
       if (older) {
-        if (transcript.current && !olderAnchor.current) olderAnchor.current = captureHistoryAnchor(transcript.current)
+        if (transcript.current && !followsLiveEnd.current && !olderAnchor.current) {
+          olderAnchor.current = captureHistoryAnchor(transcript.current)
+        }
         olderLoaded.current = true
-        pagesLoaded.current += 1
+        if (!consumedCursors.current.has(older)) pagesLoaded.current += 1
         consumedCursors.current.add(older)
         const nextCursor = result.nextCursor
         setCursor(nextCursor && !consumedCursors.current.has(nextCursor) ? nextCursor : null)
@@ -1006,7 +1049,10 @@ function HostSessions({
     setQueue([])
     setContextMenu(null)
     setGoal(null)
-    setAtBottom(!pendingPosition.current)
+    followsLiveEnd.current = !pendingPosition.current
+    lastTranscriptScroll.current = { top: 0, end: 0 }
+    transcriptInputUntil.current = 0
+    setAtBottom(followsLiveEnd.current)
   }, [])
 
   useEffect(() => { if (openThreadId) select(openThreadId) }, [openThreadId, openRequestId, select])
@@ -1027,7 +1073,11 @@ function HostSessions({
     const dismiss = (event: PointerEvent) => {
       if (event.target instanceof Node && !contextMenuElement.current?.contains(event.target)) setContextMenu(null)
     }
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setContextMenu(null) }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      contextMenu.trigger.focus({ preventScroll: true })
+      setContextMenu(null)
+    }
     window.addEventListener('pointerdown', dismiss)
     window.addEventListener('keydown', escape)
     return () => {
@@ -1283,7 +1333,7 @@ function HostSessions({
     if (!anchor) return
     olderAnchor.current = null
     const { view, row } = anchor
-    if (view !== transcript.current) return
+    if (view !== transcript.current || followsLiveEnd.current) return
     if (row && view.contains(row)) {
       view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.offset
     } else {
@@ -1294,9 +1344,10 @@ function HostSessions({
   useLayoutEffect(() => {
     const saved = pendingPosition.current
     const view = transcript.current
-    if (!saved || !view || !view.clientHeight || historyBusy || !allMessages.length) return
+    if (!saved || !view || !view.clientHeight || historyBusy) return
+    if (!allMessages.length) return
     const row = [...view.querySelectorAll<HTMLElement>('[data-session-row]')].find((element) => element.dataset.sessionRow === saved.row)
-    if (!row && cursor && pagesLoaded.current < Math.min(40, saved.pages + 5)) {
+    if (saved.row && !row && cursor && pagesLoaded.current < Math.min(40, saved.pages + 5)) {
       if (automaticCursor.current === cursor) return
       automaticCursor.current = cursor
       void refreshHistory(selectedId, cursor)
@@ -1304,12 +1355,59 @@ function HostSessions({
     }
     pendingPosition.current = undefined
     if (row) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - saved.offset
-    else view.scrollTop = Math.min(saved.offset, view.scrollHeight)
+    else view.scrollTop = saved.scrollTop ?? saved.offset
   }, [allMessages, cursor, historyBusy, refreshHistory, selectedId])
 
-  useEffect(() => {
-    if (atBottom && !pendingPosition.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
-  }, [atBottom, allMessages.length, allMessages.at(-1)?.text, requests.length, selectedId])
+  useLayoutEffect(() => {
+    const view = transcript.current
+    const inner = transcriptInner.current
+    if (!view || !inner) return
+    const follow = () => {
+      if (followsLiveEnd.current && !pendingPosition.current && view.clientHeight) {
+        view.scrollTop = view.scrollHeight
+        lastTranscriptScroll.current = { top: view.scrollTop, end: view.scrollHeight - view.clientHeight }
+      }
+    }
+    follow()
+    // The scroll extent can change even when the same message is still last.
+    // Observe both the transcript and the viewport resized by the composer.
+    const observer = new ResizeObserver(follow)
+    observer.observe(inner)
+    observer.observe(view)
+    return () => observer.disconnect()
+  }, [selectedId])
+
+  function rememberTranscriptPosition(view: HTMLDivElement, bottom: boolean) {
+    if (!selectedId || selection.current !== selectedId || pendingPosition.current || !view.clientHeight) return
+    if (bottom && !readPositions.current[selectedId]) return
+    if (bottom) delete readPositions.current[selectedId]
+    else {
+      const { row, offset, scrollTop } = captureHistoryAnchor(view)
+      readPositions.current[selectedId] = {
+        row: row instanceof HTMLElement ? row.dataset.sessionRow : undefined,
+        offset,
+        scrollTop,
+        pages: pagesLoaded.current,
+      }
+    }
+    writePreference(scope, 'positions', JSON.stringify(readPositions.current))
+  }
+
+  function jumpToLatest() {
+    const view = transcript.current
+    if (!view) return
+    pendingPosition.current = undefined
+    olderAnchor.current = null
+    followsLiveEnd.current = true
+    setAtBottom(true)
+    view.scrollTop = view.scrollHeight
+    lastTranscriptScroll.current = { top: view.scrollTop, end: view.scrollHeight - view.clientHeight }
+    rememberTranscriptPosition(view, true)
+  }
+
+  function markTranscriptInput() {
+    transcriptInputUntil.current = performance.now() + 300
+  }
 
   function launchNew() {
     if (externalCatalog && onCatalogNew) { onCatalogNew(); return }
@@ -1331,14 +1429,15 @@ function HostSessions({
     if (overlayList) closeList()
   }
 
-  function showThreadActions(event: MouseEvent<HTMLButtonElement>, thread: Thread) {
-    event.preventDefault()
-    const bounds = event.currentTarget.getBoundingClientRect()
+  function showThreadActions(thread: Thread, trigger: HTMLButtonElement, point?: { x: number; y: number }) {
+    if (thread.access === 'queueOnly') return
+    const bounds = trigger.getBoundingClientRect()
     setMenu(false)
     setContextMenu({
       thread,
-      x: Math.max(8, Math.min(event.clientX || bounds.left, window.innerWidth - 168)),
-      y: Math.max(8, Math.min(event.clientY || bounds.bottom, window.innerHeight - 132)),
+      trigger,
+      x: Math.max(8, Math.min(point?.x ?? bounds.left, window.innerWidth - 168)),
+      y: Math.max(8, Math.min(point?.y ?? bounds.bottom, window.innerHeight - 132)),
     })
   }
 
@@ -1419,6 +1518,7 @@ function HostSessions({
 
   async function submit(event?: FormEvent, mode: 'queue' | 'steer' = 'queue', suggestedText?: string) {
     event?.preventDefault()
+    if (importingImages[draftKey] || submittingMessage.current) return
     const draftText = (suggestedText ?? draft).trim()
     const prompt = [draftText, ...chosenReferences.map(({ text }) => text)].filter(Boolean).join('\n\n')
     const command = /^\/([a-z][a-z\d-]*)(?:\s+([\s\S]*))?$/i.exec(draftText)
@@ -1452,12 +1552,18 @@ function HostSessions({
       return
     }
     if (!cwd && !selectedId) { openDialog('directory', directory); return }
+    submittingMessage.current = true
     setLaunching(true)
     setChatError('')
     const idOnStart = selection.current
     const promptItem: Message = { id: 'draft-' + crypto.randomUUID(), role: 'user', text: prompt,
       images: images.map(source => ({ source, kind: source.startsWith('data:') ? 'url' : 'local' })) }
     const clearSubmitted = () => {
+      const input = composer.current
+      if (idOnStart === selection.current && input?.getClientRects().length &&
+          (input.form?.contains(document.activeElement) || document.activeElement === document.body)) {
+        input.focus({ preventScroll: true })
+      }
       if (!suggestedText) setDrafts(old => ({ ...old, [draftKey]: old[draftKey] === draft ? '' : old[draftKey] || '' }))
       setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(item => !images.includes(item.source)) }))
       setReferenceIds(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter((id) => !chosenReferences.some((item) => item.id === id)) }))
@@ -1499,7 +1605,10 @@ function HostSessions({
       setAtBottom(true)
     } catch (error) {
       setChatError(errorText(error))
-    } finally { setLaunching(false) }
+    } finally {
+      submittingMessage.current = false
+      setLaunching(false)
+    }
   }
 
   function addAttachments(chosen: Attachment[]) {
@@ -1516,6 +1625,27 @@ function HostSessions({
         (await pocket.chooseImages()).map(source => ({ name: shortPath(source), source }))
       addAttachments(chosen)
     } catch (error) { setChatError(errorText(error)) }
+  }
+
+  async function importImages(files: File[]) {
+    if (!canControl || !files.length) return
+    const remaining = 6 - attached.length
+    const imported: Attachment[] = []
+    const problems: string[] = []
+    if (files.length > remaining) problems.push('每条消息最多附 6 张图片。')
+    setImportingImages(previous => ({ ...previous, [draftKey]: (previous[draftKey] || 0) + 1 }))
+    try {
+      for (const file of files.slice(0, remaining)) {
+        try {
+          if (file.size > 32 * 1024 * 1024) throw new Error(file.name + ' 超过 32 MB。')
+          imported.push(await pocket.importImageAttachment({ name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) }))
+        } catch (error) { problems.push(errorText(error)) }
+      }
+      addAttachments(imported)
+      if (selection.current === selectedId && problems.length) setChatError(problems.join(' '))
+    } finally {
+      setImportingImages(previous => ({ ...previous, [draftKey]: Math.max(0, previous[draftKey] - 1) }))
+    }
   }
 
   async function inspectFile(path: string, directory = cwd) {
@@ -1787,6 +1917,7 @@ function HostSessions({
     if (!cursor || !selectedId || historyBusy || olderLoading.current) return
     if (automatic && automaticCursor.current === cursor) return
     automaticCursor.current = cursor
+    followsLiveEnd.current = false
     setAtBottom(false)
     void refreshHistory(selectedId, cursor)
   }
@@ -1918,19 +2049,37 @@ function HostSessions({
               const catalogAgent = catalogAgents?.get(host.id + ':' + item.id)
               const actor = chatActor(item, catalogAgent)
               const snippet = [actor.identity !== 'Codex' ? actor.name : '', item.preview?.trim()].filter(Boolean).join(' · ')
-              return <button type="button" className={`session-thread session-inbox-row ${item.id === selectedId ? 'selected' : ''}`} title={item.title + ' · ' + actor.name} key={item.id}
-                aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)} onContextMenu={event => showThreadActions(event, item)}
-                draggable={externalCatalog} onDragStart={event => {
-                  event.dataTransfer.effectAllowed = 'copy'
-                  event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: host.id }))
-                }}>
-                <span className="session-inbox-avatar" aria-label={actor.name}>
-                  <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
-                  {isActive(item.status) && <span className="session-active-dot" aria-label="进行中" />}
-                </span>
-                <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
-                <time>{threadTime(item.updatedAt)}</time>
-              </button>
+              const hasActions = item.access !== 'queueOnly'
+              return <div className="session-catalog-row" key={item.id}>
+                <button type="button" className={`session-thread session-inbox-row ${item.id === selectedId ? 'selected' : ''}`} title={item.title + ' · ' + actor.name}
+                  aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)}
+                  onContextMenu={event => {
+                    if (!hasActions) return
+                    event.preventDefault()
+                    const point = (event.clientX || event.clientY) ? { x: event.clientX, y: event.clientY } : undefined
+                    showThreadActions(item, event.currentTarget, point)
+                  }}
+                  onKeyDown={event => {
+                    if (!hasActions || !(event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10')) return
+                    event.preventDefault()
+                    showThreadActions(item, event.currentTarget)
+                  }}
+                  draggable={externalCatalog} onDragStart={event => {
+                    event.dataTransfer.effectAllowed = 'copy'
+                    event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: host.id }))
+                  }}>
+                  <span className="session-inbox-avatar" aria-label={actor.name}>
+                    <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
+                    {isActive(item.status) && <span className="session-active-dot" aria-label="进行中" />}
+                  </span>
+                  <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
+                  <time>{threadTime(item.updatedAt)}</time>
+                </button>
+                {hasActions && <button type="button" className="session-icon-button session-catalog-actions"
+                  aria-label={item.title + ' · 会话操作'} title="会话操作" aria-haspopup="menu"
+                  aria-expanded={contextMenu?.thread.id === item.id}
+                  onClick={(event) => showThreadActions(item, event.currentTarget)}><Ellipsis size={15} /></button>}
+              </div>
             })}
           </>}
         {!threads.length && !catalogBusy && !catalogError && <p className="session-list-note">{query ? '未找到匹配会话' : '暂无会话'}</p>}
@@ -1952,6 +2101,11 @@ function HostSessions({
     {!externalCatalog && listOpen && listDivider}
     {contextMenu && createPortal(<div className="session-menu session-context-menu" role="menu" aria-label="会话操作" ref={contextMenuElement}
       onKeyDown={(event) => {
+        if (event.key === 'Tab') {
+          contextMenu.trigger.focus({ preventScroll: true })
+          setContextMenu(null)
+          return
+        }
         const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
         if (!step) return
         const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])')]
@@ -2012,29 +2166,39 @@ function HostSessions({
         {goal.status !== 'complete' && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => void changeGoal('complete')}>完成</button>}
         <button type="button" className="session-icon-button" aria-label="清除目标" title="清除目标" disabled={!canControl || goalBusy} onClick={() => openDialog('clear-goal', '')}><X size={13} /></button>
       </div>}
-      <div className="session-transcript" ref={transcript} tabIndex={0} aria-label="聊天记录"
+      <div key={selectedId} className="session-transcript" ref={transcript} tabIndex={0} aria-label="聊天记录"
+        data-follow-live-end={atBottom}
+        onPointerDownCapture={markTranscriptInput}
+        onTouchMoveCapture={markTranscriptInput}
         onScroll={event => {
           const view = event.currentTarget
+          if (pendingPosition.current || selection.current !== selectedId || !view.clientHeight) return
           if (view.scrollTop > 1) automaticCursor.current = null
-          const bottom = view.scrollHeight - view.scrollTop - view.clientHeight < 56
+          const end = view.scrollHeight - view.clientHeight
+          const previous = lastTranscriptScroll.current
+          const movedUp = view.scrollTop < previous.top - 1 &&
+            (Math.abs(end - previous.end) <= 1 || performance.now() < transcriptInputUntil.current)
+          lastTranscriptScroll.current = { top: view.scrollTop, end }
+          const nearEnd = end - view.scrollTop <= LIVE_END_TOLERANCE
+          // A resize can clamp scrollTop before the new height settles. Treat
+          // upward displacement during that shift as reading only after input.
+          const bottom = nearEnd || (followsLiveEnd.current && !movedUp)
+          followsLiveEnd.current = bottom
           setAtBottom(bottom)
-          if (!selectedId || pendingPosition.current || !view.clientHeight) return
-          const viewport = view.getBoundingClientRect()
-          const anchor = [...view.querySelectorAll<HTMLElement>('[data-session-row]')].find((row) => row.getBoundingClientRect().bottom > viewport.top)
-          if (bottom) delete readPositions.current[selectedId]
-          else readPositions.current[selectedId] = { row: anchor?.dataset.sessionRow, offset: anchor ? anchor.getBoundingClientRect().top - viewport.top : view.scrollTop, pages: pagesLoaded.current }
-          writePreference(scope, 'positions', JSON.stringify(readPositions.current))
+          rememberTranscriptPosition(view, bottom)
         }}
         onWheel={event => {
           if (event.ctrlKey || event.metaKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
+          markTranscriptInput()
           if (event.deltaY > 0) automaticCursor.current = null
           if (event.deltaY < 0 && event.currentTarget.scrollTop <= 1) loadEarlier(true)
         }}
         onKeyDown={event => {
+          if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) markTranscriptInput()
           if (event.target !== event.currentTarget || event.currentTarget.scrollTop > 1) return
           if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || event.key === ' ' && event.shiftKey) loadEarlier(true)
         }}>
-        <div className="session-transcript-inner">
+        <div className="session-transcript-inner" ref={transcriptInner}>
           {cursor && <button type="button" className="session-earlier" disabled={historyBusy} onClick={() => loadEarlier()}> {historyBusy ? '正在读取…' : '加载更早记录'}</button>}
           {!allMessages.length && !busy && (historyBusy
             ? <div className="session-empty"><LoaderCircle size={24} className="session-spin" /><p>正在读取会话</p></div>
@@ -2047,9 +2211,9 @@ function HostSessions({
             if (row.kind === 'turn') return <div className="session-turn-separator" key={row.id} data-session-row={row.id}>
               <span>{row.label}</span><TranscriptClock timestamp={row.time} label={row.label} />
             </div>
-            if (row.kind === 'activities') return <ActivityGroup key={row.id} messages={row.messages} openFile={path => void inspectFile(path)} />
+            if (row.kind === 'activities') return <ActivityGroup key={row.id} rowId={row.id} messages={row.messages} openFile={path => void inspectFile(path)} />
             const message = row.message
-            if (message.role === 'activity') return <ActivityCard key={row.id} message={message} openFile={path => void inspectFile(path)} />
+            if (message.role === 'activity') return <ActivityCard key={row.id} rowId={row.id} message={message} openFile={path => void inspectFile(path)} />
             const user = message.role === 'user'
             const streaming = streamingIds.has(message.id) && !message.completedAt
             return <article className={`session-message session-message-${message.role}`} key={message.id} data-session-row={row.id}>
@@ -2083,7 +2247,7 @@ function HostSessions({
           {latestRunError && <button className="session-inline-link" type="button" onClick={() => { if (errorRow.current) { errorRow.current.open = true; errorRow.current.scrollIntoView({ block: 'nearest' }) } }}>查看执行错误</button>}
         </div>
       </div>
-      {!atBottom && allMessages.length > 0 && <button type="button" className="session-to-bottom" title="回到最新消息" aria-label="回到最新消息" onClick={() => setAtBottom(true)}><ArrowDown size={16} /></button>}
+      {!atBottom && allMessages.length > 0 && <button type="button" className="session-to-bottom" title="回到最新消息" aria-label="回到最新消息" onClick={jumpToLatest}><ArrowDown size={16} /></button>}
       <div className="session-composer-area">
         {selectedId && wakes?.(selectedId, cwd)}
         {(hasCachedHistory || connectionError || offersQueue) && <div className="session-connection-state" role="status">
@@ -2147,7 +2311,28 @@ function HostSessions({
             {dictation.state === 'review' && <button type="button" className="session-primary" disabled={!dictation.text.trim()} onClick={() => endVoice(true)}>加入草稿</button>}
           </div>
         </div>}
-        <form className="session-composer" onSubmit={event => void submit(event)}>
+        <form className="session-composer" data-image-drop={imageDrag || undefined} onSubmit={event => void submit(event)}
+          onDragOver={event => {
+            if (!event.dataTransfer.types.includes('Files')) return
+            event.preventDefault()
+            event.stopPropagation()
+            event.dataTransfer.dropEffect = canControl ? 'copy' : 'none'
+            setImageDrag(canControl)
+          }}
+          onDragLeave={event => {
+            if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setImageDrag(false)
+          }}
+          onDrop={event => {
+            if (!event.dataTransfer.types.includes('Files')) return
+            event.preventDefault()
+            event.stopPropagation()
+            setImageDrag(false)
+            if (!canControl) return
+            const files = Array.from(event.dataTransfer.files).filter(file => file.type.startsWith('image/'))
+            if (!files.length) { setChatError('请拖入图片文件。'); return }
+            composer.current?.focus({ preventScroll: true })
+            void importImages(files)
+          }}>
           {!selectedId && !!agent?.starters?.length && <div className="session-agent-starters" aria-label="会话开场白">
             {agent.starters.map((starter) => <button className="session-quiet" type="button" key={starter.label}
               title={starter.prompt} onClick={() => { setDraft([draft, starter.prompt].filter(Boolean).join('\n\n')); composer.current?.focus() }}>{starter.label}</button>)}
@@ -2159,15 +2344,23 @@ function HostSessions({
           {!!skills.length && <div className="session-attachments">{skills.map((skill) => <span key={skill.path} title={skill.path}>
             <FileText size={13} /> {skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
               onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => item.path !== skill.path) }))}><X size={13} /></button></span>)}</div>}
+          {!!importingImages[draftKey] && <div className="session-attachments" role="status">正在准备图片…</div>}
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          <textarea aria-label="消息" ref={composer} rows={2} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : '给 ' + replyActor.name + ' 发消息…'}
+          <textarea aria-label="消息" ref={composer} rows={1} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
+            onPaste={event => {
+              if (!canControl) return
+              const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'))
+              if (!files.length) return
+              if (!event.clipboardData.getData('text/plain')) event.preventDefault()
+              void importImages(files)
+            }}
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
+              if (event.key === 'Enter' && !event.shiftKey && !event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); void submit() }
             }} />
-          <KnowledgeMention value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />
+          <KnowledgeMention key={draftKey} value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />
           <div className="session-composer-controls">
             <button type="button" className="session-icon-button session-tools-trigger" title="附件与更多操作"
               aria-label="附件与更多操作" popoverTarget={composerToolsId}><Plus size={18} /></button>

@@ -1,10 +1,12 @@
 import { Atom, Bot, Box, CodeXml, Cpu, FlaskConical, ScanFace, Sparkles, Telescope, Terminal, Waypoints, Workflow } from 'lucide-react'
 import type { NativeAgent } from './nativeAgents'
+import { glyphAvatarValues, glyphForAvatar } from './avatarCatalog'
 import './AgentAvatar.css'
 
 export type AgentIdentity = { identity: string; icon?: string }
 
-const glyphs = [Bot, ScanFace, CodeXml, Cpu, Atom, Sparkles, FlaskConical, Terminal, Box, Telescope, Workflow, Waypoints]
+// The original order keeps previously saved automatic avatars recognizable.
+const classicGlyphs = [Bot, ScanFace, CodeXml, Cpu, Atom, Sparkles, FlaskConical, Terminal, Box, Telescope, Workflow, Waypoints]
 const hues = [255, 175, 285, 38, 218, 332, 152, 55, 198, 310, 89, 12]
 
 export function AgentAvatar({ identity, icon, size = 24 }: AgentIdentity & { size?: number }) {
@@ -13,9 +15,19 @@ export function AgentAvatar({ identity, icon, size = 24 }: AgentIdentity & { siz
     hash = (Math.imul(hash, 31) + (character.codePointAt(0) ?? 0)) >>> 0
   }
   const isDefault = identity === 'Codex'
-  const Glyph = isDefault ? Bot : glyphs[hash % glyphs.length]
-  const hue = hues[Math.floor(hash / glyphs.length) % hues.length]
-  const customIcon = icon?.trim().replace(/^emoji:/, '').trim()
+  const trimmedIcon = icon?.trim()
+  if (trimmedIcon?.startsWith('data:image/webp;base64,')) {
+    return <span className="agent-avatar" aria-hidden="true" style={{ width: size, height: size }}>
+      <img src={trimmedIcon} alt="" draggable={false} />
+    </span>
+  }
+  const classic = trimmedIcon === 'auto:classic'
+  const automaticGlyph = classic ? classicGlyphs[hash % classicGlyphs.length] : glyphForAvatar(glyphAvatarValues[hash % glyphAvatarValues.length])
+  const Glyph = glyphForAvatar(trimmedIcon) ?? (isDefault ? Bot : automaticGlyph ?? Bot)
+  const automatic = !trimmedIcon || classic || trimmedIcon === 'auto:v2'
+  const paletteSize = automatic && !classic ? glyphAvatarValues.length : classicGlyphs.length
+  const hue = hues[Math.floor(hash / paletteSize) % hues.length]
+  const customIcon = automatic || trimmedIcon.startsWith('glyph:') ? undefined : trimmedIcon.replace(/^emoji:/, '').trim()
 
   return <span className="agent-avatar" aria-hidden="true"
     style={{ width: size, height: size, fontSize: size * .63, color: isDefault ? 'var(--muted)' : `light-dark(oklch(.44 .12 ${hue}), oklch(.82 .11 ${hue}))` }}>

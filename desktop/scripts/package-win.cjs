@@ -29,6 +29,7 @@ async function main() {
       name: 'Codex Pocket',
       platform: 'win32',
       arch: values.arch,
+      tmpdir: temporary,
       out: path.resolve(__dirname, '../release'),
       overwrite: true,
       asar: true,
@@ -37,6 +38,7 @@ async function main() {
         /\.test\.cjs$/, /^\/electron\/(icon\.icns|voice-helper|mac-voice-info\.plist)$/],
       electronZipDir: values['electron-zip-dir'],
     })
+    if (!packages.length) throw new Error('Windows packaging did not produce an application.')
     packages.forEach((directory) => console.log(directory))
   } finally {
     await rm(temporary, { recursive: true, force: true })

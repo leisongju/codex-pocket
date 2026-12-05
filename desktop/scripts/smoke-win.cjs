@@ -251,6 +251,23 @@ async function main() {
     }
     await browser.evaluate(`document.querySelector('.rail-button[aria-label="会话"]').click()`)
     await until(() => browser.evaluate('Boolean(document.querySelector(".editor-tab-strip"))'), 'The conversation workspace did not reopen.')
+    await browser.evaluate(`document.querySelector('.editor-group-actions button[aria-label="新建标签页"]').click()`)
+    const composer = `Array.from(document.querySelectorAll('.session-composer textarea')).find(input => input.getClientRects().length)`
+    const oneLine = await until(() => browser.evaluate(`(() => {
+      const input = ${composer}
+      if (!input) return 0
+      input.focus()
+      return input.clientHeight
+    })()`), 'The new chat did not show its composer.')
+    await browser.request('Input.insertText', { text: Array(60).fill('Multiline Windows draft').join('\n') })
+    await until(() => browser.evaluate(`(() => {
+      const input = ${composer}
+      return input.clientHeight > ${oneLine} && input.scrollHeight > input.clientHeight &&
+        input.closest('form').offsetHeight <= input.closest('.session-main').clientHeight / 2 + 1
+    })()`), 'A long draft should grow the composer and then scroll inside it.')
+    await browser.evaluate(`(${composer}).select()`)
+    await browser.request('Input.insertText', { text: 'Short draft' })
+    await until(() => browser.evaluate(`(${composer}).clientHeight === ${oneLine}`), 'Removing lines should shrink the composer.')
 
     const projectId = 'windows-smoke-project'
     await browser.evaluate(`window.pocket.saveTeamRecord({

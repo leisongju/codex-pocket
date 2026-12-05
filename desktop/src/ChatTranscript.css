@@ -144,6 +144,18 @@
   outline: 1px solid var(--session-accent);
   outline-offset: -1px;
 }
+.session-code pre[data-wrap="true"] { white-space: pre-wrap; overflow-wrap: anywhere; }
+.session-code-label > span { flex: 1; }
+.session-code-label > button { opacity: 0; }
+.session-code :is(.hljs-comment, .hljs-quote) { color: var(--session-muted); font-style: italic; }
+.session-code :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta) { color: light-dark(#764694, #cba6de); }
+.session-code :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: light-dark(#216e58, #a1d5bb); }
+.session-code :is(.hljs-number, .hljs-literal, .hljs-symbol, .hljs-variable) { color: light-dark(#965125, #ecc29b); }
+.session-code :is(.hljs-title, .hljs-built_in, .hljs-attr, .hljs-type) { color: light-dark(#315e98, #a2c7ed); }
+.session-code:is(:hover, :focus-within) .session-code-label > button { opacity: 1; }
+@media (hover: none) {
+  .session-code-label > button { opacity: 1; }
+}
 
 .session-message-actions {
   display: flex;

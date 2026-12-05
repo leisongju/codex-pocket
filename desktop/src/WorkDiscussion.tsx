@@ -124,7 +124,8 @@ export function WorkDiscussion({ item, notify, onConvert, quotedPassage }: Feedb
     }}>
       {!!reference && !editing && <div className="work-detail-actions"><blockquote>{reference.quote}</blockquote><button className="button secondary compact" type="button" onClick={() => setReference(undefined)}>清除引用</button></div>}
       <textarea ref={editor} aria-label={editing ? '编辑留言内容' : '任务留言'} rows={2} maxLength={12000} placeholder="给下一位接手的 Agent 留言…" value={text} onChange={(event) => setText(event.target.value)} />
-      <KnowledgeMention value={text} change={setText} projectId={item.projectId} workspaceId={item.workspaceId} hostId={item.hostId} directory={item.directory} />
+      <KnowledgeMention key={JSON.stringify([item.id, editing?.id])} value={text} change={setText}
+        projectId={item.projectId} workspaceId={item.workspaceId} hostId={item.hostId} directory={item.directory} />
       <VoiceInput label="听写任务留言" onAppend={(value) => setText((previous) => [previous, value].filter(Boolean).join(' ').slice(0, 12000))} />
       <div className="work-detail-actions"><button type="submit" className="button secondary compact" disabled={busy || !text.trim()}>{editing ? '保存修改' : '发表留言'}</button>
         {editing && <button type="button" className="button secondary compact" disabled={busy} onClick={reset}>取消</button>}

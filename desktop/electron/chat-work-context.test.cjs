@@ -1,6 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { currentExecutionChat, originatingChat, linkedWork, taskChatChoices, followUpContext } = require('../dist/chat-work-context.cjs')
+const { currentExecutionChat, originatingChat, linkedWork, taskChatChoices, defaultTaskChatTarget, followUpContext } = require('../dist/chat-work-context.cjs')
 
 const team = { workspaces: [{ id:'design',taskPrefix:'DG' }], agents: [{ id:'pat', name:'交付复核员', workspaceId:'design' }], squads:[], members:[], projects:[] }
 const card = { workspaceId:'design', id:'b', title:'复核清单', number:2, status:'review', hostId:'ssh', updatedAt:1,
@@ -63,4 +63,21 @@ test('send targets include only current executions and use their recorded host',
   assert.deepEqual(taskChatChoices(work, team, 'design', 'ssh', 'worker').map(({ id, label }) => [id,label]), [['b','DG-2'],['shared','DG-5']])
   assert.deepEqual(taskChatChoices(work, team, 'design', 'local', 'worker').map(({ id }) => id), ['other-host'])
   assert.equal(followUpContext(work, team, 'design', 'ssh', 'worker', 'detached'), '')
+})
+
+test('the default follows live task status and never guesses between two tasks awaiting input', () => {
+  const choices = (...items) => taskChatChoices({ items }, team, 'design', 'ssh', 'worker')
+  const completed = { ...card, status: 'done' }
+  const blocked = { ...card, id: 'blocked', status: 'blocked' }
+  const running = { ...card, status: 'running' }
+  assert.equal(defaultTaskChatTarget(choices(card)), card.id)
+  assert.equal(defaultTaskChatTarget(choices(blocked)), blocked.id)
+  assert.equal(defaultTaskChatTarget(choices(completed), card.id), undefined)
+  assert.equal(defaultTaskChatTarget(choices(completed)), undefined)
+  assert.equal(defaultTaskChatTarget(choices(completed, blocked), card.id), undefined)
+  assert.equal(defaultTaskChatTarget(choices(completed, blocked)), blocked.id)
+  assert.equal(defaultTaskChatTarget(choices(card, blocked)), undefined)
+  assert.equal(defaultTaskChatTarget(choices(card, blocked), blocked.id), blocked.id)
+  assert.equal(defaultTaskChatTarget(choices(running), card.id), card.id)
+  assert.equal(defaultTaskChatTarget([], card.id), card.id)
 })

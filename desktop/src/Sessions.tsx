@@ -3,7 +3,7 @@ import { openKnowledgeEvent, resolveKnowledgeHref } from './knowledgeReference'
 import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import { ChatActivitySpinner, chatActivityKey, type ActivitySnapshot, type ChatActivity } from './ChatActivity'
-import type { ChatEvidence, TaskChatChoice } from './collaborationLinks'
+import { defaultTaskChatTarget, type ChatEvidence, type TaskChatChoice } from './collaborationLinks'
 import {
   ArrowDown, ArrowLeft, ArrowUp, CornerDownRight, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, ListOrdered, LoaderCircle, Maximize2,
@@ -1172,11 +1172,12 @@ function HostSessions({
   const selectedActivity = selectedId ? chatActivity?.get(chatActivityKey(alias, selectedId)) : undefined
   const showRunning = selectedActivity ?? (externalActive || !!running?.turnId)
   const queueOnly = thread?.access === 'queueOnly'
-  const defaultWorkId = selectedId && selectedId === openThreadId ? workContext?.executionWorkId : undefined
-  const workTargetKey = JSON.stringify([selectedId, openRequestId, defaultWorkId])
+  const requestedWorkId = selectedId && selectedId === openThreadId ? workContext?.executionWorkId : undefined
+  const workTargetKey = JSON.stringify([selectedId, openRequestId, requestedWorkId])
   const [workTarget, setWorkTarget] = useState<{ key: string; id?: string }>()
-  const workTargetId = workTarget?.key === workTargetKey ? workTarget.id : defaultWorkId
   const taskTargets = useMemo(() => selectedId ? taskChatChoices?.(selectedId) || [] : [], [selectedId, taskChatChoices])
+  const defaultWorkId = workContext && !queueOnly ? defaultTaskChatTarget(taskTargets, requestedWorkId) : undefined
+  const workTargetId = workTarget?.key === workTargetKey ? workTarget.id : defaultWorkId
   const targetTask = taskTargets.find(task => task.id === workTargetId)
   const workTargetError = workTargetId && (!targetTask ? '原任务已换绑会话。' : queueOnly ? '此连接暂不能跟踪任务执行。' : undefined)
   const canControl = !historyError && thread?.canAcceptDirectInput !== false && !queueOnly

@@ -2,9 +2,9 @@ const clamp = (value, low, high) => Math.max(low, Math.min(value, high))
 export const defaultImageView = Object.freeze({ mode: 'fit', scale: 1, x: .5, y: .5, rotation: 0 })
 
 function panCenter(position, imageSize, viewportSize) {
-  const edge = Math.abs(imageSize - viewportSize) / 2
-  // Tightly fitted images still need room to move along both axes.
-  const travel = Math.max(edge, Math.min(imageSize, viewportSize) / 4) / imageSize
+  // A small overlap leaves a grip even when most of the image is off screen.
+  const grip = Math.min(24, imageSize / 2, viewportSize / 2)
+  const travel = ((viewportSize + imageSize) / 2 - grip) / imageSize
   return clamp(position, .5 - travel, .5 + travel)
 }
 
@@ -209,7 +209,7 @@ export function makeImageViewport(element, picture, { onChange, onFocus, onSelec
     event.stopPropagation()
     onFocus?.()
     const now = snapshot()
-    update({ x: clamp(now.x + delta[0], 0, 1), y: clamp(now.y + delta[1], 0, 1) })
+    update({ x: now.x + delta[0], y: now.y + delta[1] })
   })
 
   element.addEventListener('wheel', event => {

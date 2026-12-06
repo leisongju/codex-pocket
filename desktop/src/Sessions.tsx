@@ -113,6 +113,9 @@ type SessionsProps = {
   onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
   catalogTarget?: HTMLElement | null
   catalogAgents?: ReadonlyMap<string, TeamAgent>
+  catalogNavigation?: SessionCatalogNavigation
+  onCatalogNavigation?: (update: (current: SessionCatalogNavigation) => SessionCatalogNavigation) => void
+  catalogPages?: SessionCatalogPages
   onCatalogOpen?: (item: { id: string; directory: string; title: string }) => void
   onCatalogNew?: () => void
   onToggleSidebar?: () => void
@@ -158,7 +161,10 @@ function captureHistoryAnchor(view: HTMLDivElement): HistoryAnchor {
 }
 
 type CatalogSnapshot = { threads: Thread[]; nextCursor?: string | null }
+export type SessionCatalogPages = Map<string, CatalogSnapshot>
 type CatalogView = 'threads' | 'projects'
+export type SessionCatalogNavigation = { view: CatalogView; query: string; expandedProjects: ReadonlySet<string> }
+export const initialCatalogNavigation: SessionCatalogNavigation = { view: 'threads', query: '', expandedProjects: new Set() }
 type CacheScope = { host?: string; id?: string }
 type CacheEntry = { host: string; id: string; kind: 'history' | 'file' | 'image' | 'catalog'; key?: string }
 type CacheBucket = { count: number; bytes: number }
@@ -886,10 +892,83 @@ export default function Sessions(props: SessionsProps) {
   return <HostSessions key={sessionScope(props.host, props.paneId)} {...props} />
 }
 
+function appendCatalogThreads(current: Thread[], next: Thread[]) {
+  const seen = new Set(current.map(({ id }) => id))
+  return [...current, ...next.filter(({ id }) => {
+    if (seen.has(id)) return false
+    seen.add(id)
+    return true
+  })]
+}
+
+function rememberCatalogPage(pages: SessionCatalogPages, key: string, snapshot: CatalogSnapshot) {
+  pages.delete(key)
+  pages.set(key, snapshot)
+  const oldest = pages.keys().next().value
+  if (pages.size > 80 && oldest !== undefined) pages.delete(oldest)
+}
+
+function ProjectSessionChats({ path, regionId, term, version, recent, load, renderChat, pages, pageKey }: {
+  path: string
+  regionId: string
+  term: string
+  version: number
+  recent: Thread[]
+  load: (path: string, term: string, after?: string) => Promise<CatalogSnapshot>
+  renderChat: (item: Thread) => ReactNode
+  pages: SessionCatalogPages
+  pageKey: string
+}) {
+  const [page, setPage] = useState(() => pages.get(pageKey))
+  const [pending, setPending] = useState(!page)
+  const [error, setError] = useState<{ message: string; after?: string }>()
+  const generation = useRef(0)
+  const loading = useRef(false)
+  const hasLoaded = useRef(false)
+  const read = useCallback(async (after?: string) => {
+    if (loading.current) return
+    const request = ++generation.current
+    loading.current = true
+    setPending(true)
+    setError(undefined)
+    try {
+      const result = await load(path, term, after)
+      if (generation.current !== request) return
+      const current = pages.get(pageKey)
+      const next = { threads: appendCatalogThreads(after ? current?.threads || [] : [], result.threads), nextCursor: result.nextCursor }
+      rememberCatalogPage(pages, pageKey, next)
+      setPage(next)
+    } catch (failure) {
+      if (generation.current === request) setError({ message: errorText(failure), after })
+    } finally {
+      if (generation.current === request) {
+        loading.current = false
+        setPending(false)
+      }
+    }
+  }, [load, pageKey, pages, path, term])
+  useEffect(() => {
+    if (hasLoaded.current || !pages.has(pageKey)) void read()
+    hasLoaded.current = true
+    return () => { generation.current += 1; loading.current = false }
+  }, [pageKey, pages, read, version])
+
+  const chats = page?.threads ?? recent
+  return <div className="session-project-chats" id={regionId}>
+    {chats.map(renderChat)}
+    {pending && <div className="session-list-note" role="status"><LoaderCircle size={14} className="session-spin" />读取会话…</div>}
+    {error && <div className="session-list-note session-error-text" role="alert"><span>{error.message}</span>
+      <button type="button" className="session-inline-link" onClick={() => void read(error.after)}>重试</button></div>}
+    {!pending && !error && !chats.length && <p className="session-list-note">{term ? '未找到匹配会话' : '暂无会话'}</p>}
+    {!pending && !error && page?.nextCursor && <button type="button" className="session-list-more"
+      onClick={() => void read(page.nextCursor || undefined)}>加载更多会话</button>}
+  </div>
+}
+
 function HostSessions({
   host, visible = true, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
   requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, taskChatChoices, focusTaskComposer, chatActivity, onActivityObserved, reportTurnsBySession,
-  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
+  onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, catalogNavigation, onCatalogNavigation, catalogPages, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
   const scope = sessionScope(host, paneId)
@@ -904,10 +983,16 @@ function HostSessions({
   const [threads, setThreads] = useState<Thread[]>([])
   const [threadCursor, setThreadCursor] = useState<string | null>(null)
   const [selectedThread, setSelectedThread] = useState<Thread | null>(null)
-  const [query, setQuery] = useState('')
+  const [localCatalogNavigation, setLocalCatalogNavigation] = useState(initialCatalogNavigation)
+  const [localCatalogPages] = useState<SessionCatalogPages>(() => new Map())
+  const pages = catalogPages ?? localCatalogPages
+  const { query, view: listView, expandedProjects } = catalogNavigation ?? localCatalogNavigation
+  const catalogKey = JSON.stringify([host.id, alias, query.trim()])
+  const updateCatalogNavigation = onCatalogNavigation ?? setLocalCatalogNavigation
+  const setQuery = (query: string) => updateCatalogNavigation(current => ({ ...current, query }))
+  const setListView = (view: CatalogView) => updateCatalogNavigation(current => ({ ...current, view }))
   const [catalogTerm, setCatalogTerm] = useState('')
   const [directory, setDirectory] = useState(() => (!openThreadId && !workContext?.continueWorkId ? readPreference(scope, 'directory') : '') || initialDirectory || host.cwd || '')
-  const [filterProject, setFilterProject] = useState(false)
   const [models, setModels] = useState<NativeModel[]>([])
   const [draftModel, setDraftModel] = useState(agent?.model || '')
   const [draftEffort, setDraftEffort] = useState(agent?.effort || '')
@@ -990,7 +1075,6 @@ function HostSessions({
   const followsLiveEnd = useRef(atBottom)
   const lastTranscriptScroll = useRef({ top: 0, end: 0 })
   const transcriptInputUntil = useRef(0)
-  const [listView, setListView] = useState<CatalogView>('threads')
   const [dictation, setDictation] = useState<Dictation | null>(null)
   const transcript = useRef<HTMLDivElement>(null)
   const transcriptInner = useRef<HTMLDivElement>(null)
@@ -1041,6 +1125,7 @@ function HostSessions({
   const evidencePinned = useRef(false)
   const historyReadFailed = useRef(false)
   const threadGeneration = useRef(0)
+  const catalogConnected = useRef(false)
   const previewGeneration = useRef(0)
   const cacheGeneration = useRef(0)
   const dictationDraft = useRef('')
@@ -1460,40 +1545,33 @@ function HostSessions({
     const generation = ++threadGeneration.current
     const cacheVersion = cacheGeneration.current
     const term = query.trim()
-    const projectFilter = filterProject
-    const filtered = !!term || projectFilter
+    const earlier = after ? pages.get(catalogKey)?.threads || [] : []
     const entry: CacheEntry = { host: host.id, id: 'catalog', kind: 'catalog', ...(after ? { key: after } : {}) }
     let authoritative = false
     const apply = (snapshot: CatalogSnapshot) => {
       if (generation !== threadGeneration.current) return
-      setThreads(items => {
-        const seen = new Set<string>()
-        return [...(after ? items : []), ...snapshot.threads].filter(item => {
-          if (seen.has(item.id)) return false
-          seen.add(item.id)
-          return true
-        })
-      })
+      const threads = appendCatalogThreads(earlier, snapshot.threads)
+      rememberCatalogPage(pages, catalogKey, { ...snapshot, threads })
+      setThreads(threads)
       setThreadCursor(snapshot.nextCursor || null)
       setCatalogTerm(term)
     }
     setCatalogBusy(true)
     setCatalogError('')
-    const cached = !after || !filtered ? disk.cacheRead?.(entry).then(value => {
+    const cached = !after || !term ? disk.cacheRead?.(entry).then(value => {
       if (!value || authoritative || cacheVersion !== cacheGeneration.current) return
       const snapshot = value as CatalogSnapshot
       if (!Array.isArray(snapshot.threads)) return
-      apply(filtered ? {
-        threads: snapshot.threads.filter(item => (!projectFilter || item.cwd === directory) &&
-          (!term || [item.title, item.cwd].some(value => value?.toLocaleLowerCase().includes(term.toLocaleLowerCase())))),
+      apply(term ? {
+        threads: snapshot.threads.filter(item => [item.title, item.cwd].some(value => value?.toLocaleLowerCase().includes(term.toLocaleLowerCase()))),
       } : snapshot)
     }, () => {}) : undefined
     try {
-      const result = await pocket.listThreads({ host: alias, query: term || undefined, cwd: projectFilter ? directory : undefined, limit: 40, cursor: after })
+      const result = await pocket.listThreads({ host: alias, query: term || undefined, limit: 40, cursor: after })
       authoritative = true
       if (generation === threadGeneration.current) activityObserver.current?.(alias, result.threads, readingStarted)
       apply(result)
-      if (!filtered && cacheVersion === cacheGeneration.current && generation === threadGeneration.current) {
+      if (!term && cacheVersion === cacheGeneration.current && generation === threadGeneration.current) {
         void disk.cacheWrite?.({ ...entry, value: result }).catch(() => {})
       }
     } catch (error) {
@@ -1502,12 +1580,28 @@ function HostSessions({
     } finally {
       if (generation === threadGeneration.current) setCatalogBusy(false)
     }
-  }, [alias, directory, filterProject, host.id, listView, query])
+  }, [alias, catalogKey, host.id, pages, query])
+  const loadProjectChats = useCallback(async (path: string, term: string, after?: string) => {
+    const started = performance.now()
+    const page = await pocket.listThreads({ host: alias, query: term || undefined, cwd: path, limit: 40, cursor: after })
+    activityObserver.current?.(alias, page.threads, started)
+    return page
+  }, [alias])
   useEffect(() => {
-    if (!receivesCatalog) return
+    if (!receivesCatalog) { catalogConnected.current = false; return }
+    const restored = !catalogConnected.current && pages.get(catalogKey)
+    catalogConnected.current = true
+    if (restored) {
+      setThreads(restored.threads)
+      setThreadCursor(restored.nextCursor || null)
+      setCatalogTerm(query.trim())
+      setCatalogError('')
+      setCatalogBusy(false)
+      return
+    }
     const timer = window.setTimeout(() => { void loadThreads() }, query ? 220 : 0)
     return () => { clearTimeout(timer); threadGeneration.current += 1 }
-  }, [catalogVersion, loadThreads, query, receivesCatalog])
+  }, [catalogKey, catalogVersion, loadThreads, pages, query, receivesCatalog])
 
   useEffect(() => {
     if (!visible || models.length) return
@@ -1931,7 +2025,10 @@ function HostSessions({
 
   function pickThread(item: Thread) {
     if (externalCatalog && onCatalogOpen) { onCatalogOpen({ id: item.id, directory: item.cwd || '', title: item.title }); return }
-    select(item.id)
+    if (selection.current !== item.id) {
+      select(item.id)
+      setSelectedThread(item)
+    }
     if (overlayList) closeList()
   }
 
@@ -2444,7 +2541,7 @@ function HostSessions({
         await refreshQueue(selectedId)
         if (failed) throw new Error(`${failed} 条消息暂未移除，请检查更新后的队列。`)
       }
-      if (dialog === 'directory') { selectDirectory(input); setFilterProject(false) }
+      if (dialog === 'directory') selectDirectory(input)
       if (dialog === 'image') {
         if (!input.startsWith('/')) { setDialogError('请输入远程主机上的绝对路径。'); return }
         addAttachments([{ name: shortPath(input), source: input }])
@@ -2519,7 +2616,17 @@ function HostSessions({
     void refreshHistory(selectedId, cursor)
   }
 
-  const projectPaths = [...new Set(threads.map(item => item.cwd).filter((path): path is string => !!path))]
+  const projectChats = useMemo(() => {
+    const grouped = new Map<string, Thread[]>()
+    for (const item of threads) {
+      if (!item.cwd) continue
+      const chats = grouped.get(item.cwd)
+      if (chats) chats.push(item)
+      else grouped.set(item.cwd, [item])
+    }
+    if (!catalogTerm) for (const path of expandedProjects) if (!grouped.has(path)) grouped.set(path, [])
+    return [...grouped]
+  }, [catalogTerm, expandedProjects, threads])
   const stop = () => {
     if (running) stopped.current.add(running.id)
     const result = running ? pocket.cancelRun(running.id) : selectedId && externalActive ? pocket.cancelThread({ id: selectedId, host: alias }) : null
@@ -2645,6 +2752,43 @@ function HostSessions({
       dialog === 'clear-queue' ? '清空待发送消息' : dialog === 'image' ? '添加远程图片' : dialog === 'cache' ? '缓存管理' : '重命名会话'
 
   const catalogVisible = externalCatalog ? sidebarHidden !== true : listOpen
+  function renderCatalogChat(item: Thread) {
+    const catalogAgent = catalogAgents?.get(host.id + ':' + item.id)
+    const actor = chatActor(item, catalogAgent)
+    const snippet = [actor.identity !== 'Codex' ? actor.name : '', item.preview?.trim()].filter(Boolean).join(' · ')
+    const hasActions = item.access !== 'queueOnly'
+    return <div className="session-catalog-row" key={item.id}>
+      <button type="button" className={`session-thread session-inbox-row ${item.id === selectedId ? 'selected' : ''}`} title={item.title + ' · ' + actor.name}
+        aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)}
+        onContextMenu={event => {
+          if (!hasActions) return
+          event.preventDefault()
+          const point = (event.clientX || event.clientY) ? { x: event.clientX, y: event.clientY } : undefined
+          showThreadActions(item, event.currentTarget, point)
+        }}
+        onKeyDown={event => {
+          if (!hasActions || !(event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10')) return
+          event.preventDefault()
+          showThreadActions(item, event.currentTarget)
+        }}
+        draggable={externalCatalog} onDragStart={event => {
+          event.dataTransfer.effectAllowed = 'copy'
+          event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: host.id }))
+        }}>
+        <span className="session-inbox-avatar" aria-label={actor.name}>
+          <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
+          {(chatActivity?.get(chatActivityKey(alias, item.id)) ?? isActive(item.status)) && <ChatActivitySpinner size={12} />}
+        </span>
+        <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
+        <time>{threadTime(item.updatedAt)}</time>
+      </button>
+      {hasActions && <button type="button" className="session-icon-button session-catalog-actions"
+        aria-label={item.title + ' · 会话操作'} title="会话操作" aria-haspopup="menu"
+        aria-expanded={contextMenu?.thread.id === item.id}
+        onClick={(event) => showThreadActions(item, event.currentTarget)}><Ellipsis size={15} /></button>}
+    </div>
+  }
+
   const catalog = <aside className="session-list" id={listId} aria-label="会话列表" onKeyDown={event => {
       if (overlayList && event.key === 'Escape') { event.stopPropagation(); closeList() }
     }}>
@@ -2666,57 +2810,40 @@ function HostSessions({
       </div>
       <div className="session-list-tabs">
         <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => setListView('threads')}>最近</button>
-        <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => { setListView('projects'); setFilterProject(false) }}>项目</button>
+        <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => setListView('projects')}>项目</button>
       </div>
       <div className="session-list-scroll">
-        {listView === 'projects' ? projectPaths.map(path => <button type="button" className="session-thread" key={path} title={path}
-          onClick={() => { selectDirectory(path); setFilterProject(true); setListView('threads') }}><Folder size={15} /><span className="session-project-path">
-            <strong>{shortPath(path)}</strong>
-            {parentDirectory(path) && <small dir="auto">{parentDirectory(path)}</small>}
-          </span><ChevronRight size={13} /></button>)
-          : <>
-            {filterProject && <button type="button" className="session-project-filter" onClick={() => setFilterProject(false)} title="清除项目筛选"><Folder size={12} /> <span>{shortPath(directory)}</span> <X size={12} /></button>}
-            {threads.map(item => {
-              const catalogAgent = catalogAgents?.get(host.id + ':' + item.id)
-              const actor = chatActor(item, catalogAgent)
-              const snippet = [actor.identity !== 'Codex' ? actor.name : '', item.preview?.trim()].filter(Boolean).join(' · ')
-              const hasActions = item.access !== 'queueOnly'
-              return <div className="session-catalog-row" key={item.id}>
-                <button type="button" className={`session-thread session-inbox-row ${item.id === selectedId ? 'selected' : ''}`} title={item.title + ' · ' + actor.name}
-                  aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)}
-                  onContextMenu={event => {
-                    if (!hasActions) return
-                    event.preventDefault()
-                    const point = (event.clientX || event.clientY) ? { x: event.clientX, y: event.clientY } : undefined
-                    showThreadActions(item, event.currentTarget, point)
-                  }}
-                  onKeyDown={event => {
-                    if (!hasActions || !(event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10')) return
-                    event.preventDefault()
-                    showThreadActions(item, event.currentTarget)
-                  }}
-                  draggable={externalCatalog} onDragStart={event => {
-                    event.dataTransfer.effectAllowed = 'copy'
-                    event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: host.id }))
-                  }}>
-                  <span className="session-inbox-avatar" aria-label={actor.name}>
-                    <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
-                    {(chatActivity?.get(chatActivityKey(alias, item.id)) ?? isActive(item.status)) && <ChatActivitySpinner size={12} />}
-                  </span>
-                  <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
-                  <time>{threadTime(item.updatedAt)}</time>
-                </button>
-                {hasActions && <button type="button" className="session-icon-button session-catalog-actions"
-                  aria-label={item.title + ' · 会话操作'} title="会话操作" aria-haspopup="menu"
-                  aria-expanded={contextMenu?.thread.id === item.id}
-                  onClick={(event) => showThreadActions(item, event.currentTarget)}><Ellipsis size={15} /></button>}
-              </div>
-            })}
-          </>}
-        {!threads.length && !catalogBusy && !catalogError && <p className="session-list-note">{query ? '未找到匹配会话' : '暂无会话'}</p>}
+        {listView === 'projects' ? projectChats.map(([path, recent], index) => {
+          const expanded = expandedProjects.has(path)
+          const regionId = listId + '-project-' + index
+          return <div className="session-project" key={path}>
+            <button type="button" className="session-thread session-project-heading" title={path}
+              aria-expanded={expanded} aria-controls={expanded ? regionId : undefined}
+              onClick={() => updateCatalogNavigation(current => {
+                const next = new Set(current.expandedProjects)
+                if (next.has(path)) next.delete(path)
+                else next.add(path)
+                return { ...current, expandedProjects: next }
+              })}>
+              {expanded ? <FolderOpen size={15} /> : <Folder size={15} />}
+              <span className="session-project-path">
+                <strong>{shortPath(path)}</strong>
+                {parentDirectory(path) && <small dir="auto">{parentDirectory(path)}</small>}
+              </span>
+              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+            {expanded && <ProjectSessionChats key={catalogTerm} path={path} regionId={regionId} term={catalogTerm} version={catalogVersion}
+              recent={recent} load={loadProjectChats} renderChat={renderCatalogChat} pages={pages}
+              pageKey={JSON.stringify([host.id, alias, catalogTerm, path])} />}
+          </div>
+        }) : threads.map(renderCatalogChat)}
+        {!(listView === 'projects' ? projectChats.length : threads.length) && !catalogBusy && !catalogError &&
+          <p className="session-list-note">{query ? '未找到匹配会话' : listView === 'projects' ? '暂无项目会话' : '暂无会话'}</p>}
         {catalogBusy && <div className="session-list-note"><LoaderCircle size={14} className="session-spin" /> 读取会话…</div>}
         {catalogError && <div className="session-list-note session-error-text" role="alert"><span>{catalogError}</span><button type="button" className="session-inline-link" onClick={() => setCatalogVersion(value => value + 1)}>重试</button></div>}
-        {threadCursor && !catalogBusy && listView !== 'projects' && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>加载更多</button>}
+        {threadCursor && !catalogBusy && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>
+          {listView === 'projects' ? '加载更多项目' : '加载更多'}
+        </button>}
       </div>
       <div className="session-list-footer"><Terminal size={14} /><span>{host.name}</span>
         {disk.cacheStats && <button className="session-icon-button" type="button" aria-label="缓存管理" title="缓存管理"

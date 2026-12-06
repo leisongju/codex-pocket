@@ -144,6 +144,12 @@
 .session-thread .session-project-path { display: grid; gap: 2px; text-align: start; }
 .session-project-path :is(strong, small) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-project-path small { overflow-wrap: anywhere; white-space: normal; }
+.session-project-chats {
+  margin: 1px 0 5px 14px;
+  padding-inline-start: 6px;
+  border-inline-start: 1px solid var(--border);
+}
+.session-project-heading[aria-expanded="true"] { color: var(--session-text); }
 .session-thread:hover { background: var(--session-hover); }
 .session-thread.selected { color: var(--session-text); background: var(--selected); }
 .session-thread > span:nth-child(2) {
@@ -161,20 +167,6 @@
 .session-thread.selected svg { color: var(--session-accent); }
 .chat-activity-spinner { display: inline-grid; flex: none; place-items: center; vertical-align: -2px; color: var(--accent); }
 .chat-activity-spinner svg, .session-thread .chat-activity-spinner svg { display: block; color: inherit; }
-.session-project-filter {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin: 1px 4px 6px;
-  max-width: calc(100% - 8px);
-  padding: 4px 7px;
-  border: 0;
-  border-radius: 5px;
-  color: var(--session-accent);
-  background: var(--session-hover);
-  font-size: calc(11px * var(--font-scale, 1));
-}
-.session-project-filter span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-list-note, .session-list-more, .session-list-footer {
   color: var(--session-muted);
   font-size: calc(11px * var(--font-scale, 1));

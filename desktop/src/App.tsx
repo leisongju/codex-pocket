@@ -10,7 +10,7 @@ import type { AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDe
 import type { TaskComposerSeed } from './TaskComposer'
 import type { PlanningChat, TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
-import Sessions from './Sessions'
+import Sessions, { initialCatalogNavigation, type SessionCatalogNavigation, type SessionCatalogPages } from './Sessions'
 import { ChatWorkLinks } from './ChatWorkLinks'
 import { chatActivityKey, useChatActivity } from './ChatActivity'
 import { workReportIndex } from './workReportPresentation'
@@ -134,6 +134,17 @@ export default function App() {
   const agentChatRequest = useRef(0)
   useLayoutEffect(() => { agentChatEditor.current = editor }, [editor])
   const [catalogTarget, setCatalogTarget] = useState<HTMLElement | null>(null)
+  const [catalogNavigation, setCatalogNavigation] = useState<Record<string, SessionCatalogNavigation>>({})
+  const [catalogPages] = useState<SessionCatalogPages>(() => new Map())
+  function catalogNavigationFor(host: HostProfile) {
+    const hostKey = JSON.stringify([host.id, host.alias])
+    return {
+      catalogPages,
+      catalogNavigation: catalogNavigation[hostKey] ?? initialCatalogNavigation,
+      onCatalogNavigation: (update: (current: SessionCatalogNavigation) => SessionCatalogNavigation) =>
+        setCatalogNavigation(current => ({ ...current, [hostKey]: update(current[hostKey] ?? initialCatalogNavigation) })),
+    }
+  }
   const workflowSidebar = useResizableSidebar({ initial: 218, label: '调整工作流侧栏宽度', storageKey: 'pocket.workflow.sidebarWidth' })
   const chatSidebar = useResizableSidebar({ initial: 228, label: '调整会话侧栏宽度', storageKey: 'pocket.chat.sidebarWidth' })
   const [flowId, setFlowId] = useState<string>('')
@@ -1240,6 +1251,7 @@ export default function App() {
         {view === 'sessions' && <div className="chat-workspace" style={{ '--sidebar-width': chatSidebar.width + 'px' } as CSSProperties}>
           {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
           {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} visible={false} paneId="catalog-only"
+            {...catalogNavigationFor(host)}
             catalogTarget={catalogTarget} catalogAgents={catalogAgents} chatActivity={chatActivity} onActivityObserved={observeChatActivity}
             onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
@@ -1288,6 +1300,7 @@ export default function App() {
                   agent={team?.agents.find((entry) => entry.id === tab.agentId)} externalDraft={tab.externalDraft}
                   onExternalDraftApplied={(id) => { if (tab.externalDraft?.id === id) editor.updateTab(tab.id, { externalDraft: undefined }, groupId) }}
                   nativeRequests={nativeRequests} catalogAgents={catalogAgents} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
+                  {...catalogNavigationFor(paneHost)}
                   onCatalogOpen={(selection) => openChat(selection, groupId, paneHost.id)} onCatalogNew={() => editor.openTab(newChat(undefined, paneHost.id), { groupId })}
                   onCreateWork={({ text, directory, threadId }) => openWorkComposer({ text, directory, threadId, hostId: paneHost.id })}
                   onPlanWork={({ text, directory, threadId }) => openTaskPlanner({

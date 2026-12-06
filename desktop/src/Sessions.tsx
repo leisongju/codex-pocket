@@ -696,19 +696,18 @@ function RunningTime({ startedAt }: { startedAt: number }) {
   return <span>已用时 {formatElapsed(seconds)}</span>
 }
 
-function TurnProcess({ rowId, active, startedAt, durationSeconds, count, failures, children }: {
-  rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; failures: number; children: ReactNode
+function TurnProcess({ rowId, active, startedAt, durationSeconds, count, hasFailure, children }: {
+  rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; hasFailure: boolean; children: ReactNode
 }) {
   return <details className="session-turn-process" data-session-row={rowId} open={active}>
     <summary>
       {active ? <><LoaderCircle size={13} aria-hidden="true" className="session-spin" /><span>正在处理</span>
         {startedAt !== undefined && <RunningTime key={startedAt} startedAt={startedAt} />}</>
         : <span>{durationSeconds === undefined ? `${count} 项活动` : `用时 ${formatElapsed(durationSeconds)}`}</span>}
-      {failures > 0 && <span className="session-turn-failures"><CircleAlert size={12} aria-hidden="true" />{failures} 项失败</span>}
       <ChevronRight className="session-turn-chevron" size={14} aria-hidden="true" />
     </summary>
     <div className="session-turn-steps">
-      {failures > 0 && <button type="button" className="session-inline-link" onClick={event => {
+      {hasFailure && <button type="button" className="session-inline-link" onClick={event => {
         const failed = event.currentTarget.parentElement?.querySelector<HTMLElement>('.session-activity-error')
         failed?.focus({ preventScroll: true })
         failed?.scrollIntoView({ block: 'nearest' })
@@ -2676,7 +2675,7 @@ function HostSessions({
             </div>)}
           {transcriptRows.map(row => row.kind === 'process'
             ? <TurnProcess key={row.id} rowId={row.id} active={row.active} startedAt={row.startedAt}
-              durationSeconds={row.durationSeconds} count={row.messages.length} failures={row.messages.filter(isActivityError).length}>
+              durationSeconds={row.durationSeconds} count={row.messages.length} hasFailure={row.messages.some(isActivityError)}>
               {row.messages.map(message => renderMessage(message))}
             </TurnProcess>
             : renderMessage(row.message, row.id, row.turn))}

@@ -389,7 +389,6 @@
 .session-turn-process > summary::-webkit-details-marker { display: none; }
 .session-turn-process > summary:hover { color: var(--session-text); background: var(--session-hover); }
 .session-turn-process[open] > summary .session-turn-chevron { transform: rotate(90deg); }
-.session-turn-failures { display: inline-flex; align-items: center; gap: 4px; color: var(--session-red); }
 .session-turn-steps {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

@@ -63,8 +63,7 @@ export function WakeQueue({ rules, team, work, workspaceId, openCard, edit, noti
         catch (error) { failed.set(row.key, row.title + ' · ' + errorText(error)) }
       }
       select([...failed.keys()])
-      const outcome = '已处理 ' + (targets.length - failed.size) + '/' + targets.length + ' 项。'
-      notify(outcome + (failed.size ? '失败：' + [...failed.values()].join('、') : ''))
+      if (failed.size) notify('未能处理 ' + failed.size + ' 项。' + [...failed.values()].join('、'))
     } finally { setBusy(false) }
   }
 

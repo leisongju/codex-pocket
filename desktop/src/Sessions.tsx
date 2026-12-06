@@ -23,8 +23,9 @@ import { CodexSkillPicker } from './CodexSkillPicker'
 import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSettings } from './desktop'
 import { useFollowUpMode } from './useFollowUpMode'
 import { useResizableSidebar } from './ResizableSidebar'
-import { artifactDirectory, isInlineArtifactReference, localReferencePath } from './artifactPaths'
+import { artifactDirectory, artifactKind, isInlineArtifactReference, isInlineImageData, localReferencePath } from './artifactPaths'
 import { useSessionArtifacts } from './sessionArtifacts'
+import { InlineArtifactImage, LinkedImageContext } from './InlineArtifactImage'
 import 'katex/dist/katex.min.css'
 import './Sessions.css'
 import './InboxRows.css'
@@ -42,7 +43,7 @@ type MessageTime = { turnId?: string | null; startedAt?: number | null; complete
 type Message = MessageTime & {
   id: string; role: string; text: string; kind?: string; images?: Image[]; phase?: string; detail?: string; clientId?: string
   status?: string; exitCode?: number; failed?: boolean; streaming?: boolean
-} & Pick<CodexMessage, 'nativeAgents'>
+} & Pick<CodexMessage, 'cwd' | 'nativeAgents'>
 export type Request = { id: string; method: string; params: Record<string, unknown> }
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
 type Run = {
@@ -71,6 +72,7 @@ const MAX_EVIDENCE_PAGES = 40
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
 type FileContextMenu = (path: string, event: ArtifactContextEvent) => void
+type ImageSource = (path: string) => ArtifactSource | undefined
 type SessionsProps = {
   host: HostProfile
   agent?: TeamAgent
@@ -245,6 +247,11 @@ function localPath(link: string) {
   return localReferencePath(link, '') !== undefined
 }
 
+function webImageLink(link?: string) {
+  if (!link || !/^https:\/\//i.test(link)) return false
+  try { return artifactKind(new URL(link).pathname) === 'image' } catch { return false }
+}
+
 function sessionScope(host: HostProfile, paneId?: string) {
   return JSON.stringify(paneId ? [host.id, host.alias || '', paneId] : [host.id, host.alias || ''])
 }
@@ -299,11 +306,12 @@ function CacheNumbers({ usage }: { usage: CacheUsage }) {
 }
 
 function DownloadProgress({ transfer, cancel }: { transfer: DownloadState; cancel: () => void }) {
+  if (transfer.status === 'completed') return null
   const downloading = transfer.status === 'preparing' || transfer.status === 'downloading'
   const message = transfer.status === 'preparing' ? '正在准备下载' :
     transfer.status === 'downloading' ? `${formatBytes(transfer.received)} / ${formatBytes(transfer.total)}` :
       transfer.status === 'cancelled' ? '下载已暂停，可选择相同保存位置继续。' :
-        transfer.status === 'failed' ? transfer.error || '下载失败。' : '文件已保存。'
+        transfer.error || '下载失败。'
   return <div className="session-download-status" role="status">
     <div><Download size={14} /><span>{message}</span>{downloading && <button className="session-quiet" type="button" onClick={cancel}>停止下载</button>}</div>
     {downloading && <progress aria-label="下载进度" max={transfer.total || 1} value={transfer.total ? transfer.received : undefined} />}
@@ -530,30 +538,52 @@ function remarkMathDelimiters(this: Processor) {
   }
 }
 
-export function Markdown({ text, openFile, onFileContextMenu, changedLines }: {
-  text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu; changedLines?: number[]
+export function Markdown({ text, openFile, onFileContextMenu, imageSource, changedLines }: {
+  text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu; imageSource?: ImageSource; changedLines?: number[]
 }) {
   const openReference = useRef(openFile)
   openReference.current = openFile
   const contextReference = useRef(onFileContextMenu)
   contextReference.current = onFileContextMenu
+  const resolveImage = useRef(imageSource)
+  resolveImage.current = imageSource
   const canOpenFile = !!openFile
   const components = useMemo<Components>(() => ({
-    a: ({ children, href }) => resolveKnowledgeHref(href)
-      ? <a href="#" onClick={event => { event.preventDefault(); window.dispatchEvent(new CustomEvent(openKnowledgeEvent, { detail: resolveKnowledgeHref(href) })) }}>{children}</a>
-      : href && localPath(href) && canOpenFile
-      ? <a href="#" {...artifactContextTrigger(event => contextReference.current?.(href, event))}
-        onClick={event => { event.preventDefault(); openReference.current?.(href) }}>{children}</a>
-      : <a href={href} target="_blank" rel="noreferrer" onClick={href && /^https?:\/\//i.test(href) ? event => {
+    a: ({ children, href, node }) => {
+      const linked = <LinkedImageContext.Provider value>{children}</LinkedImageContext.Provider>
+      const withImage = node?.children.some(child => child.type === 'element' && child.tagName === 'img')
+      const label = typeof children === 'string' ? children : undefined
+      const knowledge = resolveKnowledgeHref(href)
+      if (knowledge) return <a href="#" onClick={event => {
+        event.preventDefault()
+        window.dispatchEvent(new CustomEvent(openKnowledgeEvent, { detail: knowledge }))
+      }}>{linked}</a>
+      if (href && localPath(href) && canOpenFile) {
+        const open = (path: string) => openReference.current?.(path)
+        const context = (path: string, event: ArtifactContextEvent) => contextReference.current?.(path, event)
+        const link = <a href="#" {...artifactContextTrigger(event => context(href, event))}
+          onClick={event => { event.preventDefault(); open(href) }}>{linked}</a>
+        // Codex often emits a normal file link for a generated image.
+        const source = resolveImage.current?.(href)
+        if (source?.kind !== 'image' || withImage) return link
+        return <span className="inline-artifact-captioned">
+          <InlineArtifactImage reference={href} label={label}
+            source={source} openFile={open} onFileContextMenu={context} />
+          {link}
+        </span>
+      }
+      const link = <a href={href} target="_blank" rel="noreferrer" onClick={href && /^https?:\/\//i.test(href) ? event => {
         event.preventDefault()
         void pocket.openLink(href).catch(() => {})
-      } : undefined}>{children}</a>,
-    img: ({ alt, src }) => src && /^https:\/\//i.test(src)
-      ? <img src={src} alt={alt || ''} loading="lazy" decoding="async" referrerPolicy="no-referrer" />
-      : src && localPath(src) && canOpenFile
-        ? <button type="button" className="session-inline-link" {...artifactContextTrigger(event => contextReference.current?.(src, event))}
-          onClick={() => openReference.current?.(src)}><ImagePlus size={13} /> {alt || shortPath(src)}</button>
-        : null,
+      } : undefined}>{linked}</a>
+      return href && webImageLink(href) && !withImage ? <span className="inline-artifact-captioned">
+        <InlineArtifactImage reference={href} label={label} />{link}
+      </span> : link
+    },
+    img: ({ alt, src, title }) => typeof src === 'string' && src ? <InlineArtifactImage reference={src}
+      label={alt} title={title} source={resolveImage.current?.(src)}
+      openFile={canOpenFile ? path => openReference.current?.(path) : undefined}
+      onFileContextMenu={(path, event) => contextReference.current?.(path, event)} /> : null,
     code: ({ className, children }) => !className && typeof children === 'string' && canOpenFile && isInlineArtifactReference(children)
       ? <button type="button" className="session-inline-link" {...artifactContextTrigger(event => contextReference.current?.(children, event))}
         onClick={() => openReference.current?.(children)}><code>{children}</code></button>
@@ -574,7 +604,9 @@ export function Markdown({ text, openFile, onFileContextMenu, changedLines }: {
   const review = useMemo(() => changedLines?.length ? () => markDocumentChanges(changedLines) : undefined, [changedLines])
   return <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
     rehypePlugins={[...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
-    urlTransform={(url, key) => key === 'href' && resolveKnowledgeHref(url) ? url : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
+    urlTransform={(url, key) => key === 'href' && resolveKnowledgeHref(url) ? url
+      : key === 'src' && isInlineImageData(url) ? url
+      : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
     components={components}>{text}</ReactMarkdown>
 }
 
@@ -640,36 +672,27 @@ function CopyButton({ value, title }: { value: string; title: string }) {
   }}>{copied ? <Check size={14} /> : <Copy size={14} />}</button>
 }
 
-function MessageImages({ images, openFile, onFileContextMenu }: {
-  images?: Image[]; openFile: (source: string) => void; onFileContextMenu?: FileContextMenu
+function MessageImages({ images, openFile, onFileContextMenu, imageSource }: {
+  images?: Image[]; openFile: (source: string) => void; onFileContextMenu?: FileContextMenu; imageSource?: ImageSource
 }) {
   if (!images?.length) return null
-  return <div className="session-message-images">{images.map((image, index) => {
-    const accessibleName = '打开图片 ' + (index + 1)
-    if (image.kind === 'url' && /^https:\/\//i.test(image.source)) {
-      return <a href={image.source} key={index} aria-label={accessibleName} target="_blank" rel="noreferrer" onClick={event => {
-        event.preventDefault(); void pocket.openLink(image.source).catch(() => {})
-      }}><img src={image.source} alt="会话图片" loading="lazy" decoding="async" referrerPolicy="no-referrer" /></a>
-    }
-    if (image.kind === 'url' && /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(image.source)) {
-      return <button type="button" className="session-picture-button" key={index} aria-label={accessibleName}
-        {...artifactContextTrigger(event => onFileContextMenu?.(image.source, event))}
-        onClick={() => openFile(image.source)}><img src={image.source} alt="会话图片" loading="lazy" decoding="async" /></button>
-    }
-    return <button type="button" className="session-quiet" key={index} {...artifactContextTrigger(event => onFileContextMenu?.(image.source, event))}
-      onClick={() => openFile(image.source)}>
-      <ImagePlus size={14} /> {shortPath(image.source)}
-    </button>
-  })}</div>
+  return <div className="session-message-images">{images.map((image, index) =>
+    <InlineArtifactImage key={index} reference={image.source} source={imageSource?.(image.source)}
+      label={image.kind === 'local' ? shortPath(image.source) : '会话图片 ' + (index + 1)}
+      openFile={openFile} onFileContextMenu={onFileContextMenu} />)}</div>
 }
 
-function ActivityCard({ message, openFile, onFileContextMenu, openRelated, rowId, focused }: {
-  message: Message; openFile: (path: string) => void; openRelated: (id: string) => void; rowId?: string; focused?: boolean
-  onFileContextMenu?: FileContextMenu
+function ActivityCard({ message, openFile, onFileContextMenu, imageSource, openRelated, rowId, focused }: {
+  message: Message; openFile: (path: string, cwd?: string) => void; openRelated: (id: string) => void; rowId?: string; focused?: boolean
+  onFileContextMenu?: (path: string, event: ArtifactContextEvent, cwd?: string) => void
+  imageSource?: (path: string, cwd?: string) => ArtifactSource | undefined
 }) {
   const failed = isActivityError(message)
   const title = message.kind === 'error' ? '错误' : activityLabel(message.kind) + (failed ? '失败' : '')
   const output = [message.text, message.detail].filter(Boolean).join('\n\n')
+  const open = (path: string) => openFile(path, message.cwd)
+  const resolve = (path: string) => imageSource?.(path, message.cwd)
+  const context = (path: string, event: ArtifactContextEvent) => onFileContextMenu?.(path, event, message.cwd)
   return <article tabIndex={-1} className={`session-activity-item ${failed ? 'session-activity-error' : ''}`}
     data-session-row={rowId} data-session-message={message.id} data-evidence-focused={focused || undefined}>
     <header>
@@ -680,16 +703,17 @@ function ActivityCard({ message, openFile, onFileContextMenu, openRelated, rowId
       {output && <CopyButton value={output} title="复制活动输出" />}
     </header>
     <NativeAgentBadges agents={message.nativeAgents} onOpen={openRelated} />
-    {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={openFile}
-      onFileContextMenu={onFileContextMenu} /></div>
+    {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={open}
+      imageSource={resolve} onFileContextMenu={context} /></div>
       : output && <pre>{output}</pre>}
-    <MessageImages images={message.images} openFile={openFile} onFileContextMenu={onFileContextMenu} />
+    <MessageImages images={message.images} openFile={open} imageSource={resolve} onFileContextMenu={context} />
   </article>
 }
 
-function ActivityGroup({ messages, openFile, onFileContextMenu, openRelated, rowId, focusedMessage }: {
-  messages: Message[]; openFile: (path: string) => void; openRelated: (id: string) => void; rowId: string; focusedMessage?: string
-  onFileContextMenu?: FileContextMenu
+function ActivityGroup({ messages, openFile, onFileContextMenu, imageSource, openRelated, rowId, focusedMessage }: {
+  messages: Message[]; openFile: (path: string, cwd?: string) => void; openRelated: (id: string) => void; rowId: string; focusedMessage?: string
+  onFileContextMenu?: (path: string, event: ArtifactContextEvent, cwd?: string) => void
+  imageSource?: (path: string, cwd?: string) => ArtifactSource | undefined
 }) {
   const kinds = [...new Set(messages.map(message => activityLabel(message.kind)))]
   const failures = messages.filter(isActivityError).length
@@ -708,7 +732,7 @@ function ActivityGroup({ messages, openFile, onFileContextMenu, openRelated, row
         failed?.scrollIntoView({ block: 'nearest' })
       }}>定位首个失败</button>}
       {messages.map(message => <ActivityCard key={message.id} message={message} focused={focusedMessage === message.id}
-        openFile={openFile} onFileContextMenu={onFileContextMenu} openRelated={openRelated} />)}
+        openFile={openFile} imageSource={imageSource} onFileContextMenu={onFileContextMenu} openRelated={openRelated} />)}
     </div>
   </details>
 }
@@ -1008,7 +1032,7 @@ function HostSessions({
     return [...new Set(actions)].slice(0, 3)
   }, [latestResponse])
   const transcriptRows = useMemo(() => timelineRows(allMessages), [allMessages])
-  const { sourceFor, gallery, documents, collection } = useSessionArtifacts({
+  const { sourceFor, gallery, documents, collection, attachedImages } = useSessionArtifacts({
     messages: allMessages, cwd, host: alias, cacheHost: host.id, id: selectedId || undefined, olderCursor: artifactCursor,
   })
   const fileActions = useArtifactContextMenu({
@@ -1017,9 +1041,11 @@ function HostSessions({
       ...options, collection, context: { ...options.context, chatTitle: thread?.title },
     })),
     onError: setChatError,
-    onSaved: () => setNotice('文件已保存。'),
-    onCopied: () => setNotice('已复制文件路径。'),
   })
+  function showFileActions(path: string, event: ArtifactContextEvent, directory?: string) {
+    const source = sourceFor(path, directory)
+    if (source) fileActions.showSourceMenu(source, event)
+  }
 
   const observeThread = useCallback((id: string, patch: Omit<SessionDetails, 'id'>) => {
     if (selection.current !== id) return
@@ -1353,8 +1379,7 @@ function HostSessions({
 
   useEffect(() => pocket.onDownload?.(event => {
     if (event.id !== downloadId.current) return
-    setDownload(event)
-    if (event.status === 'completed') setNotice('文件已保存。')
+    setDownload(event.status === 'completed' ? null : event)
   }), [])
 
   const setDraft = (value: string) => setDrafts(old => ({ ...old, [draftKey]: value }))
@@ -1838,11 +1863,9 @@ function HostSessions({
     try {
       const waiting = mode === 'queue' && queue.some(item => !item.uncertain)
       if ((busy || queueOnly || waiting) && idOnStart) {
-        const result = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
+        await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
           expectedTurnId: mode === 'steer' ? currentTurnId || undefined : undefined,
           cwd, agentId: agent?.id, workContext })
-        const notices = { queued: '消息已加入 Codex 队列。', steered: '消息已发送到当前轮次。', started: 'Codex 已开始处理消息。' }
-        setNotice(notices[result.status])
         clearSubmitted()
         void refreshQueue(idOnStart)
         void refreshHistory(idOnStart)
@@ -2132,8 +2155,7 @@ function HostSessions({
     setDownload(null)
     setPreviewError('')
     try {
-      const saved = await pocket.saveFile({ ...previewSource, transferId })
-      if (saved) setNotice('文件已保存。')
+      await pocket.saveFile({ ...previewSource, transferId })
     } catch (error) { setPreviewError(errorText(error)) }
     finally { setSavingFile(false) }
   }
@@ -2152,10 +2174,7 @@ function HostSessions({
     setCompacting(id)
     try {
       await pocket.compact({ id, host: alias })
-      if (selection.current === id) {
-        setNotice('已请求压缩上下文。')
-        void refreshHistory(id)
-      }
+      if (selection.current === id) void refreshHistory(id)
       return true
     } catch (error) {
       if (selection.current === id) setChatError(errorText(error))
@@ -2193,7 +2212,6 @@ function HostSessions({
         }
         await refreshQueue(selectedId)
         if (failed) throw new Error(`${failed} 条消息暂未移除，请检查更新后的队列。`)
-        setNotice('已清除待发送消息。')
       }
       if (dialog === 'directory') { selectDirectory(input); setFilterProject(false) }
       if (dialog === 'image') {
@@ -2224,7 +2242,6 @@ function HostSessions({
         setThreads(items => items.filter(item => item.id !== id))
         if (selection.current === id) select('')
         setCatalogVersion(value => value + 1)
-        setNotice('会话已永久删除。')
       }
       setDialog(null)
     } catch (error) { setDialogError(errorText(error)) }
@@ -2292,7 +2309,7 @@ function HostSessions({
     if (runningId) stopped.current.add(runningId)
     try {
       const response = await pocket.interruptAndStartQueued({ host: alias, id: target.threadId, expectedTurnId: target.turnId, queuedSubmissionId: target.item.id })
-      setNotice(response.note || (response.status === 'started' ? '当前轮次已停止，Codex 已开始处理队首消息。' : '队首消息已离开队列。'))
+      if (response.note) setNotice(response.note)
       setInterruptTarget(undefined)
     } catch (error) {
       if (runningId) stopped.current.delete(runningId)
@@ -2358,7 +2375,7 @@ function HostSessions({
       ].map((image) => [image.source, image])).values()] }))
       setDraftSkills((old) => ({ ...old, [id]: [...new Map([...(old[id] || []), ...(result.skills || [])]
         .map((skill) => [skill.path, skill])).values()] }))
-      if (selection.current === id) { setNotice('已取回排队消息，可在输入框修改。'); composer.current?.focus() }
+      if (selection.current === id) composer.current?.focus()
     } catch (error) {
       if (selection.current === id) setChatError(errorText(error))
     } finally {
@@ -2378,12 +2395,7 @@ function HostSessions({
           expectedTurnId: busy ? currentTurnId || undefined : undefined,
         })
         if (selection.current === id) {
-          const notes = {
-            started: '已开始处理这条消息。',
-            steered: '已将这条消息用于立即引导。',
-            uncertain: '发送结果待核对，请查看会话记录。',
-          }
-          setNotice(result.note || notes[result.status])
+          if (result.note || result.status === 'uncertain') setNotice(result.note || '发送结果待核对，请查看会话记录。')
           void refreshHistory(id)
         }
       } else {
@@ -2616,23 +2628,26 @@ function HostSessions({
               <span>{row.label}</span><TranscriptClock timestamp={row.time} label={row.label} />
             </div>
             if (row.kind === 'activities') return <ActivityGroup key={row.id} rowId={row.id} messages={row.messages}
-              focusedMessage={focusMessage} openRelated={openRelatedThread} openFile={path => void inspectFile(path)}
-              onFileContextMenu={fileActions.showMenu} />
+              focusedMessage={focusMessage} openRelated={openRelatedThread} openFile={(path, directory) => void inspectFile(path, directory)}
+              imageSource={sourceFor} onFileContextMenu={showFileActions} />
             const message = row.message
             if (message.role === 'activity') return <ActivityCard key={row.id} rowId={row.id} message={message}
-              focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={path => void inspectFile(path)}
-              onFileContextMenu={fileActions.showMenu} />
+              focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={(path, directory) => void inspectFile(path, directory)}
+              imageSource={sourceFor} onFileContextMenu={showFileActions} />
             const user = message.role === 'user'
             const streaming = streamingIds.has(message.id) && !message.completedAt
+            const open = (path: string) => void inspectFile(path, message.cwd)
+            const imageSource = (path: string) => sourceFor(path, message.cwd)
+            const context = (path: string, event: ArtifactContextEvent) => showFileActions(path, event, message.cwd)
             return <article className={`session-message session-message-${message.role}`} key={message.id} tabIndex={-1}
               data-session-row={row.id} data-session-message={message.id} data-evidence-focused={focusMessage === message.id || undefined}>
               {!user && <div className="session-message-author">
                 <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
                 <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}
               </div>}
-              <div className="session-message-body"><Markdown text={message.text || ''} openFile={path => void inspectFile(path)}
-                onFileContextMenu={fileActions.showMenu} />
-                <MessageImages images={message.images} openFile={source => void inspectFile(source)} onFileContextMenu={fileActions.showMenu} />
+              <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
+                imageSource={imageSource} onFileContextMenu={context} />
+                <MessageImages images={attachedImages(message)} openFile={open} imageSource={imageSource} onFileContextMenu={context} />
               </div>
               {user ? <footer className="session-message-actions">
                 <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
@@ -2802,7 +2817,7 @@ function HostSessions({
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          <textarea aria-label="消息" ref={composer} rows={1} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
+          <textarea aria-label="消息" ref={composer} rows={3} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
             onPaste={event => {
               if (!canControl) return
@@ -3019,6 +3034,7 @@ function HostSessions({
               preview.dataUrl && preview.mime === 'application/pdf' ? <iframe src={preview.dataUrl} title={preview.name} /> :
                 preview.text != null ? /\.(md|markdown)$/i.test(preview.name) ? <div className="session-message-body">
                   <Markdown text={preview.text} openFile={path => void inspectFile(path, artifactDirectory(preview.path, alias) || cwd)}
+                    imageSource={path => sourceFor(path, artifactDirectory(preview.path, alias) || cwd)}
                     onFileContextMenu={(path, event) => {
                       const source = sourceFor(path, artifactDirectory(preview.path, alias) || cwd)
                       if (source) fileActions.showSourceMenu(source, event)

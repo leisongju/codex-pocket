@@ -143,7 +143,7 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onFileConte
       </button> : <>
         <div className="work-delivery-path"><FileText size={15} /><span>{name}{reference?.version && ' · ' + reference.version}<code>{path}</code></span></div>
         <button type="button" className="icon-button" title="复制文件路径" aria-label={'复制文件路径 ' + name}
-          onClick={() => void pocket.copyText(path).then(() => notify('已复制文件路径。')).catch(() => notify('复制失败，可直接选择文件路径复制。'))}><Copy size={14} /></button>
+          onClick={() => void pocket.copyText(path).catch(() => notify('复制失败，可直接选择文件路径复制。'))}><Copy size={14} /></button>
       </>}
       {reference?.sessionId && onSource && <button type="button" className="button secondary compact"
         title={reference.messageId ? '消息 ' + reference.messageId : '来源会话'} onClick={() => onSource(reference)}>来源</button>}

@@ -81,6 +81,7 @@ let workspace
 let cache
 let downloads
 let artifacts
+let imagePreview
 let imageWindows
 let viewerActions
 let viewerLibrary
@@ -535,6 +536,15 @@ async function prepareArtifact(options) {
   return result
 }
 
+async function prepareInlineImage(source) {
+  const result = await imagePreview.prepare(artifactArgs(source), { width: 1100, height: 700 })
+  return { url: result.url, width: result.width, height: result.height }
+}
+
+function refreshMarkdown({ source, knownRevision } = {}) {
+  return artifacts.refreshMarkdown(artifactArgs(source), knownRevision)
+}
+
 async function refreshArtifact(source) {
   await artifacts.acquire({ ...artifactArgs(source), refresh: true })
 }
@@ -793,6 +803,8 @@ function registerHandlers() {
     'artifact:report-frame': stageReportFrame,
     'artifact:release-frame': releaseReportFrame,
     'artifact:prepare': prepareArtifact,
+    'artifact:inline-image': prepareInlineImage,
+    'artifact:refresh-markdown': refreshMarkdown,
     'artifact:open-external': openArtifactExternally,
     'artifact:open-with': (source, record) => viewerActions.openWith(source, record.window),
     'artifact:refresh': refreshArtifact,
@@ -1107,7 +1119,7 @@ if (!app.requestSingleInstanceLock()) {
       root: path.join(app.getPath('userData'), 'artifact-cache'),
       staging: path.join(app.getPath('userData'), 'artifact-staging'),
     })
-    const preview = createImagePreview({ artifacts, nativeImage })
+    imagePreview = createImagePreview({ artifacts, nativeImage })
     viewerLibrary = createViewerLibrary({ recentPath: path.join(app.getPath('userData'), 'recent-artifacts.json') })
     viewerActions = createViewerActions({
       dialog, nativeImage, clipboard, openFile: openArtifactExternally, localArtifact,
@@ -1125,10 +1137,12 @@ if (!app.requestSingleInstanceLock()) {
       BrowserWindow, ipcMain, screen,
       getTheme: () => effectiveTheme(windowSettings.read().theme),
       sendOwner: send,
-      preview: { prepare: (source, size) => preview.prepare(artifactArgs(source), size), thumbnail: viewerThumbnail },
+      preview: { prepare: (source, size) => imagePreview.prepare(artifactArgs(source), size), thumbnail: viewerThumbnail },
       library: viewerLibrary,
       documents: {
         prepare: prepareArtifact,
+        prepareInlineImage,
+        refreshMarkdown,
         prefetch: (sources) => artifacts.prefetch(sources.map(artifactArgs)),
         stageReportFrame, releaseReportFrame,
       },

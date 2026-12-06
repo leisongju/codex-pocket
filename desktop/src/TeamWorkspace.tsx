@@ -719,7 +719,6 @@ export function TeamWorkspace({
       const savedAgent = data.agents.find((agent) => agent.id === nextId)
       if (savedAgent) onPlannerAgentSaved(savedAgent)
     }
-    notify?.(names[kind] + '已保存。')
   }
 
   async function saveSettings(event: FormEvent<HTMLFormElement>) {
@@ -744,7 +743,6 @@ export function TeamWorkspace({
       } else if (editor.type === 'remove') {
         const data = await pocket.removeTeamRecord({ kind: editor.kind, id: editor.record.id })
         onTeamChange?.(data)
-        notify?.(names[editor.kind] + '已删除。')
       } else {
         await save(editor.kind, values, editor.draft ? undefined : editor.record)
       }

@@ -1,5 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, X } from 'lucide-react'
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, Palette, PanelTop, RotateCw, Search, X } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactCitation, ArtifactInfo, ArtifactOpenOptions, ArtifactPreview, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
@@ -10,6 +10,7 @@ import { parsePreviewTable } from './previewTable'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { comparableDocument, DocumentCompare } from './DocumentCompare'
 import { createDocumentFinder, htmlSearchBridge } from './documentFind'
+import { markdownAppearances, setMarkdownAppearance, useMarkdownAppearance } from './markdownAppearance'
 import './DocumentPane.css'
 
 function htmlPreview(input: string, interactive: boolean, positionKey: string) {
@@ -49,8 +50,58 @@ interface DocProps {
   onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
 }
 
+type ReadingPosition = {
+  x: number
+  y: number
+  block?: { text: string; occurrence: number; offset: number }
+}
+
+function readingBlocks(view: HTMLElement) {
+  return Array.from(view.querySelector('.artifact-markdown')?.children || [])
+}
+
+function readingBlockText(block: Element) {
+  return block.textContent?.trim().slice(0, 220)
+}
+
+function captureReadingPosition(view: HTMLElement): ReadingPosition {
+  const position: ReadingPosition = { x: view.scrollLeft, y: view.scrollTop }
+  if (!position.y) return position
+  const top = view.getBoundingClientRect().top
+  const blocks = readingBlocks(view)
+  let low = 0
+  let high = blocks.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (blocks[middle].getBoundingClientRect().bottom < top + 4) low = middle + 1
+    else high = middle
+  }
+  const anchor = blocks[low]
+  const text = anchor && readingBlockText(anchor)
+  if (text) position.block = {
+    text,
+    occurrence: blocks.slice(0, low).filter(element => readingBlockText(element) === text).length,
+    offset: anchor.getBoundingClientRect().top - top,
+  }
+  return position
+}
+
+function restoreReadingPosition(view: HTMLElement, position: ReadingPosition) {
+  const anchor = position.block
+  const block = anchor ? readingBlocks(view).filter(element => readingBlockText(element) === anchor.text)[anchor.occurrence] : undefined
+  const top = block && anchor
+    ? view.scrollTop + block.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.offset
+    : position.y
+  view.scrollTo({ left: position.x, top })
+}
+
 export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward, standalone, active, gallery, comparisonFiles, onCite }: DocProps) {
   const [preview, setPreview] = useState<ArtifactPreview>()
+  const previewRef = useRef<ArtifactPreview | undefined>(undefined)
+  const pendingPosition = useRef<ReadingPosition | undefined>(undefined)
+  const refreshEpoch = useRef(0)
+  const manualRefresh = useRef(false)
+  const appearance = useMarkdownAppearance()
   const [loadError, setLoadError] = useState('')
   const [externalError, setExternalError] = useState('')
   const [attempt, setAttempt] = useState(0)
@@ -71,10 +122,10 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const [match, setMatch] = useState({ count: 0, index: 0, limited: false })
   const [citePage, setCitePage] = useState<{ page: string; total?: number; copy: boolean }>()
   const [sendingQuote, setSendingQuote] = useState(false)
-  const [feedback, setFeedback] = useState('')
   const findSerial = useRef(0)
   const frameReady = useRef(false)
   const currentFinder = useRef<ReturnType<typeof createDocumentFinder> | undefined>(undefined)
+  const lastFindQuery = useRef('')
   const requestedMatch = useRef(request)
   requestedMatch.current = request
   const searchInput = useRef<HTMLInputElement>(null)
@@ -94,11 +145,9 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const isTable = source.kind === 'text' && /\.(csv|tsv)$/i.test(source.path)
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const canFind = source.kind === 'markdown' || source.kind === 'text' || source.kind === 'html'
   const canCite = onCite && ['markdown', 'text', 'pdf'].includes(source.kind)
   useEffect(() => () => clearTimeout(copyTimer.current), [])
-  useEffect(() => () => clearTimeout(feedbackTimer.current), [])
   async function copyPath() {
     try {
       await pocket.copyArtifactPath(source)
@@ -142,27 +191,81 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     }
   }, [positionWriter])
 
-  useEffect(() => {
-    if (!preview || source.kind === 'html' || comparing) return
-    const { x, y } = readPosition()
-    body.current?.scrollTo(x, y)
-  }, [preview, source.kind, positionKey, comparing])
+  function updatePreview(file: ArtifactPreview) {
+    const previous = previewRef.current
+    previewRef.current = file
+    // Leave the rendered DOM and text selection intact when the file contents are unchanged.
+    if (source.kind === 'markdown' && previous && previous.text === file.text && previous.truncated === file.truncated) return
+    if (source.kind === 'markdown' && previous && body.current && !comparing) {
+      pendingPosition.current = captureReadingPosition(body.current)
+    }
+    setPreview(file)
+  }
+
+  useLayoutEffect(() => {
+    if (!preview || !body.current || source.kind === 'html' || comparing) return
+    restoreReadingPosition(body.current, pendingPosition.current ?? readPosition())
+    pendingPosition.current = undefined
+  }, [preview, source.kind, positionKey, comparing, appearance])
 
   useEffect(() => {
     let alive = true
+    const epoch = ++refreshEpoch.current
+    previewRef.current = undefined
+    pendingPosition.current = undefined
     setPreview(undefined)
     setLoadError('')
     setExternalError('')
     void pocket.prepareArtifact(source).then((file) => {
-      if (alive) setPreview(file)
+      if (alive && refreshEpoch.current === epoch) updatePreview(file)
     }).catch((error) => {
-      if (alive) setLoadError(errorText(error))
+      if (alive && refreshEpoch.current === epoch) setLoadError(errorText(error))
     })
-    return () => { alive = false }
+    return () => { alive = false; refreshEpoch.current += 1 }
   }, [key, attempt])
 
+  const pollMarkdown = useEffectEvent(async (stillWatching: () => boolean) => {
+    const visible = () => !document.hidden && !!pane.current?.getClientRects().length
+    if (!pocket.refreshMarkdown || !previewRef.current || manualRefresh.current || !visible()) return
+    const epoch = refreshEpoch.current
+    try {
+      const file = await pocket.refreshMarkdown(source, previewRef.current.revision)
+      if (file && stillWatching() && refreshEpoch.current === epoch && visible()) updatePreview(file)
+    } catch { /* Keep the available preview and retry on the next tick. */ }
+  })
+
+  const hasPreview = !!preview
+  useEffect(() => {
+    if (source.kind !== 'markdown' || !hasPreview) return
+    let alive = true
+    let pending = false
+    let timer: ReturnType<typeof setTimeout>
+    const interval = source.host ? 5500 : 950
+    async function check() {
+      if (!alive || pending) return
+      clearTimeout(timer)
+      pending = true
+      try { await pollMarkdown(() => alive) }
+      finally {
+        pending = false
+        if (alive) timer = setTimeout(check, interval)
+      }
+    }
+    timer = setTimeout(check, 120)
+    window.addEventListener('focus', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      alive = false
+      clearTimeout(timer)
+      window.removeEventListener('focus', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [key, hasPreview, source.kind, source.host, active])
+
   async function refresh() {
-    if (refreshing) return
+    if (manualRefresh.current) return
+    manualRefresh.current = true
+    const epoch = ++refreshEpoch.current
     setRefreshing(true)
     setExternalError('')
     positionWriter.flush()
@@ -170,16 +273,17 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       const location = source.kind === 'pdf' && preview?.url
         ? await pocket.artifactPdfLocation(preview.url).catch(() => null) : null
       const file = await pocket.prepareArtifact({ ...source, refresh: true })
-      setPreview(file)
+      if (epoch !== refreshEpoch.current) return
+      updatePreview(file)
       if (source.kind === 'pdf') {
         setPdfPage(location?.page || 0)
         setPdfRevision(value => value + 1)
       }
       setLoadError('')
-      showFeedback('已刷新文件。')
     } catch (error) {
-      setExternalError((preview ? '继续显示已打开的版本。' : '') + errorText(error))
+      if (epoch === refreshEpoch.current) setExternalError((preview ? '继续显示已打开的版本。' : '') + errorText(error))
     } finally {
+      manualRefresh.current = false
       setRefreshing(false)
     }
   }
@@ -290,11 +394,13 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     if (!body.current || source.kind === 'html') return
     const current = createDocumentFinder(body.current, matchName, selectedMatchName)
     currentFinder.current = current
-    function update(scroll = true) {
+    function update(scroll: boolean) {
       current.find(query)
       setMatch(current.select(requestedMatch.current, scroll))
     }
-    let timer = setTimeout(update, 100)
+    const shouldScroll = lastFindQuery.current !== query
+    lastFindQuery.current = query
+    let timer = setTimeout(() => update(shouldScroll), 100)
     const watcher = new MutationObserver(() => {
       clearTimeout(timer)
       timer = setTimeout(() => update(false), 120)
@@ -339,7 +445,13 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     setOutline(headings.map(element => ({
       element, title: element.innerText.trim(), level: Number(element.tagName.slice(1)),
     })).filter(item => item.title))
-    setActiveHeading(0)
+    const top = body.current?.getBoundingClientRect().top ?? 0
+    let index = 0
+    for (let next = 1; next < headings.length; next += 1) {
+      if (headings[next].getBoundingClientRect().top > top + 30) break
+      index = next
+    }
+    setActiveHeading(index)
   }, [preview, comparing, raw, source.kind])
 
   function resolveReference(path: string) {
@@ -367,12 +479,6 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   async function saveCopy() {
     try { await pocket.saveArtifactAs(source) }
     catch (error) { setExternalError(errorText(error)) }
-  }
-
-  function showFeedback(message: string) {
-    clearTimeout(feedbackTimer.current)
-    setFeedback(message)
-    feedbackTimer.current = setTimeout(() => setFeedback(''), 2300)
   }
 
   function findHeading(anchor?: Node | null) {
@@ -424,7 +530,6 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     try {
       await onCite(source, citation)
       setCitePage(undefined)
-      showFeedback('已加入会话草稿。')
     } catch (error) { setExternalError(errorText(error)) }
     finally { setSendingQuote(false) }
   }
@@ -442,7 +547,6 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     try {
       await pocket.copyText(reference)
       setCitePage(undefined)
-      showFeedback('已复制文件引用。')
     } catch (error) { setExternalError(errorText(error)) }
   }
 
@@ -469,12 +573,6 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
 
   const context = useArtifactContextMenu({
     resolve: resolveReference, open: openDocument, onError: setExternalError, allowSplit: !standalone,
-    onCopied: () => {
-      setExternalError('')
-      setCopied(true)
-      clearTimeout(copyTimer.current)
-      copyTimer.current = setTimeout(() => setCopied(false), 1500)
-    },
   })
   const title = preview?.name || artifactName(source)
   const Icon = source.kind === 'html' || source.kind === 'text' ? FileCode2 : FileText
@@ -482,7 +580,8 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const citeNumber = Number(citePage?.page)
   const validPage = !!citePage && /^[1-9]\d*$/.test(citePage.page.trim()) && Number.isSafeInteger(citeNumber) &&
     (citePage.total == null || citeNumber <= citePage.total)
-  return <section className="artifact-document" aria-label="文档预览" tabIndex={-1} ref={pane} onKeyDown={event => {
+  return <section className="artifact-document" aria-label="文档预览" data-markdown-appearance={source.kind === 'markdown' ? appearance : undefined}
+    tabIndex={-1} ref={pane} onKeyDown={event => {
     if (event.key === 'Escape' && searchOpen && !citePage && !infoOpen) {
       event.preventDefault()
       event.stopPropagation()
@@ -523,6 +622,15 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       </>}
       {comparableDocument(source) && preview?.text != null && <button type="button" className="button secondary compact"
         aria-pressed={comparing} onClick={() => { positionWriter.flush(); setComparing(!comparing) }}><Columns2 size={14} />版本对比</button>}
+      {source.kind === 'markdown' && <label className="artifact-appearance" title="Markdown 阅读样式">
+        <Palette size={14} aria-hidden="true" />
+        <select value={appearance} aria-label="Markdown 阅读样式" onChange={event => {
+          if (!comparing && body.current) pendingPosition.current = captureReadingPosition(body.current)
+          setMarkdownAppearance(event.target.value)
+        }}>
+          {Object.entries(markdownAppearances).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </label>}
       {!comparing && <>
       {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button" onClick={() => setRaw(!raw)}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
       {(raw || (source.kind === 'text' && !isTable)) && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
@@ -553,7 +661,6 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
         onClick={closeFind}><X size={15} /></button>
     </div>}
     {externalError && <div role="alert" className="artifact-warning">{externalError}</div>}
-    {feedback && <div role="status" className="artifact-warning">{feedback}</div>}
     {preview?.truncated && <div className="artifact-warning">这里只显示文件的开头。可用外部应用查看完整文件。</div>}
     <div className="artifact-content">
       {outlineOpen && outline.length > 0 && !comparing && <nav className="artifact-outline" aria-label="Markdown 目录">
@@ -582,7 +689,7 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       </div> : !preview ? <div className="center-state artifact-message" role="status">
         <LoaderCircle size={19} className="artifact-spinner" />正在读取附件…
       </div> : source.kind === 'markdown' && !raw ? <article className="artifact-markdown session-message-body">
-        <Markdown text={preview.text || ''} openFile={openReference} onFileContextMenu={context.showMenu} />
+        <Markdown text={preview.text || ''} openFile={openReference} onFileContextMenu={context.showMenu} imageSource={resolveReference} />
       </article> : isTable && !raw && columnCount ? <>
         {(table?.limited || visibleRows.length < tableRows.length || table?.rows.some((row) => row.length > columnCount)) &&
           <div className="artifact-warning">表格仅显示部分内容，可切换到原文。</div>}

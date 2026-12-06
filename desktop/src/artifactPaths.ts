@@ -3,6 +3,8 @@ import type { ArtifactKind } from './desktop'
 const windowsDrive = /^[a-z]:[\\/]/i
 const urlScheme = /^[a-z][a-z\d+.-]*:/i
 const fileUrl = /^file:\/\//i
+const sandboxPath = /^sandbox:(\/(?!\/))/i
+const rasterData = /^data:image\/(?:png|jpeg|webp|gif|bmp|avif);base64,/i
 const formats: ReadonlyArray<[ArtifactKind, RegExp]> = [
   ['markdown', /\.(md|markdown)$/i],
   ['html', /\.(html|htm)$/i],
@@ -21,9 +23,13 @@ export function isFileReference(path: string) {
   return !/[\\/]$/.test(path) && (/(?:^|[\\/])[^\\/]*\.[\p{L}\p{N}_-]{1,24}$/u.test(path) || /[\\/]/.test(path))
 }
 
+export function isInlineImageData(reference: string) {
+  return reference.length <= 16 * 1024 * 1024 && rasterData.test(reference)
+}
+
 export function isInlineArtifactReference(path: string) {
   if (path.includes('\n')) return false
-  const pathLike = path.startsWith('/') || /^\.\.?[\\/]/.test(path) || windowsDrive.test(path) || fileUrl.test(path) ||
+  const pathLike = path.startsWith('/') || /^\.\.?[\\/]/.test(path) || windowsDrive.test(path) || fileUrl.test(path) || sandboxPath.test(path) ||
     (path.includes('\\') && !path.startsWith('\\\\') && !urlScheme.test(path))
   const file = pathLike && localReferencePath(path, '')
   return !!file && /\.[\p{L}\p{N}_-]{1,24}$/u.test(file)
@@ -43,6 +49,8 @@ export function localReferencePath(reference: string, cwd: string, host?: string
       if (url.hostname) return
       path = url.pathname
     } catch { return }
+  } else if (sandboxPath.test(path)) {
+    path = path.slice('sandbox:'.length)
   } else if (path.startsWith('//') || (urlScheme.test(path) && (host || !windowsDrive.test(path)))) return
 
   if (!artifactKind(path)) path = path.split(/[?#]/, 1)[0] || ''

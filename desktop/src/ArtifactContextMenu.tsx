@@ -24,14 +24,12 @@ export function artifactContextTrigger(show: (event: ArtifactContextEvent) => vo
   }
 }
 
-function ArtifactContextMenu({ target, close, open, allowSplit, onError, onSaved, onCopied }: {
+function ArtifactContextMenu({ target, close, open, allowSplit, onError }: {
   target: MenuPosition
   close: () => void
   open?: (source: ArtifactSource, options: ArtifactOpenOptions) => void | Promise<void>
   allowSplit: boolean
   onError: (message: string) => void
-  onSaved?: () => void
-  onCopied?: () => void
 }) {
   const menu = useRef<HTMLDivElement>(null)
   const { source, point, anchor, trigger } = target
@@ -94,20 +92,18 @@ function ArtifactContextMenu({ target, close, open, allowSplit, onError, onSaved
     {hasFilePath && navigator.platform.startsWith('Mac') && input('选择打开方式…', ExternalLink, () => pocket.openArtifactWith(source))}
     {hasFilePath && <>
       <hr />
-      {input('复制文件路径', Copy, async () => { await pocket.copyArtifactPath(source); onCopied?.() })}
+      {input('复制文件路径', Copy, () => pocket.copyArtifactPath(source))}
       {input('在 ' + fileManager + ' 中显示' + (source.host ? '缓存' : ''), FolderOpen, () => pocket.revealArtifact(source))}
-      {input('另存为…', Download, async () => { if (await pocket.saveArtifactAs(source)) onSaved?.() })}
+      {input('另存为…', Download, () => pocket.saveArtifactAs(source))}
     </>}
   </div>, document.body)
 }
 
-export function useArtifactContextMenu({ resolve, open, allowSplit = true, onError, onSaved, onCopied }: {
+export function useArtifactContextMenu({ resolve, open, allowSplit = true, onError }: {
   resolve: (path: string) => ArtifactSource | undefined
   open?: (source: ArtifactSource, options: ArtifactOpenOptions) => void | Promise<void>
   allowSplit?: boolean
   onError: (message: string) => void
-  onSaved?: () => void
-  onCopied?: () => void
 }) {
   const [target, setTarget] = useState<MenuPosition>()
   const close = useRef(() => setTarget(undefined)).current
@@ -128,5 +124,5 @@ export function useArtifactContextMenu({ resolve, open, allowSplit = true, onErr
     if (source) showSourceMenu(source, event)
   }
   return { showMenu, showSourceMenu, menu: target && <ArtifactContextMenu target={target} close={close}
-    open={open} allowSplit={allowSplit} onError={onError} onSaved={onSaved} onCopied={onCopied} /> }
+    open={open} allowSplit={allowSplit} onError={onError} /> }
 }

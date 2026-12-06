@@ -130,10 +130,10 @@ function createDownloads({ codex, emit, directory }) {
     }
     const stats = await fs.lstat(options.path)
     if (!stats.isFile()) throw new Error('下载来源不是普通文件。')
-    return { path: options.path, size: stats.size, modifiedAt: stats.mtimeMs, fileIdentity: identity(stats) }
+    return { path: options.path, size: stats.size, modifiedAt: stats.mtimeMs, changedAt: stats.ctimeMs, fileIdentity: identity(stats) }
   }
 
-  async function start({ transferId: id, host, path: source, cwd, destination } = {}) {
+  async function start({ transferId: id, host, path: source, cwd, destination, onSaved } = {}) {
     if (typeof id !== 'string' || !id || id.length > 128) throw new Error('下载 ID 无效。')
     if (typeof source !== 'string' || !source || (!host && !path.isAbsolute(source)) ||
         typeof destination !== 'string' || !path.isAbsolute(destination)) {
@@ -182,6 +182,7 @@ function createDownloads({ codex, emit, directory }) {
       const key = digest([host || '', info.path, destination])
       const signatureFor = (metadata) => digest([
         metadata.path, metadata.size, metadata.modifiedAt, metadata.fileIdentity,
+        ...(metadata.changedAt == null ? [] : [metadata.changedAt]),
       ])
       const signature = signatureFor(info)
       partial = await openPartial(directory, key, signature, info.size)
@@ -205,6 +206,7 @@ function createDownloads({ codex, emit, directory }) {
       signal.throwIfAborted()
       await commit(partial, destination, originalDestination, state)
       await removePartial(partial)
+      if (typeof onSaved === 'function') onSaved(current)
       report('completed', { destination })
       return true
     } catch (error) {
@@ -240,4 +242,4 @@ function createDownloads({ codex, emit, directory }) {
   }
 }
 
-module.exports = { createDownloads }
+module.exports = { createDownloads, identity }

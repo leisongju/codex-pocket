@@ -25,7 +25,7 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
   const [cursor, setCursor] = useState<string | null>()
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState('')
-  const [copyFeedback, setCopyFeedback] = useState('')
+  const [copyError, setCopyError] = useState('')
   const content = useRef<HTMLDivElement>(null)
   const restoreAnchor = useRef<{ element: HTMLElement; top: number }>(null)
   const generation = useRef(0)
@@ -75,7 +75,7 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
     setCursor(undefined)
     setBusy(false)
     setFailure('')
-    setCopyFeedback('')
+    setCopyError('')
     load()
     return () => { generation.current++ }
   }, [load])
@@ -101,11 +101,14 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
       {target.directory && <div className="run-inspector-location">
         <code>{target.directory}</code>
         <button type="button" className="button secondary compact" aria-label="复制本轮执行目录"
-          onClick={() => void pocket.copyText(target.directory!).then(() => setCopyFeedback('已复制目录')).catch((error) => setCopyFeedback(errorText(error)))}>
+          onClick={() => {
+            setCopyError('')
+            void pocket.copyText(target.directory!).catch((error) => setCopyError(errorText(error)))
+          }}>
           <Copy size={13} />复制目录
         </button>
       </div>}
-      {copyFeedback && <small role="status">{copyFeedback}</small>}
+      {copyError && <small role="alert">{copyError}</small>}
       {target.usage && <small>{target.usage.totalTokens.toLocaleString('zh-CN')} tokens</small>}
       {target.error && <p className="run-inspector-error"><CircleAlert size={15} /> 执行失败 · {target.error}</p>}
       {failure && <p role="alert" className="run-inspector-error"><CircleAlert size={15} /> 读取记录失败 · {failure}</p>}

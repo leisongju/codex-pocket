@@ -10,7 +10,7 @@ import './WorkDiscussion.css'
 
 type FeedbackProps = { item: WorkItem; notify: (message: string) => void }
 
-export function RequestChanges({ item, notify, destination, recipient, currentRecipient, disabled }: FeedbackProps & {
+export function RequestChanges({ item, destination, recipient, currentRecipient, disabled }: { item: WorkItem } & {
   destination: string; recipient: string; currentRecipient: string; disabled: boolean
 }) {
   const [open, setOpen] = useState(false)
@@ -36,7 +36,6 @@ export function RequestChanges({ item, notify, destination, recipient, currentRe
       request.current ??= crypto.randomUUID()
       await pocket.discussWorkItem({ id: item.id, workspaceId: item.workspaceId, entryId: request.current, body: reason, action: 'changes_requested' })
       setOpen(false); setReason(''); request.current = null
-      notify('退回意见已写入任务。')
     } catch (error) { setFailure(errorText(error)) }
     finally { submitting.current = false; setSaving(false) }
   }}>
@@ -91,8 +90,7 @@ export function WorkDiscussion({ item, notify, onConvert, quotedPassage, draft, 
       const updated = await pocket.steerWork({ id: item.id, entryId, body })
       const receipt = updated.steering?.find((entry) => entry.id === entryId)
       if (body) reset()
-      if (receipt?.status === 'delivered') notify('Codex 已确认收到引导。')
-      else if (receipt?.error) notify(receipt.error)
+      if (receipt?.error) notify(receipt.error)
     } catch (error) { notify(errorText(error)) }
     finally { setBusy(false) }
   }

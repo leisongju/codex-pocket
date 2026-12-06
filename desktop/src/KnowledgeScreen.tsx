@@ -139,7 +139,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const [taskTarget, setTaskTarget] = useState<string>()
   const [taskError, setTaskError] = useState('')
   const [taskQuery, setTaskQuery] = useState('')
-  const [attachment, setAttachment] = useState<{ id: string; message: string }>()
+  const [attachedTaskId, setAttachedTaskId] = useState<string>()
   const [quoteDestination, setQuoteDestination] = useState<'chat' | 'task'>()
 
   useEffect(() => {
@@ -174,7 +174,6 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     onOpenFile(source, related.filter((entry) => entry.kind === 'image'), options)
   const fileActions = useArtifactContextMenu({
     resolve: resolveFile, open: openFile, onError: setError,
-    onSaved: () => setNotice('文件已保存。'), onCopied: () => setNotice('已复制文件路径。'),
   })
   const documentSource: ArtifactSource | undefined = doc && sourceScope && { ...sourceScope, path: doc.absolute, kind: 'markdown' }
 
@@ -349,7 +348,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     } else {
       setTaskError('')
       setTaskQuery('')
-      setAttachment(undefined)
+      setAttachedTaskId(undefined)
       setTaskTarget('')
     }
   }
@@ -380,7 +379,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
           ...references, { path: doc.absolute, hostId: doc.hostId, label: doc.relative, directory: doc.directory },
         ] })
       }
-      setAttachment({ id: current.id, message: exists ? '此任务已引用该资料。' : '资料引用已添加。' })
+      setAttachedTaskId(current.id)
     } catch (value) { setTaskError(errorText(value)) }
     finally { setSaving(false) }
   }
@@ -515,7 +514,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     </Dialog>}
     {taskTarget !== undefined && doc && <Dialog title="引用到任务" onClose={() => { if (!saving) setTaskTarget(undefined) }}><form className="form"
       onSubmit={(event) => { event.preventDefault(); void attachToTask() }}>
-      {attachment ? <p role="status">{attachment.message}</p> : <>
+      {!attachedTaskId && <>
         <label>搜索项目任务<input type="search" autoFocus value={taskQuery} disabled={saving || !projectTasks.length}
           placeholder="任务编号或标题" onChange={(event) => { setTaskQuery(event.target.value); setTaskTarget('') }} /></label>
         <label>已有任务<select value={taskTarget} onChange={(event) => setTaskTarget(event.target.value)} disabled={saving || !matchedTasks.length}>
@@ -525,9 +524,9 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
       </>}
       {taskError && <p className="knowledge-error" role="alert">{taskError}</p>}
       <div className="form-actions">
-        {attachment ? <>
+        {attachedTaskId ? <>
           <button type="button" className="button secondary" onClick={() => setTaskTarget(undefined)}>完成</button>
-          <button type="button" className="button primary" onClick={() => { setTaskTarget(undefined); onWork(attachment.id) }}>打开任务</button>
+          <button type="button" className="button primary" onClick={() => { setTaskTarget(undefined); onWork(attachedTaskId) }}>打开任务</button>
         </> : <>
           <button type="button" className="button secondary" disabled={saving} onClick={() => { setTaskTarget(undefined); onUseInTask(doc, documentPath, project) }}>新建任务</button>
           <button className="button primary" disabled={saving || !taskTarget}>添加引用</button>

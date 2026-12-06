@@ -325,6 +325,9 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     if (!inlineImage.test(target.path)) return actions[name](target, viewer.window)
   })
   viewerHandler('image-viewer:prepare', (viewer, source) => documents.prepare({ ...scopedSource(viewer, source), refresh: source?.refresh === true }))
+  viewerHandler('image-viewer:inline-image', (viewer, source) => documents.prepareInlineImage(scopedSource(viewer, source)))
+  viewerHandler('image-viewer:refresh-markdown', (viewer, { source, knownRevision } = {}) =>
+    documents.refreshMarkdown({ source: scopedSource(viewer, source), knownRevision }))
   viewerHandler('image-viewer:prefetch', (viewer, list) => {
     if (!Array.isArray(list)) throw new Error('文件列表无效。')
     return documents.prefetch(list.map(source => scopedSource(viewer, source)))

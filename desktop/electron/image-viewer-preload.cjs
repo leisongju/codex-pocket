@@ -3,6 +3,8 @@ const fileAction = (name, source) => ipcRenderer.invoke('image-viewer:action', {
 
 contextBridge.exposeInMainWorld('pocket', {
   prepareArtifact: (source) => ipcRenderer.invoke('image-viewer:prepare', source),
+  prepareInlineImage: (source) => ipcRenderer.invoke('image-viewer:inline-image', source),
+  refreshMarkdown: (source, knownRevision) => ipcRenderer.invoke('image-viewer:refresh-markdown', { source, knownRevision }),
   artifactInfo: (source) => ipcRenderer.invoke('image-viewer:info', source),
   artifactPdfLocation: (url) => ipcRenderer.invoke('image-viewer:pdf-location', url),
   refreshArtifact: (source) => ipcRenderer.invoke('image-viewer:refresh-file', source),

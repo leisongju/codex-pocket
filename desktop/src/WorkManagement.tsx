@@ -50,7 +50,6 @@ export function WorkOrganize({ mode, primary, items, number, onClose, notify }: 
         await pocket.organizeWorkItems({ workspaceId: primary.workspaceId, primaryId: primary.id,
           ...(mode === 'merge' ? { mergeIds: selected.map(([id]) => id) } : { batches }) })
         onClose()
-        notify(mode === 'merge' ? '已合并，原卡及讨论可在归档中查看。' : '已设置批次依赖。')
       } catch (error) { notify(errorText(error)) }
       finally { setBusy(false) }
     }}>

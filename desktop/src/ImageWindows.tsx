@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from 'react'
 import { errorText } from './components'
 import { pocket } from './desktop'
 import type { ArtifactOpenOptions, ArtifactSource } from './desktop'
-import { artifactKey } from './sessionArtifacts'
+import { galleryKey } from './sessionArtifacts'
 
 export function useImageWindows(notify: (message: string) => void) {
   const galleries = useRef(new Map<string, readonly ArtifactSource[]>())
@@ -18,9 +18,9 @@ export function useImageWindows(notify: (message: string) => void) {
   }, [])
 
   return useCallback((source: ArtifactSource, gallery: readonly ArtifactSource[], options?: ArtifactOpenOptions) => {
-    const key = artifactKey(source)
+    const key = galleryKey(source)
     const collection = options?.collection || gallery
-    const matched = collection.findIndex((item) => item === source || artifactKey(item) === key)
+    const matched = collection.findIndex((item) => item === source || galleryKey(item) === key)
     const items = matched < 0 ? [...collection, source] : collection
     const index = matched < 0 ? items.length - 1 : matched
     const galleryId = crypto.randomUUID()

@@ -216,7 +216,6 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
     if (!name) return
     if (await update(copyWorkflowFromTemplate(flow, { id: crypto.randomUUID(), name, createdAt: Date.now(), template: true }))) {
       setDialog(null)
-      notify('已保存模板，可在新建工作流时使用。')
     }
   }
 
@@ -540,13 +539,10 @@ function Deliverables({ task, hostId, directory, workspace, onOpen }: {
   const results = [...new Map([...configured, ...discovered].map((entry) => [entry.source ? artifactKey(entry.source) : entry.label, entry])).values()]
   const gallery = results.flatMap(({ source }) => source?.kind === 'image' ? [source] : [])
   const [artifactError, setArtifactError] = useState('')
-  const [artifactNotice, setArtifactNotice] = useState('')
   const context = useArtifactContextMenu({
     resolve: (label) => results.find(entry => entry.label === label)?.source,
     open: (source, options) => onOpen?.(source, source.kind === 'image' ? gallery : [], options),
     onError: setArtifactError,
-    onSaved: () => setArtifactNotice('文件已保存。'),
-    onCopied: () => setArtifactNotice('已复制文件路径。'),
   })
   return <>{results.map(({ label, source }) => source && onOpen && target && task.status === 'completed'
     ? <button type="button" key={label} className="button secondary compact flow-artifact-link"
@@ -554,7 +550,6 @@ function Deliverables({ task, hostId, directory, workspace, onOpen }: {
       onClick={() => onOpen(source, gallery)}><FileText size={13} /><span title={label}>{label}</span><ArrowUpRight size={13} /></button>
     : <p key={label} className="task-prompt">{label}</p>)}
     {artifactError && <p role="alert">{artifactError}</p>}
-    {artifactNotice && <p role="status">{artifactNotice}</p>}
     {context.menu}
   </>
 }

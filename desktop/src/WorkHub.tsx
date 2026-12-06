@@ -586,9 +586,7 @@ export function WorkHub({
   }
 
   function exportProject(id: string) {
-    void pocket.exportProject(id).then((saved) => {
-      if (saved) notify('项目进展已导出。')
-    }).catch((error) => notify(errorText(error)))
+    void pocket.exportProject(id).catch((error) => notify(errorText(error)))
   }
 
   async function perform(item: WorkItem, action: () => Promise<unknown>) {
@@ -692,7 +690,7 @@ export function WorkHub({
           const restore = new Set(failures.map(({ id }) => id))
           setDeletingIds((previous) => new Set([...previous].filter((id) => !restore.has(id))))
           notify(`永久删除 ${ids.length - failures.length} 项，${failures.length} 项失败并恢复显示。 ${failures[0].error || ''}`)
-        } else notify(`已永久删除 ${ids.length} 项任务。`)
+        }
       } catch (error) {
         setDeletingIds((previous) => new Set([...previous].filter((id) => !ids.includes(id))))
         notify('永久删除失败，任务已恢复显示。' + errorText(error))
@@ -703,16 +701,7 @@ export function WorkHub({
     lifecycleBusy.current = true
     setBulkRunning(true)
     try {
-      const result = await pocket.manageWorkItems({ workspaceId: scope.id, ids, action, from: action === 'restore' ? shelf : undefined })
-      const count = ids.length
-      if (action === 'restore') {
-        const restoredToArchive = (result.archived || []).filter((item) => ids.includes(item.id)).length
-        const groups = [count > restoredToArchive && `${count - restoredToArchive} 项回到看板`, restoredToArchive > 0 && `${restoredToArchive} 项回到归档`]
-        notify('已恢复，' + groups.filter(Boolean).join('，') + '。')
-      } else {
-        const label = { archive: '已归档', trash: '已移至回收站' }[action]
-        notify(`${label} ${count} 项任务。`)
-      }
+      await pocket.manageWorkItems({ workspaceId: scope.id, ids, action, from: action === 'restore' ? shelf : undefined })
       if (detailId && ids.includes(detailId)) setDetailId(undefined)
       setBulk(new Set())
       setPurgeIds([])
@@ -737,7 +726,6 @@ export function WorkHub({
         description, assignee, workerRole, projectId, directory, hostId, acceptance, reviewRequired, priority, labels, parentId,
         dependencies, allowCanceledDependencies, isolate, dueAt, workflowId })
       setDetailId(copy.id)
-      notify('已创建 ' + taskNumber(copy) + '，副本位于待规划。')
     } catch (error) { notify(errorText(error)) }
   }
 
@@ -766,7 +754,7 @@ export function WorkHub({
       case 'edit': showDetail(item.id); draftBase.current = item; setMoveWhileRunning(false); setEditing(item); break
       case 'duplicate': void duplicateTask(item); break
       case 'identifier':
-        void pocket.copyText(taskNumber(item)).then(() => notify('已复制 ' + taskNumber(item))).catch((error) => notify(errorText(error)))
+        void pocket.copyText(taskNumber(item)).catch((error) => notify(errorText(error)))
         break
       default: requestAction(action, [item.id])
     }
@@ -797,9 +785,9 @@ export function WorkHub({
     try {
       const { results = [] } = await pocket.updateWorkItems({ ids, patch, workspaceId: scope.id, perItem: true,
         addLabels: action === 'addLabels' ? labelValues : undefined, removeLabels: action === 'removeLabels' ? labelValues : undefined })
-      setBulkReceipts({ rows: results, action, value })
-      notify(`成功更新 ${results.filter(({ ok }) => ok).length} / ${ids.length} 项任务。`)
-      setBulk(new Set(results.filter(({ ok }) => !ok).map(({ id }) => id)))
+      const failures = results.filter(({ ok }) => !ok)
+      setBulkReceipts(failures.length ? { rows: failures, action, value } : undefined)
+      setBulk(new Set(failures.map(({ id }) => id)))
     } catch (error) { notify(errorText(error)) }
     finally { setBulkRunning(false) }
   }
@@ -1031,8 +1019,6 @@ export function WorkHub({
     resolve: taskFileSource,
     open: onOpenArtifact && ((source, options) => openDelivery(source, undefined, options)),
     onError: notify,
-    onSaved: () => notify('文件已保存。'),
-    onCopied: () => notify('已复制文件路径。'),
   })
 
   async function addDelivery(path: string, label: string, options: { version: string; snapshot: boolean; messageId?: string }) {
@@ -1263,9 +1249,9 @@ export function WorkHub({
         <button className="button secondary compact" disabled={!selectedIds.length || !bulkAction || bulkRunning || (['status', 'priority'].includes(bulkAction) && !bulkValue)} onClick={() => void applyBulk()}>批量应用</button>
       </div>}
       {showingTasks && bulkReceipts && <details open className="work-bulk">
-        <summary>批量结果 · {bulkReceipts.rows.filter(({ ok }) => ok).length} 成功 / {bulkReceipts.rows.filter(({ ok }) => !ok).length} 失败</summary>
-        <ul>{bulkReceipts.rows.map(({ id, ok, error }) => <li key={id}>{allById.get(id)?.title || id} · {ok ? '已更新' : error}</li>)}</ul>
-        {bulkReceipts.rows.some(({ ok }) => !ok) && <button className="button secondary compact" disabled={bulkRunning} onClick={() => void applyBulk(bulkReceipts.rows.filter(({ ok }) => !ok).map(({ id }) => id), bulkReceipts.action, bulkReceipts.value)}>重试失败项</button>}
+        <summary>{bulkReceipts.rows.length} 项批量操作失败</summary>
+        <ul>{bulkReceipts.rows.map(({ id, error }) => <li key={id}>{allById.get(id)?.title || id} · {error || '更新失败'}</li>)}</ul>
+        <button className="button secondary compact" disabled={bulkRunning} onClick={() => void applyBulk(bulkReceipts.rows.map(({ id }) => id), bulkReceipts.action, bulkReceipts.value)}>重试失败项</button>
         <button className="button secondary compact" onClick={() => setBulkReceipts(undefined)}>关闭回执</button>
       </details>}
       {showingInbox && inbox ? <WorkInbox key={inboxShowAll ? 'all' : 'unread'} inbox={inbox} all={inboxShowAll} onOpen={openInboxTarget} /> : overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
@@ -1337,7 +1323,7 @@ export function WorkHub({
       {artifact ? <DocumentPane key={artifactKey(artifact)} source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
       <header className="work-inspector-heading">
         <button type="button" className="button secondary compact work-copy-task" title="复制任务编号" aria-label={'复制任务编号 ' + taskNumber(detail)}
-          onClick={() => void pocket.copyText(taskNumber(detail)).then(() => notify('已复制 ' + taskNumber(detail))).catch((error) => notify(errorText(error)))}>
+          onClick={() => void pocket.copyText(taskNumber(detail)).catch((error) => notify(errorText(error)))}>
           <Copy size={13} />{taskNumber(detail)}
         </button>
         {menuButton(detail)}
@@ -1399,13 +1385,13 @@ export function WorkHub({
                 title={confirmReviewDispatch ? '通过后可确认派发至' + statuses[nextReviewStage] : undefined}
                 onClick={() => transition(detail, { status: nextReviewStage })}><CircleCheck size={14} />
                 {confirmReviewDispatch ? '验收通过…' : '验收通过'}</button>
-              <RequestChanges key={detail.id} item={detail} notify={notify} disabled={!!launching || blocked(detail)}
+              <RequestChanges key={detail.id} item={detail} disabled={!!launching || blocked(detail)}
                 recipient={returnRecipient} currentRecipient={currentRecipient} destination={returnStage !== 'queued' && !returnRule?.autoDispatch
                   ? '退回' + statuses[returnStage] : '退回并派发'} />
             </div>
           </>}
         </section>}
-        <WorkCollaboration key={detail.id + '-collaboration'} item={detail} team={team} hosts={hosts} onOpenThread={onOpenThread} notify={notify} />
+        <WorkCollaboration key={detail.id + '-collaboration'} item={detail} team={team} hosts={hosts} onOpenThread={onOpenThread} />
         <WorkDiscussion key={detail.id} item={detail} notify={notify} draft={discussionDrafts.current.get(detail.id)}
           onDraftChange={(draft) => {
             if (draft.text || draft.reference) discussionDrafts.current.set(detail.id, draft)
@@ -1417,7 +1403,7 @@ export function WorkHub({
           void pocket.saveWorkItem({ title: body.replace(/^> /gm, '').split(/\r?\n/).find(Boolean)?.slice(0, 150) || '审核修改', description,
             workspaceId: scope.id, parentId: detail.id, projectId: detail.projectId, hostId: detail.hostId, directory: detail.directory,
             sourceSessionId: detail.sessionId, sourceHostId: detail.sessionHostId || detail.hostId,
-          }).then((item) => { showDetail(item.id); notify('已创建子任务 ' + taskNumber(item)) }).catch((error) => notify(errorText(error)))
+          }).then((item) => showDetail(item.id)).catch((error) => notify(errorText(error)))
         }} />
         {!!detail.summary && <section className="work-detail-section" data-work-section="summary" tabIndex={-1}>
           <h3><FileText size={15} /> 交付摘要</h3>
@@ -1505,7 +1491,7 @@ export function WorkHub({
               {(attempt.status === 'failed' || attempt.status === 'interrupted' || attempt.status === 'canceled') && !attemptWorkflow && <div className="work-detail-actions">
                 <button className="button secondary compact" disabled={!!launching || detailRunning || detailPending || blocked(detail) || !attempt.prompt || !attempt.hostId || !attempt.directory}
                   title={!attempt.prompt || !attempt.hostId || !attempt.directory ? '此执行没有保存原始输入或执行环境' : undefined}
-                  onClick={() => void perform(detail, () => pocket.retryWorkAttempt({ id: detail.id, attemptId: attempt.id })).then((ok) => { if (ok) notify('已按本次执行的输入加入 Codex 队列。') })}><RefreshCw size={13} />按本次输入重试</button>
+                  onClick={() => void perform(detail, () => pocket.retryWorkAttempt({ id: detail.id, attemptId: attempt.id }))}><RefreshCw size={13} />按本次输入重试</button>
                 {attempt.model && <small>{[attempt.model, attempt.effort].filter(Boolean).join(' · ')}</small>}
               </div>}
               </li>
@@ -1586,7 +1572,7 @@ export function WorkHub({
         {storedDetail.mergedInto && <section className="work-detail-section"><h3>合并到</h3>{linkedTask(storedDetail.mergedInto)}</section>}
         {storedDetail.parentId && <section className="work-detail-section"><h3>父任务</h3>{linkedTask(storedDetail.parentId)}</section>}
         {!!storedDetail.dependencies?.length && <section className="work-detail-section"><h3>前置任务</h3>{storedDetail.dependencies.map((id) => linkedTask(id))}</section>}
-        <WorkCollaboration key={storedDetail.id + '-collaboration'} item={storedDetail} team={team} hosts={hosts} onOpenThread={onOpenThread} notify={notify} />
+        <WorkCollaboration key={storedDetail.id + '-collaboration'} item={storedDetail} team={team} hosts={hosts} onOpenThread={onOpenThread} />
         <WorkDiscussion key={storedDetail.id} item={storedDetail} notify={notify} />
         <WorkTimeline item={storedDetail} statuses={statuses} onOpenThread={onOpenThread} />
       </div></div></>}
@@ -1630,7 +1616,7 @@ export function WorkHub({
         event.preventDefault()
         const { agentId, note } = handoff
         void perform(detail, () => pocket.handoffWorkItem({ id: detail.id, agentId, note: note.trim() || undefined })).then((saved) => {
-          if (saved) { setHandoff(undefined); notify('任务已交接并等待派发。') }
+          if (saved) setHandoff(undefined)
         })
       }}>
         <label>接手智能体<select autoFocus required value={handoff.agentId} onChange={(event) => setHandoff({ ...handoff, agentId: event.target.value })}>
@@ -1648,7 +1634,7 @@ export function WorkHub({
         event.preventDefault()
         if (!workflowTarget) return
         void perform(detail, () => pocket.runWorkflow({ id: workflowTarget, workId: detail.id })).then((started) => {
-          if (started) { setWorkflowTarget(undefined); notify('任务的工作流已启动。') }
+          if (started) setWorkflowTarget(undefined)
         })
       }}>
         <label>工作流<select autoFocus required value={workflowTarget} onChange={(event) => setWorkflowTarget(event.target.value)}>
@@ -1740,7 +1726,7 @@ export function WorkHub({
       </form>
     </Dialog>}
     {showStageDirectory && <WorkStageDirectory key={scope.id} workspaceId={scope.id} onClose={() => setShowStageDirectory(false)}
-      onSaved={({ stages }) => setWorkspaceStages(stages)} notify={notify} />}
+      onSaved={({ stages }) => setWorkspaceStages(stages)} />}
     {projectEditor && !showStageDirectory && <Dialog title={projectMap.has(projectEditor.id) ? '编辑项目' : '新建项目'} onClose={() => setProjectEditor(undefined)}>
       <form className="form-stack work-edit-form" onSubmit={(event) => {
         event.preventDefault()
@@ -1839,7 +1825,7 @@ export function WorkHub({
             <input aria-label="阶段模板名称" placeholder="阶段模板名称" maxLength={100} value={stageTemplateName} onChange={(event) => setStageTemplateName(event.target.value)} />
             <button type="button" className="button secondary compact" disabled={!stageTemplateName.trim() || !Object.keys(projectEditor.stageHandoffs || {}).length}
               onClick={() => void pocket.saveStageTemplate({ workspaceId: scope.id, name: stageTemplateName.trim(), rules: projectEditor.stageHandoffs || {} }).then((template) => {
-                setStageTemplates((before) => [...before.filter(({ id }) => id !== template.id), template]); setStageTemplateName(''); notify('已保存阶段模板。')
+                setStageTemplates((before) => [...before.filter(({ id }) => id !== template.id), template]); setStageTemplateName('')
               }).catch((error) => notify(errorText(error)))}>保存模板</button>
           </div>
           {columns.map(({ id, label }) => {

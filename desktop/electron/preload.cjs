@@ -89,6 +89,7 @@ const requests = {
   stageReportFrame: 'artifact:report-frame',
   releaseReportFrame: 'artifact:release-frame',
   prepareArtifact: 'artifact:prepare',
+  prepareInlineImage: 'artifact:inline-image',
   openArtifactExternally: 'artifact:open-external',
   openArtifactWith: 'artifact:open-with',
   refreshArtifact: 'artifact:refresh',
@@ -149,6 +150,7 @@ function listen(channel, listener) {
 }
 
 contextBridge.exposeInMainWorld('pocket', {
+  refreshMarkdown: (source, knownRevision) => ipcRenderer.invoke('artifact:refresh-markdown', { source, knownRevision }),
   openDroppedArtifactFiles: (files) => {
     const paths = [...files].map((file) => webUtils.getPathForFile(file)).filter(Boolean)
     return ipcRenderer.invoke('image-window:drop', paths)

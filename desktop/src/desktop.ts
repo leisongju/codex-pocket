@@ -95,6 +95,7 @@ export interface CodexMessage {
   id: string
   role: 'user' | 'assistant' | 'activity'
   text: string
+  cwd?: string
   images?: { source: string; kind: 'local' | 'url' }[]
   kind?: string
   nativeAgents?: { id: string; name?: string; status?: string; output?: string; model?: string }[]
@@ -211,6 +212,7 @@ export interface ArtifactPreview extends FilePreview {
   truncated?: boolean
   url?: string
   thumbnail?: string
+  revision?: string
 }
 
 export interface FilePreview {
@@ -626,6 +628,8 @@ export interface PocketAPI {
   releaseReportFrame(url: string): Promise<void>
   stageReportFrame(markup: string): Promise<string>
   prepareArtifact(args: ArtifactSource & { refresh?: boolean }): Promise<ArtifactPreview>
+  prepareInlineImage(source: ArtifactSource): Promise<{ url: string; width?: number; height?: number }>
+  refreshMarkdown(source: ArtifactSource, knownRevision?: string): Promise<ArtifactPreview | null>
   refreshArtifact(args: ArtifactSource): Promise<void>
   artifactInfo(args: ArtifactSource): Promise<ArtifactInfo>
   artifactPdfLocation(url: string): Promise<{ page: number; pages: number } | null>

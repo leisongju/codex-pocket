@@ -370,8 +370,6 @@
   overflow: auto;
 }
 .session-message-images { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 7px; }
-.session-picture-button { display: block; padding: 0; border: 0; border-radius: 8px; background: transparent; overflow: hidden; }
-.session-picture-button img { display: block; max-width: 100%; max-height: 300px; object-fit: contain; }
 .session-activity { margin: -4px 0; color: var(--session-muted); font-size: var(--text-caption, 12px); }
 .session-activity summary { display: flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; min-height: 25px; padding: 0 5px; border-radius: var(--radius-control, 6px); cursor: pointer; list-style: none; }
 .session-activity summary:hover { color: var(--session-text); background: var(--session-hover); }
@@ -434,7 +432,8 @@
   display: block;
   width: 100%;
   field-sizing: content;
-  min-height: calc(1lh + 16px);
+  min-height: calc(3lh + 16px);
+  max-height: min(34vh, 21rem);
   padding: 10px 12px 5px;
   border: 0;
   outline: 0;

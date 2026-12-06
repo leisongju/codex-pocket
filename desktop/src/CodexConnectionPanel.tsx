@@ -30,7 +30,7 @@ export function CodexConnectionPanel({ workspaceId, hosts, close }: { workspaceI
       setStatus(next)
       setRemotePort(String(next.port || ''))
       setConfirm(undefined)
-      setNotice(action === 'rotate' ? '凭据已轮换，请重新复制接入命令。' : action === 'disable' ? '接入已关闭。' : 'Codex CLI 接入已启用。')
+      if (action === 'rotate') setNotice('凭据已轮换，请重新复制接入命令。')
     } catch (error) { setError(errorText(error)) }
     finally { setBusy(false) }
   }
@@ -44,7 +44,6 @@ export function CodexConnectionPanel({ workspaceId, hosts, close }: { workspaceI
       const command = commands[kind]
       if (!command) throw new Error('接入命令不可用。')
       await pocket.copyText(command)
-      setNotice(kind === 'tunnel' ? '已复制 SSH 转发命令。' : '已复制含凭据的 Codex 接入命令。')
     } catch (error) { setError(errorText(error)) }
   }
 

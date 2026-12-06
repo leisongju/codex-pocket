@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { fileURLToPath } = require('node:url');
-const { createDownloads } = require('./downloads.cjs');
+const { createDownloads, identity } = require('./downloads.cjs');
 const { artifactType } = require('../runtime/artifact-types.cjs');
 
 const artifactScheme = 'pocket-artifact';
@@ -15,6 +15,8 @@ const maxThumbnailBytes = 4 * 1024 * 1024;
 const thumbnailCacheBytes = 16 * 1024 * 1024;
 
 const digest = (value) => createHash('sha256').update(value).digest('hex');
+const cacheRevision = (stat) => digest(JSON.stringify([identity(stat), stat.ctimeMs]));
+const sourceRevision = (info) => digest(JSON.stringify([info.path, info.size, info.modifiedAt, info.changedAt, info.fileIdentity]));
 
 function resolveReference(input, cwd, host, platform = process.platform) {
   if (typeof input !== 'string' || !input || input.includes('\0') || Buffer.byteLength(input) > 4096) {
@@ -119,6 +121,7 @@ function createArtifactStore({ root, staging, codex }) {
   const fileTokens = new Map();
   const thumbnails = new Map();
   const rendering = new Map();
+  const watchingMarkdown = new Map();
   const scheduled = new Set();
   const clearing = new Set();
   let thumbnailBytes = 0;
@@ -156,6 +159,22 @@ function createArtifactStore({ root, staging, codex }) {
     return { ...scoped, source, sourceHost, cwd, filename, name, mime, kind };
   }
 
+  function markdownReceipt(record) {
+    return path.join(scopedPath(root, 'markdown-version', record), digest(record.sourceHost + '\0' + record.source) + '.json');
+  }
+
+  async function recordMarkdownVersion(record, origin, cached) {
+    const destination = markdownReceipt(record);
+    const temporary = destination + '.' + randomUUID() + '.tmp';
+    try {
+      const receipt = { source: sourceRevision(origin), cache: cacheRevision(cached) };
+      await fs.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
+      await fs.writeFile(temporary, JSON.stringify(receipt), { mode: 0o600, flag: 'wx' });
+      await fs.rename(temporary, destination);
+    } catch { /* Keep the downloaded preview available if its revision receipt cannot be written. */ }
+    finally { await fs.rm(temporary, { force: true }).catch(() => {}); }
+  }
+
   function acquire(args) {
     if (closed) throw new Error('附件缓存已关闭。');
     const record = entry(args);
@@ -175,14 +194,17 @@ function createArtifactStore({ root, staging, codex }) {
       await fs.mkdir(path.dirname(record.filename), { recursive: true, mode: 0o700 });
       if (transfer.cancelled) throw new Error('本次附件缓存已取消。');
       transfer.downloader = downloader(record);
+      let downloadedFrom;
       const saved = await transfer.downloader.start({
         host: record.sourceHost, path: source, cwd: record.cwd, destination: record.filename,
         transferId: transfer.transferId,
+        onSaved: (metadata) => { downloadedFrom = metadata; },
       });
       if (!saved || transfer.cancelled) throw new Error('本次附件缓存已取消。');
       const info = await regularFile(record.filename);
       if (!info) throw new Error('附件未完整保存。');
       if (cached) invalidate(record);
+      if (record.mime === 'text/markdown' && downloadedFrom) await recordMarkdownVersion(record, downloadedFrom, info);
       return { ...record, size: info.size };
     })().finally(() => pending.delete(record.filename));
     pending.set(record.filename, Object.assign(transfer, { task }));
@@ -292,17 +314,60 @@ function createArtifactStore({ root, staging, codex }) {
     if (!record.mime.startsWith('text/')) return { ...result, url: cacheUrl(record) };
     const handle = await fs.open(record.filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
-      const buffer = Buffer.alloc(Math.min(record.size, maxTextPreview));
+      const stats = await handle.stat();
+      const buffer = Buffer.alloc(Math.min(stats.size, maxTextPreview));
       let bytesRead = 0;
       while (bytesRead < buffer.length) {
         const chunk = await handle.read(buffer, bytesRead, buffer.length - bytesRead);
         if (!chunk.bytesRead) break;
         bytesRead += chunk.bytesRead;
       }
-      return { ...result, text: buffer.toString('utf8', 0, bytesRead), truncated: record.size > bytesRead };
+      return { ...result, size: stats.size, text: buffer.toString('utf8', 0, bytesRead), truncated: stats.size > bytesRead,
+        ...(record.mime === 'text/markdown' && { revision: cacheRevision(stats) }) };
     } finally {
       await handle.close();
     }
+  }
+
+  async function markdownSource(record) {
+    if (record.sourceHost) return codex.fileInfo({
+      host: record.sourceHost, path: record.source, cwd: record.cwd, referencedArtifact: true,
+    });
+    const source = await resolveArtifactSource(record.source);
+    const stats = await fs.lstat(source);
+    return { path: source, size: stats.size, modifiedAt: stats.mtimeMs, changedAt: stats.ctimeMs, fileIdentity: identity(stats) };
+  }
+
+  async function refreshMarkdownCache(record, args) {
+    const cached = await regularFile(record.filename);
+    if (!cached) return;
+    const version = cacheRevision(cached);
+    const receipt = await fs.readFile(markdownReceipt(record), 'utf8').then(JSON.parse).catch(() => null);
+    // A remote attachment can be opened in an external editor using its local copy.
+    // Honor those edits until the user explicitly refreshes from the source.
+    if (receipt && receipt.cache !== version) return version;
+    const source = await markdownSource(record);
+    if (receipt?.cache === version && receipt.source === sourceRevision(source)) return version;
+    // The viewer can keep its existing content if cache management removed the copy during this check.
+    const current = await regularFile(record.filename);
+    if (!current) return;
+    if (cacheRevision(current) !== version) return cacheRevision(current);
+    await acquire({ ...args, refresh: true });
+    const refreshed = await regularFile(record.filename);
+    return refreshed && cacheRevision(refreshed);
+  }
+
+  async function refreshMarkdown(args, knownRevision) {
+    const record = entry(args);
+    if (record.mime !== 'text/markdown') return null;
+    let check = watchingMarkdown.get(record.filename);
+    if (!check) {
+      check = refreshMarkdownCache(record, args).finally(() => watchingMarkdown.delete(record.filename));
+      watchingMarkdown.set(record.filename, check);
+    }
+    const revision = await check;
+    if (!revision || revision === knownRevision) return null;
+    return prepare(args);
   }
 
   function prefetch(list) {
@@ -398,6 +463,7 @@ function createArtifactStore({ root, staging, codex }) {
         if (scopeIncludes(scope, record)) downloaders.delete(directory);
       }
       const directories = [root, staging].flatMap((base) => ['file', 'image'].map((kind) => scopedPath(base, kind, scope)));
+      directories.push(scopedPath(root, 'markdown-version', scope));
       await Promise.all(directories.map((directory) => fs.rm(directory, { recursive: true, force: true })));
     } finally {
       clearing.delete(scope);
@@ -412,7 +478,7 @@ function createArtifactStore({ root, staging, codex }) {
     for (const { engine } of downloaders.values()) engine.shutdown();
   }
 
-  return { acquire, cachedRecord, clear, imageUrl, info, prefetch, prepare, serve, shutdown, stats };
+  return { acquire, cachedRecord, clear, imageUrl, info, prefetch, prepare, refreshMarkdown, serve, shutdown, stats };
 }
 
 function referenceFlags(source) {

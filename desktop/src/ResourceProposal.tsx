@@ -2,13 +2,12 @@ import { useState } from 'react'
 import { Dialog, errorText } from './components'
 import { pocket, type ResourceProposal, type TeamData } from './desktop'
 
-export function ResourceProposalDialog({ proposal, workspaceId, team, close, onTeam, notify }: {
+export function ResourceProposalDialog({ proposal, workspaceId, team, close, onTeam }: {
   proposal: ResourceProposal
   workspaceId: string
   team: TeamData
   close: () => void
   onTeam: (team: TeamData) => void
-  notify: (message: string) => void
 }) {
   const [kind, setKind] = useState(proposal.kind)
   const [busy, setBusy] = useState(false)
@@ -37,7 +36,7 @@ export function ResourceProposalDialog({ proposal, workspaceId, team, close, onT
             schedule: { type: 'daily', time, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
             action: { type: 'codex', hostId: proposal.hostId, cwd: proposal.directory, prompt: instructions } })
         }
-        close(); notify('已创建「' + name + '」。')
+        close()
       } catch (cause) { setError(errorText(cause)) }
       finally { setBusy(false) }
     }}>

@@ -379,7 +379,6 @@ async function useImageSelection(mode, region, asset) {
 async function copyToClipboard(asset, region) {
   if (!region && asset === current) {
     await bridge.copyImage()
-    notify('已复制原图')
     return
   }
   const revision = current.revision
@@ -392,8 +391,6 @@ async function copyToClipboard(asset, region) {
   canvas.height = Math.max(1, Math.round(height * scale))
   canvas.getContext('2d').drawImage(picture, x, y, width, height, 0, 0, canvas.width, canvas.height)
   await bridge.copyImage({ dataUrl: canvas.toDataURL() })
-  const label = region ? '已复制选区' : '已复制对比图片'
-  notify(scale < 1 ? label + '（' + canvas.width + ' × ' + canvas.height + '）' : label)
 }
 
 function copyCurrentImage(useSelection) {
@@ -421,7 +418,6 @@ async function sendImageReference(region) {
   referenceBusy = true
   try {
     await bridge.sendReference({ kind: 'image', ...(region ? { region } : {}) })
-    notify('已放入会话草稿')
   } catch (error) { notify(error.message, true) }
   finally { referenceBusy = false }
 }
@@ -493,9 +489,7 @@ if (bridge) {
     const action = event.target.closest('[data-action]')?.dataset.action
     if (!action) return
     menu.hidePopover()
-    void bridge.fileAction(action).then(() => {
-      if (action === 'copyPath') notify('已复制文件路径')
-    }).catch(error => notify(error.message, true))
+    void bridge.fileAction(action).catch(error => notify(error.message, true))
   })
 
   window.addEventListener('keydown', (event) => {

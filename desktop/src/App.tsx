@@ -12,7 +12,7 @@ import type { TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
 import Sessions from './Sessions'
 import { ChatWorkLinks } from './ChatWorkLinks'
-import { collaborationStatus, executionChat, originatingChat, type ChatEvidence, type EvidenceFocus } from './collaborationLinks'
+import { executionChat, originatingChat, type ChatEvidence, type EvidenceFocus } from './collaborationLinks'
 import { ResourceProposalDialog } from './ResourceProposal'
 import { Dialog, errorText } from './components'
 import { Appearance } from './Appearance'
@@ -209,7 +209,7 @@ export default function App() {
   const searchListId = useId()
   const searchList = useRef<HTMLDivElement>(null)
   const [hint, setHint] = useState('')
-  const [delegatedWork, setDelegatedWork] = useState<{ workspaceId: string; items: NonNullable<CodexEvent['items']>; dispatch: boolean }>()
+  const [delegatedWork, setDelegatedWork] = useState<{ workspaceId: string; items: NonNullable<CodexEvent['items']> }>()
   const [proposal, setProposal] = useState<{ workspaceId: string; proposal: ResourceProposal }>()
   const [fatal, setFatal] = useState('')
   const [health, setHealth] = useState<CodexStatus>()
@@ -312,7 +312,8 @@ export default function App() {
         updateUnread((previous) => [{ id, host, title, directory: event.thread?.cwd }, ...previous.filter((entry) => entry.id !== id || entry.host !== host)].slice(0, 20))
       }
       if (event.type === 'workDelegated' && event.workspaceId && event.items?.length) {
-        setDelegatedWork({ workspaceId: event.workspaceId, items: event.items, dispatch: event.dispatch === true })
+        const failures = event.items.filter(item => item.dispatchError)
+        if (failures.length) setDelegatedWork({ workspaceId: event.workspaceId, items: failures })
       }
     })
     void pocket.loadWorkspace().then(setWorkspace).catch((error) => setFatal(errorText(error)))
@@ -741,7 +742,6 @@ export default function App() {
     if (dispatch) await pocket.enqueueWorkItem(submission)
     else await pocket.saveWorkItem(submission)
     finishWorkComposer(true)
-    notify(dispatch ? '任务已交给 Codex。' : '任务已保存。')
   }
 
   function selectWorkspace(id: string) {
@@ -761,7 +761,6 @@ export default function App() {
       hostId: agent.hostId, directory: agent.directory || project?.directory,
       assignee: squadId ? { kind: 'squad', id: squadId } : { kind: 'agent', id: agent.id },
     })
-    notify('已提交任务。可在 Agent 工作台查看运行和排队状态。')
   }
 
   function selectHost(id: string) {
@@ -911,7 +910,6 @@ export default function App() {
     })
     setWorkspace(await pocket.saveWorkflow({ ...draft, projectId: project?.id, description: text }))
     openFlow(draft.id)
-    notify('工作流草稿已保存。可在画布里调整，再手动运行。')
     return true
   }
 
@@ -1363,18 +1361,15 @@ export default function App() {
       </div>
     </Dialog>}
     {proposal && team && <ResourceProposalDialog key={proposal.proposal.name} {...proposal} team={team}
-      close={() => setProposal(undefined)} onTeam={setTeam} notify={notify} />}
+      close={() => setProposal(undefined)} onTeam={setTeam} />}
     {delegatedWork ? <div className="toast" role="status">
-      <ListChecks size={16} /><details open><summary>
-        新建 {delegatedWork.items.filter((item) => !item.reused).length} 张 · 复用 {delegatedWork.items.filter((item) => item.reused).length} 张
-        {delegatedWork.items.some(item => item.dispatchError) && ' · 有任务未能派发'}
-      </summary>
+      <ListChecks size={16} /><details open><summary>{delegatedWork.items.length} 项任务未能派发</summary>
         <ul style={{ maxHeight: '30vh', overflow: 'auto', paddingLeft: 18 }}>{delegatedWork.items.map((item) => <li key={item.id}>
           <button className="button text-button compact" onClick={() => {
             if (delegatedWork.workspaceId !== workspaceId) selectWorkspace(delegatedWork.workspaceId)
             openWork(item.id)
           }}>{item.label || (item.number ? '#' + item.number : '')} · {item.title}{item.reused ? ' · 复用' : ''}</button>
-          <small>{item.dispatchError || (item.waitingFor?.length ? '等待 ' + item.waitingFor.map(dep => dep.number ? '#' + dep.number : dep.title || dep.id).join('、') : item.status ? collaborationStatus[item.status] : '')}</small>
+          <small>{item.dispatchError}</small>
         </li>)}</ul>
       </details>
       <button className="icon-button" aria-label="关闭任务通知" onClick={() => setDelegatedWork(undefined)}><X size={15} /></button>

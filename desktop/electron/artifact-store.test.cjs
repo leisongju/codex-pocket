@@ -217,3 +217,69 @@ test('a refresh replaces cached bytes atomically and keeps the last copy when th
   assert.equal(await (await store.serve(new Request(offline.url))).text(), '%PDF-1.4 new');
   assert.equal((await store.info(args)).cacheState, 'cached');
 });
+
+test('Markdown follows atomic local replacement and keeps using the same cache when unchanged', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-markdown-live-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const options = { root: path.join(directory, 'cache'), staging: path.join(directory, 'partial'), codex: {} };
+  const source = path.join(directory, 'live.md');
+  const args = { path: source, cacheHost: 'local' };
+  await fs.writeFile(source, '# Before\n');
+  const store = createArtifactStore(options);
+  const before = await store.prepare(args);
+  assert.equal(await store.refreshMarkdown(args, before.revision), null);
+  await fs.writeFile(source + '.tmp', '# After!\n');
+  await fs.rename(source + '.tmp', source);
+  const after = await store.refreshMarkdown(args, before.revision);
+  assert.equal(after.text, '# After!\n');
+  assert.notEqual(after.revision, before.revision);
+  store.shutdown();
+  const reopened = createArtifactStore(options);
+  context.after(() => reopened.shutdown());
+  assert.equal(await reopened.refreshMarkdown(args, after.revision), null);
+  await reopened.clear();
+  assert.equal(await reopened.refreshMarkdown(args, after.revision), null);
+  assert.deepEqual((await reopened.stats()).files, { count: 0, bytes: 0 });
+});
+
+test('Markdown probes SSH metadata once for overlapping views and shares refreshed content', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-ssh-markdown-live-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const args = { path: 'report.md', cwd: '/project', cacheHost: 'remote', host: 'fixture' };
+  let bytes = Buffer.from('# Before\n');
+  let version = 1;
+  let transfers = 0;
+  let probes = 0;
+  let online = true;
+  const codex = {
+    async fileInfo({ path: source }) {
+      probes++;
+      if (!online) throw new Error('SSH unavailable');
+      return { path: source, size: bytes.length, modifiedAt: version, fileIdentity: String(version) };
+    },
+    async streamFile({ offset }) {
+      transfers++;
+      const stream = Readable.from([bytes.subarray(offset)]);
+      return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+    },
+  };
+  const store = createArtifactStore({ root: path.join(directory, 'cache'), staging: path.join(directory, 'partial'), codex });
+  context.after(() => store.shutdown());
+  const before = await store.prepare(args);
+  probes = 0;
+  assert.deepEqual(await Promise.all([store.refreshMarkdown(args, before.revision), store.refreshMarkdown(args, before.revision)]), [null, null]);
+  assert.equal(probes, 1);
+  bytes = Buffer.from('# Updated remotely\n');
+  version++;
+  const [one, two] = await Promise.all([store.refreshMarkdown(args, before.revision), store.refreshMarkdown(args, before.revision)]);
+  assert.equal(one.text, '# Updated remotely\n');
+  assert.equal(one.revision, two.revision);
+  assert.equal(transfers, 2);
+  online = false;
+  await assert.rejects(store.refreshMarkdown(args, one.revision), /SSH unavailable/);
+  assert.equal((await store.prepare(args)).revision, one.revision);
+  const cached = await store.cachedRecord(args);
+  await fs.writeFile(cached.filename, '# Edited while offline\n');
+  const edited = await store.refreshMarkdown(args, one.revision);
+  assert.equal(edited.text, '# Edited while offline\n');
+});

@@ -8,11 +8,10 @@ export const stageBehaviors: Record<ProjectCustomStage['status'], string> = {
   review: '审核 · 待验收', done: '已完成', canceled: '已取消',
 }
 
-export function WorkStageDirectory({ workspaceId, onClose, onSaved, notify }: {
+export function WorkStageDirectory({ workspaceId, onClose, onSaved }: {
   workspaceId: string
   onClose: () => void
   onSaved: (catalog: WorkStageCatalog) => void
-  notify: (message: string) => void
 }) {
   const [loaded, setLoaded] = useState<WorkStageCatalog>()
   const [stages, setStages] = useState<ProjectCustomStage[]>([])
@@ -50,7 +49,6 @@ export function WorkStageDirectory({ workspaceId, onClose, onSaved, notify }: {
       try {
         const saved = await pocket.saveWorkStageCatalog({ workspaceId, stages, expectedRevision: loaded.revision })
         onSaved(saved)
-        notify('已保存工作区阶段目录。')
         onClose()
       } catch (error) { setFailure(errorText(error)) }
       finally { setBusy(false) }

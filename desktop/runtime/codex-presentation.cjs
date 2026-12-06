@@ -32,10 +32,10 @@ function describeThread(thread, host) {
 
 function imageReference(source) {
   if (typeof source !== 'string' || !source || source.length > 12 * 1024 * 1024) return null;
-  if (/^https:\/\//i.test(source) || /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(source)) {
+  if (/^https?:\/\//i.test(source) || /^data:image\/(?:png|jpeg|webp|gif|bmp|avif);base64,/i.test(source)) {
     return { source, kind: 'url' };
   }
-  if (source.includes('://')) return null;
+  if (source.includes('://') && !/^file:\/\//i.test(source)) return null;
   return { source, kind: 'local' };
 }
 
@@ -120,9 +120,11 @@ function activityText(item) {
 
 function describeItem(item, envelope = {}) {
   if (!item || typeof item.id !== 'string' || typeof item.type !== 'string') return null;
+  const cwd = item.cwd || envelope.cwd;
   const base = {
     id: item.id,
     kind: item.type,
+    ...(typeof cwd === 'string' && path.isAbsolute(cwd) ? { cwd } : {}),
     turnId: envelope.turnId ?? null,
     startedAt: nativeTime(envelope.startedAtMs) ?? nativeTime(item.startedAtMs),
     completedAt: nativeTime(envelope.completedAtMs) ?? nativeTime(item.completedAtMs),

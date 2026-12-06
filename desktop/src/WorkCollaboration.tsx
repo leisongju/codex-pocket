@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { Dialog, errorText } from './components'
 import { pocket, type HostProfile, type TeamData, type WorkItem } from './desktop'
 
-export function WorkCollaboration({ item, team, hosts, notify, onOpenThread }: {
-  item: WorkItem; team: TeamData; hosts: HostProfile[]; notify: (message: string) => void
+export function WorkCollaboration({ item, team, hosts, onOpenThread }: {
+  item: WorkItem; team: TeamData; hosts: HostProfile[]
   onOpenThread: (id: string, hostId: string, directory: string) => void
 }) {
   const [mode, setMode] = useState<'preview' | 'consult' | 'relay' | 'memory'>()
@@ -73,10 +73,9 @@ export function WorkCollaboration({ item, team, hosts, notify, onOpenThread }: {
               entry.note === body.trim() && (!squadId || entry.squadId === squadId))
             if (!receipt || receipt.status !== 'succeeded') throw new Error(receipt?.error || '咨询未完成。')
             setMode(undefined)
-            notify('咨询回复已写入任务。')
           } else if (mode === 'relay' && agentId) {
             await pocket.relayWork({ id: item.id, agentId, note: body })
-            setMode(undefined); notify('已安排接力。')
+            setMode(undefined)
           } else if (mode === 'memory' && item.projectId) {
             setOutput(await pocket.projectMemory({ workspaceId: item.workspaceId, projectId: item.projectId, workId: item.id, body }));
             setBody('')

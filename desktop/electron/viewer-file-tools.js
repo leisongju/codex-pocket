@@ -131,8 +131,7 @@ if (bridge) {
       return
     }
     refresh.disabled = true
-    notice('正在重新读取源文件…')
-    void bridge.reloadImage().then(() => notice('已更新文件')).catch(error => {
+    void bridge.reloadImage().catch(error => {
       notice('无法刷新源文件，继续显示当前预览。' + error.message, true)
     }).finally(() => { refresh.disabled = false })
   })

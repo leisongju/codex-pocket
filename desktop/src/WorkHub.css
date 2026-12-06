@@ -293,15 +293,17 @@
 .work-inbox-icon.kind-approval { color: var(--work-active); }
 .work-inbox-icon.kind-review { color: var(--work-review); }
 
-.work-timeline { display: grid; gap: 0; max-height: 330px; overflow: auto; padding: 0; margin: 0; list-style: none; }
-.work-timeline > li { position: relative; display: flex; align-items: flex-start; gap: 8px; min-height: 33px; padding: 5px 1px; }
-.work-timeline > li:not(:last-child)::before { position: absolute; top: 15px; bottom: -7px; left: 4px; width: 1px; background: var(--border); content: ''; }
-.work-timeline-dot { z-index: 1; flex: 0 0 7px; height: 7px; margin-top: 5px; border: 1px solid var(--accent); border-radius: 50%; background: var(--panel); }
-.work-timeline > li > div { flex: 1; min-width: 0; }
-.work-timeline strong { font-weight: 560; }
-.work-timeline p { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
-.work-timeline time { color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); white-space: nowrap; }
-.work-timeline .icon-button { width: 22px; height: 22px; }
+.work-timeline { max-height: 330px; overflow: auto; padding: 0; margin: 0; list-style: none; font-size: var(--text-label); line-height: 1.45; }
+.work-timeline > li { position: relative; display: grid; grid-template-columns: 7px minmax(0, 1fr); align-items: start; gap: 9px; padding: 7px 1px; }
+.work-timeline > li:not(:last-child)::before { position: absolute; top: 16px; bottom: -16px; left: 4px; width: 1px; background: var(--border); content: ''; }
+.work-timeline-dot { z-index: 1; height: 7px; margin-top: 5px; border: 1px solid var(--accent); border-radius: 50%; background: var(--panel); }
+.work-timeline-content { display: grid; gap: 3px; min-width: 0; }
+.work-timeline-heading { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
+.work-timeline strong { min-width: 0; font-weight: 560; overflow-wrap: anywhere; }
+.work-timeline-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 3px; min-width: 0; margin-inline-start: auto; }
+.work-timeline p { color: var(--muted); font-size: var(--text-caption); white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-timeline time { color: var(--muted); font-size: var(--text-micro); }
+.work-timeline .icon-button { width: 22px; height: 22px; flex: none; }
 .work-execution-prompt > summary, .work-prompt-text summary { cursor: pointer; font-weight: 550; }
 .work-execution-prompt > summary svg { vertical-align: text-bottom; margin-inline-end: 5px; color: var(--muted); }
 .work-execution-prompt[open] > p { margin-top: 8px; color: var(--muted); }

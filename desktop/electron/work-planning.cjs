@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { parseWorkerResult } = require('../runtime/work-report.cjs');
 
 const maxTasks = 12;
 const keyFormat = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -72,30 +73,6 @@ const workerResultSchema = {
   required: ['outcome', 'summary', 'checks', 'deliverables'],
   additionalProperties: false,
 };
-
-function parseWorkerResult(output) {
-  try {
-    const value = JSON.parse(output);
-    if (!['completed', 'blocked'].includes(value?.outcome) || typeof value.summary !== 'string' || !value.summary.trim() || !Array.isArray(value.checks) ||
-        value.checks.length > 40 || value.checks.some((check) => typeof check?.criterion !== 'string' ||
-          !check.criterion.trim() || typeof check.evidence !== 'string' || typeof check.passed !== 'boolean' ||
-          (check.passed && !check.evidence.trim()))) return;
-    const deliverables = [];
-    if (Array.isArray(value.deliverables)) {
-      for (const entry of value.deliverables.slice(0, 60)) {
-        const file = typeof entry?.path === 'string' && entry.path.trim();
-        if (!file || file.length > 3000 || /[\u0000-\u001f\u007f]/.test(entry.path) ||
-            file.startsWith('#') || /^(?:~(?:[^/\\]*)[/\\]|[/\\]{2})/.test(file) ||
-            /^[^/\\\s@]+@[^/\\\s:]+:/.test(file) ||
-            (/^[a-z][a-z\d+.-]*:/i.test(file) && !/^[a-z]:[/\\]/i.test(file)) ||
-            /(?:^|[/\\])\.{1,2}$|[/\\]$/.test(file)) continue;
-        const label = typeof entry.label === 'string' ? entry.label.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 250) : '';
-        deliverables.push({ path: file, label: label || undefined });
-      }
-    }
-    return { outcome: value.outcome, summary: value.summary, checks: value.checks, deliverables };
-  } catch { /* Old runtimes can return ordinary text. */ }
-}
 
 function planText(value, bound, label, required = true) {
   const text = typeof value === 'string' ? value.trim() : '';

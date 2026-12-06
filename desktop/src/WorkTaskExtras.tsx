@@ -39,10 +39,18 @@ export function WorkTimeline({ item, statuses, onOpenThread }: TaskOpen & { item
   return <section className="work-detail-section">
     <h3><History size={15} /> 活动时间线</h3>
     <ol className="work-timeline">{timeline.sort((a, b) => b.at - a.at).map(({ id, at, label, detail, thread }) => <li key={id}>
-      <span className="work-timeline-dot" />
-      <div><strong>{label}</strong>{detail && detail !== label && <p>{detail}</p>}</div>
-      <time dateTime={new Date(at).toISOString()}>{workDate(at, true)}</time>
-      {thread && <button className="icon-button" aria-label="打开活动会话" title="打开活动会话" onClick={() => onOpenThread(thread.id, thread.host, thread.directory)}><ArrowUpRight size={14} /></button>}
+      <span className="work-timeline-dot" aria-hidden="true" />
+      <div className="work-timeline-content">
+        <div className="work-timeline-heading">
+          <strong>{label}</strong>
+          <div className="work-timeline-meta">
+            <time dateTime={new Date(at).toISOString()}>{workDate(at, true)}</time>
+            {thread && <button type="button" className="icon-button" aria-label="打开活动会话" title="打开活动会话"
+              onClick={() => onOpenThread(thread.id, thread.host, thread.directory)}><ArrowUpRight size={14} /></button>}
+          </div>
+        </div>
+        {detail && detail !== label && <p>{detail}</p>}
+      </div>
     </li>)}</ol>
   </section>
 }

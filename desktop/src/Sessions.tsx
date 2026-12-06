@@ -30,6 +30,7 @@ import { invalidateArtifactPrefetch, useSessionArtifacts } from './sessionArtifa
 import { InlineArtifactImage, LinkedImageContext } from './InlineArtifactImage'
 import { buildTurnTimeline, type TurnTimelineRow, type TurnTiming } from './turnTimeline'
 import { buildProcessTimeline, type ProcessActionKind } from './processTimeline'
+import { taskReportText, workReportSessionKey } from './workReportPresentation'
 import 'katex/dist/katex.min.css'
 import './Sessions.css'
 import './InboxRows.css'
@@ -45,9 +46,9 @@ type Thread = {
 type Image = { source: string; kind: string }
 type MessageTime = { turnId?: string | null; startedAt?: number | null; completedAt?: number | null; turnStartedAt?: number | null; turnCompletedAt?: number | null; turnDurationMs?: number | null }
 type Message = MessageTime & {
-  id: string; role: string; text: string; kind?: string; images?: Image[]; phase?: string; detail?: string; clientId?: string
+  id: string; role: string; text: string; kind?: string; images?: Image[]; detail?: string; clientId?: string
   status?: string; exitCode?: number; failed?: boolean; streaming?: boolean
-} & Pick<CodexMessage, 'cwd' | 'nativeAgents' | 'commandActions' | 'agentAction'>
+} & Pick<CodexMessage, 'phase' | 'cwd' | 'nativeAgents' | 'commandActions' | 'agentAction'>
 export type Request = { id: string; method: string; params: Record<string, unknown> }
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
 type RunTiming = { startedAt?: number; completedAt?: number; durationMs?: number }
@@ -94,6 +95,7 @@ type SessionsProps = {
   focusTaskComposer?: boolean
   chatActivity?: ChatActivity
   onActivityObserved?: (host: string | undefined, threads: readonly ActivitySnapshot[], startedAt: number) => void
+  reportTurnsBySession?: ReadonlyMap<string, ReadonlySet<string>>
   requestedEvidence?: ChatEvidence
   onEvidenceHandled?: (key: string) => void
   onOpenRelatedThread?: (id: string, directory: string) => void
@@ -906,7 +908,7 @@ export default function Sessions(props: SessionsProps) {
 
 function HostSessions({
   host, visible = true, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, focusTaskComposer, chatActivity, onActivityObserved,
+  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, focusTaskComposer, chatActivity, onActivityObserved, reportTurnsBySession,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
@@ -1146,7 +1148,21 @@ function HostSessions({
   }, [selectedId, thread?.canAcceptDirectInput])
 
   const latestRunError = openRuns.at(-1)?.error
-  const allMessages = useMemo(() => openRuns.reduce(mergeRunMessages, history), [history, openRuns])
+  const reportTextCache = useRef(new WeakMap<Message, Message>())
+  const reportTurns = selectedId ? reportTurnsBySession?.get(workReportSessionKey(host.id, selectedId)) : undefined
+  const allMessages = useMemo(() => {
+    const merged = openRuns.reduce(mergeRunMessages, history)
+    if (!reportTurns?.size) return merged
+    return merged.map(message => {
+      if (message.role !== 'assistant' || !message.turnId || !reportTurns.has(message.turnId)) return message
+      const cached = reportTextCache.current.get(message)
+      if (cached) return cached
+      const text = taskReportText(message, true)
+      const display = text === message.text ? message : { ...message, text }
+      reportTextCache.current.set(message, display)
+      return display
+    })
+  }, [history, openRuns, reportTurns])
   const transcriptRows = useMemo(() => {
     const terminalTurnIds = new Set<string>()
     const turnTimes = new Map<string, RunTiming>()

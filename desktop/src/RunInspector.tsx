@@ -5,12 +5,14 @@ import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type { CodexMessage, CodexRunUsage, HostProfile } from './desktop'
 import { Markdown } from './Sessions'
+import { taskReportText } from './workReportPresentation'
 import './RunInspector.css'
 
 export type RunFocus = { messageId?: string; turnId?: string }
 
 export type RunInspectorTarget = {
   hostId: string; sessionId: string; turnId?: string; directory?: string; title?: string; running?: boolean
+  structuredReport?: boolean
   summary?: string; error?: string; usage?: CodexRunUsage; agentId?: string; agentName?: string; agentIcon?: string
 }
 
@@ -117,7 +119,7 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
         <small>{message.role === 'assistant' && target.agentId && <AgentAvatar identity={target.agentId} icon={target.agentIcon} size={16} />}{message.role === 'user' ? '任务输入' : message.role === 'assistant' ? target.agentName || 'Codex' : message.kind === 'commandExecution' ? '命令' : '活动'}</small>
         <NativeAgentBadges agents={message.nativeAgents} />
         {message.role === 'activity' ? <pre>{[message.text, (message as CodexMessage & { detail?: string }).detail].filter(Boolean).join('\n\n')}</pre>
-          : <div className="session-message-body"><Markdown text={message.text} /></div>}
+          : <div className="session-message-body"><Markdown text={taskReportText(message, !!target.structuredReport)} /></div>}
       </article>)}
       {!messages.length && target.summary && <article className="run-inspector-event"><small>已记录的结论</small>
         <div className="session-message-body"><Markdown text={target.summary} /></div>

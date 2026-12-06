@@ -8,6 +8,7 @@ const { connectionFailure } = require('../runtime/codex-extras.cjs')
 const { squadTurnFor, memberPlan } = require('./squad-work.cjs')
 const { createWorkBriefing, publicDiscussion } = require('./work-briefing.cjs')
 const { createWorkChatExecution } = require('./work-chat-execution.cjs')
+const { formatWorkerReport } = require('../runtime/work-report.cjs')
 const { createChatDelegation, projectAt } = require('./chat-delegation.cjs')
 const { nextHandoff, recordConsultation, recordSteering } = require('./work-collaboration.cjs')
 const { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult, workPlanRules, rosterText } = require('./work-planning.cjs')
@@ -457,8 +458,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const planned = item.planRequest?.separateWorkers || synthesis
     const acceptsReport = attempt?.structuredReport ?? (planned || item.acceptance || item.reviewRequired)
     const report = acceptsReport && result.status === 'succeeded' && parseWorkerResult(result.output)
-    const checks = report?.checks?.map(({ criterion, evidence, passed }) => '- ' + (passed ? '通过' : '待解决') + ' · ' + criterion + ' · ' + evidence)
-    const summary = (report ? [report.summary, checks.length && '### 核验记录\n\n' + checks.join('\n')].filter(Boolean).join('\n\n')
+    const summary = (report ? formatWorkerReport(report)
       : typeof result.output === 'string' ? result.output : '').trim().slice(0, 32000)
     const blocked = report && (report.outcome === 'blocked' || report.checks.some((check) => !check.passed))
     const acceptanceChanged = attempt?.acceptanceAtStart !== undefined && (item.acceptance || '') !== attempt.acceptanceAtStart
@@ -509,7 +509,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const run = codex.startRun({
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning,
       workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, environment: agent?.environment, forkEnvironment,
-      trackWorkTurn: !!linkedChat,
+      trackWorkTurn: !!linkedChat || outputSchema === workerResultSchema,
     }, (event) => {
       linkedChat?.onRun(event)
       if (!event.sessionId || (event.type !== 'thread' && (event.type !== 'status' || event.status !== 'running' || !event.turnId))) return

@@ -1698,7 +1698,8 @@ export function WorkHub({
       target={{ hostId: inspected.hostId || detail.sessionHostId || detail.hostId || 'local', sessionId: inspected.sessionId,
         turnId: inspected.turnId, directory: inspected.directory || detail.directory, title: taskNumber(detail) + ' · 本次执行',
         agentId: inspected.agentId, agentName: ownerMap.get(inspected.agentId || ''), agentIcon: agentMap.get(inspected.agentId || '')?.icon,
-        running: inspected.status === 'running', summary: inspected.summary, error: inspected.error, usage: inspected.usage }}
+        running: inspected.status === 'running', structuredReport: inspected.structuredReport || !!inspected.report,
+        summary: inspected.summary, error: inspected.error, usage: inspected.usage }}
       onClose={() => setInspectionId(undefined)} onOpenSession={onOpenThread} />}
     {saveViewName !== undefined && <Dialog title="保存当前视图" onClose={() => setSaveViewName(undefined)}>
       <form className="form-stack" onSubmit={(event) => { event.preventDefault(); if (saveViewName.trim()) saveView(saveViewName.trim()) }}>

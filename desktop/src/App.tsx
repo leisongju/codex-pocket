@@ -13,6 +13,7 @@ import type { WorkHubLocation } from './WorkHub'
 import Sessions from './Sessions'
 import { ChatWorkLinks } from './ChatWorkLinks'
 import { chatActivityKey, useChatActivity } from './ChatActivity'
+import { workReportIndex } from './workReportPresentation'
 import { executionChat, originatingChat, type ChatEvidence, type EvidenceFocus } from './collaborationLinks'
 import { ResourceProposalDialog } from './ResourceProposal'
 import { Dialog, errorText } from './components'
@@ -220,6 +221,7 @@ export default function App() {
   const [connecting, setConnecting] = useState<string>()
   const [nativeRequests, setNativeRequests] = useState<(CodexEvent & { receivedAt: number })[]>([])
   const { activity: chatActivity, observe: observeChatActivity, onEvent: trackChatEvent } = useChatActivity()
+  const reportTurnsBySession = useMemo(() => workReportIndex(work), [work])
   const notify = useCallback((message: string) => setHint(message), [])
   const openViewer = useImageWindows(notify)
   const closeModal = useCallback(() => { setModal(null); setSearch(''); setSearchSelection('') }, [])
@@ -1145,6 +1147,7 @@ export default function App() {
                 compact sidebarHidden catalogTarget={null} catalogAgents={catalogAgents}
                 openThreadId={target?.id} initialDirectory={target?.directory || task?.directory || targetHost.cwd}
                 workContext={{ workspaceId, executionWorkId }} nativeRequests={nativeRequests} chatActivity={chatActivity} onActivityObserved={observeChatActivity}
+                reportTurnsBySession={reportTurnsBySession}
                 onSelectionChange={(picked) => {
                   if (picked && quickSelection?.id !== picked.id) setQuickSelection({ id: picked.id, hostId: targetHost.id, directory: picked.directory, scope: quickScope })
                 }}
@@ -1226,7 +1229,7 @@ export default function App() {
               return <Sessions host={paneHost} visible={active} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
                   compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request} focusTaskComposer={!!tab.executionWorkId}
-                  chatActivity={chatActivity} onActivityObserved={observeChatActivity}
+                  chatActivity={chatActivity} onActivityObserved={observeChatActivity} reportTurnsBySession={reportTurnsBySession}
                   requestedEvidence={active && view === 'sessions' ? tab.evidence : undefined}
                   onEvidenceHandled={key => { if (tab.evidence?.key === key) editor.updateTab(tab.id, { evidence: undefined }, groupId) }}
                   linkedWork={(id, unavailable, directory) => linkedChatWork(id, paneHost.id, unavailable, directory, tab.executionWorkId)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}

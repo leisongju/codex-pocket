@@ -103,6 +103,7 @@ export interface CodexMessage extends CodexTurnTiming {
   role: 'user' | 'assistant' | 'activity'
   text: string
   cwd?: string
+  phase?: string | null
   images?: { source: string; kind: 'local' | 'url' }[]
   kind?: string
   commandActions?: { type: 'read' | 'listFiles' | 'search' | 'unknown' }[]
@@ -342,6 +343,7 @@ export type ProjectStageRule = { assignee?: WorkAssignee; instructions?: string;
 export interface WorkAttempt {
   continuity?: string
   source?: 'chat-follow-up'
+  structuredReport?: boolean
   squadPhase?: 'planning' | 'synthesis'
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string

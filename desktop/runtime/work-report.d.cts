@@ -1,0 +1,9 @@
+export type WorkerReport = {
+  outcome: 'completed' | 'blocked'
+  summary: string
+  checks: { criterion: string; evidence: string; passed: boolean }[]
+  deliverables: { path: string; label?: string }[]
+}
+
+export function parseWorkerResult(output: string): WorkerReport | undefined
+export function formatWorkerReport(report: WorkerReport): string

@@ -6,6 +6,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
+const { describeItem } = require('./codex-presentation.cjs');
 const { readRolloutProfile } = require('./codex-thread-profile.cjs');
 
 test('unavailable SSH history falls back to a read-only native read and identifies missing threads', async (context) => {
@@ -117,6 +118,26 @@ test('native completion preserves the observed start and exposes duration even w
   assert.equal(result.turnStartedAt, 1000_000);
   assert.equal(result.turnCompletedAt, 1003_000);
   assert.equal(result.turnDurationMs, 2950);
+});
+
+test('activities retain native command and agent metadata for short timeline summaries', () => {
+  const command = describeItem({ id: 'command', type: 'commandExecution', command: 'fixture raw command', aggregatedOutput: 'fixture output',
+    commandActions: [{ type: 'search', path: 'src', query: 'summary', command: 'fixture search' },
+      { type: 'read', name: 'app.js', path: 'src/app.js' }, { type: 'unknown', command: 'unclassified' }] });
+  assert.deepEqual(command.commandActions, [
+    { type: 'search' }, { type: 'read' }, { type: 'unknown' },
+  ]);
+  assert.equal(command.text, 'fixture raw command');
+  assert.equal(command.detail, 'fixture output');
+  const agent = describeItem({ id: 'agent', type: 'subAgentActivity', agentThreadId: 'child', agentPath: '/main/Mira', kind: 'completed' });
+  assert.equal(agent.agentAction, 'completed');
+  assert.equal(agent.status, 'completed');
+  assert.equal(agent.nativeAgents[0].name, 'Mira');
+  const handoff = describeItem({ id: 'handoff', type: 'collabAgentToolCall', tool: 'sendMessage',
+    receiverThreadIds: ['child'], agentsStates: { child: { status: 'running' } }, prompt: 'Raw private instruction' });
+  assert.equal(handoff.agentAction, 'sendMessage');
+  assert.equal(handoff.nativeAgents[0].status, 'running');
+  assert.doesNotMatch(handoff.text, /Raw private instruction/);
 });
 
 test('native planning requests a read-only structured response and only named resumption updates instructions', async (context) => {

@@ -105,6 +105,8 @@ export interface CodexMessage extends CodexTurnTiming {
   cwd?: string
   images?: { source: string; kind: 'local' | 'url' }[]
   kind?: string
+  commandActions?: { type: 'read' | 'listFiles' | 'search' | 'unknown' }[]
+  agentAction?: string
   nativeAgents?: { id: string; name?: string; status?: string; output?: string; model?: string }[]
 }
 

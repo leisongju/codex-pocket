@@ -97,10 +97,18 @@ function describeNativeAgents(item) {
   }));
 }
 
+function commandActions(actions) {
+  if (!Array.isArray(actions)) return [];
+  return actions.flatMap((action) => ['read', 'listFiles', 'search', 'unknown'].includes(action?.type) ? [{ type: action.type }] : []);
+}
+
 function activityText(item) {
   switch (item.type) {
-    case 'commandExecution':
-      return { label: 'Command', text: trimText(item.command), detail: trimText(item.aggregatedOutput) };
+    case 'commandExecution': {
+      const actions = commandActions(item.commandActions);
+      return { label: 'Command', text: trimText(item.command), detail: trimText(item.aggregatedOutput),
+        ...(actions.length ? { commandActions: actions } : {}) };
+    }
     case 'fileChange':
       return {
         label: 'File changes',
@@ -112,10 +120,14 @@ function activityText(item) {
       return { label: 'Tool', text: [item.server, item.tool].filter(Boolean).join(' · ') };
     case 'dynamicToolCall':
       return { label: 'Tool', text: item.tool || '' };
-    case 'collabAgentToolCall':
-      return { label: 'Codex agent', text: [item.tool, item.status].filter(Boolean).join(' · ') };
-    case 'subAgentActivity':
-      return { label: 'Codex agent', text: [item.agentPath, typeof item.kind === 'string' ? item.kind : item.kind?.type].filter(Boolean).join(' · ') };
+    case 'collabAgentToolCall': {
+      const agentAction = trimText(item.tool) || undefined;
+      return { label: 'Codex agent', text: [agentAction, item.status].filter(Boolean).join(' · '), agentAction };
+    }
+    case 'subAgentActivity': {
+      const agentAction = trimText(typeof item.kind === 'string' ? item.kind : item.kind?.type) || undefined;
+      return { label: 'Codex agent', text: [item.agentPath, agentAction].filter(Boolean).join(' · '), agentAction };
+    }
     case 'webSearch':
       return { label: 'Web search', text: item.query || '' };
     case 'plan':
@@ -169,7 +181,7 @@ function describeItem(item, envelope = {}) {
     ...activity,
     ...(nativeAgents.length ? { nativeAgents } : {}),
     role: 'activity',
-    status: item.status ?? null,
+    status: item.status ?? (item.type === 'subAgentActivity' ? nativeAgents[0]?.status : undefined) ?? null,
     exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null,
     failed: item.status === 'failed' || item.status === 'declined' || item.result?.isError === true || item.success === false,
     images: image ? [image] : [],

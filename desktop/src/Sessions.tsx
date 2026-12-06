@@ -28,6 +28,7 @@ import { artifactDirectory, artifactKind, isInlineArtifactReference, isInlineIma
 import { useSessionArtifacts } from './sessionArtifacts'
 import { InlineArtifactImage, LinkedImageContext } from './InlineArtifactImage'
 import { buildTurnTimeline, type TurnTiming } from './turnTimeline'
+import { buildProcessTimeline, type ProcessActionKind } from './processTimeline'
 import 'katex/dist/katex.min.css'
 import './Sessions.css'
 import './InboxRows.css'
@@ -45,7 +46,7 @@ type MessageTime = { turnId?: string | null; startedAt?: number | null; complete
 type Message = MessageTime & {
   id: string; role: string; text: string; kind?: string; images?: Image[]; phase?: string; detail?: string; clientId?: string
   status?: string; exitCode?: number; failed?: boolean; streaming?: boolean
-} & Pick<CodexMessage, 'cwd' | 'nativeAgents'>
+} & Pick<CodexMessage, 'cwd' | 'nativeAgents' | 'commandActions' | 'agentAction'>
 export type Request = { id: string; method: string; params: Record<string, unknown> }
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
 type RunTiming = { startedAt?: number; completedAt?: number; durationMs?: number }
@@ -658,32 +659,67 @@ function MessageImages({ images, openFile, onFileContextMenu, imageSource }: {
       openFile={openFile} onFileContextMenu={onFileContextMenu} />)}</div>
 }
 
-function ActivityCard({ message, openFile, onFileContextMenu, imageSource, openRelated, rowId, focused }: {
-  message: Message; openFile: (path: string, cwd?: string) => void; openRelated: (id: string) => void; rowId?: string; focused?: boolean
+function ActivityCard({ message, openFile, onFileContextMenu, imageSource, rowId, focused, resultOnly }: {
+  message: Message; openFile: (path: string, cwd?: string) => void; rowId?: string; focused?: boolean; resultOnly?: boolean
   onFileContextMenu?: (path: string, event: ArtifactContextEvent, cwd?: string) => void
   imageSource?: (path: string, cwd?: string) => ArtifactSource | undefined
 }) {
   const failed = isActivityError(message)
   const title = message.kind === 'error' ? '错误' : activityLabel(message.kind) + (failed ? '失败' : '')
-  const output = [message.text, message.detail].filter(Boolean).join('\n\n')
+  const output = !resultOnly && [message.text, message.detail].filter(Boolean).join('\n\n')
   const open = (path: string) => openFile(path, message.cwd)
   const resolve = (path: string) => imageSource?.(path, message.cwd)
   const context = (path: string, event: ArtifactContextEvent) => onFileContextMenu?.(path, event, message.cwd)
   return <article tabIndex={-1} className={`session-activity-item ${failed ? 'session-activity-error' : ''}`}
     data-session-row={rowId} data-session-message={message.id} data-evidence-focused={focused || undefined}>
     <header>
-      {failed ? <CircleAlert size={14} /> : <Terminal size={13} />}
+      {failed ? <CircleAlert size={14} /> : message.kind === 'plan' ? <ListOrdered size={14} /> : resultOnly ? <ImagePlus size={14} /> : <Terminal size={13} />}
       <strong>{title}</strong>
       {failed && typeof message.exitCode === 'number' && <small>退出码 {message.exitCode}</small>}
       <TranscriptClock timestamp={message.completedAt ?? message.startedAt} label="活动时间" />
       {output && <CopyButton value={output} title="复制活动输出" />}
     </header>
-    <NativeAgentBadges agents={message.nativeAgents} onOpen={openRelated} />
     {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={open}
       imageSource={imageSource} imageDirectory={message.cwd} onFileContextMenu={context} /></div>
       : output && <pre>{output}</pre>}
     <MessageImages images={message.images} openFile={open} imageSource={resolve} onFileContextMenu={context} />
   </article>
+}
+
+const processActionLabels: Partial<Record<ProcessActionKind, string>> = {
+  command: '运行了命令', file: '编辑了文件', read: '读取了文件', list: '查看了目录', search: '搜索了内容',
+  tool: '使用了工具',
+}
+
+function ProcessActions({ actions, running, children }: { actions: ProcessActionKind[]; running: boolean; children: ReactNode }) {
+  const labels = actions.map(action => processActionLabels[action]).filter(label => label !== undefined)
+  const ActionIcon = actions.includes('file') ? Pencil : actions.includes('search') ? Search
+    : actions.includes('read') || actions.includes('list') ? FileText : Terminal
+  return <details className="session-process-actions">
+    <summary>
+      <ActionIcon size={14} aria-hidden="true" />
+      <span>{(running ? labels.map(label => label.replace('了', '')) : labels).join(' · ') || '执行详情'}</span>
+      {running && <LoaderCircle size={12} className="session-spin" aria-label="运行中" />}
+      <ChevronRight size={12} className="session-turn-chevron" aria-hidden="true" />
+    </summary>
+    <div className="session-process-output">{children}</div>
+  </details>
+}
+
+const agentActionLabels: Record<string, string> = {
+  spawnAgent: '派出 Agent', sendInput: '向 Agent 发送了消息', resumeAgent: '恢复了 Agent', closeAgent: '关闭了 Agent', wait: '等待 Agent',
+}
+
+function AgentActivity({ message, names, onOpen, focused }: {
+  message: Message; names: ReadonlyMap<string, string>; onOpen: (id: string) => void; focused: boolean
+}) {
+  const agents = message.nativeAgents?.map(agent => agent.name ? agent : { ...agent, name: names.get(agent.id) })
+  const action = message.agentAction && agentActionLabels[message.agentAction]
+  return <div className="session-process-agent" tabIndex={-1} data-session-message={message.id}
+    data-evidence-focused={focused || undefined}>
+    {(action || !agents?.length) && <span className="session-agent-action"><Bot size={14} aria-hidden="true" />{action || '子 Agent 活动'}</span>}
+    <NativeAgentBadges agents={agents} onOpen={onOpen} />
+  </div>
 }
 
 function RunningTime({ startedAt }: { startedAt: number }) {
@@ -696,8 +732,8 @@ function RunningTime({ startedAt }: { startedAt: number }) {
   return <span>已用时 {formatElapsed(seconds)}</span>
 }
 
-function TurnProcess({ rowId, active, startedAt, durationSeconds, count, hasFailure, children }: {
-  rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; hasFailure: boolean; children: ReactNode
+function TurnProcess({ rowId, active, startedAt, durationSeconds, count, children }: {
+  rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; children: ReactNode
 }) {
   return <details className="session-turn-process" data-session-row={rowId} open={active}>
     <summary>
@@ -706,14 +742,7 @@ function TurnProcess({ rowId, active, startedAt, durationSeconds, count, hasFail
         : <span>{durationSeconds === undefined ? `${count} 项活动` : `用时 ${formatElapsed(durationSeconds)}`}</span>}
       <ChevronRight className="session-turn-chevron" size={14} aria-hidden="true" />
     </summary>
-    <div className="session-turn-steps">
-      {hasFailure && <button type="button" className="session-inline-link" onClick={event => {
-        const failed = event.currentTarget.parentElement?.querySelector<HTMLElement>('.session-activity-error')
-        failed?.focus({ preventScroll: true })
-        failed?.scrollIntoView({ block: 'nearest' })
-      }}>定位首个失败</button>}
-      {children}
-    </div>
+    <div className="session-turn-steps">{children}</div>
   </details>
 }
 
@@ -1027,8 +1056,20 @@ function HostSessions({
       running: !!running || externalActive,
       terminalTurnIds,
       turnTimes,
-    })
+    }).map(row => row.kind === 'process' ? { ...row, steps: buildProcessTimeline(row.messages) } : row)
   }, [allMessages, openRuns, running, externalActive, thread?.activeTurnId])
+  const nativeAgentNames = useMemo(() => {
+    const names = new Map<string, string>()
+    for (const thread of threads) {
+      if (thread.agentNickname) names.set(thread.id, thread.agentNickname)
+    }
+    for (const message of allMessages) {
+      for (const agent of message.nativeAgents ?? []) {
+        if (agent.name) names.set(agent.id, agent.name)
+      }
+    }
+    return names
+  }, [allMessages, threads])
   const replyActor = chatActor(thread, agent || (selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined))
   const latestResponse = !busy && allMessages.at(-1)?.role === 'assistant' && allMessages.at(-1)?.phase !== 'commentary' ? allMessages.at(-1) : undefined
   const suggestions = useMemo(() => {
@@ -2516,20 +2557,23 @@ function HostSessions({
       </div>
     </aside>
 
-  function renderMessage(message: Message, rowId?: string, turn?: TurnTiming) {
+  function renderMessage(message: Message, rowId?: string, turn?: TurnTiming, inProcess = false) {
+    if (inProcess && (message.nativeAgents?.length || message.kind === 'subAgentActivity' || message.kind === 'collabAgentToolCall')) {
+      return <AgentActivity key={message.id} message={message} names={nativeAgentNames} onOpen={openRelatedThread} focused={focusMessage === message.id} />
+    }
     if (message.role === 'activity') return <ActivityCard key={message.id} rowId={rowId} message={message}
-      focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={(path, directory) => void inspectFile(path, directory)}
+      focused={focusMessage === message.id} resultOnly={inProcess && message.kind !== 'plan'} openFile={(path, directory) => void inspectFile(path, directory)}
       imageSource={sourceFor} onFileContextMenu={showFileActions} />
     const user = message.role === 'user'
     const streaming = streamingIds.has(message.id) && !message.completedAt
     const open = (path: string) => void inspectFile(path, message.cwd)
     const imageSource = (path: string) => sourceFor(path, message.cwd)
     const context = (path: string, event: ArtifactContextEvent) => showFileActions(path, event, message.cwd)
-    return <article className={`session-message session-message-${message.role}`} key={message.id} tabIndex={-1}
+    return <article className={`session-message session-message-${message.role}${inProcess ? ' session-process-update' : ''}`} key={message.id} tabIndex={-1}
       data-session-row={rowId} data-session-message={message.id} data-evidence-focused={focusMessage === message.id || undefined}>
-      {!user && <div className="session-message-author">
+      {!user && !inProcess && <div className="session-message-author">
         <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
-        <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}
+        <strong>{replyActor.name}</strong>
       </div>}
       <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
         imageSource={sourceFor} imageDirectory={message.cwd} onFileContextMenu={context} />
@@ -2539,7 +2583,7 @@ function HostSessions({
         <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
           label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} />
         {!!message.text.trim() && <CopyButton value={message.text} title="复制提示" />}
-      </footer> : <ReplyFooter message={message} streaming={streaming} turn={turn} />}
+      </footer> : !inProcess && <ReplyFooter message={message} streaming={streaming} turn={turn} />}
     </article>
   }
 
@@ -2675,8 +2719,12 @@ function HostSessions({
             </div>)}
           {transcriptRows.map(row => row.kind === 'process'
             ? <TurnProcess key={row.id} rowId={row.id} active={row.active} startedAt={row.startedAt}
-              durationSeconds={row.durationSeconds} count={row.messages.length} hasFailure={row.messages.some(isActivityError)}>
-              {row.messages.map(message => renderMessage(message))}
+              durationSeconds={row.durationSeconds} count={row.steps.length}>
+              {row.steps.map(step => step.kind === 'actions'
+                ? <ProcessActions key={step.id} actions={step.actions} running={row.active && step.running}>
+                  {step.messages.map(message => renderMessage(message))}
+                </ProcessActions>
+                : renderMessage(step.message, undefined, undefined, true))}
             </TurnProcess>
             : renderMessage(row.message, row.id, row.turn))}
           {requests.map(request => <RequestCard key={request.id} request={request} reply={async response => {

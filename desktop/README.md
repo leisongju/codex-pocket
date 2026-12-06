@@ -21,7 +21,7 @@ npm run package:mac
 
 应用生成在 `desktop/release/Codex Pocket-darwin-<arch>/Codex Pocket.app`，采用本机调试签名。
 
-在 Windows 上使用 Node.js 22.12+ 和 OpenSSH Client。打包命令为 `npm run package:win`，默认生成 x64 便携目录。保留目录里的全部文件，运行 `Codex Pocket.exe`。可传 `-- --arch arm64` 生成 ARM64 版本。GitHub 的 Windows 工作流会实机运行打包烟测，并上传 x64 ZIP。
+在 Windows 上使用 Node.js 22.12+ 和 OpenSSH Client。打包命令为 `npm run package:win`，默认生成 x64 便携目录。保留目录里的全部文件，运行 `Codex Pocket.exe`。可传 `-- --arch arm64` 生成 ARM64 版本。明确要求发布 Windows 版后，手动运行 GitHub 的 Windows 工作流。工作流会在 Windows 运行打包烟测并上传 x64 ZIP。
 
 ## 连接和使用
 

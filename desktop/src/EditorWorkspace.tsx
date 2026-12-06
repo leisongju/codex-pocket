@@ -44,6 +44,10 @@ function collectGroups<T>(node: EditorNode<T>): Group<T>[] {
   return node.kind === 'group' ? [node] : [...collectGroups(node.first), ...collectGroups(node.second)]
 }
 
+function collectSplits<T>(node: EditorNode<T>): Split<T>[] {
+  return node.kind === 'group' ? [] : [node, ...collectSplits(node.first), ...collectSplits(node.second)]
+}
+
 function editNode<T>(node: EditorNode<T>, id: string, edit: (node: EditorNode<T>) => EditorNode<T>): EditorNode<T> {
   if (node.id === id) return edit(node)
   if (node.kind === 'group') return node
@@ -218,6 +222,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
 }
 
 interface Rectangle { left: number; top: number; width: number; height: number }
+interface SplitPreview { id: string; ratio: number }
 interface GroupPlacement<T> { group: Group<T>; rectangle: Rectangle }
 interface DividerPlacement {
   id: string
@@ -238,7 +243,7 @@ function minimum<T>(node: EditorNode<T>, axis: Split<T>['axis']): number {
   return node.axis === axis ? first + second + dividerWidth : Math.max(first, second)
 }
 
-function layout<T>(root: EditorNode<T>, container: Rectangle) {
+function layout<T>(root: EditorNode<T>, container: Rectangle, preview?: SplitPreview) {
   const groups: GroupPlacement<T>[] = []
   const dividers: DividerPlacement[] = []
   function walk(node: EditorNode<T>, rectangle: Rectangle) {
@@ -255,7 +260,7 @@ function layout<T>(root: EditorNode<T>, container: Rectangle) {
     const span = Math.max(firstMin + secondMin, available)
     const min = firstMin / span
     const max = 1 - secondMin / span
-    const ratio = Math.max(min, Math.min(max, node.ratio))
+    const ratio = Math.max(min, Math.min(max, preview?.id === node.id ? preview.ratio : node.ratio))
     const offset = Math.round(available * ratio)
     const second = available - offset
     const dividerRect = horizontal
@@ -269,6 +274,23 @@ function layout<T>(root: EditorNode<T>, container: Rectangle) {
   }
   walk(root, container)
   return { groups, dividers }
+}
+
+function place(element: HTMLElement, rectangle: Rectangle) {
+  const { style } = element
+  const left = rectangle.left + 'px'
+  const top = rectangle.top + 'px'
+  const width = rectangle.width + 'px'
+  const height = rectangle.height + 'px'
+  if (style.left !== left) style.left = left
+  if (style.top !== top) style.top = top
+  if (style.width !== width) style.width = width
+  if (style.height !== height) style.height = height
+}
+
+function dividerAria(element: HTMLElement, name: string, ratio: number) {
+  const value = String(Math.round(ratio * 100))
+  if (element.getAttribute(name) !== value) element.setAttribute(name, value)
 }
 
 export interface EditorTabContext {
@@ -310,31 +332,82 @@ function insertionIndex(event: DragEvent, count: number) {
 export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab }: EditorWorkspaceProps<T>) {
   const surface = useRef<HTMLDivElement>(null)
   const dragDivider = useDividerDrag()
-  const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
+  const bounds = useRef<Rectangle>({ left: 0, top: 0, width: 0, height: 0 })
+  const layoutRoot = useRef(workspace.state.root)
+  const elements = useRef(new Map<string, HTMLElement>())
+  const dividers = useRef(new Map<string, DividerPlacement>())
+  const preview = useRef<SplitPreview>(undefined)
+  const splits = useMemo(() => collectSplits(workspace.state.root), [workspace.state.root])
   const [tabMenu, setTabMenu] = useState<{ tab: T; group: Group<T>; trigger: HTMLElement; left: number }>()
   const [dropTarget, setDropTarget] = useState<DropTarget>()
+
+  // The same geometry pass handles a window resize and a dragged divider.
+  // Only committed split ratios reach React state.
+  const applyLayout = useCallback(() => {
+    if (!surface.current) return
+    const positions = layout(layoutRoot.current, bounds.current, preview.current)
+    for (const { group, rectangle } of positions.groups) {
+      const element = elements.current.get(group.id)
+      if (element) place(element, rectangle)
+    }
+    dividers.current.clear()
+    for (const divider of positions.dividers) {
+      dividers.current.set(divider.id, divider)
+      const element = elements.current.get(divider.id)
+      if (!element) continue
+      place(element, divider.rectangle)
+      dividerAria(element, 'aria-valuemin', divider.min)
+      dividerAria(element, 'aria-valuemax', divider.max)
+      dividerAria(element, 'aria-valuenow', divider.ratio)
+    }
+  }, [])
+
+  const revealActiveTabs = useCallback(() => {
+    const shifts: { strip: HTMLElement; by: number }[] = []
+    for (const group of elements.current.values()) {
+      const strip = group.querySelector<HTMLElement>(':scope > .editor-group-header > .editor-tab-strip')
+      const active = strip?.querySelector('.editor-tab-active')?.getBoundingClientRect()
+      if (!strip || !active || !strip.clientWidth) continue
+      const bounds = strip.getBoundingClientRect()
+      if (active.left < bounds.left) shifts.push({ strip, by: active.left - bounds.left })
+      else if (active.right > bounds.right) shifts.push({ strip, by: active.right - bounds.right })
+    }
+    for (const { strip, by } of shifts) strip.scrollLeft += by
+  }, [])
 
   useLayoutEffect(() => {
     const element = surface.current
     if (!element) return
-    const update = () => {
-      const { clientWidth: width, clientHeight: height } = element
-      setDimensions((previous) => previous.width === width && previous.height === height ? previous : { width, height })
-    }
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    update()
-    return () => observer.disconnect()
-  }, [])
-  useLayoutEffect(() => {
-    surface.current?.querySelectorAll<HTMLElement>('.editor-tab-strip').forEach((strip) => {
-      const active = strip.querySelector('.editor-tab-active')?.getBoundingClientRect()
-      if (!active || !strip.clientWidth) return
-      const bounds = strip.getBoundingClientRect()
-      if (active.left < bounds.left) strip.scrollLeft += active.left - bounds.left
-      else if (active.right > bounds.right) strip.scrollLeft += active.right - bounds.right
+    bounds.current.width = element.clientWidth
+    bounds.current.height = element.clientHeight
+    let settled = 0
+    const observer = new ResizeObserver(([entry]) => {
+      const width = Math.round(entry.contentRect.width)
+      const height = Math.round(entry.contentRect.height)
+      if (width === bounds.current.width && height === bounds.current.height) return
+      bounds.current.width = width
+      bounds.current.height = height
+      applyLayout()
+      window.clearTimeout(settled)
+      settled = window.setTimeout(revealActiveTabs, 120)
     })
-  }, [workspace.state.root, dimensions])
+    observer.observe(element)
+    return () => {
+      observer.disconnect()
+      window.clearTimeout(settled)
+    }
+  }, [applyLayout, revealActiveTabs])
+  useLayoutEffect(() => {
+    const editor = surface.current
+    if (!editor) return
+    layoutRoot.current = workspace.state.root
+    elements.current.clear()
+    for (const child of editor.children) {
+      if (child instanceof HTMLElement && child.dataset.editorNode) elements.current.set(child.dataset.editorNode, child)
+    }
+    applyLayout()
+    if (!preview.current) revealActiveTabs()
+  }, [workspace.state.root, applyLayout, revealActiveTabs])
 
   function showTabMenu(tab: T, group: Group<T>, element: HTMLElement) {
     const trigger = element.closest('.editor-tab')?.querySelector<HTMLElement>('[role="tab"]')
@@ -361,12 +434,6 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
       window.removeEventListener('keydown', escape)
     }
   }, [tabMenu])
-
-
-  const positions = useMemo(
-    () => layout(workspace.state.root, { left: 0, top: 0, ...dimensions }),
-    [workspace.state.root, dimensions],
-  )
 
   function contentDropTarget(event: DragEvent, groupId: string): DropTarget {
     const zone = dropZone(event)
@@ -410,17 +477,33 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
     if (!(next instanceof Node) || !event.currentTarget.contains(next)) setDropTarget(undefined)
   }
 
-  function sizeDivider(event: PointerEvent<HTMLDivElement>, divider: DividerPlacement) {
-    if (!divider.available) return
+  function sizeDivider(event: PointerEvent<HTMLDivElement>, id: string) {
+    const divider = dividers.current.get(id)
+    if (!divider?.available) return
+    const ratioAt = (offset: number) => divider.ratio + offset / divider.available
     dragDivider(event, {
       horizontal: divider.axis === 'horizontal',
       minOffset: (divider.min - divider.ratio) * divider.available,
       maxOffset: (divider.max - divider.ratio) * divider.available,
-      commit: (offset) => workspace.resize(divider.id, divider.ratio + offset / divider.available),
+      preview: (offset) => {
+        preview.current = offset ? { id, ratio: ratioAt(offset) } : undefined
+        applyLayout()
+      },
+      commit: (offset) => {
+        preview.current = undefined
+        workspace.resize(id, ratioAt(offset))
+      },
     })
   }
 
-  function resizeByKey(event: KeyboardEvent<HTMLDivElement>, divider: DividerPlacement) {
+  function resetDivider(id: string) {
+    const divider = dividers.current.get(id)
+    if (divider) workspace.resize(id, Math.max(divider.min, Math.min(divider.max, .5)))
+  }
+
+  function resizeByKey(event: KeyboardEvent<HTMLDivElement>, id: string) {
+    const divider = dividers.current.get(id)
+    if (!divider) return
     const horizontal = divider.axis === 'horizontal'
     const keys = horizontal ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown']
     const at = keys.indexOf(event.key)
@@ -432,7 +515,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
 
   return (
     <div className="editor-workspace" ref={surface} onDragLeave={clearDrop}>
-      {positions.groups.map(({ group, rectangle }) => {
+      {workspace.groups.map((group) => {
         const groupActive = group.id === workspace.activeGroupId
         const currentDrop = dropTarget?.groupId === group.id ? dropTarget : undefined
         const addTab = () => {
@@ -442,8 +525,8 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
         return (
           <section
             key={group.id}
+            data-editor-node={group.id}
             className={'editor-group' + (groupActive ? ' editor-group-active' : '')}
-            style={rectangle}
             aria-label="编辑器组"
             onFocusCapture={() => workspace.activateTab(group.id)}
             onPointerDownCapture={() => workspace.activateTab(group.id)}
@@ -550,13 +633,12 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
           </section>
         )
       })}
-      {positions.dividers.map((divider) => (
-        <div key={divider.id} className={'editor-divider editor-divider-' + divider.axis} style={divider.rectangle}
-          role="separator" aria-orientation={divider.axis === 'horizontal' ? 'vertical' : 'horizontal'}
-          title="拖动调整，双击或按 Enter 均分" onDoubleClick={() => workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, .5)))}
-          aria-label="调整编辑器组大小" aria-valuemin={Math.round(divider.min * 100)} aria-valuemax={Math.round(divider.max * 100)}
-          aria-valuenow={Math.round(divider.ratio * 100)} tabIndex={0}
-          onPointerDown={(event) => sizeDivider(event, divider)} onKeyDown={(event) => resizeByKey(event, divider)} />
+      {splits.map(({ id, axis }) => (
+        <div key={id} data-editor-node={id} className={'editor-divider editor-divider-' + axis}
+          role="separator" aria-orientation={axis === 'horizontal' ? 'vertical' : 'horizontal'}
+          title="拖动调整，双击或按 Enter 均分" onDoubleClick={() => resetDivider(id)}
+          aria-label="调整编辑器组大小" tabIndex={0}
+          onPointerDown={(event) => sizeDivider(event, id)} onKeyDown={(event) => resizeByKey(event, id)} />
       ))}
     </div>
   )

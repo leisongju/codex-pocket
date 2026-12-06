@@ -1,11 +1,6 @@
 name: Windows desktop build
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - desktop/**
-      - .github/workflows/windows.yml
 
 permissions:
   contents: read

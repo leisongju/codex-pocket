@@ -247,7 +247,7 @@ time { font-variant-numeric: tabular-nums; }
 
 .workspace-nav {
   display: flex;
-  flex: 0 0 var(--workspace-sidebar-width, 218px);
+  flex: 0 0 var(--sidebar-width, 218px);
   min-width: 0;
   min-height: 0;
   flex-direction: column;
@@ -485,14 +485,13 @@ time { font-variant-numeric: tabular-nums; }
   z-index: 5;
   top: 0;
   bottom: 0;
-  left: var(--sidebar-width, var(--workspace-sidebar-width));
+  left: var(--sidebar-width, 228px);
   width: 1px;
   touch-action: none;
   cursor: col-resize;
 }
 .sidebar-resizer::after { position: absolute; inset: 0 -4px; content: ""; }
 .sidebar-resizer:hover, .sidebar-resizer:focus-visible, .sidebar-resizer[data-resizing] { background: var(--accent); }
-.sidebar-resizer[data-resizing] { will-change: transform; }
 .sidebar-resizer:focus-visible { outline: 0; box-shadow: 0 0 0 1px var(--accent); }
 .chat-workspace {
   position: relative;

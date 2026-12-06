@@ -27,13 +27,18 @@ export function useResizableSidebar({ initial = 228, min = 150, max = 520, label
 
   function drag(event: PointerEvent<HTMLDivElement>) {
     const divider = event.currentTarget
-    const bounds = divider.parentElement?.getBoundingClientRect()
-    if (!bounds) return
-    const start = divider.getBoundingClientRect().left - bounds.left
+    const owner = divider.parentElement
+    if (!owner) return
+    const start = divider.offsetLeft
+    const savedWidth = owner.style.getPropertyValue('--sidebar-width')
     dragDivider(event, {
       horizontal: true,
       minOffset: min - start,
-      maxOffset: clamp(bounds.width - 220) - start,
+      maxOffset: clamp(owner.clientWidth - 220) - start,
+      preview: (offset) => {
+        const next = offset ? Math.round(start + offset) + 'px' : savedWidth
+        owner.style.setProperty('--sidebar-width', next)
+      },
       commit: (offset) => changeWidth(start + offset),
     })
   }

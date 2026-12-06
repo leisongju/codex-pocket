@@ -5,15 +5,16 @@ interface DividerDragOptions {
   horizontal: boolean
   minOffset: number
   maxOffset: number
+  preview: (offset: number) => void
   commit: (offset: number) => void
 }
 
-// A transformed guide can follow the pointer without reflowing either pane.
+// Apply at most one layout preview per display frame.
 export function useDividerDrag() {
   const cancel = useRef<() => void>(undefined)
   useEffect(() => () => cancel.current?.(), [])
 
-  return function drag(event: PointerEvent<HTMLDivElement>, { horizontal, minOffset, maxOffset, commit }: DividerDragOptions) {
+  return function drag(event: PointerEvent<HTMLDivElement>, { horizontal, minOffset, maxOffset, preview, commit }: DividerDragOptions) {
     if (event.button !== 0 || !event.isPrimary) return
     event.preventDefault()
     cancel.current?.()
@@ -22,6 +23,7 @@ export function useDividerDrag() {
     const pointerId = event.pointerId
     const start = horizontal ? event.clientX : event.clientY
     let offset = 0
+    let shown = 0
     let frame = 0
 
     const getOffset = (pointer: globalThis.PointerEvent) => {
@@ -30,18 +32,25 @@ export function useDividerDrag() {
     }
     const move = (pointer: globalThis.PointerEvent) => {
       if (pointer.pointerId !== pointerId) return
+      if (!element.isConnected) { cleanup(); return }
       offset = getOffset(pointer)
       if (!frame) frame = requestAnimationFrame(() => {
-        const pixels = Math.round(offset) + 'px'
-        element.style.transform = horizontal ? `translate3d(${pixels}, 0, 0)` : `translate3d(0, ${pixels}, 0)`
         frame = 0
+        if (shown === offset) return
+        preview(offset)
+        shown = offset
       })
     }
     const finish = (pointer: globalThis.PointerEvent) => {
       if (pointer.pointerId !== pointerId) return
       const finalOffset = getOffset(pointer)
-      cleanup()
-      if (finalOffset && element.isConnected) commit(finalOffset)
+      if (finalOffset && element.isConnected) {
+        if (shown !== finalOffset) preview(finalOffset)
+        cleanup(false)
+        commit(finalOffset)
+      } else {
+        cleanup()
+      }
     }
     const cancelPointer = (pointer: globalThis.PointerEvent) => {
       if (pointer.pointerId === pointerId) cleanup()
@@ -52,16 +61,17 @@ export function useDividerDrag() {
       key.stopPropagation()
       cleanup()
     }
-    const cleanup = () => {
+    const cancelDrag = () => cleanup()
+    const cleanup = (restore = true) => {
       if (frame) cancelAnimationFrame(frame)
-      element.style.removeProperty('transform')
+      if (restore && shown) preview(0)
       delete element.dataset.resizing
       element.removeEventListener('lostpointercapture', cancelPointer)
       window.removeEventListener('pointermove', move, true)
       window.removeEventListener('pointerup', finish, true)
       window.removeEventListener('pointercancel', cancelPointer, true)
       window.removeEventListener('keydown', escape, true)
-      window.removeEventListener('blur', cleanup)
+      window.removeEventListener('blur', cancelDrag)
       if (element.hasPointerCapture(pointerId)) element.releasePointerCapture(pointerId)
       cancel.current = undefined
     }
@@ -73,7 +83,7 @@ export function useDividerDrag() {
     window.addEventListener('pointerup', finish, true)
     window.addEventListener('pointercancel', cancelPointer, true)
     window.addEventListener('keydown', escape, true)
-    window.addEventListener('blur', cleanup)
-    cancel.current = cleanup
+    window.addEventListener('blur', cancelDrag)
+    cancel.current = cancelDrag
   }
 }

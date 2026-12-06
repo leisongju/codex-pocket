@@ -65,6 +65,7 @@
 }
 
 .artifact-markdown .session-table-scroll {
+  contain: layout paint;
   overscroll-behavior-inline: contain;
 }
 

@@ -1046,7 +1046,7 @@ export default function App() {
         </div>
       </aside>
 
-      <div className="workbench-frame" style={{ '--workspace-sidebar-width': workflowSidebar.width + 'px' } as CSSProperties}>
+      <div className="workbench-frame" style={{ '--sidebar-width': workflowSidebar.width + 'px' } as CSSProperties}>
         {view === 'flows' && !sidebarHidden && <><aside className="workspace-nav">
           <div className="workspace-header"><h2>工作流</h2><button className="icon-button" aria-label="新建工作流" title="新建工作流" onClick={() => setModal('new-flow')}><Plus size={17} /></button></div>
           <nav className="flow-navigation" aria-label="工作流列表">

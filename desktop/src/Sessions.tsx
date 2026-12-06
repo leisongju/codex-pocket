@@ -2621,7 +2621,7 @@ function HostSessions({
         onTouchMoveCapture={markTranscriptInput}
         onScroll={event => {
           const view = event.currentTarget
-          if (pendingPosition.current || selection.current !== selectedId || !view.clientHeight) return
+          if (view.hasAttribute('data-reading-resize') || pendingPosition.current || selection.current !== selectedId || !view.clientHeight) return
           if (view.scrollTop > 1) automaticCursor.current = null
           const end = view.scrollHeight - view.clientHeight
           const previous = lastTranscriptScroll.current

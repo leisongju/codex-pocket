@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { PointerEvent } from 'react'
+import { trackResizeReadingPosition } from './resizeReadingPosition'
 
 interface DividerDragOptions {
   horizontal: boolean
@@ -25,6 +26,14 @@ export function useDividerDrag() {
     let offset = 0
     let shown = 0
     let frame = 0
+    let stopTracking: (() => void) | undefined
+
+    const previewOffset = (next: number) => {
+      if (!stopTracking && next && element.parentElement) {
+        stopTracking = trackResizeReadingPosition(element.parentElement)
+      }
+      preview(next)
+    }
 
     const getOffset = (pointer: globalThis.PointerEvent) => {
       const delta = (horizontal ? pointer.clientX : pointer.clientY) - start
@@ -37,7 +46,7 @@ export function useDividerDrag() {
       if (!frame) frame = requestAnimationFrame(() => {
         frame = 0
         if (shown === offset) return
-        preview(offset)
+        previewOffset(offset)
         shown = offset
       })
     }
@@ -45,7 +54,7 @@ export function useDividerDrag() {
       if (pointer.pointerId !== pointerId) return
       const finalOffset = getOffset(pointer)
       if (finalOffset && element.isConnected) {
-        if (shown !== finalOffset) preview(finalOffset)
+        if (shown !== finalOffset) previewOffset(finalOffset)
         cleanup(false)
         commit(finalOffset)
       } else {
@@ -65,6 +74,7 @@ export function useDividerDrag() {
     const cleanup = (restore = true) => {
       if (frame) cancelAnimationFrame(frame)
       if (restore && shown) preview(0)
+      stopTracking?.()
       delete element.dataset.resizing
       element.removeEventListener('lostpointercapture', cancelPointer)
       window.removeEventListener('pointermove', move, true)

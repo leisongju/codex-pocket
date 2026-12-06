@@ -4,6 +4,10 @@
 }
 
 .session-transcript-inner { gap: 20px; }
+.session-transcript-inner > [data-resize-offscreen] {
+  content-visibility: auto;
+  contain-intrinsic-block-size: var(--resize-row-height);
+}
 .session-message { min-width: 0; }
 .session-message-user {
   align-self: flex-end;

@@ -675,6 +675,7 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
           }}>{title}</button>)}
       </nav>}
     <div className="artifact-body" ref={body} onScroll={(event) => {
+      if (event.currentTarget.hasAttribute('data-reading-resize')) return
       if (source.kind !== 'html' && !comparing) positionWriter.record(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)
       if (outlineOpen && outline.length > 0) {
         const heading = findHeading()

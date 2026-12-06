@@ -16,6 +16,11 @@ export function executionChat(item: WorkItem, defaultHost = 'local'): ChatLocati
   if (id) return { id, hostId: attempt?.hostId || item.sessionHostId || item.hostId || defaultHost, directory: attempt?.directory || item.directory || '' }
 }
 
+export function currentExecutionChat(item: WorkItem, defaultHost?: string) {
+  if (!item.sessionId && !item.attempts?.some(attempt => attempt.id === item.runId && attempt.sessionId)) return undefined
+  return executionChat(item, defaultHost)
+}
+
 export function originatingChat(item: WorkItem, defaultHost = 'local'): ChatLocation | undefined {
   if (item.sourceSessionId) return { id: item.sourceSessionId, hostId: item.sourceHostId || item.hostId || defaultHost, directory: item.sourceDirectory || '' }
 }

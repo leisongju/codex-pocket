@@ -3,8 +3,9 @@ import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { BoardShare } from './BoardShare'
 import { restoreWorkColumnWidths, WorkBoardColumn } from './WorkBoardColumn'
 import { WorkInspectorPanel } from './WorkInspectorPanel'
+import { useResizableSidebar } from './ResizableSidebar'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
+import type { CSSProperties, Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
@@ -22,7 +23,7 @@ import { WorkCollaboration } from './WorkCollaboration'
 import { MiniWorkInbox, WorkInbox, type InboxTarget, type WorkInboxModel } from './WorkInbox'
 import { WorkExecutionPrompt, WorkPromptText, WorkTimeline } from './WorkTaskExtras'
 import { RunInspector, type RunFocus } from './RunInspector'
-import { executionChat } from './collaborationLinks'
+import { currentExecutionChat, executionChat } from './collaborationLinks'
 import { artifactKey, artifactSources, createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { defaultWorkFilters, dueFilterMatches, loadLocalWork, prepareWorkSearch, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
@@ -268,6 +269,10 @@ export function WorkHub({
   const viewKey = 'pocket.work.views.' + scope.id
   const sidebarKey = 'pocket.work.sidebar.' + scope.id
   const inspectorWidthKey = 'pocket.work.inspector.width.' + scope.id
+  const workSidebar = useResizableSidebar({
+    initial: 192, label: '调整工作侧栏宽度', storageKey: 'pocket.work.sidebar.width.' + scope.id,
+    minContentWidth: container => Number.parseFloat(getComputedStyle(container).getPropertyValue('--work-sidebar-reserve')),
+  })
   const [sidebarSections, setSidebarSections] = useState(() => loadLocalWork<Partial<Record<'inbox' | 'views' | 'saved' | 'projects', boolean>>>(sidebarKey, {}))
   const [inboxShowAll, setInboxShowAll] = useState(false)
   useEffect(() => { saveLocalWork(sidebarKey, sidebarSections) }, [sidebarKey, sidebarSections])
@@ -563,9 +568,15 @@ export function WorkHub({
       if (host) onOpenThread(target.id, target.hostId, target.directory || host.cwd || '')
       else if (target.workId && allById.has(target.workId)) showDetail(target.workId)
       else notify('关联会话的执行环境已移除。')
-    } else if (target.type === 'work') {
-      if (allById.has(target.id)) showDetail(target.id)
-      else notify('找不到关联任务。')
+    } else if (target.type === 'work' || target.type === 'review') {
+      const item = allById.get(target.id)
+      if (!item) {
+        notify('找不到关联任务。')
+        return
+      }
+      const chat = target.type === 'review' ? currentExecutionChat(item, projectMap.get(item.projectId || '')?.hostId) : undefined
+      if (chat && hosts.some(({ id }) => id === chat.hostId)) onOpenTaskChat(item)
+      else showDetail(item.id)
     }
     else if (target.type === 'workflow') onOpenWorkflow?.(target.id, target.runId)
     else onOpenAutomation?.(target.id, target.runId)
@@ -1191,10 +1202,11 @@ export function WorkHub({
     setProjectEditor({ ...projectEditor, customStages })
   }
 
-  return <div className="work-page" inert={hidden}>
+  return <div className="work-page" inert={hidden} style={workSidebar.preferredWidth === undefined
+    ? undefined : { '--sidebar-width': workSidebar.preferredWidth + 'px' } as CSSProperties}>
     {fileActions.menu}
     {shareBoard && <BoardShare project={shareBoard} hosts={hosts} close={() => setShareBoard(undefined)} />}
-    {!sidebarHidden && <aside className="work-sidebar" aria-label="工作侧栏">
+    {!sidebarHidden && <><aside className="work-sidebar" aria-label="工作侧栏">
       <header><h2>工作</h2><button className="icon-button" aria-label="新建任务" title="新建任务" onClick={() => createTask()}><Plus size={17} /></button></header>
       {inbox && <MiniWorkInbox inbox={inbox} selected={showingInbox} expanded={sidebarSections.inbox !== false}
         onExpanded={(expanded) => expandSidebar('inbox', expanded)} onShow={showInbox} onOpen={openInboxTarget} />}
@@ -1223,7 +1235,7 @@ export function WorkHub({
             </div>)}</details>)}
         </nav>
       </WorkSidebarSection>
-    </aside>}
+    </aside>{workSidebar.divider}</>}
     <section className="work-content" aria-label={title}>
       <header className="work-header">
         <div><h1>{title}</h1>{project && (project.goal || project.description) && <p>{project.goal || project.description}</p>}</div>

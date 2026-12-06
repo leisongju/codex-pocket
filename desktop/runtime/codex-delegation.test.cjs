@@ -1,7 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const test = require('node:test');
+const { createWorkItems } = require('../electron/work-items.cjs');
+const { acceptanceCriteria, storeSubmittedReport } = require('../electron/work-acceptance.cjs');
 const { createCodexRuntime } = require('./codex.cjs');
 const { contextFor } = require('./codex-delegation.cjs');
 const { describeItem } = require('./codex-presentation.cjs');
@@ -25,6 +31,7 @@ function fixture(context, handle) {
   const requests = [];
   const messages = [];
   const events = [];
+  const replyWaiters = new Map();
   let notify;
   let resolveTurn;
   const started = new Promise((resolve) => { resolveTurn = resolve; });
@@ -49,7 +56,11 @@ function fixture(context, handle) {
       if (method === 'thread/queue/start') return { turn: { id: 'queued-turn' } };
       assert.fail('Unexpected method: ' + method);
     },
-    send(value) { messages.push(value); },
+    send(value) {
+      messages.push(value);
+      replyWaiters.get(value.id)?.(value.result);
+      replyWaiters.delete(value.id);
+    },
     close() {},
   };
   const runtime = createCodexRuntime({
@@ -64,7 +75,11 @@ function fixture(context, handle) {
   const userToolCall = (id, threadId, turnId, callId = 'call-id', input = args) => publish('item/tool/call', {
     threadId, turnId, callId, namespace: null, tool: 'pocket_delegate_work', arguments: input,
   }, id);
-  return { runtime, start, started, requests, messages, events, publish, userToolCall };
+  const reply = (id) => {
+    const existing = messages.find(message => message.id === id);
+    return existing ? Promise.resolve(existing.result) : new Promise(resolve => replyWaiters.set(id, resolve));
+  };
+  return { runtime, start, started, requests, messages, events, publish, userToolCall, reply };
 }
 
 test('fresh native chat exposes its board tool, correlates the turn and only writes one batch on retries', async (context) => {
@@ -94,25 +109,90 @@ test('fresh native chat exposes its board tool, correlates the turn and only wri
   assert.equal(f.messages.at(-1).result.success, false);
 });
 
-test('reading and posting several board entries cannot consume the report submission budget', async context => {
-  const actions = [];
-  const f = fixture(context, async (request) => { actions.push(request.action); return { action: request.action }; });
+test('a long native turn drains 42 ordinary operations while independently saving reports and deduplicating writes', { timeout: 15_000 }, async context => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pocket-board-queue-'));
+  const work = createWorkItems({ directory, getTeam: () => ({ workspaces: [{ id: 'personal' }], projects: [], members: [] }),
+    getHosts: () => [], events() {} });
+  context.after(() => { work.shutdown(); rmSync(directory, { recursive: true, force: true }); });
+  const [criterion] = acceptanceCriteria('记录对照样本。');
+  const card = work.save({ workspaceId: 'personal', title: '长任务看板验收', status: 'running', acceptance: criterion.criterion,
+    attempts: [{ id: 'attempt', status: 'running', reportChannel: 'tool' }] }, true);
+  const boardStarts = [];
+  const reports = [];
+  let active = 0;
+  let peak = 0;
+  let release;
+  let full;
+  const holdBoard = new Promise(resolve => { release = resolve; });
+  const fullBoard = new Promise(resolve => { full = resolve; });
+  const f = fixture(context, async (request, { callId }) => {
+    const current = work.get(card.id);
+    if (request.action === 'submit_report') {
+      reports.push(request.report.summary);
+      return storeSubmittedReport(work, current, current.attempts[0], request.report);
+    }
+    boardStarts.push(performance.now());
+    peak = Math.max(peak, ++active);
+    if (active === 4) full();
+    try {
+      await holdBoard;
+      if (request.action === 'comment') work.discuss({ id: card.id, workspaceId: card.workspaceId, entryId: callId,
+        action: 'comment', body: request.body });
+      return { action: request.action };
+    } finally {
+      active--;
+    }
+  });
   const run = f.start();
   const { turn } = await f.started;
-  const submit = (id, action, callId = id) => f.userToolCall(id, 'fresh', turn.id, callId, { action });
-  submit('comment-one', 'comment');
-  submit('comment-two', 'comment');
-  for (let n = 0; n < 31; n++) submit('read-' + n, 'read');
-  submit('report', 'submit_report');
-  submit('retry-report', 'submit_report', 'report');
-  await new Promise(setImmediate);
-  assert.equal(actions.filter(action => action === 'comment').length, 2);
-  assert.equal(actions.filter(action => action === 'submit_report').length, 1);
-  assert.equal(f.messages.find(message => message.id === 'read-30').result.success, false);
-  assert.equal(f.messages.find(message => message.id === 'report').result.success, true);
-  assert.equal(f.messages.find(message => message.id === 'retry-report').result.success, true);
+  function submit(id, input, callId = id) {
+    f.userToolCall(id, 'fresh', turn.id, callId, input);
+    return f.reply(id);
+  }
+  const first = { action: 'comment', cardId: card.id, body: '保留原始输入。' };
+  const ordinary = [
+    submit('comment-one', first),
+    submit('comment-one-retry', first, 'comment-one'),
+    submit('comment-one-new-call', { body: first.body, cardId: card.id, action: 'comment' }),
+    submit('comment-two', { ...first, body: '基线已复核。' }),
+    ...Array.from({ length: 40 }, (_, index) => submit('read-' + index, { action: 'read', cardId: card.id })),
+  ];
+  await fullBoard;
+  const report = { action: 'submit_report', report: { outcome: 'completed', summary: '初次验收',
+    checks: [{ criterionId: criterion.id, criterion: criterion.criterion, passed: true, evidence: '已复核', evidenceRef: 'results.md' }] } };
+  try {
+    assert((await submit('report', report)).success);
+    assert((await submit('retry-report', report)).success);
+    assert.deepEqual(reports, ['初次验收']);
+    assert.equal(boardStarts.length, 4);
+    assert(!f.messages.some(message => message.id === 'read-39'));
+  } finally {
+    release();
+  }
+  const revisions = Array.from({ length: 9 }, (_, index) => submit('report-revision-' + index,
+    { ...report, report: { ...report.report, summary: '验收修订 ' + index } }));
+  assert((await Promise.all([...ordinary, ...revisions])).every(reply => reply.success));
+  assert.deepEqual(work.get(card.id).comments.map(comment => comment.body), ['保留原始输入。', '基线已复核。']);
+  assert.equal(work.get(card.id).attempts[0].submittedReport.summary, '验收修订 8');
+  assert.equal(reports.length, 10);
+  assert.equal(peak, 4);
+  assert.equal(boardStarts.length, 42);
+  assert(boardStarts.at(-1) - boardStarts[0] >= 5_000, 'calls must be paced after the initial queue forms');
   f.publish('turn/completed', { threadId: 'fresh', turn: { ...turn, status: 'completed' } });
-  await run.completion;
+  assert.equal((await run.completion).status, 'succeeded');
+});
+
+test('interrupting a native turn discards board writes still waiting for admission', async context => {
+  const writes = [];
+  const f = fixture(context, (request) => { writes.push(request.body); return { saved: true }; });
+  const run = f.start();
+  const { turn } = await f.started;
+  f.userToolCall('first', 'fresh', turn.id, 'first', { action: 'comment', body: 'first' });
+  f.userToolCall('waiting', 'fresh', turn.id, 'waiting', { action: 'comment', body: 'waiting' });
+  f.publish('turn/completed', { threadId: 'fresh', turn: { ...turn, status: 'interrupted' } });
+  assert.equal((await run.completion).status, 'canceled');
+  assert.equal((await f.reply('waiting')).success, false);
+  assert.deepEqual(writes, []);
 });
 
 test('a delegated worker can inherit a saved Agent chat without sending a turn to the original thread', async context => {

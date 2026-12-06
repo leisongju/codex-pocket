@@ -15,8 +15,9 @@ const { queueRecovery } = require('./codex-queue-recovery.cjs');
 const { connectionFailure, nativeRateLimits, normalizeUsage, queueDraft, usageDifference } = require('./codex-extras.cjs');
 const { artifactType } = require('./artifact-types.cjs');
 const {
-  toolName, createDelegation, toolDefinition, contextFor, structuredTrailer, visibleDelegationText,
+  toolName, createDelegation, boardWriteKey, toolDefinition, contextFor, structuredTrailer, visibleDelegationText,
 } = require('./codex-delegation.cjs');
+const { createBoardQueues, turnEnded } = require('./codex-board-queue.cjs');
 const { createSessionTitles } = require('./codex-session-titles.cjs');
 
 const turnHistoryFreshMs = 8_000;
@@ -173,6 +174,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
   const queueThreadKey = (host, threadId) => JSON.stringify([host, threadId]);
   const queuedDelegations = new Map();
   const queuedDelegationTurns = new Map();
+  const boardQueues = createBoardQueues();
   let shuttingDown = false;
   const titles = createSessionTitles({ onTitle: (host, sessionId, threadName) => {
     publish({ type: 'sessionChanged', method: 'thread/name/updated', host, sessionId, params: { threadName } });
@@ -213,6 +215,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
 
   function finish(run, status, error = null) {
     if (!runs.delete(run.id)) return;
+    boardQueues.cancel(run);
     for (const [id, request] of pendingRequests) {
       if (request.runId !== run.id) continue;
       pendingRequests.delete(id);
@@ -261,7 +264,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
       publish({ type: 'requestResolved', id, runId: request.runId, sessionId: request.threadId, host });
     }
     for (const [id, entry] of queuedDelegations) if (entry.connection === connection) queuedDelegations.delete(id);
-    for (const [key, entry] of queuedDelegationTurns) if (entry.connection === connection) queuedDelegationTurns.delete(key);
+    for (const [key, entry] of queuedDelegationTurns) if (entry.connection === connection) forgetDelegationTurn(key);
   }
 
   function findRun(host, threadId) {
@@ -274,29 +277,37 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
 
   function submitDelegation(run, plan, callId, turnId) {
     const delegation = run.delegation;
-    const previous = delegation.calls.get(callId);
+    const previous = delegation.calls.get(callId) || delegation.recentReads.get(callId);
     if (previous) return previous;
     const createsPlan = plan.action == null || plan.action === 'create';
-    const submitsReport = plan.action === 'submit_report';
-    if (createsPlan && delegation.accepted) return delegation.accepted;
-    // Report retries have their own budget so investigation and delivery cannot exhaust it.
-    const budget = submitsReport ? 'reportCalls' : 'boardCalls';
-    if ((delegation[budget] || 0) >= (submitsReport ? 8 : 32)) {
-      throw new Error(submitsReport ? '本轮验收报告提交次数已达上限。' : '本轮看板操作次数已达上限。');
+    const writeKey = boardWriteKey(plan);
+    const duplicate = createsPlan ? delegation.accepted : delegation.writes.get(writeKey);
+    if (duplicate) {
+      delegation.calls.set(callId, duplicate);
+      return duplicate;
     }
-    delegation[budget] = (delegation[budget] || 0) + 1;
-    const request = Promise.resolve().then(() => {
+    const { handle, prompt } = delegation;
+    const request = boardQueues.add(run, plan.action === 'submit_report', () => {
       const active = run.queueKey ? queuedDelegationTurns.get(run.queueKey) === run : runs.has(run.id);
-      if (shuttingDown || run.cancelRequested || !active) throw new Error('发起任务分派的会话已结束。');
-      return delegation.handle(plan, {
-        host: run.host, sessionId: run.sessionId, cwd: run.cwd, turnId, rootTurnId: run.rootTurnId || turnId, callId, prompt: delegation.prompt,
+      if (shuttingDown || run.cancelRequested || !active) throw turnEnded();
+      return handle(plan, {
+        host: run.host, sessionId: run.sessionId, cwd: run.cwd, turnId, rootTurnId: run.rootTurnId || turnId, callId, prompt,
       });
     }).catch((error) => {
       if (delegation.accepted === request) delegation.accepted = undefined;
+      if (writeKey) delegation.writes.delete(writeKey);
       throw error;
+    }).finally(() => {
+      if (createsPlan || writeKey) return;
+      // Read retries only need a recent receipt. Long turns can release older
+      // result payloads without losing deduplication for any write.
+      delegation.calls.delete(callId);
+      delegation.recentReads.set(callId, request);
+      if (delegation.recentReads.size > 64) delegation.recentReads.delete(delegation.recentReads.keys().next().value);
     });
     delegation.calls.set(callId, request);
     if (createsPlan) delegation.accepted = request;
+    if (writeKey) delegation.writes.set(writeKey, request);
     return request;
   }
 
@@ -572,11 +583,18 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     }
   }
 
+  function forgetDelegationTurn(key) {
+    const owner = queuedDelegationTurns.get(key);
+    if (!owner) return;
+    queuedDelegationTurns.delete(key);
+    boardQueues.cancel(owner);
+  }
+
   function rememberDelegationTurn(host, threadId, turnId, rootTurnId, method, params, connection) {
     if (!queuedDelegations.size && !queuedDelegationTurns.size) return;
     const queueKey = JSON.stringify([host, threadId, turnId]);
     if (method === 'turn/completed') {
-      queuedDelegationTurns.delete(queueKey);
+      forgetDelegationTurn(queueKey);
       return;
     }
     const items = method === 'turn/started' ? params.turn.items : (method === 'item/started' || method === 'item/completed') ? [params.item] : [];
@@ -587,7 +605,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
       queuedDelegations.delete(item.clientId);
       if (!queuedDelegationTurns.has(queueKey)) {
         queuedDelegationTurns.set(queueKey, { ...saved, turnId, rootTurnId: rootTurnId || turnId, queueKey });
-        if (queuedDelegationTurns.size > 128) queuedDelegationTurns.delete(queuedDelegationTurns.keys().next().value);
+        if (queuedDelegationTurns.size > 128) forgetDelegationTurn(queuedDelegationTurns.keys().next().value);
       }
     }
   }
@@ -1789,6 +1807,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
 
   function shutdown() {
     shuttingDown = true;
+    boardQueues.cancel();
     for (const run of runs.values()) {
       run.connectionLost = !!run.sessionId && !!(run.turnId || run.starting);
       finish(run, 'failed', run.connection?.mode === 'shared' && run.turnId ?

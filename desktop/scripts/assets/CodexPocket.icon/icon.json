@@ -1,0 +1,29 @@
+{
+  "fill": {
+    "solid": "srgb:0.047,0.051,0.063,1"
+  },
+  "groups": [
+    {
+      "name": "Pocket",
+      "layers": [
+        {
+          "name": "Folded pocket",
+          "image-name": "pocket-mark.png",
+          "glass": false,
+          "position": {
+            "scale": 0.86,
+            "translation-in-points": [0, -22]
+          }
+        }
+      ],
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": ["macOS"]
+  }
+}

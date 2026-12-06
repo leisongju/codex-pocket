@@ -2,7 +2,7 @@
 set -eu
 
 desktop_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-source_png="$desktop_dir/../ios/CodexPocket/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+source_png="$desktop_dir/scripts/assets/macos-icon.png"
 output="$desktop_dir/electron/icon.icns"
 temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-pocket-icon.XXXXXX")
 trap 'rm -rf "$temp_dir"' EXIT

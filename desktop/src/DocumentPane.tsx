@@ -244,31 +244,39 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
 
   const hasPreview = !!preview
   useEffect(() => {
-    if (source.kind !== 'markdown' || !hasPreview) return
+    if (source.kind !== 'markdown' || !hasPreview || !visible || !pane.current) return
+    const element = pane.current
     let alive = true
     let pending = false
+    let onscreen = false
     let timer: ReturnType<typeof setTimeout>
     const interval = source.host ? 5500 : 950
+    const canWatch = () => alive && onscreen && !document.hidden
     async function check() {
-      if (!alive || pending) return
       clearTimeout(timer)
+      if (!canWatch() || pending) return
       pending = true
-      try { await pollMarkdown(() => alive) }
+      try { await pollMarkdown(canWatch) }
       finally {
         pending = false
-        if (alive) timer = setTimeout(check, interval)
+        if (canWatch()) timer = setTimeout(check, interval)
       }
     }
-    timer = setTimeout(check, 120)
+    const observer = new IntersectionObserver(([entry]) => {
+      onscreen = entry?.isIntersecting ?? false
+      void check()
+    })
+    observer.observe(element)
     window.addEventListener('focus', check)
     document.addEventListener('visibilitychange', check)
     return () => {
       alive = false
       clearTimeout(timer)
+      observer.disconnect()
       window.removeEventListener('focus', check)
       document.removeEventListener('visibilitychange', check)
     }
-  }, [key, hasPreview, source.kind, source.host, active])
+  }, [key, hasPreview, source.kind, source.host, visible])
 
   async function refresh() {
     if (manualRefresh.current) return

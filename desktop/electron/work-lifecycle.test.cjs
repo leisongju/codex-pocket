@@ -26,6 +26,57 @@ function fixture(t, options = {}) {
   return { work, open, events, draft, manage, exec }
 }
 
+test('the file watcher reconciles only named Markdown cards and rescans on an unnamed change', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let notify
+  t.mock.method(fs, 'watch', (_directory, callback) => {
+    notify = callback
+    return { unref() {}, close() {} }
+  })
+  const { work, events, draft } = fixture(t)
+  const one = work.save(draft('First', { id: 'first' }))
+  const two = work.save(draft('Second', { id: 'second' }))
+  const original = fs.readFileSync(work.filename(one.id), 'utf8')
+  const read = fs.readFileSync
+  const reads = []
+  t.mock.method(fs, 'readFileSync', (target, ...options) => {
+    if (typeof target === 'string' && target.endsWith('.md')) reads.push(path.basename(target))
+    return read(target, ...options)
+  })
+
+  const snapshot = work.load()
+  const eventCount = events.length
+  notify('rename', 'first.md')
+  notify('change', 'first.md')
+  t.mock.timers.tick(160)
+  assert.deepEqual(reads.splice(0), ['first.md'])
+  assert.equal(work.load(), snapshot)
+  assert.equal(events.length, eventCount)
+
+  fs.writeFileSync(work.filename(one.id), original.replace('# First', '# External title'))
+  notify('change', 'first.md')
+  t.mock.timers.tick(160)
+  assert.deepEqual(reads.splice(0), ['first.md'])
+  assert.equal(work.get(one.id).title, 'External title')
+  assert.equal(work.get(two.id), two)
+  assert.equal(events.length, eventCount + 1)
+
+  fs.writeFileSync(work.filename(one.id), 'Incomplete edit')
+  notify('change', 'first.md')
+  t.mock.timers.tick(160)
+  assert.equal(work.get(one.id), undefined)
+  assert.deepEqual(work.load().errors.map(error => error.filename), ['first.md'])
+  assert.deepEqual(reads.splice(0), ['first.md'])
+
+  fs.writeFileSync(work.filename(one.id), original)
+  fs.unlinkSync(work.filename(two.id))
+  notify('rename', null)
+  t.mock.timers.tick(160)
+  assert.deepEqual(reads, ['first.md'])
+  assert.deepEqual(work.load().items.map(item => item.title), ['First'])
+  assert.deepEqual(work.load().errors, [])
+})
+
 test('archive, trash, restore and purge leave dependency and retry semantics consistent across restarts', (t) => {
   const { work, open, events, draft, manage, exec } = fixture(t)
   const a = work.save(draft('验收原始素材', { status: 'done', id: 'prerequisite', summary: '标记了 2 个损坏文件',

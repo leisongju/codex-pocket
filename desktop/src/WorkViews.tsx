@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import type { LocalProject, WorkAssignee, WorkDraft, WorkItem, WorkStatus } from './desktop'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
-import { loadLocalWork, saveLocalWork } from './workFeatures'
+import { useWorkScrollMemory } from './useWorkScrollMemory'
 
 export const workStatusLabels: Record<WorkStatus, string> = {
   backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中', blocked: '已阻塞',
@@ -12,29 +12,8 @@ export const cardFields = { assignee: '执行者', due: '截止日期', project:
 export type BoardDisplay = { group?: 'agent' | 'parent'; hidden?: string[]; fields?: (keyof typeof cardFields)[]; includeChildren?: boolean }
 
 export function WorkLaneScroll({ storageKey, children }: { storageKey: string; children: ReactNode }) {
-  const scroll = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const panel = scroll.current
-    if (!panel) return
-    const wanted = loadLocalWork(storageKey, 0)
-    panel.scrollTop = wanted
-    const observer = new ResizeObserver(() => {
-      if (panel.scrollTop < wanted && panel.scrollHeight > panel.clientHeight) panel.scrollTop = wanted
-    })
-    const content = panel.firstElementChild
-    if (content) observer.observe(content)
-    const cancel = () => observer.disconnect()
-    panel.addEventListener('wheel', cancel, { once: true })
-    panel.addEventListener('pointerdown', cancel, { once: true })
-    panel.addEventListener('keydown', cancel, { once: true })
-    return () => {
-      observer.disconnect()
-      panel.removeEventListener('wheel', cancel)
-      panel.removeEventListener('pointerdown', cancel)
-      panel.removeEventListener('keydown', cancel)
-    }
-  }, [storageKey])
-  return <div className="work-column-rows" ref={scroll} onScroll={(event) => saveLocalWork(storageKey, event.currentTarget.scrollTop)}><div className="work-column-stack">{children}</div></div>
+  const scroll = useWorkScrollMemory(storageKey, 'scrollTop')
+  return <div className="work-column-rows" ref={scroll}><div className="work-column-stack">{children}</div></div>
 }
 
 export function WorkInspectorTable({ rows, assignees, number, change, open, action, stage }: {
@@ -115,7 +94,9 @@ export function groupedProjects(projects: LocalProject[]) {
   const groups = new Map<string, LocalProject[]>()
   for (const project of [...projects].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || a.name.localeCompare(b.name, 'zh-CN'))) {
     const group = project.archivedAt ? '已归档' : project.pinned ? '已置顶' : project.folder || '未分组'
-    groups.set(group, [...(groups.get(group) || []), project])
+    const members = groups.get(group)
+    if (members) members.push(project)
+    else groups.set(group, [project])
   }
   return [...groups]
 }

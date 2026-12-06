@@ -251,9 +251,11 @@ test('Markdown probes SSH metadata once for overlapping views and shares refresh
   let transfers = 0;
   let probes = 0;
   let online = true;
+  let overlapping = false;
   const codex = {
     async fileInfo({ path: source }) {
       probes++;
+      if (overlapping) await new Promise(resolve => setTimeout(resolve, 30));
       if (!online) throw new Error('SSH unavailable');
       return { path: source, size: bytes.length, modifiedAt: version, fileIdentity: String(version) };
     },
@@ -266,15 +268,20 @@ test('Markdown probes SSH metadata once for overlapping views and shares refresh
   const store = createArtifactStore({ root: path.join(directory, 'cache'), staging: path.join(directory, 'partial'), codex });
   context.after(() => store.shutdown());
   const before = await store.prepare(args);
+  const sameSource = { ...args, id: 'another-thread' };
+  const another = await store.prepare(sameSource);
   probes = 0;
-  assert.deepEqual(await Promise.all([store.refreshMarkdown(args, before.revision), store.refreshMarkdown(args, before.revision)]), [null, null]);
+  overlapping = true;
+  assert.deepEqual(await Promise.all([store.refreshMarkdown(args, before.revision), store.refreshMarkdown(args, before.revision),
+    store.refreshMarkdown(sameSource, another.revision)]), [null, null, null]);
+  overlapping = false;
   assert.equal(probes, 1);
   bytes = Buffer.from('# Updated remotely\n');
   version++;
   const [one, two] = await Promise.all([store.refreshMarkdown(args, before.revision), store.refreshMarkdown(args, before.revision)]);
   assert.equal(one.text, '# Updated remotely\n');
-  assert.equal(one.revision, two.revision);
-  assert.equal(transfers, 2);
+  assert.equal(one, two);
+  assert.equal(transfers, 3);
   online = false;
   await assert.rejects(store.refreshMarkdown(args, one.revision), /SSH unavailable/);
   assert.equal((await store.prepare(args)).revision, one.revision);

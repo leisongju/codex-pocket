@@ -7,7 +7,7 @@ import {
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, ListOrdered, LoaderCircle, Maximize2,
   ExternalLink, GripVertical, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
 } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import { markDocumentChanges } from './documentDiff'
@@ -25,9 +25,9 @@ import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSet
 import { useFollowUpMode } from './useFollowUpMode'
 import { useResizableSidebar } from './ResizableSidebar'
 import { artifactDirectory, artifactKind, isInlineArtifactReference, isInlineImageData, localReferencePath } from './artifactPaths'
-import { useSessionArtifacts } from './sessionArtifacts'
+import { invalidateArtifactPrefetch, useSessionArtifacts } from './sessionArtifacts'
 import { InlineArtifactImage, LinkedImageContext } from './InlineArtifactImage'
-import { buildTurnTimeline, type TurnTiming } from './turnTimeline'
+import { buildTurnTimeline, type TurnTimelineRow, type TurnTiming } from './turnTimeline'
 import { buildProcessTimeline, type ProcessActionKind } from './processTimeline'
 import 'katex/dist/katex.min.css'
 import './Sessions.css'
@@ -80,6 +80,7 @@ type FileContextMenu = (path: string, event: ArtifactContextEvent) => void
 type ImageSource = (path: string, directory?: string) => ArtifactSource | undefined
 type SessionsProps = {
   host: HostProfile
+  visible?: boolean
   agent?: TeamAgent
   references?: SessionReference[]
   wakes?: (threadId: string, directory: string) => React.ReactNode
@@ -171,6 +172,11 @@ const effortLabels: Record<string, string> = {
   none: '无', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高',
 }
 const tokenFormatter = new Intl.NumberFormat('zh-CN')
+const messageTimeFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+const messageDateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' })
+const messageYearFormatter = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' })
+const messageFullFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hour12: false })
+const catalogDateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' })
 const goalLabels: Record<string, string> = {
   active: '进行中', paused: '已暂停', blocked: '已阻塞', complete: '已完成', budgetLimited: '预算已用尽', usageLimited: '用量受限',
 }
@@ -250,8 +256,8 @@ function threadTime(value?: number | string) {
   if (Number.isNaN(date.getTime())) return ''
   const today = new Date()
   return date.toDateString() === today.toDateString()
-    ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    : date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
+    ? messageTimeFormatter.format(date)
+    : catalogDateFormatter.format(date)
 }
 
 function isActive(status: unknown) {
@@ -356,6 +362,24 @@ function uniqueMessages(items: readonly Message[]) {
   return [...unique.values()]
 }
 
+function sameSnapshotValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false
+  const before = a as Record<string, unknown>
+  const after = b as Record<string, unknown>
+  const keys = Object.keys(before)
+  return keys.length === Object.keys(after).length && keys.every(key => Object.hasOwn(after, key) && sameSnapshotValue(before[key], after[key]))
+}
+
+function retainHistoryRows(current: Message[], next: Message[]) {
+  const previous = new Map(current.map(message => [message.id, message]))
+  const retained = next.map(message => {
+    const before = previous.get(message.id)
+    return before && sameSnapshotValue(before, message) ? before : message
+  })
+  return retained.length === current.length && retained.every((message, index) => message === current[index]) ? current : retained
+}
+
 function confirmsPrompt(item: Message, run: Run) {
   return item.role === 'user' && (item.clientId === run.id ||
     !item.clientId && !!run.turnId && item.turnId === run.turnId && item.text === run.prompt?.text)
@@ -391,20 +415,19 @@ function isActivityError(message: Message) {
     (typeof message.exitCode === 'number' && message.exitCode !== 0)
 }
 
-function TranscriptClock({ timestamp, label }: { timestamp?: number | null; label: string }) {
+const TranscriptClock = memo(function TranscriptClock({ timestamp, label }: { timestamp?: number | null; label: string }) {
   const milliseconds = itemTime(timestamp)
   if (!milliseconds) return null
   const date = new Date(milliseconds)
   if (Number.isNaN(date.getTime())) return null
   const today = new Date()
   const dateLabel = date.toDateString() !== today.toDateString()
-    ? date.toLocaleDateString('zh-CN', { ...(today.getFullYear() !== date.getFullYear() ? { year: 'numeric' } : {}), month: 'short', day: 'numeric' }) + ' '
+    ? (date.getFullYear() === today.getFullYear() ? messageDateFormatter : messageYearFormatter).format(date) + ' '
     : ''
-  const time = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-  return <time className="session-message-time" dateTime={date.toISOString()} title={label + ' ' + date.toLocaleString('zh-CN')}>
-    {dateLabel}{time}
+  return <time className="session-message-time" dateTime={date.toISOString()} title={label + ' ' + messageFullFormatter.format(date)}>
+    {dateLabel}{messageTimeFormatter.format(date)}
   </time>
-}
+})
 
 function formatElapsed(seconds: number) {
   const hours = Math.floor(seconds / 3600)
@@ -659,7 +682,7 @@ function MessageImages({ images, openFile, onFileContextMenu, imageSource }: {
       openFile={openFile} onFileContextMenu={onFileContextMenu} />)}</div>
 }
 
-function ActivityCard({ message, openFile, onFileContextMenu, imageSource, rowId, focused, resultOnly }: {
+const ActivityCard = memo(function ActivityCard({ message, openFile, onFileContextMenu, imageSource, rowId, focused, resultOnly }: {
   message: Message; openFile: (path: string, cwd?: string) => void; rowId?: string; focused?: boolean; resultOnly?: boolean
   onFileContextMenu?: (path: string, event: ArtifactContextEvent, cwd?: string) => void
   imageSource?: (path: string, cwd?: string) => ArtifactSource | undefined
@@ -684,25 +707,28 @@ function ActivityCard({ message, openFile, onFileContextMenu, imageSource, rowId
       : output && <pre>{output}</pre>}
     <MessageImages images={message.images} openFile={open} imageSource={resolve} onFileContextMenu={context} />
   </article>
-}
+})
 
 const processActionLabels: Partial<Record<ProcessActionKind, string>> = {
   command: '运行了命令', file: '编辑了文件', read: '读取了文件', list: '查看了目录', search: '搜索了内容',
   tool: '使用了工具',
 }
 
-function ProcessActions({ actions, running, children }: { actions: ProcessActionKind[]; running: boolean; children: ReactNode }) {
+function ProcessActions({ actions, running, reveal, children }: {
+  actions: ProcessActionKind[]; running: boolean; reveal: boolean; children: () => ReactNode
+}) {
+  const [opened, setOpened] = useState(false)
   const labels = actions.map(action => processActionLabels[action]).filter(label => label !== undefined)
   const ActionIcon = actions.includes('file') ? Pencil : actions.includes('search') ? Search
     : actions.includes('read') || actions.includes('list') ? FileText : Terminal
-  return <details className="session-process-actions">
+  return <details className="session-process-actions" onToggle={event => { if (event.currentTarget.open) setOpened(true) }}>
     <summary>
       <ActionIcon size={14} aria-hidden="true" />
       <span>{(running ? labels.map(label => label.replace('了', '')) : labels).join(' · ') || '执行详情'}</span>
       {running && <LoaderCircle size={12} className="session-spin" aria-label="运行中" />}
       <ChevronRight size={12} className="session-turn-chevron" aria-hidden="true" />
     </summary>
-    <div className="session-process-output">{children}</div>
+    {(opened || reveal) && <div className="session-process-output">{children()}</div>}
   </details>
 }
 
@@ -732,19 +758,85 @@ function RunningTime({ startedAt }: { startedAt: number }) {
   return <span>已用时 {formatElapsed(seconds)}</span>
 }
 
-function TurnProcess({ rowId, active, startedAt, durationSeconds, count, children }: {
-  rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; children: ReactNode
+function TurnProcess({ rowId, active, startedAt, durationSeconds, count, reveal, children }: {
+  rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; reveal: boolean; children: () => ReactNode
 }) {
-  return <details className="session-turn-process" data-session-row={rowId} open={active}>
+  const [opened, setOpened] = useState(false)
+  return <details className="session-turn-process" data-session-row={rowId} open={active}
+    onToggle={event => { if (event.currentTarget.open) setOpened(true) }}>
     <summary>
       {active ? <><LoaderCircle size={13} aria-hidden="true" className="session-spin" /><span>正在处理</span>
         {startedAt !== undefined && <RunningTime key={startedAt} startedAt={startedAt} />}</>
         : <span>{durationSeconds === undefined ? `${count} 项活动` : `用时 ${formatElapsed(durationSeconds)}`}</span>}
       <ChevronRight className="session-turn-chevron" size={14} aria-hidden="true" />
     </summary>
-    <div className="session-turn-steps">{children}</div>
+    {(active || opened || reveal) && <div className="session-turn-steps">{children()}</div>}
   </details>
 }
+
+type ChatActor = ReturnType<typeof chatActor>
+type TranscriptRow = Extract<TurnTimelineRow<Message>, { kind: 'message' }> |
+  (Extract<TurnTimelineRow<Message>, { kind: 'process' }> & { steps: ReturnType<typeof buildProcessTimeline<Message>> })
+type TranscriptFiles = {
+  openFile: (path: string, cwd?: string) => void
+  contextMenu: (path: string, event: ArtifactContextEvent, cwd?: string) => void
+  imageSource: ImageSource
+  attachedImages: (message: Message) => Image[] | undefined
+}
+
+const TranscriptMessage = memo(function TranscriptMessage({ message, rowId, inProcess, streaming, focused, actor, turn, files }: {
+  message: Message; rowId?: string; inProcess: boolean; streaming: boolean; focused: boolean; actor: ChatActor; turn?: TurnTiming; files: TranscriptFiles
+}) {
+  const user = message.role === 'user'
+  const open = (path: string) => files.openFile(path, message.cwd)
+  const context = (path: string, event: ArtifactContextEvent) => files.contextMenu(path, event, message.cwd)
+  return <article className={`session-message session-message-${message.role}${inProcess ? ' session-process-update' : ''}`} tabIndex={-1}
+    data-session-row={rowId} data-session-message={message.id} data-evidence-focused={focused || undefined}>
+    {!user && !inProcess && <div className="session-message-author">
+      <AgentAvatar identity={actor.identity} icon={actor.icon} size={21} />
+      <strong>{actor.name}</strong>
+    </div>}
+    <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
+      imageSource={files.imageSource} imageDirectory={message.cwd} onFileContextMenu={context} />
+      <MessageImages images={files.attachedImages(message)} openFile={open} imageSource={path => files.imageSource(path, message.cwd)} onFileContextMenu={context} />
+    </div>
+    {user ? <footer className="session-message-actions">
+      <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
+        label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} />
+      {!!message.text.trim() && <CopyButton value={message.text} title="复制提示" />}
+    </footer> : !inProcess && <ReplyFooter message={message} streaming={streaming} turn={turn} />}
+  </article>
+}, (before, next) => before.message === next.message && before.rowId === next.rowId && before.inProcess === next.inProcess &&
+  before.streaming === next.streaming && before.focused === next.focused && before.actor === next.actor && before.files === next.files &&
+  before.turn?.active === next.turn?.active && before.turn?.completedAt === next.turn?.completedAt &&
+  before.turn?.durationSeconds === next.turn?.durationSeconds && before.turn?.hasProcess === next.turn?.hasProcess)
+
+const ChatTranscriptRows = memo(function ChatTranscriptRows({ rows, actor, names, streamingIds, focusMessage, revealMessage, files, openRelated }: {
+  rows: TranscriptRow[]; actor: ChatActor; names: ReadonlyMap<string, string>; streamingIds: ReadonlySet<string>
+  focusMessage?: string; revealMessage?: string; files: TranscriptFiles; openRelated: (id: string) => void
+}) {
+  function renderMessage(message: Message, rowId?: string, turn?: TurnTiming, inProcess = false) {
+    const focused = focusMessage === message.id
+    if (inProcess && (message.nativeAgents?.length || message.kind === 'subAgentActivity' || message.kind === 'collabAgentToolCall')) {
+      return <AgentActivity key={message.id} message={message} names={names} onOpen={openRelated} focused={focused} />
+    }
+    if (message.role === 'activity') return <ActivityCard key={message.id} rowId={rowId} message={message} focused={focused}
+      resultOnly={inProcess && message.kind !== 'plan'} openFile={files.openFile} imageSource={files.imageSource} onFileContextMenu={files.contextMenu} />
+    return <TranscriptMessage key={message.id} message={message} rowId={rowId} turn={turn} inProcess={inProcess} focused={focused}
+      actor={actor} files={files} streaming={streamingIds.has(message.id) && !message.completedAt} />
+  }
+  return <>{rows.map(row => row.kind === 'process'
+    ? <TurnProcess key={row.id} rowId={row.id} active={row.active} startedAt={row.startedAt}
+      durationSeconds={row.durationSeconds} count={row.steps.length} reveal={!!revealMessage && row.messages.some(message => message.id === revealMessage)}>
+      {() => row.steps.map(step => step.kind === 'actions'
+        ? <ProcessActions key={step.id} actions={step.actions} running={row.active && step.running}
+          reveal={!!revealMessage && step.messages.some(message => message.id === revealMessage)}>
+          {() => step.messages.map(message => renderMessage(message))}
+        </ProcessActions>
+        : renderMessage(step.message, undefined, undefined, true))}
+    </TurnProcess>
+    : renderMessage(row.message, row.id, row.turn))}</>
+})
 
 export function RequestCard({ request, reply }: { request: Request; reply: (response: Record<string, unknown>) => Promise<void> }) {
   const [answers, setAnswers] = useState<Record<string, string>>({})
@@ -809,7 +901,7 @@ export default function Sessions(props: SessionsProps) {
 }
 
 function HostSessions({
-  host, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
+  host, visible = true, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
   requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
@@ -900,6 +992,9 @@ function HostSessions({
   const [savingFile, setSavingFile] = useState(false)
   const [download, setDownload] = useState<DownloadState | null>(null)
   const [listOpen, setListOpen] = useState(defaultListOpen)
+  const receivesCatalog = externalCatalog ? !!catalogTarget : visible && listOpen
+  const presentation = useRef({ visible, receivesCatalog })
+  presentation.current = { visible, receivesCatalog }
   const storedPositions = useRef<Record<string, ScrollPosition> | null>(null)
   const readPositions = storedPositions.current ??= readStored<Record<string, ScrollPosition>>(scope, 'positions', {})
   const [atBottom, setAtBottom] = useState(() => !readPositions[selectedId])
@@ -1070,7 +1165,15 @@ function HostSessions({
     }
     return names
   }, [allMessages, threads])
-  const replyActor = chatActor(thread, agent || (selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined))
+  const speakingAgent = agent || (selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined)
+  const replyActor = useMemo(() => chatActor(thread, speakingAgent), [thread, speakingAgent])
+  const revealMessage = useMemo(() => {
+    if (!evidence) return focusMessage
+    if (evidence.messageId && allMessages.some(message => message.id === evidence.messageId)) return evidence.messageId
+    if (!evidence.turnId) return focusMessage
+    const turn = allMessages.filter(message => message.turnId === evidence.turnId)
+    return turn.find(message => message.role === 'assistant' && message.phase === 'final_answer')?.id || turn[0]?.id
+  }, [allMessages, evidence, focusMessage])
   const latestResponse = !busy && allMessages.at(-1)?.role === 'assistant' && allMessages.at(-1)?.phase !== 'commentary' ? allMessages.at(-1) : undefined
   const suggestions = useMemo(() => {
     if (!latestResponse?.text) return []
@@ -1085,6 +1188,15 @@ function HostSessions({
   const { sourceFor, gallery, documents, collection, attachedImages } = useSessionArtifacts({
     messages: allMessages, cwd, host: alias, cacheHost: host.id, id: selectedId || undefined, olderCursor: artifactCursor,
   })
+  const transcriptCallbacks = useRef({ inspectFile, showFileActions, attachedImages, openRelatedThread })
+  transcriptCallbacks.current = { inspectFile, showFileActions, attachedImages, openRelatedThread }
+  const transcriptFiles = useMemo<TranscriptFiles>(() => ({
+    openFile: (path, cwd) => void transcriptCallbacks.current.inspectFile(path, cwd),
+    contextMenu: (path, event, cwd) => transcriptCallbacks.current.showFileActions(path, event, cwd),
+    imageSource: sourceFor,
+    attachedImages: message => transcriptCallbacks.current.attachedImages(message),
+  }), [sourceFor])
+  const openTranscriptAgent = useCallback((id: string) => transcriptCallbacks.current.openRelatedThread(id), [])
   const fileActions = useArtifactContextMenu({
     resolve: sourceFor,
     open: onOpenArtifact && ((source, options) => onOpenArtifact(source, source.kind === 'image' ? gallery : documents, {
@@ -1150,7 +1262,7 @@ function HostSessions({
         messages = [...native.values()]
         if (reconciled) setRuns({ ...runBook.current })
       }
-      setSelectedThread(result.thread)
+      setSelectedThread(previous => sameSnapshotValue(previous, result.thread) ? previous : result.thread)
       if (!older) {
         latestHistoryLoaded.current = true
         setHasCachedHistory(fromCache)
@@ -1181,10 +1293,10 @@ function HostSessions({
       } else {
         if (!olderLoaded.current) setCursor(result.nextCursor || null)
         setHistory(current => {
-          if (!olderLoaded.current) return messages
+          if (!olderLoaded.current) return retainHistoryRows(current, messages)
           const latestIds = new Set(messages.map(item => item.id))
           const overlap = current.findIndex(item => latestIds.has(item.id))
-          return uniqueMessages([...(overlap < 0 ? current : current.slice(0, overlap)), ...messages])
+          return retainHistoryRows(current, uniqueMessages([...(overlap < 0 ? current : current.slice(0, overlap)), ...messages]))
         })
       }
       if (fromCache && !older) setHistoryBusy(false)
@@ -1316,16 +1428,17 @@ function HostSessions({
     writePreference(scope, 'selection', selectedId)
   }, [scope, selectedId])
   useEffect(() => {
+    if (!visible) return
     if (!selectedId) { setHistoryBusy(false); return }
     let disposed = false
-    setHistoryBusy(true)
+    if (!latestHistoryLoaded.current) setHistoryBusy(true)
     void refreshHistory(selectedId)
     const version = goalVersion.current
     void pocket.getGoal({ id: selectedId, host: alias }).then(result => {
       if (!disposed && selection.current === selectedId && goalVersion.current === version) setGoal(result)
     }, () => {})
     return () => { disposed = true }
-  }, [alias, selectedId, refreshHistory])
+  }, [alias, selectedId, refreshHistory, visible])
   const loadThreads = useCallback(async (after?: string) => {
     const generation = ++threadGeneration.current
     const cacheVersion = cacheGeneration.current
@@ -1373,16 +1486,17 @@ function HostSessions({
     }
   }, [alias, directory, filterProject, host.id, listView, query])
   useEffect(() => {
-    if (externalCatalog && !catalogTarget) return
+    if (!receivesCatalog) return
     const timer = window.setTimeout(() => { void loadThreads() }, query ? 220 : 0)
     return () => { clearTimeout(timer); threadGeneration.current += 1 }
-  }, [catalogTarget, catalogVersion, externalCatalog, loadThreads, query])
+  }, [catalogVersion, loadThreads, query, receivesCatalog])
 
   useEffect(() => {
+    if (!visible || models.length) return
     let disposed = false
     void pocket.listModels({ host: alias }).then(result => { if (!disposed) setModels(result) }, () => {})
     return () => { disposed = true }
-  }, [alias])
+  }, [alias, models.length, visible])
 
   useEffect(() => {
     draftStored.current = writePreference(scope, 'drafts', JSON.stringify(drafts))
@@ -1448,9 +1562,20 @@ function HostSessions({
     setDirectory(value)
     writePreference(scope, 'directory', value)
   }
-  const saveRun = useCallback((run: Run) => {
+  const streamFrame = useRef(0)
+  useEffect(() => () => cancelAnimationFrame(streamFrame.current), [])
+  const saveRun = useCallback((run: Run, defer = false) => {
     runBook.current[run.id] = run
-    setRuns(old => ({ ...old, [run.id]: run }))
+    const publish = () => {
+      streamFrame.current = 0
+      setRuns({ ...runBook.current })
+    }
+    if (defer) {
+      if (!streamFrame.current) streamFrame.current = requestAnimationFrame(publish)
+    } else {
+      if (streamFrame.current) cancelAnimationFrame(streamFrame.current)
+      publish()
+    }
   }, [])
 
   const refreshQueue = useCallback(async (id: string) => {
@@ -1469,33 +1594,40 @@ function HostSessions({
         if (cursor) cursors.add(cursor)
       } while (cursor)
       const entries = [...items.values()]
-      setQueue([...entries.filter(item => !item.uncertain), ...entries.filter(item => item.uncertain)])
+      const next = [...entries.filter(item => !item.uncertain), ...entries.filter(item => item.uncertain)]
+      setQueue(previous => sameSnapshotValue(previous, next) ? previous : next)
     } catch { /* Queue support varies by app-server version. */ }
   }, [alias])
 
   useEffect(() => {
-    if (selectedId) void refreshQueue(selectedId)
+    if (visible && selectedId) void refreshQueue(selectedId)
     return () => { queueRead.current += 1 }
-  }, [refreshQueue, selectedId])
+  }, [refreshQueue, selectedId, visible])
 
   useEffect(() => {
-    if (!selectedId || !busy || running && !queue.length) return
-    const timer = window.setInterval(() => { void refreshHistory(selectedId) }, 1500)
+    if (!visible || !selectedId || !busy || running && !queue.length) return
+    let reading = false
+    const timer = window.setInterval(() => {
+      if (reading || document.hidden) return
+      reading = true
+      void refreshHistory(selectedId).finally(() => { reading = false })
+    }, 1500)
     return () => clearInterval(timer)
-  }, [busy, queue.length, refreshHistory, running?.id, selectedId])
+  }, [busy, queue.length, refreshHistory, running?.id, selectedId, visible])
 
   useEffect(() => {
-    if (!selectedId || !queueOnly) return
-    const timer = window.setInterval(() => { void refreshQueue(selectedId) }, 5000)
+    if (!visible || !selectedId || !queueOnly) return
+    const timer = window.setInterval(() => { if (!document.hidden) void refreshQueue(selectedId) }, 5000)
     return () => clearInterval(timer)
-  }, [queueOnly, refreshQueue, selectedId])
+  }, [queueOnly, refreshQueue, selectedId, visible])
 
   useEffect(() => {
+    if (!visible || !selectedId) return
     let disposed = false
     void pocket.activeRuns().then(active => {
       if (disposed) return
       for (const run of active) {
-        if ((run.host || undefined) !== alias || !run.sessionId || runBook.current[run.id]) continue
+        if ((run.host || undefined) !== alias || run.sessionId !== selectedId || runBook.current[run.id]) continue
         saveRun({
           id: run.id, threadId: run.sessionId, turnId: run.turnId, status: 'running', messages: [], requests: [],
           timing: { startedAt: run.turnStartedAt ?? undefined },
@@ -1503,30 +1635,32 @@ function HostSessions({
       }
     }, () => {})
     return () => { disposed = true }
-  }, [alias, saveRun])
+  }, [alias, saveRun, selectedId, visible])
 
   useEffect(() => pocket.onCodexEvent((incoming: Event) => {
     if ((incoming.host || undefined) !== alias) return
+    const { receivesCatalog, visible } = presentation.current
+    const refreshCatalog = () => { if (receivesCatalog) setCatalogVersion(value => value + 1) }
     if (incoming.type === 'sessionChanged') {
       if (incoming.sessionId && incoming.method === 'thread/name/updated') {
         const id = incoming.sessionId
         const name = incoming.params?.threadName ?? incoming.params?.name
         if (typeof name === 'string' && name.trim()) {
-          setThreads(items => items.map(item => item.id === id ? { ...item, title: name, titleState: 'synced' } : item))
-          setSelectedThread(item => item?.id === id ? { ...item, title: name, titleState: 'synced' } : item)
+          if (receivesCatalog) setThreads(items => items.map(item => item.id === id ? { ...item, title: name, titleState: 'synced' } : item))
+          if (selection.current === id) setSelectedThread(item => item?.id === id ? { ...item, title: name, titleState: 'synced' } : item)
         }
-        setCatalogVersion(value => value + 1)
+        refreshCatalog()
       }
       if (incoming.sessionId && ['thread/archived', 'thread/unarchived', 'thread/deleted'].includes(incoming.method || '')) {
         const id = incoming.sessionId
-        setThreads(items => items.filter(item => item.id !== id))
+        if (receivesCatalog) setThreads(items => items.filter(item => item.id !== id))
         if (selection.current === id) {
           if (incoming.method === 'thread/deleted') select('')
           else setSelectedThread(item => item?.id === id ? { ...item, archived: incoming.method === 'thread/archived' } : item)
         }
-        setCatalogVersion(value => value + 1)
+        refreshCatalog()
       }
-      if (!incoming.sessionId || selection.current !== incoming.sessionId) return
+      if (!visible || !incoming.sessionId || selection.current !== incoming.sessionId) return
       if (incoming.method === 'thread/tokenUsage/updated' && incoming.contextUsage !== undefined) {
         observeThread(incoming.sessionId, { contextUsage: incoming.contextUsage })
       }
@@ -1554,20 +1688,24 @@ function HostSessions({
     if (!incoming.runId) return
     const id = incoming.runId
     const known = runBook.current[id]
-    if (!known && !incoming.sessionId && !incoming.thread?.id) {
-      const buffered = earlyEvents.current.get(id) || []
-      buffered.push(incoming)
-      earlyEvents.current.set(id, buffered.slice(-120))
-      if (earlyEvents.current.size > 32) earlyEvents.current.delete(earlyEvents.current.keys().next().value || '')
+    const incomingThread = incoming.sessionId || incoming.thread?.id
+    if (!known && (!incomingThread || incomingThread !== selection.current)) {
+      if (submittingMessage.current) {
+        const buffered = earlyEvents.current.get(id) || []
+        buffered.push(incoming)
+        earlyEvents.current.set(id, buffered.slice(-120))
+        if (earlyEvents.current.size > 32) earlyEvents.current.delete(earlyEvents.current.keys().next().value || '')
+      }
+      if (incoming.type === 'thread' || incoming.type === 'status' && incoming.status !== 'running') refreshCatalog()
       return
     }
     const base: Run = known || { id, status: 'running', messages: [], requests: [] }
     const run = [...(earlyEvents.current.get(id) || []), incoming].reduce(updateRun, base)
     earlyEvents.current.delete(id)
-    saveRun(run)
+    saveRun(run, incoming.type === 'message' && !incoming.final)
     if (run.pendingNew && run.threadId && !selection.current) select(run.threadId)
     if (incoming.type === 'thread') {
-      setCatalogVersion(value => value + 1)
+      refreshCatalog()
       if (incoming.previousSessionId && run.threadId && (known?.prompt || submitted.current.has(run.id)) &&
           incoming.previousSessionId === selection.current) {
         select(run.threadId)
@@ -1582,8 +1720,8 @@ function HostSessions({
         setStoppedDrafts((old) => ({ ...old, [key]: [...(old[key] || []), original] }))
       }
       submitted.current.delete(run.id)
-      setCatalogVersion(value => value + 1)
-      if (run.threadId && selection.current === run.threadId) void refreshHistory(run.threadId)
+      refreshCatalog()
+      if (visible && run.threadId && selection.current === run.threadId) void refreshHistory(run.threadId)
     }
   }), [alias, observeThread, refreshHistory, refreshQueue, saveRun, select])
 
@@ -2201,6 +2339,7 @@ function HostSessions({
     if (!disk.cacheClear) return
     if (!scope.id && !clearAll) { setClearAll(true); return }
     cacheGeneration.current += 1
+    invalidateArtifactPrefetch(scope)
     setDialogBusy(true)
     setDialogError('')
     try {
@@ -2557,36 +2696,6 @@ function HostSessions({
       </div>
     </aside>
 
-  function renderMessage(message: Message, rowId?: string, turn?: TurnTiming, inProcess = false) {
-    if (inProcess && (message.nativeAgents?.length || message.kind === 'subAgentActivity' || message.kind === 'collabAgentToolCall')) {
-      return <AgentActivity key={message.id} message={message} names={nativeAgentNames} onOpen={openRelatedThread} focused={focusMessage === message.id} />
-    }
-    if (message.role === 'activity') return <ActivityCard key={message.id} rowId={rowId} message={message}
-      focused={focusMessage === message.id} resultOnly={inProcess && message.kind !== 'plan'} openFile={(path, directory) => void inspectFile(path, directory)}
-      imageSource={sourceFor} onFileContextMenu={showFileActions} />
-    const user = message.role === 'user'
-    const streaming = streamingIds.has(message.id) && !message.completedAt
-    const open = (path: string) => void inspectFile(path, message.cwd)
-    const imageSource = (path: string) => sourceFor(path, message.cwd)
-    const context = (path: string, event: ArtifactContextEvent) => showFileActions(path, event, message.cwd)
-    return <article className={`session-message session-message-${message.role}${inProcess ? ' session-process-update' : ''}`} key={message.id} tabIndex={-1}
-      data-session-row={rowId} data-session-message={message.id} data-evidence-focused={focusMessage === message.id || undefined}>
-      {!user && !inProcess && <div className="session-message-author">
-        <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
-        <strong>{replyActor.name}</strong>
-      </div>}
-      <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
-        imageSource={sourceFor} imageDirectory={message.cwd} onFileContextMenu={context} />
-        <MessageImages images={attachedImages(message)} openFile={open} imageSource={imageSource} onFileContextMenu={context} />
-      </div>
-      {user ? <footer className="session-message-actions">
-        <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
-          label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} />
-        {!!message.text.trim() && <CopyButton value={message.text} title="复制提示" />}
-      </footer> : !inProcess && <ReplyFooter message={message} streaming={streaming} turn={turn} />}
-    </article>
-  }
-
   return <section className={[
     'sessions', isCompact && 'sessions-compact', overlayList && 'sessions-overlay-list', (externalCatalog || !listOpen) && 'sessions-hide-list',
   ].filter(Boolean).join(' ')} aria-label="Codex 会话" style={{ '--sidebar-width': `${listWidth}px` } as CSSProperties}>
@@ -2717,16 +2826,8 @@ function HostSessions({
               <p>{historyError?.missing ? '当前 Codex 服务找不到这段会话。' : historyError || connectionError ? '草稿会保留，可重试读取。' : selectedId ? '输入消息，继续在当前工作目录中处理任务。' : '从一个问题或任务开始。'}</p>
               {!selectedId && !cwd && <button type="button" className="session-quiet" onClick={() => openDialog('directory', directory)}><FolderOpen size={15} /> 选择工作目录</button>}
             </div>)}
-          {transcriptRows.map(row => row.kind === 'process'
-            ? <TurnProcess key={row.id} rowId={row.id} active={row.active} startedAt={row.startedAt}
-              durationSeconds={row.durationSeconds} count={row.steps.length}>
-              {row.steps.map(step => step.kind === 'actions'
-                ? <ProcessActions key={step.id} actions={step.actions} running={row.active && step.running}>
-                  {step.messages.map(message => renderMessage(message))}
-                </ProcessActions>
-                : renderMessage(step.message, undefined, undefined, true))}
-            </TurnProcess>
-            : renderMessage(row.message, row.id, row.turn))}
+          <ChatTranscriptRows rows={transcriptRows} actor={replyActor} names={nativeAgentNames} streamingIds={streamingIds}
+            focusMessage={focusMessage} revealMessage={revealMessage} files={transcriptFiles} openRelated={openTranscriptAgent} />
           {requests.map(request => <RequestCard key={request.id} request={request} reply={async response => {
             await pocket.respondToRequest({ host: alias, id: request.id, response })
             const run = Object.values(runBook.current).find(item => item.requests.some(entry => entry.id === request.id))

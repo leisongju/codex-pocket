@@ -56,6 +56,7 @@ function handoffSource(item) {
   }
 }
 const checksum = (source) => createHash('sha256').update(source).digest('hex')
+const newestFirst = (a, b) => b.updatedAt - a.updatedAt || b.number - a.number
 
 function replaceFile(destination, content) {
   const temp = destination + '.' + randomUUID() + '.tmp'
@@ -129,13 +130,17 @@ function parse(source, id) {
 function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, automationReference, events }) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
   let data = { items: [], errors: [] }
+  let itemsById = new Map()
   let closing = false
   let timer
   let lastDispatchTime = 0
   let diskFiles = new Map()
-  const retirementFile = path.join(directory, '.retired-task-ids')
+  const retirementName = '.retired-task-ids'
+  const retirementFile = path.join(directory, retirementName)
   let retired = new Map()
   const pendingRemovals = new Set()
+  const changedFiles = new Set()
+  let rescan = false
   let projectedData
   let projection
 
@@ -148,7 +153,15 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     return projection
   }
 
-  function getDependency(id) { return data.items.find((item) => item.id === id && !item.trashedAt) }
+  function getActiveItem(id) {
+    const item = itemsById.get(id)
+    return item && isActive(item) ? item : undefined
+  }
+
+  function getDependency(id) {
+    const item = itemsById.get(id)
+    return item?.trashedAt ? undefined : item
+  }
 
   function prepareFollowUp({ continueWorkId, workspaceId, previousThreadId }, host) {
     const profile = getHosts().find(entry => (entry.alias || '') === (host || ''))
@@ -190,8 +203,38 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function filename(id) { return path.join(directory, safeId(id) + '.md') }
 
+  function readTaskFile(name, previous, cleanRetired, inspect = false) {
+    const id = name.slice(0, -3)
+    try {
+      if (inspect && !fs.lstatSync(path.join(directory, name)).isFile()) return {}
+      const target = filename(id)
+      const receipt = retired.get(id)
+      if (receipt && pendingRemovals.has(id)) return {}
+      const source = fs.readFileSync(target, 'utf8')
+      if (receipt) {
+        if (receipt.checksum !== checksum(source)) throw new Error('这个编号已永久删除，已保留外部修改过的文件。')
+        if (cleanRetired) fs.unlinkSync(target)
+        return {}
+      }
+      if (previous && source === diskFiles.get(id)) return { item: previous, source }
+      const item = parse(source, id)
+      return { item: previous && JSON.stringify(item) === JSON.stringify(previous) ? previous : item, source }
+    } catch (error) {
+      return error.code === 'ENOENT' ? {} : { error: { filename: name, message: error.message } }
+    }
+  }
+
+  function publishChanges(items, errors, notify) {
+    items.sort(newestFirst)
+    if (items.length === data.items.length && items.every((item, index) => item === data.items[index]) &&
+        errors.length === data.errors.length && errors.every((error, index) => error.filename === data.errors[index].filename &&
+          error.message === data.errors[index].message)) return
+    data = { items, errors }
+    itemsById = new Map(items.map(item => [item.id, item]))
+    if (notify) events(snapshot())
+  }
+
   function reload(notify = true, cleanRetired = true) {
-    const previous = data
     const items = []
     const errors = []
     const files = new Map()
@@ -200,28 +243,34 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     catch (error) { if (error.code !== 'ENOENT') throw error }
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.md')) continue
-      const id = entry.name.slice(0, -3)
-      try {
-        const source = fs.readFileSync(filename(id), 'utf8')
-        const receipt = retired.get(id)
-        if (receipt) {
-          if (pendingRemovals.has(id)) continue
-          if (receipt.checksum !== checksum(source)) throw new Error('这个编号已永久删除，已保留外部修改过的文件。')
-          if (cleanRetired) fs.unlinkSync(filename(id))
-          continue
-        }
-        items.push(parse(source, id))
-        files.set(id, source)
-      } catch (error) { errors.push({ filename: entry.name, message: error.message }) }
+      const { item, source, error } = readTaskFile(entry.name, itemsById.get(entry.name.slice(0, -3)), cleanRetired)
+      if (item) { items.push(item); files.set(item.id, source) }
+      if (error) errors.push(error)
     }
-    items.sort((a, b) => b.updatedAt - a.updatedAt || b.number - a.number)
-    data = { items, errors }
     diskFiles = files
-    if (notify && JSON.stringify(previous) !== JSON.stringify(data)) events(snapshot())
+    publishChanges(items, errors, notify)
+  }
+
+  function reloadChangedFiles(names) {
+    const items = new Map(itemsById)
+    const errors = new Map(data.errors.map(error => [error.filename, error]))
+    let changed = false
+    for (const name of names) {
+      const id = name.slice(0, -3)
+      const previous = items.get(id)
+      const priorError = errors.get(name)
+      const { item, source, error } = readTaskFile(name, previous, true, true)
+      if (item) { items.set(id, item); diskFiles.set(id, source) }
+      else { items.delete(id); diskFiles.delete(id) }
+      if (error) errors.set(name, error)
+      else errors.delete(name)
+      changed ||= previous !== item || priorError?.message !== error?.message
+    }
+    if (changed) publishChanges([...items.values()], [...errors.values()], true)
   }
 
   function write(item, notify = true) {
-    const prior = data.items.find((entry) => entry.id === item.id)
+    const prior = itemsById.get(item.id)
     const additions = []
     const timestamp = item.updatedAt
     function note(kind, text, details) { additions.push({ id: randomUUID(), at: timestamp, kind, text, ...details }) }
@@ -271,8 +320,9 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     diskFiles.set(item.id, source)
     const items = data.items.filter((entry) => entry.id !== item.id)
     items.unshift(item)
-    items.sort((a, b) => b.updatedAt - a.updatedAt || b.number - a.number)
+    items.sort(newestFirst)
     data = { ...data, items }
+    itemsById.set(item.id, item)
     if (notify) events(snapshot())
     return item
   }
@@ -280,7 +330,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   function save(draft, internal = false, requestDispatch = false, validateOnly = false) {
     if (!draft || typeof draft !== 'object') throw new Error('任务数据无效。')
     const id = draft.id ? safeId(draft.id) : randomUUID()
-    const before = data.items.find((item) => item.id === id)
+    const before = itemsById.get(id)
     if (retired.has(id)) throw new Error('此任务已永久删除。')
     if (!internal && before?.remoteBoard) throw new Error('请先从 SSH 看板队列撤回该任务。')
     if (before && !isActive(before)) throw new Error('请先从归档或回收站恢复此任务。')
@@ -430,7 +480,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function enqueue(draft) {
     if (!draft || typeof draft !== 'object') throw new Error('任务数据无效。')
-    const previous = draft.id && data.items.find((item) => item.id === draft.id)
+    const previous = draft.id && itemsById.get(draft.id)
     if (previous?.dispatchRequestedAt && previous.automationRunId) throw new Error('此任务已由自动化排队。可在任务详情中撤回。')
     if (draft.dispatchToRunning === true) {
       if (!previous || previous.workspaceId !== draft.workspaceId || !isActive(previous)) throw new Error('只能启动当前工作区的有效任务。')
@@ -481,7 +531,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function enqueueAutomation(draft, metadata) {
     const runId = safeId(metadata.automationRunId)
-    const previous = data.items.find((item) => item.id === draft.id)
+    const previous = itemsById.get(draft.id)
     if (previous && !isActive(previous)) throw new Error('请先从归档或回收站恢复此任务。')
     if (previous?.automationRunId === runId) return previous
     if (previous?.status === 'running' || previous?.dispatchRequestedAt) throw new Error('此任务已在执行或排队。')
@@ -493,7 +543,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   function retryAttempt(id, attemptId, patch = {}) {
-    const item = data.items.find((entry) => entry.id === safeId(id))
+    const item = itemsById.get(safeId(id))
     const attempt = item?.attempts?.find((entry) => entry.id === safeId(attemptId))
     if (!attempt || attempt.status === 'running') throw new Error('请选择已结束的执行尝试。')
     if (item.status === 'running' || item.dispatchRequestedAt) throw new Error('当前任务已在执行或排队。')
@@ -505,8 +555,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function selectItems(ids, includeHidden = false) {
     if (!Array.isArray(ids) || !ids.length || ids.length > 3000 || new Set(ids).size !== ids.length) throw new Error('任务列表无效。')
-    const byId = new Map((includeHidden ? data.items : snapshot().items).map((entry) => [entry.id, entry]))
-    const items = ids.map((id) => byId.get(safeId(id)))
+    const items = ids.map(id => includeHidden ? itemsById.get(safeId(id)) : getActiveItem(safeId(id)))
     if (items.some((item) => !item || item.workspaceId !== items[0]?.workspaceId)) throw new Error('只能更改同一工作区内的任务。')
     return items
   }
@@ -636,10 +685,10 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       const normalizeLabels = (values) => (Array.isArray(values) ? values : []).map((value) => text(value, 40)).filter(Boolean)
       const added = normalizeLabels(addLabels), removed = new Set(normalizeLabels(removeLabels))
       if (!Array.isArray(ids) || ids.length > 3000 || new Set(ids).size !== ids.length) throw new Error('任务列表无效。')
-      const referenceId = workspaceId ? safeId(workspaceId) : snapshot().items.find((item) => item.id === ids[0])?.workspaceId
+      const referenceId = workspaceId ? safeId(workspaceId) : getActiveItem(ids[0])?.workspaceId
       const results = ids.map((id) => {
         try {
-          const item = snapshot().items.find((entry) => entry.id === id)
+          const item = getActiveItem(id)
           if (!item || item.workspaceId !== referenceId) throw new Error('任务已移除、归档或不属于当前工作区。')
           const labels = added.length || removed.size ? [...new Set([...item.labels.filter((label) => !removed.has(label)), ...added])] : edits.labels
           if (labels?.length > 15) throw new Error('每张任务最多 15 个标签。')
@@ -662,8 +711,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   function updateDelivery({ id, workspaceId, reference, remove } = {}) {
-    const item = snapshot().items.find((entry) => entry.id === safeId(id) && entry.workspaceId === workspaceId)
-    if (!item || !reference || typeof reference.path !== 'string') throw new Error('无法更新当前工作区的任务交付。')
+    const item = getActiveItem(safeId(id))
+    if (!item || item.workspaceId !== workspaceId || !reference || typeof reference.path !== 'string') throw new Error('无法更新当前工作区的任务交付。')
     const prior = item.deliverables || []
     const matches = (entry) => ['path', 'hostId', 'directory', 'version'].every((key) => (entry[key] || '') === (reference[key] || ''))
     if (remove) return save({ id, deliverables: prior.filter((entry) => !matches(entry)) })
@@ -698,8 +747,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   function organize({ workspaceId, primaryId, mergeIds, batches } = {}) {
-    const primary = snapshot().items.find((entry) => entry.id === safeId(primaryId) && entry.workspaceId === workspaceId)
-    if (!primary) throw new Error('主任务已移除或归档。')
+    const primary = getActiveItem(safeId(primaryId))
+    if (!primary || primary.workspaceId !== workspaceId) throw new Error('主任务已移除或归档。')
     const plan = new Map()
     const replaceLink = (id, sources) => sources.has(id) ? primary.id : id
     if (mergeIds) {
@@ -777,7 +826,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   function handoff({ id, agentId, note } = {}) {
-    const item = data.items.find((entry) => entry.id === safeId(id))
+    const item = itemsById.get(safeId(id))
     if (!item) throw new Error('找不到此任务。')
     if (item.remoteBoard) throw new Error('请先从 SSH 看板队列撤回该任务。')
     if (item.status === 'running' && item.runId) throw new Error('请先停止当前执行，或等待它结束后交接。')
@@ -793,7 +842,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   function discuss({ workspaceId, id, entryId, action, body, expectedBody, replyTo, quote } = {}) {
-    const item = data.items.find((entry) => entry.id === safeId(id) && isActive(entry))
+    const item = getActiveItem(safeId(id))
     if (!item || item.workspaceId !== workspaceId) throw new Error('请打开当前工作区中的活动任务。')
     safeId(entryId)
     if (!['comment', 'changes_requested', 'edit', 'remove'].includes(action)) throw new Error('无效的讨论操作。')
@@ -826,7 +875,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function withdraw(id) {
     const key = safeId(id)
-    const item = data.items.find((entry) => entry.id === key)
+    const item = itemsById.get(key)
     if (!item || !isActive(item)) throw new Error('找不到此任务。')
     if (item.remoteBoard) throw new Error('请从 SSH 看板队列撤回该任务。')
     if (item.status !== 'queued') throw new Error('任务已离开队列，不能撤回。')
@@ -835,7 +884,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   function failDispatch(id, requestedAt, reason) {
-    const item = data.items.find((entry) => entry.id === id)
+    const item = itemsById.get(id)
     if (item?.status !== 'queued' || item.dispatchRequestedAt !== requestedAt) return false
     write({
       ...item, status: 'failed', dispatchRequestedAt: undefined, runId: undefined, automationId: undefined,
@@ -856,10 +905,20 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     }
   }
   const watcher = fs.watch(directory, (_event, name) => {
-    if (closing || !name?.toString().endsWith('.md')) return
+    if (closing) return
+    const entry = name?.toString()
+    if (!entry || entry === retirementName || entry !== path.basename(entry)) rescan = true
+    else if (entry.endsWith('.md')) changedFiles.add(entry)
+    else return
     clearTimeout(timer)
     timer = setTimeout(() => {
-      if (!closing) reload()
+      if (closing) return
+      const names = [...changedFiles]
+      changedFiles.clear()
+      const full = rescan
+      rescan = false
+      if (full) reload()
+      else reloadChangedFiles(names)
     }, 160)
   })
   watcher.unref()
@@ -867,7 +926,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   return {
     load: snapshot,
     allItems: () => data.items,
-    get: (id) => snapshot().items.find((item) => item.id === id),
+    get: getActiveItem,
     getDependency,
     prepareFollowUp,
     planItems,

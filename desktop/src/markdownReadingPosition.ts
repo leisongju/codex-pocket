@@ -85,17 +85,77 @@ function scrollableTables(views: readonly HTMLElement[], tableKey: (table: HTMLT
   })
 }
 
-function tablePositions(article: HTMLElement, keys?: ReturnType<typeof readingKeys>) {
-  const views = Array.from(article.querySelectorAll<HTMLElement>(tableScroller))
-  if (!views.some(view => view.scrollLeft)) return []
-  return scrollableTables(views, (keys ?? readingKeys(article)).tableKey).flatMap(({ view, key, occurrence }) =>
-    view.scrollLeft ? [{ key, occurrence, left: view.scrollLeft }] : [],
-  )
+function indexReadingBlocks(blocks: Element[], blockKey: (element: Element) => string | undefined) {
+  const byKey = new Map<string, Element[]>()
+  const anchors: (Omit<BlockAnchor, 'offset'> | undefined)[] = []
+
+  function indexNext() {
+    const block = blocks[anchors.length]
+    const key = blockKey(block)
+    if (!key) { anchors.push(undefined); return }
+    let matches = byKey.get(key)
+    if (!matches) { matches = []; byKey.set(key, matches) }
+    anchors.push({ key, occurrence: matches.length })
+    matches.push(block)
+  }
+
+  return { blocks, anchorAt(index: number) {
+    while (anchors.length <= index) indexNext()
+    return anchors[index]
+  }, find({ key, occurrence }: BlockAnchor) {
+    while (anchors.length < blocks.length && !byKey.get(key)?.[occurrence]) indexNext()
+    return byKey.get(key)?.[occurrence]
+  } }
+}
+
+type ReadingIndex = {
+  observer: MutationObserver
+  keys?: ReturnType<typeof readingKeys>
+  tables?: ReturnType<typeof scrollableTables>
+  blocks?: ReturnType<typeof indexReadingBlocks>
+}
+const readingIndexes = new WeakMap<HTMLElement, ReadingIndex>()
+
+function invalidate(index: ReadingIndex, changes: readonly MutationRecord[]) {
+  if (!changes.length) return
+  index.blocks = undefined
+  if (changes.some(change => change.type !== 'attributes' || change.attributeName !== 'open')) {
+    index.keys = undefined
+    index.tables = undefined
+  }
+}
+
+function readingIndex(article: HTMLElement) {
+  let index = readingIndexes.get(article)
+  if (!index) {
+    const entry: ReadingIndex = { observer: new MutationObserver(changes => invalidate(entry, changes)) }
+    entry.observer.observe(article, { subtree: true, childList: true, characterData: true, attributeFilter: ['open', 'alt'] })
+    readingIndexes.set(article, entry)
+    index = entry
+  } else invalidate(index, index.observer.takeRecords())
+  return index
+}
+
+function indexedTables(article: HTMLElement, index: ReadingIndex) {
+  const keys = index.keys ??= readingKeys(article)
+  return index.tables ??= scrollableTables(Array.from(article.querySelectorAll<HTMLElement>(tableScroller)), keys.tableKey)
+}
+
+function indexedBlocks(article: HTMLElement, index: ReadingIndex) {
+  const keys = index.keys ??= readingKeys(article)
+  return index.blocks ??= indexReadingBlocks(readingBlocks(article), keys.blockKey)
+}
+
+function tablePositions(article: HTMLElement, index: ReadingIndex) {
+  return indexedTables(article, index).flatMap(({ view, key, occurrence }) => {
+    const left = view.scrollLeft
+    return left ? [{ key, occurrence, left }] : []
+  })
 }
 
 export function captureMarkdownTablePositions(view: HTMLElement): ReadingPosition['tables'] {
   const article = view.querySelector<HTMLElement>(':scope > .artifact-markdown')
-  if (article && view.clientWidth && view.clientHeight) return tablePositions(article)
+  if (article && view.clientWidth && view.clientHeight) return tablePositions(article, readingIndex(article))
 }
 
 function firstVisibleBlock(blocks: readonly Element[], viewport: DOMRect) {
@@ -117,22 +177,15 @@ export function captureReadingPosition(view: HTMLElement): ReadingPosition {
   const viewport = view.getBoundingClientRect()
   if (!article || !viewport.width || !viewport.height) return position
 
-  const keys = readingKeys(article)
-  position.tables = tablePositions(article, keys)
+  const index = readingIndex(article)
+  position.tables = tablePositions(article, index)
   if (position.y <= 1) return position
 
-  const blocks = readingBlocks(article)
-  const index = firstVisibleBlock(blocks, viewport)
-  if (index >= 0) {
-    const anchor = blocks[index]
-    const key = keys.blockKey(anchor)
-    if (key) {
-      position.anchor = {
-        key,
-        occurrence: blocks.slice(0, index).filter(block => keys.blockKey(block) === key).length,
-        offset: anchor.getBoundingClientRect().top - viewport.top,
-      }
-    }
+  const blocks = indexedBlocks(article, index)
+  const first = firstVisibleBlock(blocks.blocks, viewport)
+  if (first >= 0) {
+    const anchor = blocks.anchorAt(first)
+    if (anchor) position.anchor = { ...anchor, offset: blocks.blocks[first].getBoundingClientRect().top - viewport.top }
   }
   return position
 }
@@ -141,20 +194,20 @@ export function restoreReadingPosition(view: HTMLElement, position: ReadingPosit
   let top = position.y
   const article = view.querySelector<HTMLElement>(':scope > .artifact-markdown')
   if (article) {
-    const keys = readingKeys(article)
+    const index = readingIndex(article)
     if (Array.isArray(position.tables)) {
       const lefts = new Map<string, number>()
       for (const table of position.tables) {
         if (table && Number.isFinite(table.left)) lefts.set(JSON.stringify([table.key, table.occurrence]), table.left)
       }
-      for (const table of scrollableTables(Array.from(article.querySelectorAll<HTMLElement>(tableScroller)), keys.tableKey)) {
+      for (const table of indexedTables(article, index)) {
         table.view.scrollLeft = lefts.get(JSON.stringify([table.key, table.occurrence])) ?? 0
       }
     }
 
     const { anchor, block } = position
     const element = anchor
-      ? readingBlocks(article).filter(element => keys.blockKey(element) === anchor.key)[anchor.occurrence]
+      ? indexedBlocks(article, index).find(anchor)
       : block
         ? Array.from(article.children).filter(element => element.textContent?.trim().slice(0, 220) === block.text)[block.occurrence]
         : undefined

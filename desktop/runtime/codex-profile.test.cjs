@@ -85,6 +85,101 @@ test('timed history items retain their clocks and use native whole-turn elapsed 
     params: { status: 'completed' } });
 });
 
+test('concurrent history reads share requests and refresh turn timings at completion', async (context) => {
+  const id = 'history-polling';
+  const calls = new Map();
+  let notify;
+  let finished = false;
+  const connection = {
+    mode: 'shared',
+    async request(method) {
+      calls.set(method, (calls.get(method) ?? 0) + 1);
+      if (method === 'thread/read') return { thread: { id, status: { type: finished ? 'idle' : 'active' } } };
+      if (method === 'thread/items/list') {
+        await new Promise(setImmediate);
+        return { data: [{ turnId: 'native-turn', item: { id: 'native-message', type: 'agentMessage', text: finished ? 'Final' : 'Working' } }] };
+      }
+      assert.equal(method, 'thread/turns/list');
+      return { data: [{ id: 'native-turn', status: finished ? 'completed' : 'inProgress', startedAt: 1000,
+        ...(finished ? { completedAt: 1005, durationMs: 4900 } : {}) }] };
+    },
+    close() {},
+  };
+  const runtime = createCodexRuntime({ connect: async (_host, listener) => { notify = listener; return connection; } });
+  context.after(() => runtime.shutdown());
+  const opening = await Promise.all(Array.from({ length: 6 }, () => runtime.readThread({ id })));
+  assert.equal(opening.every(page => page.messages[0].turnStartedAt === 1_000_000), true);
+  assert.equal(calls.get('thread/read'), 1);
+  assert.equal(calls.get('thread/items/list'), 1);
+  assert.equal(calls.get('thread/turns/list'), 1);
+  await runtime.readThread({ id });
+  assert.equal(calls.get('thread/items/list'), 2);
+  assert.equal(calls.get('thread/turns/list'), 1);
+
+  finished = true;
+  notify({ method: 'turn/completed', params: { threadId: id, turn: {
+    id: 'native-turn', status: 'completed', completedAt: 1005, durationMs: 4900,
+  } } }, connection);
+  const settled = await runtime.readThread({ id });
+  assert.equal(settled.messages[0].text, 'Final');
+  assert.equal(settled.messages[0].turnCompletedAt, 1_005_000);
+  assert.equal(settled.messages[0].turnDurationMs, 4900);
+  assert.equal(settled.thread.activeTurnId, null);
+  assert.equal(calls.get('thread/turns/list'), 2);
+});
+
+test('a history refresh triggered by a Codex event bypasses an older in-flight page', async (context) => {
+  const id = 'refresh-history';
+  let notify;
+  let begin;
+  let release;
+  const begun = new Promise(resolve => { begin = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  const connection = {
+    mode: 'shared',
+    async request(method) {
+      if (method === 'thread/read') return { thread: { id } };
+      assert.equal(method, 'thread/items/list');
+      const text = ++reads === 1 ? 'Old page' : 'New page';
+      if (reads === 1) { begin(); await blocked; }
+      return { data: [{ item: { id: 'message', type: 'agentMessage', text } }] };
+    },
+    close() {},
+  };
+  const runtime = createCodexRuntime({ connect: async (_host, listener) => { notify = listener; return connection; } });
+  context.after(() => { release(); runtime.shutdown(); });
+  const oldPage = runtime.readThread({ id });
+  await begun;
+  notify({ method: 'thread/status/changed', params: { threadId: id, status: { type: 'idle' } } }, connection);
+  assert.equal((await runtime.readThread({ id })).messages[0].text, 'New page');
+  release();
+  assert.equal((await oldPage).messages[0].text, 'Old page');
+  assert.equal(reads, 2);
+});
+
+test('concurrent callers share the native model catalog without reusing a completed snapshot', async (context) => {
+  let refreshes = 0;
+  let requests = 0;
+  const runtime = createCodexRuntime({ connect: async () => ({
+    mode: 'shared',
+    async request(method, params) {
+      assert.equal(method, 'model/list');
+      requests++;
+      await new Promise(setImmediate);
+      if (params.cursor) return { data: [{ model: 'next-model' }] };
+      return { data: [{ model: 'revision-' + ++refreshes }, { model: 'hidden', hidden: true }], nextCursor: 'next' };
+    },
+    close() {},
+  }) });
+  context.after(() => runtime.shutdown());
+  const first = await Promise.all(Array.from({ length: 4 }, () => runtime.listModels()));
+  assert.deepEqual(first.map(models => models.map(model => model.model)), Array(4).fill(['revision-1', 'next-model']));
+  assert.equal(requests, 2);
+  assert.deepEqual((await runtime.listModels()).map(model => model.model), ['revision-2', 'next-model']);
+  assert.equal(requests, 4);
+});
+
 test('native completion preserves the observed start and exposes duration even without a final item', async (context) => {
   const id = 'timed-run';
   let notify;

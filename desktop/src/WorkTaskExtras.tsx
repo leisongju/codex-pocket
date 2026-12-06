@@ -95,14 +95,14 @@ export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProje
   return list
 }
 
-export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onFileContextMenu, onAdd, onRemove, notify, onSource, messages = [] }: {
+export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onFileContextMenu, onAdd, onRemove, notify, onSource, sourceChat }: {
   artifacts: readonly WorkArtifact[]
   canOpenImages: boolean
   onOpen: (source: ArtifactSource) => void
   onFileContextMenu?: (source: ArtifactSource, event: ArtifactContextEvent) => void
   onAdd?: (path: string, label: string, options: { version: string; snapshot: boolean; messageId?: string }) => Promise<boolean>
   onSource?: (reference: Delivery) => void
-  messages?: { id: string; text: string }[]
+  sourceChat?: { id: string; host?: string }
   onRemove?: (reference: Delivery) => void
   notify: (message: string) => void
 }) {
@@ -112,9 +112,23 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onFileConte
   const [version, setVersion] = useState('')
   const [capture, setCapture] = useState(false)
   const [message, setMessage] = useState('')
+  const [candidates, setCandidates] = useState<{ sessionId: string; host?: string; messages: { id: string; text: string }[] }>()
   const [compare, setCompare] = useState<string[]>([])
   const selected = compare.flatMap((id) => artifacts.filter((artifact) => artifact.key === id && artifact.reference?.snapshot !== undefined))
   const [saving, setSaving] = useState(false)
+  const sessionId = sourceChat?.id
+  const host = sourceChat?.host
+  const messages = candidates && candidates.sessionId === sessionId && candidates.host === host ? candidates.messages : []
+  useEffect(() => {
+    if (!adding || !sessionId) return
+    let current = true
+    void pocket.readThread({ id: sessionId, host, limit: 40 }).then(({ messages }) => {
+      if (!current) return
+      setCandidates({ sessionId, host, messages: messages.filter(({ role }) => role !== 'activity') })
+      setMessage(id => messages.some(entry => entry.id === id && entry.role !== 'activity') ? id : '')
+    }).catch(() => {})
+    return () => { current = false }
+  }, [adding, host, sessionId])
   return <section className="work-detail-section" data-work-section="deliveries" tabIndex={-1}>
     <div className="work-section-head"><h3><ClipboardList size={15} /> 交付文件</h3>
       {onAdd && <button type="button" className="button secondary compact" onClick={() => setAdding(!adding)}>{adding ? '取消' : <><Plus size={14} />添加文件引用</>}</button>}
@@ -123,7 +137,8 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onFileConte
       event.preventDefault()
       if (!path.trim() || saving) return
       setSaving(true)
-      void onAdd(path.trim(), label.trim(), { version: version.trim(), snapshot: capture, messageId: message || undefined }).then((saved) => {
+      void onAdd(path.trim(), label.trim(), { version: version.trim(), snapshot: capture,
+        messageId: messages.some(({ id }) => id === message) ? message : undefined }).then((saved) => {
         if (saved) { setPath(''); setLabel(''); setVersion(''); setCapture(false); setMessage(''); setAdding(false) }
       }).finally(() => setSaving(false))
     }}>

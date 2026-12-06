@@ -61,13 +61,18 @@ async function regularFile(filename) {
   }
 }
 
-async function resolveArtifactSource(filename) {
+async function resolvedRegularFile(filename) {
   const absolute = await fs.realpath(filename).catch((error) => {
     if (error.code === 'ENOENT') throw new Error('找不到附件。请检查源文件是否仍存在。');
     throw error;
   });
-  if (!await regularFile(absolute)) throw new Error('附件来源必须是普通文件。');
-  return absolute;
+  const stats = await regularFile(absolute);
+  if (!stats) throw new Error('附件来源必须是普通文件。');
+  return { absolute, stats };
+}
+
+async function resolveArtifactSource(filename) {
+  return (await resolvedRegularFile(filename)).absolute;
 }
 
 function scopedPath(root, kind, { host, id } = {}) {
@@ -122,6 +127,8 @@ function createArtifactStore({ root, staging, codex }) {
   const thumbnails = new Map();
   const rendering = new Map();
   const watchingMarkdown = new Map();
+  const remoteMarkdownSourceChecks = new Map();
+  const markdownVersions = new Map();
   const scheduled = new Set();
   const clearing = new Set();
   let thumbnailBytes = 0;
@@ -163,6 +170,12 @@ function createArtifactStore({ root, staging, codex }) {
     return path.join(scopedPath(root, 'markdown-version', record), digest(record.sourceHost + '\0' + record.source) + '.json');
   }
 
+  function rememberMarkdownVersion(record, receipt) {
+    markdownVersions.delete(record.filename);
+    markdownVersions.set(record.filename, { host: record.host, id: record.id, receipt });
+    if (markdownVersions.size > 256) markdownVersions.delete(markdownVersions.keys().next().value);
+  }
+
   async function recordMarkdownVersion(record, origin, cached) {
     const destination = markdownReceipt(record);
     const temporary = destination + '.' + randomUUID() + '.tmp';
@@ -171,6 +184,7 @@ function createArtifactStore({ root, staging, codex }) {
       await fs.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
       await fs.writeFile(temporary, JSON.stringify(receipt), { mode: 0o600, flag: 'wx' });
       await fs.rename(temporary, destination);
+      rememberMarkdownVersion(record, receipt);
     } catch { /* Keep the downloaded preview available if its revision receipt cannot be written. */ }
     finally { await fs.rm(temporary, { force: true }).catch(() => {}); }
   }
@@ -185,10 +199,11 @@ function createArtifactStore({ root, staging, codex }) {
       return existing.task;
     }
     const transfer = { ...record, transferId: randomUUID(), cancelled: false, refresh: args.refresh === true };
+    const stored = (stats) => ({ ...record, size: stats.size, ...(record.kind === 'image' && { revision: cacheRevision(stats) }) });
     const task = (async () => {
       const cached = await regularFile(record.filename);
       if (transfer.cancelled) throw new Error('本次附件缓存已取消。');
-      if (cached && !transfer.refresh) return { ...record, size: cached.size };
+      if (cached && !transfer.refresh) return stored(cached);
 
       const source = record.sourceHost ? record.source : await resolveArtifactSource(record.source);
       await fs.mkdir(path.dirname(record.filename), { recursive: true, mode: 0o700 });
@@ -205,7 +220,7 @@ function createArtifactStore({ root, staging, codex }) {
       if (!info) throw new Error('附件未完整保存。');
       if (cached) invalidate(record);
       if (record.mime === 'text/markdown' && downloadedFrom) await recordMarkdownVersion(record, downloadedFrom, info);
-      return { ...record, size: info.size };
+      return stored(info);
     })().finally(() => pending.delete(record.filename));
     pending.set(record.filename, Object.assign(transfer, { task }));
     return task;
@@ -255,7 +270,7 @@ function createArtifactStore({ root, staging, codex }) {
         const wait = new Promise((resolve) => { deadline = setTimeout(resolve, cached ? 1200 : 5400); });
         original = await Promise.race([metadata, wait]);
       } else {
-        original = await fs.stat(await resolveArtifactSource(record.source));
+        original = (await resolvedRegularFile(record.source)).stats;
       }
     } catch { /* Let the info panel display any available cached data. */ }
     finally { clearTimeout(deadline); }
@@ -306,7 +321,7 @@ function createArtifactStore({ root, staging, codex }) {
       }
       const metadata = cached || (reference.sourceHost
         ? await codex.fileInfo({ path: reference.source, host: reference.sourceHost, cwd: reference.cwd, referencedFile: true })
-        : await fs.stat(await resolveArtifactSource(reference.source)));
+        : (await resolvedRegularFile(reference.source)).stats);
       return { name: reference.name, path: reference.source, mime: reference.mime, size: metadata.size };
     }
     const record = await acquire(args);
@@ -330,19 +345,31 @@ function createArtifactStore({ root, staging, codex }) {
   }
 
   async function markdownSource(record) {
-    if (record.sourceHost) return codex.fileInfo({
-      host: record.sourceHost, path: record.source, cwd: record.cwd, referencedArtifact: true,
-    });
-    const source = await resolveArtifactSource(record.source);
-    const stats = await fs.lstat(source);
-    return { path: source, size: stats.size, modifiedAt: stats.mtimeMs, changedAt: stats.ctimeMs, fileIdentity: identity(stats) };
+    if (record.sourceHost) {
+      const key = JSON.stringify([record.sourceHost, record.source, record.cwd || '']);
+      let check = remoteMarkdownSourceChecks.get(key);
+      if (!check) {
+        check = Promise.resolve().then(() => codex.fileInfo({
+          host: record.sourceHost, path: record.source, cwd: record.cwd, referencedArtifact: true,
+        })).finally(() => remoteMarkdownSourceChecks.delete(key));
+        remoteMarkdownSourceChecks.set(key, check);
+      }
+      return check;
+    }
+    const { absolute, stats } = await resolvedRegularFile(record.source);
+    return { path: absolute, size: stats.size, modifiedAt: stats.mtimeMs, changedAt: stats.ctimeMs, fileIdentity: identity(stats) };
   }
 
   async function refreshMarkdownCache(record, args) {
     const cached = await regularFile(record.filename);
     if (!cached) return;
     const version = cacheRevision(cached);
-    const receipt = await fs.readFile(markdownReceipt(record), 'utf8').then(JSON.parse).catch(() => null);
+    let receipt = markdownVersions.get(record.filename)?.receipt;
+    if (!receipt) {
+      const stored = await fs.readFile(markdownReceipt(record), 'utf8').then(JSON.parse).catch(() => null);
+      receipt = markdownVersions.get(record.filename)?.receipt ?? stored;
+    }
+    if (receipt) rememberMarkdownVersion(record, receipt);
     // A remote attachment can be opened in an external editor using its local copy.
     // Honor those edits until the user explicitly refreshes from the source.
     if (receipt && receipt.cache !== version) return version;
@@ -362,12 +389,12 @@ function createArtifactStore({ root, staging, codex }) {
     if (record.mime !== 'text/markdown') return null;
     let check = watchingMarkdown.get(record.filename);
     if (!check) {
-      check = refreshMarkdownCache(record, args).finally(() => watchingMarkdown.delete(record.filename));
+      check = { revision: refreshMarkdownCache(record, args).finally(() => watchingMarkdown.delete(record.filename)) };
       watchingMarkdown.set(record.filename, check);
     }
-    const revision = await check;
+    const revision = await check.revision;
     if (!revision || revision === knownRevision) return null;
-    return prepare(args);
+    return check.preview ??= prepare(args);
   }
 
   function prefetch(list) {
@@ -455,6 +482,9 @@ function createArtifactStore({ root, staging, codex }) {
         finishing.push(transfer.task);
       }
       await Promise.allSettled(finishing);
+      for (const [filename, version] of markdownVersions) {
+        if (scopeIncludes(scope, version)) markdownVersions.delete(filename);
+      }
       for (const record of tokens.values()) {
         if (!scopeIncludes(scope, record)) continue;
         invalidate(record);
@@ -473,6 +503,7 @@ function createArtifactStore({ root, staging, codex }) {
   function shutdown() {
     closed = true;
     thumbnails.clear();
+    markdownVersions.clear();
     thumbnailBytes = 0;
     for (const transfer of pending.values()) transfer.cancelled = true;
     for (const { engine } of downloaders.values()) engine.shutdown();

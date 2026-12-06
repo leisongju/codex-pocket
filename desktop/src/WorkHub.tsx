@@ -2,11 +2,11 @@ import { AgentAvatar } from './AgentAvatar'
 import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { BoardShare } from './BoardShare'
 import { WorkBoardColumn } from './WorkBoardColumn'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
-import type { ArtifactOpenOptions, ArtifactSource, CodexMessage, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
+import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { WorkActionMenu, type WorkMenuAction, type WorkMenuAnchor } from './WorkActionMenu'
 import { Dialog, errorText } from './components'
@@ -25,8 +25,9 @@ import { deliveryReferencePath } from './artifactPaths'
 import { executionChat } from './collaborationLinks'
 import { artifactKey, createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
-import { defaultWorkFilters, dueFilterMatches, loadLocalWork, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
+import { defaultWorkFilters, dueFilterMatches, loadLocalWork, prepareWorkSearch, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
 import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
+import { useWorkScrollMemory } from './useWorkScrollMemory'
 import './WorkHub.css'
 
 const views = [
@@ -60,14 +61,11 @@ type BoardLane = { id: string; status: WorkStatus; customStageId?: string; proje
 type CardPlacement = { id?: string; after: boolean }
 type BoardMove = { item: WorkItem; lane: BoardLane; placement: CardPlacement }
 const hasLiveRun = (item: WorkItem) => item.status === 'running' && !!(item.runId || item.workflowRunId)
+const noDependencies: readonly string[] = []
+const noCustomStages: readonly ProjectCustomStage[] = []
 
 function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archived: boolean; storageKey: string }>) {
-  const scrollMemory = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const board = scrollMemory.current
-    if (!board) return
-    board.scrollLeft = loadLocalWork(storageKey, 0)
-  }, [storageKey])
+  const scrollMemory = useWorkScrollMemory(storageKey, 'scrollLeft')
   const gesture = useRef<{ board: HTMLDivElement; pointerId: number; lastX: number; panning: boolean } | undefined>(undefined)
   const dragScroll = useRef({ speed: 0, frame: 0 })
   const stopDragScroll = useCallback(() => {
@@ -140,7 +138,7 @@ function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archi
     }
     dragScroll.current.frame = requestAnimationFrame(scroll)
   }
-  return <div className="work-board" ref={scrollMemory} onScroll={(event) => saveLocalWork(storageKey, event.currentTarget.scrollLeft)} data-archive={archived} aria-label="任务看板" role="region" tabIndex={0}
+  return <div className="work-board" ref={scrollMemory} data-archive={archived} aria-label="任务看板" role="region" tabIndex={0}
     onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}
     onDragOver={scrollDuringDrag} onDropCapture={stopDragScroll} onDragEndCapture={stopDragScroll}
     onDragLeave={event => {
@@ -163,9 +161,10 @@ function WorkState({ item, waitingInput, blocked, inLane = false }: { item: Work
   </span>
 }
 
-function TaskAgents({ item, host, onOpenThread }: { item: WorkItem; host: HostProfile; onOpenThread: Props['onOpenThread'] }) {
-  const { agents, loading, error, refresh } = useNativeAgents(item.sessionId, host.alias || undefined, item.status === 'running')
-  return <details className="work-detail-section work-native-agents">
+function TaskAgents({ item, host, onOpenThread, visible }: { item: WorkItem; host: HostProfile; onOpenThread: Props['onOpenThread']; visible: boolean }) {
+  const [open, setOpen] = useState(false)
+  const { agents, loading, error, refresh } = useNativeAgents(item.sessionId, host.alias || undefined, item.status === 'running', visible && open)
+  return <details className="work-detail-section work-native-agents" onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary><ChevronRight size={14} /><Network size={15} /> 原生子代理{agents.length > 0 && <span>{agents.length}</span>}</summary>
     <div className="work-agent-rows">
       <div className="work-section-head">
@@ -250,7 +249,6 @@ export function WorkHub({
   const [stageTemplates, setStageTemplates] = useState<ProjectStageTemplate[]>([])
   const [stageTemplateName, setStageTemplateName] = useState('')
   const [bulkMoveStage, setBulkMoveStage] = useState('')
-  const [deliveryMessages, setDeliveryMessages] = useState<CodexMessage[]>([])
   const [projectActivity, setProjectActivity] = useState(false)
   const [quotedPassage, setQuotedPassage] = useState<{ text: string }>()
   const descriptionRef = useRef<HTMLDivElement>(null)
@@ -283,7 +281,6 @@ export function WorkHub({
   const [menu, setMenu] = useState<WorkMenuAnchor>()
   const [purgeIds, setPurgeIds] = useState<string[]>([])
   const lifecycleBusy = useRef(false)
-  const [insert, setInsert] = useState<{ id: string; after: boolean }>()
   const [editing, setEditing] = useState<WorkDraft>()
   const [dependencyQuery, setDependencyQuery] = useState('')
   const [detailHistory, setDetailHistory] = useState<{ id: string; title: string; view: string; scrollTop: number }[]>([])
@@ -306,8 +303,7 @@ export function WorkHub({
   const [moveConfirm, setMoveConfirm] = useState<BoardMove>()
   const [handoff, setHandoff] = useState<{ agentId: string; note: string }>()
   const [workflowTarget, setWorkflowTarget] = useState<string>()
-  const [movingTo, setMovingTo] = useState<string>()
-  const [draggingId, setDraggingId] = useState<string>()
+  const dragFeedback = useRef<{ source?: HTMLElement; lane?: HTMLElement; insert?: HTMLElement }>({})
   const [launching, setLaunching] = useState<string>()
   const pendingBoardMoves = useRef(new Set<string>())
   const [pendingPlacements, setPendingPlacements] = useState<BoardMove[]>([])
@@ -342,22 +338,34 @@ export function WorkHub({
     setOrganize(undefined)
   }, [detailId])
 
-  const projects = team.projects.filter(({ workspaceId }) => workspaceId === scope.id)
-  const agents = team.agents.filter(({ workspaceId }) => workspaceId === scope.id)
-  const squads = team.squads.filter(({ workspaceId }) => workspaceId === scope.id)
+  const projects = useMemo(() => team.projects.filter(({ workspaceId }) => workspaceId === scope.id), [team.projects, scope.id])
+  const projectGroups = useMemo(() => groupedProjects(projects), [projects])
+  const agents = useMemo(() => team.agents.filter(({ workspaceId }) => workspaceId === scope.id), [team.agents, scope.id])
+  const squads = useMemo(() => team.squads.filter(({ workspaceId }) => workspaceId === scope.id), [team.squads, scope.id])
   const activeHost = hosts.find(({ id }) => id === activeHostId)
   const myId = scope.id + '-owner'
-  const myAgents = new Set(team.agents.filter(({ ownerId }) => ownerId === myId).map(({ id }) => id))
+  const myAgents = useMemo(() => new Set(team.agents.filter(({ ownerId }) => ownerId === myId).map(({ id }) => id)), [team.agents, myId])
   const project = projects.find(({ id }) => selectedView === 'project:' + id)
-  const projectMap = new Map(projects.map((item) => [item.id, item]))
-  const agentMap = new Map(team.agents.map((agent) => [agent.id, agent]))
-  const ownerMap = new Map([...team.members, ...team.agents, ...team.squads].map((item) => [item.id, item.name]))
+  const projectMap = useMemo(() => new Map(projects.map((item) => [item.id, item])), [projects])
+  const agentMap = useMemo(() => new Map(team.agents.map((agent) => [agent.id, agent])), [team.agents])
+  const ownerMap = useMemo(() => new Map([...team.members, ...team.agents, ...team.squads].map((item) => [item.id, item.name])), [team.members, team.agents, team.squads])
   const hostName = (id?: string) => hosts.find((entry) => entry.id === id)?.name || id || '默认环境'
-  const items = work.items.filter(({ workspaceId, id }) => workspaceId === scope.id && !deletingIds.has(id))
-  const archived = (work.archived || []).filter(({ workspaceId, id }) => workspaceId === scope.id && !deletingIds.has(id))
-  const trash = (work.trash || []).filter(({ workspaceId, id }) => workspaceId === scope.id && !deletingIds.has(id))
-  const itemsById = new Map([...items, ...archived].map((item) => [item.id, item]))
-  const allById = new Map([...itemsById, ...trash.map((item) => [item.id, item] as const)])
+  const items = useMemo(() => work.items.filter(({ workspaceId, id }) => workspaceId === scope.id && !deletingIds.has(id)), [work.items, scope.id, deletingIds])
+  const archived = useMemo(() => (work.archived || []).filter(({ workspaceId, id }) => workspaceId === scope.id && !deletingIds.has(id)), [work.archived, scope.id, deletingIds])
+  const trash = useMemo(() => (work.trash || []).filter(({ workspaceId, id }) => workspaceId === scope.id && !deletingIds.has(id)), [work.trash, scope.id, deletingIds])
+  const itemsById = useMemo(() => new Map([...items, ...archived].map((item) => [item.id, item])), [items, archived])
+  const allById = useMemo(() => new Map([...itemsById, ...trash.map((item) => [item.id, item] as const)]), [itemsById, trash])
+  const dependenciesFor = useMemo(() => {
+    const resolved = new WeakMap<WorkItem, readonly string[]>()
+    return (item: WorkItem) => {
+      if (!item.dependencies?.length) return noDependencies
+      const known = resolved.get(item)
+      if (known) return known
+      const unresolved = unresolvedWorkDependencies(item, itemsById)
+      resolved.set(item, unresolved)
+      return unresolved
+    }
+  }, [itemsById])
   const shelf = selectedView === 'archive' || selectedView === 'trash' ? selectedView : undefined
   const shelfItems = shelf === 'trash' ? trash : archived
   const storedDetail = shelf && shelfItems.find(({ id }) => id === detailId)
@@ -367,16 +375,6 @@ export function WorkHub({
   const detailProject = projectMap.get(viewedItem?.projectId || '')
   const detailHost = hosts.find(({ id }) => id === (viewedItem?.sessionHostId || viewedItem?.hostId || detailProject?.hostId || 'local'))
   const deliverables = useWorkArtifacts(viewedItem, detailProject, hosts)
-  useEffect(() => {
-    setDeliveryMessages([])
-    const id = detail?.sessionId
-    if (!id || !detailHost) return
-    let current = true
-    void pocket.readThread({ id, host: detailHost.alias || undefined, limit: 40 }).then(({ messages }) => {
-      if (current) setDeliveryMessages(messages.filter(({ role }) => role !== 'activity'))
-    }).catch(() => {})
-    return () => { current = false }
-  }, [detail?.sessionId, detailHost?.id])
   useEffect(() => {
     if (!projectEditor?.id) return
     let current = true
@@ -392,29 +390,56 @@ export function WorkHub({
   const overview = selectedView === 'overview'
   const showingInbox = selectedView === 'inbox'
   const title = showingInbox ? '待处理箱' : project?.name || views.find(({ id }) => id === selectedView)?.title || '全部任务'
-  const labels = [...new Set(items.flatMap((item) => item.labels))].sort((a, b) => a.localeCompare(b, 'zh-CN'))
-  const fields = [...new Set(items.flatMap((item) => Object.entries(item.customFields || {}).map(([name, value]) => JSON.stringify([name, value]))))]
-  const rows = sortWorkItems((shelf ? shelfItems : items).filter((item) => {
-    if (shelf) return workSearchScore(query, [taskNumber(item), item.title, projectMap.get(item.projectId || '')?.name || '', item.description]) >= 0
-    if (selectedView === 'mine') {
-      const assignee = item.assignee
-      if (!assignee || (assignee.id !== myId && !myAgents.has(assignee.id))) return false
+  const labels = useMemo(() => [...new Set(items.flatMap((item) => item.labels))].sort((a, b) => a.localeCompare(b, 'zh-CN')), [items])
+  const fields = useMemo(() => [...new Set(items.flatMap((item) => Object.entries(item.customFields || {}).map(([name, value]) => JSON.stringify([name, value]))))], [items])
+  const counts = useMemo(() => {
+    const value = { running: 0, review: 0 }
+    for (const item of items) if (item.status === 'running' || item.status === 'review') value[item.status]++
+    return value
+  }, [items])
+  const filterNow = dueFilter ? Date.now() : 0
+  const rows = useMemo(() => {
+    const hasQuery = Boolean(query.trim())
+    const score = prepareWorkSearch(query)
+    const customStage = statusFilter.startsWith('custom:') ? statusFilter.slice(7) : undefined
+    return sortWorkItems((shelf ? shelfItems : items).filter((item) => {
+      if (shelf) return !hasQuery || score([`${scope.taskPrefix}-${item.number}`, item.title,
+        projectMap.get(item.projectId || '')?.name || '', item.description]) >= 0
+      if (selectedView === 'mine') {
+        const assignee = item.assignee
+        if (!assignee || (assignee.id !== myId && !myAgents.has(assignee.id))) return false
+      }
+      if (selectedView === 'subscribed' && !item.subscribers.includes(myId)) return false
+      if (selectedView === 'running' && item.status !== 'running') return false
+      if (selectedView === 'review' && item.status !== 'review') return false
+      if (display.includeChildren === false && item.parentId) return false
+      if (fieldFilter && !Object.entries(item.customFields || {}).some(([key, value]) => JSON.stringify([key, value]) === fieldFilter)) return false
+      if (project && item.projectId !== project.id) return false
+      if (priorityFilter && item.priority !== priorityFilter) return false
+      if (assigneeFilter && item.assignee?.id !== assigneeFilter) return false
+      if (customStage !== undefined && item.customStageId !== customStage) return false
+      if (statusFilter && customStage === undefined && (statusFilter === 'failed' ? item.status : boardLane(item, dependenciesFor(item).length > 0)) !== statusFilter) return false
+      if (labelFilter && !item.labels.includes(labelFilter)) return false
+      if (!dueFilterMatches(item, dueFilter, filterNow)) return false
+      return !hasQuery || score([`${scope.taskPrefix}-${item.number}`, item.title, projectMap.get(item.projectId || '')?.name || '', item.labels.join(' '),
+        ownerMap.get(item.assignee?.id || '') || '', item.description, item.summary || '']) >= 0
+    }), shelf ? 'recent' : sort)
+  }, [query, statusFilter, shelf, shelfItems, items, scope.taskPrefix, projectMap, ownerMap, selectedView, myId, myAgents,
+    display.includeChildren, fieldFilter, project, priorityFilter, assigneeFilter, dependenciesFor, labelFilter, dueFilter, filterNow, sort])
+  const customStages = project?.customStages || noCustomStages
+  const cardsByLane = useMemo(() => {
+    const lanes = new Map<string, WorkItem[]>()
+    if (shelf || format !== 'board') return lanes
+    const stages = new Set(customStages.map(({ id }) => id))
+    for (const item of rows) {
+      const lane = display.group === 'agent' ? item.assignee?.id || '' : display.group === 'parent' ? item.parentId || ''
+        : item.customStageId && stages.has(item.customStageId) ? 'stage:' + item.customStageId : boardLane(item, dependenciesFor(item).length > 0)
+      const cards = lanes.get(lane)
+      if (cards) cards.push(item)
+      else lanes.set(lane, [item])
     }
-    if (selectedView === 'subscribed' && !item.subscribers.includes(myId)) return false
-    if (selectedView === 'running' && item.status !== 'running') return false
-    if (selectedView === 'review' && item.status !== 'review') return false
-    if (display.includeChildren === false && item.parentId) return false
-    if (fieldFilter && !Object.entries(item.customFields || {}).some(([key, value]) => JSON.stringify([key, value]) === fieldFilter)) return false
-    if (project && item.projectId !== project.id) return false
-    if (priorityFilter && item.priority !== priorityFilter) return false
-    if (assigneeFilter && item.assignee?.id !== assigneeFilter) return false
-    if (statusFilter.startsWith('custom:') && item.customStageId !== statusFilter.slice(7)) return false
-    if (statusFilter && !statusFilter.startsWith('custom:') && (statusFilter === 'failed' ? item.status : boardLane(item, blocked(item))) !== statusFilter) return false
-    if (labelFilter && !item.labels.includes(labelFilter)) return false
-    if (!dueFilterMatches(item, dueFilter)) return false
-    return workSearchScore(query, [taskNumber(item), item.title, projectMap.get(item.projectId || '')?.name || '', item.labels.join(' '),
-      ownerMap.get(item.assignee?.id || '') || '', item.description, item.summary || '']) >= 0
-  }), shelf ? 'recent' : sort)
+    return lanes
+  }, [shelf, format, customStages, rows, display.group, dependenciesFor])
   const detailPending = detail?.status === 'queued' && detail.dispatchRequestedAt !== undefined
   const detailRunning = detail?.status === 'running' && (!!detail.runId || workflowRun?.status === 'running')
   const children = detail ? items.filter(({ parentId }) => parentId === detail.id) : []
@@ -457,7 +482,7 @@ export function WorkHub({
 
   function taskNumber(item: WorkItem) { return scope.taskPrefix + '-' + item.number }
   function blocked(item: WorkItem) {
-    return unresolvedWorkDependencies(item, itemsById).length > 0
+    return dependenciesFor(item).length > 0
   }
   function waitingInput(item: WorkItem) {
     return item.status === 'running' && item.runId && approvalRunIds.has(item.runId)
@@ -734,26 +759,51 @@ export function WorkHub({
       sort === 'manual' ? saved => void placeCard(saved, lane, placement) : undefined)
   }
 
-  function placementAt(event: DragEvent<HTMLElement>): CardPlacement {
+  function placementAt(event: DragEvent<HTMLElement>): CardPlacement & { card?: HTMLElement } {
     const card = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-work-card-id]') : null
     if (!card || !event.currentTarget.contains(card) || sort !== 'manual') return { after: false }
     const bounds = card.getBoundingClientRect()
-    return { id: card.dataset.workCardId, after: event.clientY > bounds.top + bounds.height / 2 }
+    return { card, id: card.dataset.workCardId, after: event.clientY > bounds.top + bounds.height / 2 }
   }
 
-  function hoverLane(event: DragEvent<HTMLElement>, lane: BoardLane) {
+  function clearDropFeedback() {
+    const feedback = dragFeedback.current
+    feedback.lane?.classList.remove('work-drop-target')
+    feedback.insert?.removeAttribute('data-insert')
+    feedback.lane = undefined
+    feedback.insert = undefined
+  }
+
+  function endCardDrag() {
+    clearDropFeedback()
+    dragFeedback.current.source?.classList.remove('is-dragging')
+    dragFeedback.current.source = undefined
+  }
+
+  function hoverLane(event: DragEvent<HTMLElement>) {
     if (!event.dataTransfer.types.includes(itemMime)) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
-    setMovingTo(lane.id)
-    const { id, after } = placementAt(event)
-    setInsert(previous => id && id !== draggingId ? previous?.id === id && previous.after === after ? previous : { id, after } : undefined)
+    const feedback = dragFeedback.current
+    const lane = event.currentTarget
+    if (lane !== feedback.lane) {
+      clearDropFeedback()
+      lane.classList.add('work-drop-target')
+      feedback.lane = lane
+    }
+    const { card, after } = placementAt(event)
+    const target = card !== feedback.source ? card : undefined
+    if (feedback.insert !== target) {
+      feedback.insert?.removeAttribute('data-insert')
+      feedback.insert = target
+    }
+    const position = after ? 'after' : 'before'
+    if (target && target.dataset.insert !== position) target.dataset.insert = position
   }
 
-  function leaveLane(event: DragEvent<HTMLElement>, lane: BoardLane) {
+  function leaveLane(event: DragEvent<HTMLElement>) {
     if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
-    setMovingTo(previous => previous === lane.id ? undefined : previous)
-    setInsert(undefined)
+    if (dragFeedback.current.lane === event.currentTarget) clearDropFeedback()
   }
 
   function drop(event: DragEvent<HTMLElement>, lane: BoardLane) {
@@ -763,9 +813,7 @@ export function WorkHub({
     const source = event.dataTransfer.getData(itemMime)
     const item = items.find(({ id }) => id === source)
     const placement = placementAt(event)
-    setMovingTo(undefined)
-    setDraggingId(undefined)
-    setInsert(undefined)
+    endCardDrag()
     if (item && placement.id !== item.id) moveCard(item, lane, placement)
   }
 
@@ -947,7 +995,7 @@ export function WorkHub({
     const show = cardsShow
     const projectName = show('project') && !project && item.projectId ? projectMap.get(item.projectId)?.name : undefined
     const owner = show('assignee') && (item.assignee ? ownerMap.get(item.assignee.id) || '成员' : item.workerRole || '默认 Codex')
-    const dependencies = unresolvedWorkDependencies(item, itemsById)
+    const dependencies = dependenciesFor(item)
     const firstDependency = allById.get(dependencies[0])
     const otherDependencies = dependencies.length - Number(!!firstDependency)
     const queued = item.status === 'queued' && item.dispatchRequestedAt !== undefined
@@ -959,10 +1007,10 @@ export function WorkHub({
       show('labels') && item.labels.length > 2 && item.labels.join('、'),
     ].filter(Boolean).join('\n')
     const overdue = item.dueAt && item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled'
-    return <article key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)} data-insert={insert?.id === item.id ? (insert.after ? 'after' : 'before') : undefined}
+    return <article key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)}
       data-work-card-id={item.id}
       onContextMenu={(event) => showMenu(item, event, event.currentTarget.querySelector<HTMLButtonElement>('.work-actions-trigger') || event.currentTarget)}
-      className={'work-card' + (draggingId === item.id ? ' is-dragging' : '')} draggable={!display.group && !bulkMode}
+      className="work-card" draggable={!display.group && !bulkMode}
       onDragStart={(event) => {
         if (event.target instanceof Element && event.target.closest('.work-card-picker, .work-card-dependencies')) {
           event.preventDefault()
@@ -970,8 +1018,10 @@ export function WorkHub({
         }
         event.dataTransfer.setData(itemMime, item.id)
         event.dataTransfer.effectAllowed = 'move'
-        setDraggingId(item.id)
-      }} onDragEnd={() => { setMovingTo(undefined); setDraggingId(undefined); setInsert(undefined) }}>
+        endCardDrag()
+        dragFeedback.current.source = event.currentTarget
+        event.currentTarget.classList.add('is-dragging')
+      }} onDragEnd={endCardDrag}>
       {selectionButton(item)}
       <button type="button" className="work-card-open" aria-label={taskNumber(item) + ' ' + item.title}
         title={cardTooltip || undefined}
@@ -1040,7 +1090,6 @@ export function WorkHub({
     ...agents.filter(row => !row.archivedAt).map((row) => ({ ...row, kind: 'agent' as const })),
     ...squads.map((row) => ({ ...row, kind: 'squad' as const })),
   ]
-  const customStages = project?.customStages || []
   const customColumns = customStages.map(({ id, name, color, status }) => ({ id, label: name, color, status }))
   const cardsShow = (field: keyof typeof cardFields) => !display.fields || display.fields.includes(field)
   const activeFilters = [
@@ -1060,8 +1109,9 @@ export function WorkHub({
   const customColumnIds = customColumns.filter(({ id }) => !display.hidden?.includes(id))
   const activityShowing = !!project && projectActivity
   const showingTasks = !overview && !showingInbox && !activityShowing
-  const selectionRows = rows.filter((item) => !!shelf || format !== 'board' || statusFilter === 'canceled' || item.status !== 'canceled')
-  const selectedIds = selectionRows.filter((item) => bulk.has(item.id)).map((item) => item.id)
+  const selectionRows = useMemo(() => !shelf && format === 'board' && statusFilter !== 'canceled' ? rows.filter((item) => item.status !== 'canceled') : rows,
+    [rows, shelf, format, statusFilter])
+  const selectedIds = bulk.size ? selectionRows.filter((item) => bulk.has(item.id)).map((item) => item.id) : []
   const purgeReferences = purgeIds.length ? [...allById.values()].filter((item) => !purgeIds.includes(item.id) &&
     ((item.parentId && purgeIds.includes(item.parentId)) || item.dependencies?.some((id) => purgeIds.includes(id)) || item.mergedSources?.some(({ id }) => purgeIds.includes(id)))) : []
   const editableParent = editing?.parentId && allById.get(editing.parentId)
@@ -1081,7 +1131,7 @@ export function WorkHub({
   const dependencySelection = new Set(editing?.dependencies || [])
   const visibleDependencies = dependencyOptions.filter((item) => dependencySelection.has(item.id) ||
     workSearchScore(dependencyQuery, [taskNumber(item), item.title]) >= 0)
-  const unresolved = new Set(detail ? unresolvedWorkDependencies(detail, itemsById) : [])
+  const unresolved = new Set(detail ? dependenciesFor(detail) : noDependencies)
   const orderedDependencies = [...unresolved, ...(detail?.dependencies || []).filter((id) => !unresolved.has(id))]
   const returnStage = detail?.stageHandoff?.returnTo || 'queued'
   const returnRule = detail && stageRule(detail, returnStage)
@@ -1158,7 +1208,6 @@ export function WorkHub({
     if (saved) setStageConfirm(undefined)
   }
 
-  function groupKey(item: WorkItem) { return (display.group === 'agent' ? item.assignee?.id : item.parentId) || '' }
   function laneMemory(id: string) { return ['pocket.work.lane', scope.id, selectedView, activeSavedView, id].join('.') }
   function openService(url: string) { void pocket.openLink(url).catch((error) => notify(errorText(error))) }
   function drillProject(id: string, state: string, agent = '') {
@@ -1190,8 +1239,7 @@ export function WorkHub({
       <WorkSidebarSection label="任务视图" expanded={sidebarSections.views !== false} onExpanded={(expanded) => expandSidebar('views', expanded)}>
         <nav aria-label="任务视图">
           {views.map(({ id, title, icon: Icon }) => <button key={id} className={selectedView === id && !activeSavedView ? 'selected' : ''} onClick={() => changeView(id)}>
-            <Icon size={16} />{title}{(id === 'running' || id === 'review') && !!items.filter((item) => item.status === id).length &&
-              <small>{items.filter((item) => item.status === id).length}</small>}
+            <Icon size={16} />{title}{(id === 'running' || id === 'review') && counts[id] > 0 && <small>{counts[id]}</small>}
             {id === 'trash' && trash.length > 0 && <small>{trash.length}</small>}
             {id === 'archive' && archived.length > 0 && <small>{archived.length}</small>}
           </button>)}
@@ -1203,7 +1251,7 @@ export function WorkHub({
       <WorkSidebarSection label="项目" expanded={sidebarSections.projects !== false} onExpanded={(expanded) => expandSidebar('projects', expanded)}
         action={<button type="button" className="icon-button" title="新建项目" aria-label="新建项目" onClick={createProject}><Plus size={15} /></button>}>
         <nav aria-label="项目列表">
-          {groupedProjects(projects).map(([group, members]) => <details key={group} open={group !== '已归档' || members.some(({ id }) => id === project?.id)}><summary className="work-project-group-title">{group}</summary>
+          {projectGroups.map(([group, members]) => <details key={group} open={group !== '已归档' || members.some(({ id }) => id === project?.id)}><summary className="work-project-group-title">{group}</summary>
             {members.map((row) => <div className="work-sidebar-project" key={row.id}>
               <button type="button" className={project?.id === row.id && !activeSavedView ? 'selected' : ''} onClick={() => changeView('project:' + row.id)}>
                 <Folder size={16} style={{ color: row.color }} /><span>{row.name}</span>
@@ -1356,8 +1404,7 @@ export function WorkHub({
         action={(item) => <>{selectionButton(item)}{menuButton(item)}</>} stage={(item) => <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} />} />
       : !shelf && format === 'gantt' ? <WorkGantt rows={rows} open={showDetail} />
       : !shelf && format === 'board' && display.group ? <WorkBoard archived={false} storageKey={laneMemory('horizontal:' + display.group)}>
-        {[...new Set(rows.map(groupKey))].map((key) => {
-          const cards = rows.filter((item) => groupKey(item) === key)
+        {[...cardsByLane].map(([key, cards]) => {
           const label = display.group === 'agent' ? key ? ownerMap.get(key) || '执行者已移除' : '默认 Codex' : allById.get(key)?.title || '无父任务'
           const widthKey = laneMemory('width:' + display.group + ':' + key)
           return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label}>
@@ -1368,10 +1415,10 @@ export function WorkHub({
       </WorkBoard> : !shelf && format === 'board' ? <WorkBoard archived={statusFilter === 'canceled'} storageKey={laneMemory('horizontal')}>
         {baseColumnIds.map(({ id, label, icon: Icon }) => {
           const lane = { id, status: id, projectId: project?.id }
-          const cards = rows.filter(item => laneContains(lane, item))
+          const cards = cardsByLane.get(id) || []
           const widthKey = laneMemory('width:status:' + id)
-          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label} data-lane={id} className={movingTo === id ? 'work-drop-target' : undefined}
-            onDragOver={event => hoverLane(event, lane)} onDragLeave={event => leaveLane(event, lane)} onDrop={event => drop(event, lane)}>
+          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label} data-lane={id}
+            onDragOver={hoverLane} onDragLeave={leaveLane} onDrop={event => drop(event, lane)}>
             <header><Icon size={14} aria-hidden="true" /><h2>{label}</h2><span>{cards.length}</span>
               {id !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(id)}><Plus size={14} /></button>}
             </header>
@@ -1380,10 +1427,10 @@ export function WorkHub({
         })}
         {customColumnIds.map(({ id, label, color, status }) => {
           const lane = { id, status, customStageId: id, projectId: project?.id }
-          const cards = rows.filter(item => laneContains(lane, item))
+          const cards = cardsByLane.get('stage:' + id) || []
           const widthKey = laneMemory('width:stage:' + id)
-          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label} className={movingTo === id ? 'work-drop-target' : undefined}
-            onDragOver={event => hoverLane(event, lane)} onDragLeave={event => leaveLane(event, lane)} onDrop={event => drop(event, lane)}>
+          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label}
+            onDragOver={hoverLane} onDragLeave={leaveLane} onDrop={event => drop(event, lane)}>
           <header><Circle size={14} style={{ color }} /><h2>{label}</h2><span>{cards.length}</span>
             {status !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(status, id)}><Plus size={14} /></button>}
           </header>
@@ -1509,7 +1556,8 @@ export function WorkHub({
             {detail.stageHandoff.returnTo && <button type="button" className="button secondary compact" onClick={() => transition(detail, { status: detail.stageHandoff?.returnTo })}>退回{statuses[detail.stageHandoff.returnTo]}</button>}
           </div>}
         </section>}
-        <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onFileContextMenu={fileActions.showSourceMenu} onAdd={addDelivery} notify={notify} onSource={openDeliverySource} messages={deliveryMessages}
+        <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onFileContextMenu={fileActions.showSourceMenu} onAdd={addDelivery} notify={notify} onSource={openDeliverySource}
+          sourceChat={!hidden && detail.sessionId && detailHost ? { id: detail.sessionId, host: detailHost.alias || undefined } : undefined}
           onRemove={(reference) => void pocket.updateWorkDelivery({ id: detail.id, workspaceId: scope.id, reference, remove: true }).catch((error) => notify(errorText(error)))} />
         <section className="work-detail-section" data-work-section="dependencies" tabIndex={-1}>
           <div className="work-section-head">
@@ -1609,7 +1657,7 @@ export function WorkHub({
           </details>}
         </section>}
         <WorkTimeline item={detail} statuses={statuses} onOpenThread={onOpenThread} />
-        {detail.sessionId && detailHost && <TaskAgents item={detail} host={detailHost} onOpenThread={onOpenThread} />}
+        {detail.sessionId && detailHost && <TaskAgents item={detail} host={detailHost} onOpenThread={onOpenThread} visible={!hidden} />}
         <div className="work-detail-actions">
           <button className="button secondary compact" onClick={() => void change(detail, {
             subscribers: detail.subscribers.includes(myId) ? detail.subscribers.filter((id) => id !== myId) : [...detail.subscribers, myId],

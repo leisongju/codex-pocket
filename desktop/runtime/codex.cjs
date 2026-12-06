@@ -19,6 +19,9 @@ const {
 } = require('./codex-delegation.cjs');
 const { createSessionTitles } = require('./codex-session-titles.cjs');
 
+const turnHistoryFreshMs = 8_000;
+const turnHistoryCapacity = 24;
+
 const requestMethods = new Set([
   'item/commandExecution/requestApproval',
   'item/fileChange/requestApproval',
@@ -116,7 +119,7 @@ function rememberSettings(connection, id, value) {
 }
 
 function describeConnectionThread(thread, host, connection) {
-  const profile = threadProfile(connection, thread.id);
+  const profile = connection.threadProfiles?.get(thread.id) ?? {};
   const metadata = normalizeThreadSettings(thread);
   if (metadata.effort === null) delete metadata.effort;
   const settings = { ...profile.history?.settings, ...metadata, ...profile.settings };
@@ -154,6 +157,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
   const connections = new Map();
   const launches = new Map();
   const versions = new Map();
+  const modelReads = new WeakMap();
+  const turnHistories = new WeakMap();
   const runs = new Map();
   const settled = new Map();
   const pendingRequests = new Map();
@@ -360,6 +365,10 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     if (threadId) {
       const turnId = params.turnId || params.turn?.id;
       const profile = threadProfile(connection, threadId);
+      if (profile.historyPages?.size) profile.historyRevision = (profile.historyRevision || 0) + 1;
+      if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/status/changed' || method === 'thread/compacted') {
+        turnHistories.get(connection)?.delete(threadId);
+      }
       if (method === 'turn/started') {
         profile.activeTurnId = params.turn?.id ?? null;
         profile.activeRootTurnId = params.turn?.rootTurnId || profile.activeTurnId;
@@ -608,20 +617,44 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     };
   }
 
-  async function addTurnTimes(connection, thread, messages) {
+  async function addTurnTimes(connection, thread, messages, cursor) {
     const profile = threadProfile(connection, thread.id);
-    const findActiveTurn = (thread.status?.type || thread.status) === 'active' && !profile.activeTurnId;
-    const needsTurnTime = messages.some((item) => item.turnId && item.turnDurationMs == null &&
-      (item.turnStartedAt == null || item.turnCompletedAt == null));
-    if (!needsTurnTime && !findActiveTurn) return messages;
-    try {
-      const { data } = await connection.request('thread/turns/list', {
-        threadId: thread.id, limit: needsTurnTime ? 100 : 1, sortDirection: 'desc', itemsView: 'notLoaded',
+    const status = thread.status?.type || thread.status;
+    const findActiveTurn = status === 'active' && !profile.activeTurnId;
+    const turns = new Set(messages.filter(item => item.turnId && item.turnDurationMs == null &&
+      (item.turnStartedAt == null || item.turnCompletedAt == null)).map(item => item.turnId));
+    if (!turns.size && !findActiveTurn) return messages;
+    const limit = turns.size ? 100 : 1;
+    let histories = turnHistories.get(connection);
+    if (!histories) turnHistories.set(connection, histories = new Map());
+    let history = histories.get(thread.id);
+    const canReuse = history && history.status === status && history.limit >= limit && Date.now() - history.readAt < turnHistoryFreshMs &&
+      (cursor || !history.timing || [...turns].every(id => history.timing.has(id) || history.requested.has(id)));
+    if (!canReuse) {
+      const next = { status, limit, readAt: Date.now(), requested: new Set() };
+      next.result = Promise.resolve().then(() => connection.request('thread/turns/list', {
+        threadId: thread.id, limit, sortDirection: 'desc', itemsView: 'notLoaded',
+      })).then(({ data }) => {
+        next.timing = new Map(data.map(turn => [turn.id, describeTurnTimes(turn)]));
+        return { timing: next.timing, activeTurnId: data.find(turn => turn.status === 'inProgress')?.id ?? null };
+      }).catch(error => {
+        if (histories.get(thread.id) === next) histories.delete(thread.id);
+        throw error;
       });
-      if (findActiveTurn && !profile.activeTurnId) {
-        profile.activeTurnId = data.find((turn) => turn.status === 'inProgress')?.id ?? null;
+      history = next;
+    }
+    histories.delete(thread.id);
+    histories.set(thread.id, history);
+    if (histories.size > turnHistoryCapacity) histories.delete(histories.keys().next().value);
+    if (!cursor) for (const id of turns) {
+      if (history.requested.size === 300) break;
+      history.requested.add(id);
+    }
+    try {
+      const { timing, activeTurnId } = await history.result;
+      if (status === 'active' && histories.get(thread.id) === history && activeTurnId) {
+        profile.activeTurnId = activeTurnId;
       }
-      const timing = new Map(data.map((turn) => [turn.id, describeTurnTimes(turn)]));
       return messages.map((item) => {
         const times = timing.get(item.turnId);
         return times ? { ...item, ...mergeTurnTimes(times, item) } : item;
@@ -646,6 +679,19 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
     const size = pageSize(limit, 120, 300);
+    const profile = threadProfile(connection, threadId);
+    const pages = profile.historyPages ??= new Map();
+    const key = JSON.stringify([cursor || '', size, profile.historyRevision || 0]);
+    if (!pages.has(key)) {
+      pages.set(key, readHistoryPage(connection, host, threadId, cursor, size).finally(() => {
+        pages.delete(key);
+        if (!pages.size) delete profile.historyPages;
+      }));
+    }
+    return pages.get(key);
+  }
+
+  async function readHistoryPage(connection, host, threadId, cursor, size) {
     let metadata;
     const readMetadata = () => metadata ??= connection.request('thread/read', {
       threadId, includeTurns: false,
@@ -659,7 +705,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         const { data, nextCursor } = verifyPage(result, 'thread/items/list');
         const messages = [...data].reverse().map((entry) => describeItem(entry.item, entry)).filter(Boolean);
         const [timed] = await Promise.all([
-          addTurnTimes(connection, thread, fillRolloutTimes(connection, threadId, messages)),
+          addTurnTimes(connection, thread, fillRolloutTimes(connection, threadId, messages), cursor),
           loadHistoryProfile(thread, host, connection, cursor),
         ]);
         return {
@@ -730,6 +776,13 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
   async function listModels({ host: rawHost } = {}) {
     const host = normalizeHost(rawHost);
     const connection = await acquire(host);
+    if (!modelReads.has(connection)) {
+      modelReads.set(connection, readModelCatalog(connection).finally(() => modelReads.delete(connection)));
+    }
+    return modelReads.get(connection);
+  }
+
+  async function readModelCatalog(connection) {
     const models = [];
     const cursors = new Set();
     let cursor;

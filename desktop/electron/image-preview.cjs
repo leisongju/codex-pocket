@@ -97,12 +97,32 @@ async function renderThumbnail(nativeImage, record, target) {
 function createImagePreview({ artifacts, nativeImage, platform = process.platform }) {
   // On Windows Electron invokes the shell thumbnail cache on the calling thread.
   const canThumbnail = platform === 'darwin' && typeof nativeImage?.createThumbnailFromPath === 'function';
+  const sourceSizes = new Map();
+
+  function originalSize(record) {
+    const existing = sourceSizes.get(record.filename);
+    sourceSizes.delete(record.filename);
+    if (existing && existing.revision === record.revision) {
+      sourceSizes.set(record.filename, existing);
+      return existing.pending;
+    }
+    const candidate = { revision: record.revision, pending: sourceSize(record).catch(() => {
+      if (sourceSizes.get(record.filename) === candidate) sourceSizes.delete(record.filename);
+      return null;
+    }) };
+    if (record.revision) {
+      sourceSizes.set(record.filename, candidate);
+      if (sourceSizes.size > 256) sourceSizes.delete(sourceSizes.keys().next().value);
+    }
+    return candidate.pending;
+  }
+
   async function prepare(args, viewport = {}) {
     const record = await artifacts.acquire(args);
     if (!record.mime.startsWith('image/')) throw new Error('当前附件不是图片。');
     const { name } = record;
     if (!canThumbnail || !supported.has(record.mime)) return { name, url: await artifacts.imageUrl(record) };
-    const original = await sourceSize(record).catch(() => null);
+    const original = await originalSize(record);
     if (!original || original.width <= 0 || original.height <= 0) return { name, url: await artifacts.imageUrl(record) };
     const target = fit(original, { width: viewportEdge(viewport?.width, 1536), height: viewportEdge(viewport?.height, 1024) });
     if (original.width <= target.width * 1.25 && original.height <= target.height * 1.25) {

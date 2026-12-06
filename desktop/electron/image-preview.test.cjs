@@ -94,6 +94,11 @@ test('image previews share remote bytes and bounded native thumbnails with manag
   const windows = createImagePreview({ artifacts, nativeImage, platform: 'win32' });
   assert.equal((await windows.prepare(args('large.png'))).url, original.url);
   assert.deepEqual(generated, ['large.png', 'unsupported.png']);
+  files['large.png'] = pngHeader(500, 400);
+  const replaced = await preview.prepare({ ...args('large.png'), refresh: true });
+  assert.equal(replaced.width, 500);
+  assert.equal(replaced.height, 400);
+  assert.notEqual(replaced.url, first.url);
   await artifacts.clear({ host: source.cacheHost, id: source.id });
   assert.equal((await artifacts.serve(new Request(first.url))).status, 404);
   assert.equal((await artifacts.serve(new Request(original.url))).status, 404);

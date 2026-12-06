@@ -297,10 +297,12 @@ export default function App() {
         setNativeRequests((previous) => [...previous.filter((item) => item.id !== event.id || item.host !== event.host), { ...event, receivedAt: Date.now() }])
       }
       if (event.type === 'requestResolved') {
-        setNativeRequests((previous) => previous.filter((item) => item.id !== event.id || item.host !== event.host))
+        setNativeRequests(previous => previous.some(item => item.id === event.id && item.host === event.host)
+          ? previous.filter(item => item.id !== event.id || item.host !== event.host) : previous)
       }
-      if (event.type === 'status' && event.status !== 'running') {
-        setNativeRequests((previous) => previous.filter((item) => item.runId !== event.runId))
+      if (event.type === 'status' && event.status !== 'running' && event.runId) {
+        setNativeRequests(previous => previous.some(item => item.runId === event.runId)
+          ? previous.filter(item => item.runId !== event.runId) : previous)
       }
       if (event.type === 'resourceProposed' && event.workspaceId && event.proposal) setProposal({ workspaceId: event.workspaceId, proposal: event.proposal })
       if (event.type === 'message' && event.final && event.text?.trim() && event.sessionId) {
@@ -643,12 +645,10 @@ export default function App() {
   const recentWorkKey = 'pocket.work.recent.' + workspaceId
   const workMatches = modal === 'search' && scope ? (() => {
     const items = work?.items.filter((item) => item.workspaceId === workspaceId) || []
-    const recent = loadLocalWork<string[]>(recentWorkKey, [])
+    const hasQuery = Boolean(search.trim())
     const names = new Map([...(team?.agents || []), ...(team?.squads || []), ...(team?.members || [])].map((entry) => [entry.id, entry.name]))
-    const matches = searchWorkItems(items, scope.taskPrefix, search, { projects, names, limit: search.trim() ? 12 : undefined })
-    if (search.trim()) return matches
-    const rank = new Map(recent.map((id, index) => [id, index]))
-    return matches.sort((a, b) => (rank.get(a.item.id) ?? 99) - (rank.get(b.item.id) ?? 99)).slice(0, 6)
+    return searchWorkItems(items, scope.taskPrefix, search, { projects, names, limit: hasQuery ? 12 : 6,
+      recentIds: hasQuery ? undefined : loadLocalWork<string[]>(recentWorkKey, []) })
   })() : []
 
   function navigate(next: View) {
@@ -1153,7 +1153,7 @@ export default function App() {
         </Suspense>
         {view === 'sessions' && <div className="chat-workspace" style={{ '--sidebar-width': chatSidebar.width + 'px' } as CSSProperties}>
           {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
-          {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} paneId="catalog-only"
+          {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} visible={false} paneId="catalog-only"
             catalogTarget={catalogTarget} catalogAgents={catalogAgents} onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
           <EditorWorkspace workspace={editor} describeTab={(tab) => {
@@ -1182,7 +1182,7 @@ export default function App() {
               }
               const paneHost = tab.hostId === demoHost.id ? demoHost : tab.hostId ? workspace.hosts.find((profile) => profile.id === tab.hostId) : host
               if (!paneHost) return <div className="center-state">此会话的执行环境已移除。</div>
-              return <Sessions host={paneHost} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
+              return <Sessions host={paneHost} visible={active} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
                   compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request}
                   requestedEvidence={active && view === 'sessions' ? tab.evidence : undefined}

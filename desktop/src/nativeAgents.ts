@@ -27,14 +27,14 @@ function mergeAgents(previous: NativeAgent[], incoming: NativeAgent[]) {
   return [...next.values()]
 }
 
-export function useNativeAgents(sessionId?: string, host?: string, running = false) {
+export function useNativeAgents(sessionId?: string, host?: string, running = false, enabled = true) {
   const fallback: Snapshot = { sessionId, host, agents: [], error: '', loading: false }
   const [snapshot, setSnapshot] = useState<Snapshot>(fallback)
   const reload = useRef<() => void>(() => {})
   const refresh = useCallback(() => reload.current(), [])
 
   useEffect(() => {
-    if (!sessionId) return
+    if (!sessionId || !enabled) return
     let disposed = false
     let pending: NativeAgent[] | undefined
     const update = (patch: (state: Snapshot) => Snapshot) => {
@@ -69,7 +69,7 @@ export function useNativeAgents(sessionId?: string, host?: string, running = fal
       unsubscribe()
       if (timer) window.clearInterval(timer)
     }
-  }, [host, running, sessionId])
+  }, [enabled, host, running, sessionId])
 
   return { ...(snapshot.sessionId === sessionId && snapshot.host === host ? snapshot : fallback), refresh }
 }

@@ -35,41 +35,56 @@ export function saveLocalWork<T>(key: string, value: T) {
 
 function normalizedText(value: string) { return value.normalize('NFKC').toLocaleLowerCase() }
 
-export function workSearchScore(query: string, fields: string[]) {
+export function prepareWorkSearch(query: string) {
   const terms = normalizedText(query).trim().split(/\s+/).filter(Boolean)
-  if (!terms.length) return 0
-  const normalized = fields.map(normalizedText)
-  let score = 0
-  for (const term of terms) {
-    const index = normalized.findIndex((value) => value.includes(term))
-    if (index === -1) return -1
-    const value = normalized[index]
-    score += (fields.length - index) * 10 + (value === term ? 7 : value.startsWith(term) ? 4 : 1)
+  if (!terms.length) return () => 0
+  return (fields: readonly string[]) => {
+    const normalized: string[] = []
+    let score = 0
+    for (const term of terms) {
+      let matched = false
+      for (let index = 0; index < fields.length; index++) {
+        const value = normalized[index] ??= normalizedText(fields[index])
+        if (!value.includes(term)) continue
+        score += (fields.length - index) * 10 + (value === term ? 7 : value.startsWith(term) ? 4 : 1)
+        matched = true
+        break
+      }
+      if (!matched) return -1
+    }
+    return score
   }
-  return score
+}
+
+export function workSearchScore(query: string, fields: readonly string[]) {
+  return prepareWorkSearch(query)(fields)
 }
 
 function searchSnippet(value: string, query: string) {
   const compact = value.replace(/\s+/g, ' ').trim()
-  const term = normalizedText(query).trim().split(/\s+/).find((entry) => normalizedText(compact).includes(entry))
-  const start = term ? Math.max(0, normalizedText(compact).indexOf(term) - 22) : 0
+  const normalized = normalizedText(compact)
+  const term = normalizedText(query).trim().split(/\s+/).find((entry) => normalized.includes(entry))
+  const start = term ? Math.max(0, normalized.indexOf(term) - 22) : 0
   return (start ? '…' : '') + compact.slice(start, start + 100) + (compact.length > start + 100 ? '…' : '')
 }
 
 export function searchWorkItems(items: readonly WorkItem[], prefix: string, query: string, options: {
-  projects?: readonly LocalProject[]; names?: ReadonlyMap<string, string>; limit?: number
+  projects?: readonly LocalProject[]; names?: ReadonlyMap<string, string>; limit?: number; recentIds?: readonly string[]
 } = {}) {
   const projects = new Map(options.projects?.map((project) => [project.id, project.name]))
-  return items.map((item) => {
+  const rank = new Map(options.recentIds?.map((id, index) => [id, index]))
+  const hasQuery = Boolean(query.trim())
+  const search = prepareWorkSearch(query)
+  return items.flatMap((item) => {
     const label = `${prefix}-${item.number}`
     const project = projects.get(item.projectId || '') || ''
     const assignee = options.names?.get(item.assignee?.id || '') || ''
-    const score = workSearchScore(query, [label, item.title, project, item.labels.join(' '), assignee, item.description, item.summary || ''])
-    const snippet = searchSnippet([item.description, item.summary].filter(Boolean).join(' '), query)
-    return { item, label, snippet, score, project }
-  }).filter(({ score }) => score >= 0)
-    .sort((a, b) => b.score - a.score || b.item.updatedAt - a.item.updatedAt || b.item.number - a.item.number)
+    const score = hasQuery ? search([label, item.title, project, item.labels.join(' '), assignee, item.description, item.summary || '']) : 0
+    return score >= 0 ? [{ item, label, score, project }] : []
+  }).sort((a, b) => (rank.get(a.item.id) ?? 99) - (rank.get(b.item.id) ?? 99) ||
+      b.score - a.score || b.item.updatedAt - a.item.updatedAt || b.item.number - a.item.number)
     .slice(0, options.limit)
+    .map(match => ({ ...match, snippet: searchSnippet([match.item.description, match.item.summary].filter(Boolean).join(' '), query) }))
 }
 
 export function workBoardLane(item: WorkItem, blocked?: boolean): WorkStatus {

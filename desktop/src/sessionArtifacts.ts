@@ -4,6 +4,7 @@ import { unified } from 'unified'
 import { artifactFileName, artifactKind, isAbsoluteArtifactPath, isFileReference, isInlineArtifactReference, isInlineImageData, localReferencePath } from './artifactPaths'
 import { pocket } from './desktop'
 import type { ArtifactSource } from './desktop'
+import { createArtifactHistoryScanner } from './artifactHistoryScanner'
 
 interface ArtifactMessage {
   role: string
@@ -29,7 +30,10 @@ type MarkdownNode = {
 }
 
 const parser = unified().use(remarkParse)
-const historyScans = new Map<string, { users: number; stopped: boolean }>()
+const referenceCache = new Map<string, ReturnType<typeof parseReferences>>()
+const referenceCacheLimit = 2_000_000
+let referenceCacheChars = 0
+const emptyReferences = { links: [] as string[], displayed: [] as string[] }
 
 export function artifactKey({ path, cwd, host, cacheHost, id }: ArtifactSource) {
   if (isInlineImageData(path)) return path
@@ -58,7 +62,7 @@ export function createArtifactSource(reference: string, scope: ArtifactScope): A
   return { ...scope, path: file, kind }
 }
 
-function referencesIn(text: string) {
+function parseReferences(text: string) {
   const links: string[] = []
   const displayed: string[] = []
   const definitions = new Map<string, string>()
@@ -79,6 +83,28 @@ function referencesIn(text: string) {
   return { links, displayed }
 }
 
+function referencesIn(text: string) {
+  // All supported explicit references use a Markdown link, autolink or code span.
+  if (!/[`[<]/.test(text)) return emptyReferences
+  const parsed = referenceCache.get(text)
+  if (parsed) {
+    referenceCache.delete(text)
+    referenceCache.set(text, parsed)
+    return parsed
+  }
+  const result = parseReferences(text)
+  if (text.length <= 64_000) {
+    referenceCache.set(text, result)
+    referenceCacheChars += text.length
+    while (referenceCache.size > 1000 || referenceCacheChars > referenceCacheLimit) {
+      const oldest = referenceCache.keys().next().value!
+      referenceCache.delete(oldest)
+      referenceCacheChars -= oldest.length
+    }
+  }
+  return result
+}
+
 function messageReferences(message: ArtifactMessage) {
   const images = (message.images ?? []).map(({ source }) => source)
   if (!message.text || message.role === 'activity' && message.kind !== 'plan') return { links: images, displayed: [] }
@@ -97,53 +123,36 @@ export async function prefetchArtifacts(sources: ArtifactSource[], shouldContinu
   const unique = new Map(sources.filter((source) => !isInlineImageData(source.path) && !['audio', 'video', 'binary'].includes(source.kind))
     .map((source) => [artifactKey(source), source]))
   const files = [...unique.values()]
+  let ready = true
   for (let at = 0; at < files.length && shouldContinue(); at += 50) {
-    await pocket.prefetchArtifacts(files.slice(at, at + 50)).catch(() => {})
+    const result = await pocket.prefetchArtifacts(files.slice(at, at + 50)).catch(() => undefined)
+    if (!result || result.failed) ready = false
   }
+  return ready && shouldContinue()
 }
 
-function scanEarlierArtifacts(scope: ArtifactScope & { id: string }, firstCursor: string) {
-  const key = JSON.stringify([scope.host || '', scope.cacheHost, scope.id, firstCursor])
-  let state = historyScans.get(key)
-  if (!state) {
-    const scan = { users: 0, stopped: false }
-    state = scan
-    historyScans.set(key, scan)
-    void (async () => {
-      const seenCursors = new Set<string>()
-      const seenFiles = new Set<string>()
-      let cursor: string | null | undefined = firstCursor
-      while (!scan.stopped && cursor && !seenCursors.has(cursor)) {
-        seenCursors.add(cursor)
-        const page = await pocket.readThread({ id: scope.id, host: scope.host ?? undefined, cursor, limit: 70 })
-        if (scan.stopped || page.thread.id !== scope.id) return
-        const pageScope = { ...scope, cwd: page.thread.cwd || scope.cwd }
-        const pending: ArtifactSource[] = []
-        for (const message of page.messages) {
-          for (const reference of messageReferences(message).links) {
-            if (isInlineImageData(reference)) continue
-            const source = createArtifactSource(reference, { ...pageScope, cwd: message.cwd || pageScope.cwd })
-            if (!source) continue
-            const fileKey = artifactKey(source)
-            if (seenFiles.has(fileKey)) continue
-            seenFiles.add(fileKey)
-            pending.push(source)
-          }
-        }
-        await prefetchArtifacts(pending, () => !scan.stopped)
-        cursor = page.nextCursor
+const historyScanner = createArtifactHistoryScanner(async (scope, cursor, shouldContinue, cachedFiles) => {
+  const page = await pocket.readThread({ id: scope.id, host: scope.host ?? undefined, cursor, limit: 70 })
+  if (!shouldContinue() || page.thread.id !== scope.id) return
+  const cwd = page.thread.cwd || scope.cwd
+  const pending = new Map<string, ArtifactSource>()
+  for (const message of page.messages) {
+    const messageScope = { ...scope, cwd: message.cwd || cwd }
+    for (const reference of messageReferences(message).links) {
+      if (isInlineImageData(reference)) continue
+      const source = createArtifactSource(reference, messageScope)
+      if (source) {
+        const key = artifactKey(source)
+        if (!cachedFiles.has(key)) pending.set(key, source)
       }
-    })().catch(() => {})
+    }
   }
-  state.users++
-  const scan = state
-  return () => {
-    scan.users--
-    if (scan.users) return
-    scan.stopped = true
-    historyScans.delete(key)
-  }
-}
+  const ready = await prefetchArtifacts([...pending.values()], shouldContinue)
+  if (ready) for (const key of pending.keys()) cachedFiles.add(key)
+  return { ids: page.messages.map(message => message.id), nextCursor: page.nextCursor, ready }
+})
+
+export const invalidateArtifactPrefetch = historyScanner.clear
 
 export function useSessionArtifacts({ messages, cwd, host, cacheHost, id, olderCursor }: ArtifactScope & {
   messages: readonly ArtifactMessage[]; olderCursor?: string
@@ -182,7 +191,7 @@ export function useSessionArtifacts({ messages, cwd, host, cacheHost, id, olderC
 
   useEffect(() => {
     if (!id || !olderCursor || !pocket.prefetchArtifacts || host === 'pocket-demo') return
-    return scanEarlierArtifacts({ id, cwd, host, cacheHost }, olderCursor)
+    return historyScanner.start({ id, cwd, host, cacheHost }, olderCursor)
   }, [id, olderCursor, cwd, host, cacheHost])
 
   function attachedImages<T extends { source: string }>(message: Omit<ArtifactMessage, 'images'> & { images?: T[] }) {

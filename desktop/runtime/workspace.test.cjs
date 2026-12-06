@@ -11,9 +11,17 @@ const { draftWorkflowFromChat, readSuggestedWorkflow, workflowDraftSchema } = re
 
 test('host task defaults survive connection edits and can be cleared independently', async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'pocket-host-defaults-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const opened = [];
+  t.after(async () => {
+    for (const workspace of opened) workspace.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  });
   const filename = path.join(directory, 'workspace.json');
-  const open = () => createWorkspace({ directory, filename, events: () => {} });
+  const open = () => {
+    const workspace = createWorkspace({ directory, filename, events: () => {} });
+    opened.push(workspace);
+    return workspace;
+  };
   const workspace = open();
   const connection = { id: 'ssh', name: 'Remote host', alias: 'remote', cwd: '/srv/project',
     maxConcurrent: 2, serializeDirectory: true };

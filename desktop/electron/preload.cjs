@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 const requests = {
   loadWorkspace: 'workspace:load',
@@ -90,6 +90,12 @@ const requests = {
   releaseReportFrame: 'artifact:release-frame',
   prepareArtifact: 'artifact:prepare',
   openArtifactExternally: 'artifact:open-external',
+  openArtifactWith: 'artifact:open-with',
+  refreshArtifact: 'artifact:refresh',
+  artifactInfo: 'artifact:info',
+  artifactPdfLocation: 'artifact:pdf-location',
+  chooseArtifactComparison: 'artifact:choose-comparison',
+  citeArtifact: 'artifact:citation',
   revealArtifact: 'artifact:reveal',
   copyArtifactPath: 'artifact:copy-path',
   saveArtifactAs: 'artifact:save-as',
@@ -143,6 +149,10 @@ function listen(channel, listener) {
 }
 
 contextBridge.exposeInMainWorld('pocket', {
+  openDroppedArtifactFiles: (files) => {
+    const paths = [...files].map((file) => webUtils.getPathForFile(file)).filter(Boolean)
+    return ipcRenderer.invoke('image-window:drop', paths)
+  },
   ...Object.fromEntries(Object.entries(requests).map(([name, channel]) => [
     name,
     (value) => ipcRenderer.invoke(channel, value),
@@ -150,6 +160,7 @@ contextBridge.exposeInMainWorld('pocket', {
   onWindowChanged: (listener) => listen('window:changed', listener),
   onWindowAction: (listener) => listen('window:action', listener),
   onImageWindowRequest: (listener) => listen('image-window:request', listener),
+  onArtifactCitation: (listener) => listen('artifact:citation', listener),
   onImageWindowReleased: (listener) => listen('image-window:released', listener),
   onDownload:(listener) => listen('download:event', listener),
   onDictation: (listener) => listen('voice:event', listener),

@@ -161,12 +161,15 @@ function createArtifactStore({ root, staging, codex }) {
     const record = entry(args);
     if ([...clearing].some((scope) => scopeIncludes(scope, record))) throw new Error('正在清理此会话的附件缓存，请稍后再试。');
     const existing = pending.get(record.filename);
-    if (existing) return existing.task;
-    const transfer = { ...record, transferId: randomUUID(), cancelled: false };
+    if (existing) {
+      if (args.refresh && !existing.refresh) return existing.task.catch(() => {}).then(() => acquire(args));
+      return existing.task;
+    }
+    const transfer = { ...record, transferId: randomUUID(), cancelled: false, refresh: args.refresh === true };
     const task = (async () => {
       const cached = await regularFile(record.filename);
       if (transfer.cancelled) throw new Error('本次附件缓存已取消。');
-      if (cached) return { ...record, size: cached.size };
+      if (cached && !transfer.refresh) return { ...record, size: cached.size };
 
       const source = record.sourceHost ? record.source : await resolveArtifactSource(record.source);
       await fs.mkdir(path.dirname(record.filename), { recursive: true, mode: 0o700 });
@@ -179,6 +182,7 @@ function createArtifactStore({ root, staging, codex }) {
       if (!saved || transfer.cancelled) throw new Error('本次附件缓存已取消。');
       const info = await regularFile(record.filename);
       if (!info) throw new Error('附件未完整保存。');
+      if (cached) invalidate(record);
       return { ...record, size: info.size };
     })().finally(() => pending.delete(record.filename));
     pending.set(record.filename, Object.assign(transfer, { task }));
@@ -200,6 +204,45 @@ function createArtifactStore({ root, staging, codex }) {
     if (!thumbnail) return;
     thumbnailBytes -= thumbnail.data.length;
     thumbnails.delete(key);
+  }
+
+  function invalidate(record) {
+    const token = fileTokens.get(record.filename);
+    if (!token) return;
+    fileTokens.delete(record.filename);
+    tokens.delete(token);
+    for (const key of thumbnails.keys()) {
+      if (key.startsWith(token + ':')) removeThumbnail(key);
+    }
+  }
+
+  async function cachedRecord(args) {
+    const record = entry(args);
+    const cached = await regularFile(record.filename);
+    if (cached) return { ...record, size: cached.size, cachedAt: cached.mtimeMs };
+  }
+
+  async function info(args) {
+    const record = entry(args);
+    const cached = await regularFile(record.filename);
+    let original;
+    let deadline;
+    try {
+      if (record.sourceHost) {
+        const metadata = codex.fileInfo({ path: record.source, host: record.sourceHost, cwd: record.cwd, referencedFile: true });
+        const wait = new Promise((resolve) => { deadline = setTimeout(resolve, cached ? 1200 : 5400); });
+        original = await Promise.race([metadata, wait]);
+      } else {
+        original = await fs.stat(await resolveArtifactSource(record.source));
+      }
+    } catch { /* Let the info panel display any available cached data. */ }
+    finally { clearTimeout(deadline); }
+    return {
+      name: record.name, path: record.source, host: record.sourceHost, mime: record.mime,
+      size: cached?.size ?? original?.size, modifiedAt: original?.modifiedAt ?? original?.mtimeMs,
+      cachedAt: cached?.mtimeMs,
+      cacheState: !record.sourceHost && original ? 'local' : cached ? 'cached' : original ? 'remote' : 'unavailable',
+    };
   }
 
   async function imageUrl(record, variant, create) {
@@ -234,7 +277,11 @@ function createArtifactStore({ root, staging, codex }) {
   async function prepare(args) {
     const reference = entry(args);
     if (reference.mime === 'application/octet-stream') {
-      const cached = await regularFile(reference.filename);
+      const cached = !args.refresh && await regularFile(reference.filename);
+      if (args.refresh && await regularFile(reference.filename)) {
+        const record = await acquire(args);
+        return { name: record.name, path: record.source, mime: record.mime, size: record.size };
+      }
       const metadata = cached || (reference.sourceHost
         ? await codex.fileInfo({ path: reference.source, host: reference.sourceHost, cwd: reference.cwd, referencedFile: true })
         : await fs.stat(await resolveArtifactSource(reference.source)));
@@ -312,6 +359,7 @@ function createArtifactStore({ root, staging, codex }) {
       'Content-Length': String(range ? range.end - range.start + 1 : size),
       'Cache-Control': 'no-store',
     };
+    if (thumbnail || record.mime.startsWith('image/')) headers['Access-Control-Allow-Origin'] = 'null';
     if (range) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + size;
     let body = null;
     if (request.method !== 'HEAD' && size) {
@@ -342,13 +390,9 @@ function createArtifactStore({ root, staging, codex }) {
         finishing.push(transfer.task);
       }
       await Promise.allSettled(finishing);
-      for (const [token, record] of tokens.entries()) {
+      for (const record of tokens.values()) {
         if (!scopeIncludes(scope, record)) continue;
-        tokens.delete(token);
-        fileTokens.delete(record.filename);
-        for (const key of thumbnails.keys()) {
-          if (key.startsWith(token + ':')) removeThumbnail(key);
-        }
+        invalidate(record);
       }
       for (const [directory, record] of downloaders) {
         if (scopeIncludes(scope, record)) downloaders.delete(directory);
@@ -368,7 +412,7 @@ function createArtifactStore({ root, staging, codex }) {
     for (const { engine } of downloaders.values()) engine.shutdown();
   }
 
-  return { acquire, clear, imageUrl, prefetch, prepare, serve, shutdown, stats };
+  return { acquire, cachedRecord, clear, imageUrl, info, prefetch, prepare, serve, shutdown, stats };
 }
 
 function referenceFlags(source) {

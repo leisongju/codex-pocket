@@ -26,6 +26,9 @@ const { shareMobileBoard } = require('./mobile-board.cjs')
 const { createTaskWorktree } = require('./task-worktree.cjs')
 const { createImageWindows } = require('./image-windows.cjs')
 const { createImagePreview } = require('./image-preview.cjs')
+const { createViewerLibrary } = require('./viewer-library.cjs')
+const { createViewerActions } = require('./viewer-actions.cjs')
+const { readArtifactPdfLocation } = require('./artifact-pdf.cjs')
 const { createDemoRuntime, demoHost } = require('../runtime/demo.cjs')
 const { createCodexRuntime } = require('../runtime/codex.cjs')
 const { listSshHosts } = require('../runtime/ssh-config.cjs')
@@ -37,7 +40,7 @@ const windowsIcon = path.join(__dirname, 'windows-icon.png')
 if (onWindows) app.setAppUserModelId('ai.codexpocket.desktop')
 protocol.registerSchemesAsPrivileged([{
   scheme: artifactScheme,
-  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
 }])
 if (process.env.CODEX_POCKET_DESKTOP_DATA) {
   app.setPath('userData', path.resolve(process.env.CODEX_POCKET_DESKTOP_DATA))
@@ -79,6 +82,8 @@ let cache
 let downloads
 let artifacts
 let imageWindows
+let viewerActions
+let viewerLibrary
 let team
 let knowledge
 let work
@@ -477,6 +482,7 @@ async function localArtifact(options) {
 
 async function openArtifactExternally(options) {
   const record = await localArtifact(options)
+  if (await viewerActions.openRemembered(record)) return true
   if (record.mime === 'text/plain') {
     if (onWindows) {
       await launchExternalApp(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'notepad.exe'), record.filename)
@@ -513,13 +519,13 @@ async function revealArtifact(options) {
 }
 
 async function prepareArtifact(options) {
-  const args = artifactArgs(options)
+  const args = { ...artifactArgs(options), refresh: options?.refresh === true }
   const result = await artifacts.prepare(args)
   const quickLookTypes = /\.(?:tiff?|hei[cf]|docx?|xlsx?|pptx?|pages|numbers|key|psd|rtf)$/i
   if (process.platform !== 'darwin' || result.mime !== 'application/octet-stream' ||
       !quickLookTypes.test(result.name) || result.size > 32 * 1024 * 1024) return result
   try {
-    const cached = await artifacts.acquire(args)
+    const cached = await artifacts.acquire({ ...args, refresh: false })
     const thumbnail = await artifacts.imageUrl(cached, 'quick-look-1600', async () => {
       const image = await nativeImage.createThumbnailFromPath(cached.filename, { width: 1600, height: 1600 })
       return { data: image.toJPEG(85), mime: 'image/jpeg' }
@@ -527,6 +533,34 @@ async function prepareArtifact(options) {
     if (new URL(thumbnail).searchParams.has('preview')) return { ...result, thumbnail }
   } catch { /* Keep file details available when Quick Look cannot render the format. */ }
   return result
+}
+
+async function refreshArtifact(source) {
+  await artifacts.acquire({ ...artifactArgs(source), refresh: true })
+}
+
+async function chooseViewerFiles(window, single = false) {
+  const selection = await dialog.showOpenDialog(window, {
+    title: single ? '选择要比较的文件' : '打开文件预览',
+    properties: single ? ['openFile'] : ['openFile', 'multiSelections'],
+  })
+  return selection.canceled ? [] : selection.filePaths
+}
+
+async function viewerThumbnail(source) {
+  const args = artifactArgs(source)
+  const cached = await artifacts.cachedRecord(args)
+  if (cached) {
+    const thumb = await artifacts.imageUrl(cached, 'gallery-150', async () => {
+      const image = await nativeImage.createThumbnailFromPath(cached.filename, { width: 150, height: 100 })
+      return { mime: 'image/jpeg', data: image.toJPEG(80) }
+    })
+    return new URL(thumb).searchParams.has('preview') ? thumb : undefined
+  }
+  if (args.host || process.platform !== 'darwin') return
+  const filename = await resolveArtifactSource(resolveReference(args.path, args.cwd))
+  const image = await nativeImage.createThumbnailFromPath(filename, { width: 150, height: 100 })
+  if (!image.isEmpty()) return 'data:image/jpeg;base64,' + image.toJPEG(75).toString('base64')
 }
 
 function copyArtifactPath(options) {
@@ -671,6 +705,7 @@ function registerHandlers() {
     'window:close': (_options, record) => { record.window.close() },
     'image-window:open': imageWindows.open,
     'image-window:source': imageWindows.provideSource,
+    'image-window:drop': (paths, record) => imageWindows.openLocalFiles(paths, record),
     'workspace:load': workspace.load,
     'team:load': () => publicTeamSnapshot(team.load()),
     'team:save': (options) => {
@@ -759,6 +794,12 @@ function registerHandlers() {
     'artifact:release-frame': releaseReportFrame,
     'artifact:prepare': prepareArtifact,
     'artifact:open-external': openArtifactExternally,
+    'artifact:open-with': (source, record) => viewerActions.openWith(source, record.window),
+    'artifact:refresh': refreshArtifact,
+    'artifact:info': (source) => artifacts.info(artifactArgs(source)),
+    'artifact:pdf-location': (url, record) => readArtifactPdfLocation(record.window.webContents, url),
+    'artifact:citation': ({ source, citation }, record) => viewerActions.cite(source, citation, record),
+    'artifact:choose-comparison': async (_source, record) => (await viewerLibrary.localSources(await chooseViewerFiles(record.window, true)))[0] || null,
     'artifact:reveal': revealArtifact,
     'artifact:copy-path': copyArtifactPath,
     'artifact:save-as': (options, record) => saveArtifactAs(options, record.window),
@@ -910,6 +951,25 @@ function installMenu() {
     ] },
     { label: '文件', submenu: [
       menuAction('新建窗口', 'CommandOrControl+N', 'new-window'),
+      { label: '打开文件预览…', accelerator: 'CommandOrControl+O', click: (_item, window) => {
+        const record = windows.get(window?.id) || activeWindow()
+        if (record) void imageWindows.chooseFiles(record, window || record.window).catch(error => dialog.showErrorBox('无法打开文件', error.message))
+      } },
+      { label: '最近打开的文件…', click: (_item, window) => {
+        const record = windows.get(window?.id) || activeWindow()
+        if (!record) return
+        const recent = viewerLibrary.listRecent().slice(0, 12)
+        const items = recent.map(({ source, context }) => ({
+          label: path.basename(source.path),
+          sublabel: [source.host || '本机', context?.chatTitle || source.cwd].filter(Boolean).join(' · '),
+          click: () => {
+            const sources = recent.map(entry => entry.source)
+            void imageWindows.open({ galleryId: randomUUID(), count: sources.length, index: sources.indexOf(source), source,
+              independent: true, context }, record, sources).catch(error => dialog.showErrorBox('无法打开文件', error.message))
+          },
+        }))
+        Menu.buildFromTemplate(items.length ? items : [{ label: '暂无最近打开的文件', enabled: false }]).popup({ window: window || record.window })
+      } },
       menuAction('关闭标签页', 'CommandOrControl+W', 'close-tab'),
       { label: '关闭窗口', accelerator: process.platform === 'darwin' ? 'Command+Shift+W' : 'Alt+F4',
         click: (_item, window) => {
@@ -1048,17 +1108,38 @@ if (!app.requestSingleInstanceLock()) {
       staging: path.join(app.getPath('userData'), 'artifact-staging'),
     })
     const preview = createImagePreview({ artifacts, nativeImage })
+    viewerLibrary = createViewerLibrary({ recentPath: path.join(app.getPath('userData'), 'recent-artifacts.json') })
+    viewerActions = createViewerActions({
+      dialog, nativeImage, clipboard, openFile: openArtifactExternally, localArtifact,
+      settingsFile: path.join(app.getPath('userData'), 'artifact-open-apps.json'),
+      hosts: () => workspace.load().hosts,
+      sendCitation: (owner, payload) => {
+        if (!owner || owner.window.isDestroyed()) return
+        if (owner.window.isMinimized()) owner.window.restore()
+        owner.window.show()
+        owner.window.focus()
+        send(owner, 'artifact:citation', payload)
+      },
+    })
     imageWindows = createImageWindows({
       BrowserWindow, ipcMain, screen,
       getTheme: () => effectiveTheme(windowSettings.read().theme),
       sendOwner: send,
-      preview: { prepare: (source, size) => preview.prepare(artifactArgs(source), size) },
+      preview: { prepare: (source, size) => preview.prepare(artifactArgs(source), size), thumbnail: viewerThumbnail },
+      library: viewerLibrary,
       documents: {
         prepare: prepareArtifact,
         prefetch: (sources) => artifacts.prefetch(sources.map(artifactArgs)),
         stageReportFrame, releaseReportFrame,
       },
-      actions: { open: openArtifactExternally, reveal: revealArtifact, copyPath: copyArtifactPath, saveAs: saveArtifactAs,
+      actions: { ...viewerActions, open: openArtifactExternally, reveal: revealArtifact, copyPath: copyArtifactPath, saveAs: saveArtifactAs,
+        choose: chooseViewerFiles, refresh: refreshArtifact, info: (source) => artifacts.info(artifactArgs(source)),
+        pdfLocation: readArtifactPdfLocation,
+        dragFile: async (source) => {
+          if (source.path.startsWith('data:')) return
+          const { filename } = await localArtifact(source)
+          return { file: filename, icon: await app.getFileIcon(filename, { size: 'normal' }) }
+        },
         copyText: (value) => { if (typeof value === 'string' && value.length < 8 * 1024 * 1024) clipboard.writeText(value) },
         openLink: openWebLink },
       viewerSettingsPath: path.join(app.getPath('userData'), 'viewer-settings.json'),

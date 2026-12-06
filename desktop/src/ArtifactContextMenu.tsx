@@ -91,6 +91,7 @@ function ArtifactContextMenu({ target, close, open, allowSplit, onError, onSaved
     {open && input('独立窗口打开', SquareArrowOutUpRight, () => open(source, { independent: true, anchor }))}
     {open && allowSplit && source.kind !== 'image' && input('在应用内预览', PanelRightOpen, () => open(source, {}))}
     {hasFilePath && input('外部应用打开', ExternalLink, () => pocket.openArtifactExternally(source))}
+    {hasFilePath && navigator.platform.startsWith('Mac') && input('选择打开方式…', ExternalLink, () => pocket.openArtifactWith(source))}
     {hasFilePath && <>
       <hr />
       {input('复制文件路径', Copy, async () => { await pocket.copyArtifactPath(source); onCopied?.() })}

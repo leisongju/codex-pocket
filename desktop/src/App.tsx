@@ -19,6 +19,7 @@ import { Appearance } from './Appearance'
 import { EditorWorkspace, useEditorWorkspace } from './EditorWorkspace'
 import { DocumentPane } from './DocumentPane'
 import { useImageWindows } from './ImageWindows'
+import { WorkspaceFileDrop } from './WorkspaceFileDrop'
 import { useResizableSidebar } from './ResizableSidebar'
 import { artifactKey, artifactName, createArtifactSource } from './sessionArtifacts'
 import { copyWorkflowFromTemplate, draftWorkflowFromChat } from './workflow'
@@ -43,8 +44,8 @@ const unreadKey = 'pocket.chat.unread'
 
 type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'knowledge' | 'workspace' | 'hosts' | 'settings'
 type SessionSelection = { id: string; directory: string; title?: string }
-type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; evidence?: ChatEvidence; restore?: boolean; agentId?: string; continueWorkId?: string; previousThreadId?: string; externalDraft?: { id: string; text: string } }
-type DocumentTab = { pinned?: boolean; id: string; title: string; kind: 'document'; source: ArtifactSource; trail?: ArtifactSource[]; trailIndex?: number }
+type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; evidence?: ChatEvidence; restore?: boolean; agentId?: string; continueWorkId?: string; previousThreadId?: string; externalDraft?: { id: string; text: string; image?: string } }
+type DocumentTab = { pinned?: boolean; id: string; title: string; kind: 'document'; source: ArtifactSource; gallery?: ArtifactSource[]; trail?: ArtifactSource[]; trailIndex?: number }
 type WorkspaceTab = ChatTab | DocumentTab
 type AppLocation = { view: View; workspaceId: string; work?: WorkHubLocation; knowledgeProject?: string;
   flow?: { id?: string; taskId?: string; runId?: string };
@@ -621,6 +622,11 @@ export default function App() {
     })),
   ], [paletteProjects, work?.items, workspaceId, scope?.taskPrefix])
 
+  useEffect(() => {
+    if (!workspace || !windowContext) return
+    return pocket.onArtifactCitation(({ text, target, image }) => draftInChat(text, target, image))
+  })
+
   if (!workspace || !windowContext) return <div className="initial-view"><Logo /><strong>Codex Pocket</strong><span>{fatal || '正在打开工作台…'}</span></div>
 
   const workspaceFlows = workspace.workflows.filter((item) => (item.workspaceId || 'personal') === workspaceId)
@@ -847,7 +853,7 @@ export default function App() {
     setView('sessions')
   }
 
-  function draftInChat(text: string, target?: { id?: string; hostId?: string; directory?: string }) {
+  function draftInChat(text: string, target?: { id?: string; hostId?: string; directory?: string }, image?: string) {
     if (target?.hostId && !workspace?.hosts.some(entry => entry.id === target.hostId)) {
       notify('此会话的执行环境已移除。')
       return
@@ -862,7 +868,7 @@ export default function App() {
       return entry.id === group.activeTabId && (!target?.hostId || tabHost === target.hostId) &&
         (!target?.directory || !!directory && projectDirectory(directory) === projectDirectory(target.directory))
     })
-    const externalDraft = { id: crypto.randomUUID(), text }
+    const externalDraft = { id: crypto.randomUUID(), text, image }
     if (tab && group) {
       editor.updateTab(tab.id, { externalDraft }, group.id)
       editor.activateTab(group.id, tab.id)
@@ -954,11 +960,15 @@ export default function App() {
   function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions, groupId = editor.activeGroupId) {
     if (source.kind !== 'image' && !options?.independent) {
       const existing = editor.groups.find((group) => group.tabs.some((tab) => tab.kind === 'document'))
-      editor.openTab({ id: 'artifact:' + artifactKey(source), title: artifactName(source), kind: 'document', source },
+      editor.openTab({ id: 'artifact:' + artifactKey(source), title: artifactName(source), kind: 'document', source, gallery: options?.collection || gallery },
         existing ? { groupId: existing.id } : { groupId, split: 'right' })
       return
     }
-    openViewer(source, gallery.filter(entry => (entry.kind === 'image') === (source.kind === 'image')), options)
+    const chat = editor.groups.find(group => group.id === groupId)?.tabs
+      .find((tab) => tab.kind === 'chat' && !!source.id && source.id === tab.threadId)
+    openViewer(source, gallery.filter(entry => (entry.kind === 'image') === (source.kind === 'image')), {
+      ...options, context: { workspaceId, workspaceName: scope?.name, chatTitle: chat?.title, ...options?.context },
+    })
   }
 
   const visibleChats = editor.groups.flatMap((group) => group.tabs
@@ -1018,6 +1028,7 @@ export default function App() {
           <span>{host.id === demoHost.id ? host.name : host.alias ? host.name : '本机'}</span><ChevronDown size={13} />
         </button>
       </div>
+      <WorkspaceFileDrop notify={notify} />
     </header>
     <div className="app-body">
       <aside className="rail" aria-label="主导航">
@@ -1159,7 +1170,9 @@ export default function App() {
                   const source = trail[next]
                   if (source) editor.updateTab(tab.id, { source, title: artifactName(source), trailIndex: next }, groupId)
                 }
-                return <DocumentPane key={artifactKey(tab.source)} source={tab.source} onClose={() => editor.closeTab(tab.id, groupId)}
+                return <DocumentPane key={artifactKey(tab.source)} source={tab.source} gallery={tab.gallery} active={active && groupActive}
+                  onClose={() => editor.closeTab(tab.id, groupId)}
+                  onCite={(source, citation) => pocket.citeArtifact({ source, citation })}
                   onBack={index > 0 ? () => navigateDocument(index - 1) : undefined}
                   onForward={index < trail.length - 1 ? () => navigateDocument(index + 1) : undefined}
                   onOpenArtifact={(source, gallery, options) => {

@@ -165,5 +165,5 @@ export function useSessionArtifacts({ messages, cwd, host, cacheHost, id, olderC
     return scanEarlierArtifacts({ id, cwd, host, cacheHost }, olderCursor)
   }, [id, olderCursor, cwd, host, cacheHost])
 
-  return { sourceFor, gallery, documents }
+  return { sourceFor, gallery, documents, collection: sources }
 }

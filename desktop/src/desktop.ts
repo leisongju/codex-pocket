@@ -167,12 +167,37 @@ export type ArtifactKind = 'markdown' | 'html' | 'pdf' | 'image' | 'text' | 'aud
 export interface ArtifactOpenOptions {
   independent?: boolean
   anchor?: { x: number; y: number }
+  context?: { workspaceId?: string; workspaceName?: string; chatTitle?: string }
+  collection?: ArtifactSource[]
 }
 
 export interface ArtifactSource extends FileArgs {
   kind: ArtifactKind
   cacheHost: string
   id?: string
+}
+
+export interface ArtifactCitation {
+  kind?: 'image'
+  page?: number
+  heading?: string
+  line?: number
+  text?: string
+  region?: { x: number; y: number; width: number; height: number }
+}
+
+export interface ArtifactInfo {
+  name: string
+  path: string
+  mime: string
+  host?: string
+  size?: number
+  modifiedAt?: number
+  cachedAt?: number
+  cacheState: 'local' | 'cached' | 'remote' | 'unavailable'
+  width?: number
+  height?: number
+  pages?: number
 }
 
 export interface ImageWindowRequest {
@@ -572,7 +597,8 @@ export interface PocketAPI {
   getWindowContext(): Promise<WindowContext>
   newWindow(launch?: WindowLaunch): Promise<WindowContext>
   closeWindow(): Promise<void>
-  openImageWindow(args: ArtifactOpenOptions & { galleryId: string; count: number; index: number; source: ArtifactSource }): Promise<void>
+  openImageWindow(args: ArtifactOpenOptions & { galleryId: string; count: number; index: number; source: ArtifactSource; sources?: (ArtifactSource | null)[] }): Promise<void>
+  openDroppedArtifactFiles(files: File[]): Promise<void>
   provideImageWindowSource(args: Omit<ImageWindowRequest, 'index'> & { source?: ArtifactSource }): Promise<void>
   onImageWindowRequest(listener: (request: ImageWindowRequest) => void): () => void
   onImageWindowReleased(listener: (galleryId: string) => void): () => void
@@ -599,9 +625,16 @@ export interface PocketAPI {
   previewFile(args: FileArgs): Promise<FilePreview>
   releaseReportFrame(url: string): Promise<void>
   stageReportFrame(markup: string): Promise<string>
-  prepareArtifact(args: ArtifactSource): Promise<ArtifactPreview>
+  prepareArtifact(args: ArtifactSource & { refresh?: boolean }): Promise<ArtifactPreview>
+  refreshArtifact(args: ArtifactSource): Promise<void>
+  artifactInfo(args: ArtifactSource): Promise<ArtifactInfo>
+  artifactPdfLocation(url: string): Promise<{ page: number; pages: number } | null>
+  chooseArtifactComparison(source: ArtifactSource): Promise<ArtifactSource | null>
+  citeArtifact(args: { source: ArtifactSource; citation: ArtifactCitation }): Promise<void>
+  onArtifactCitation(listener: (payload: { text: string; target: { id?: string; hostId?: string; directory?: string }; image?: string }) => void): () => void
   prefetchArtifacts(args: ArtifactSource[]): Promise<{ ready: number; failed: number }>
   openArtifactExternally(args: ArtifactSource): Promise<boolean>
+  openArtifactWith(args: ArtifactSource): Promise<boolean>
   revealArtifact(args: ArtifactSource): Promise<boolean>
   copyArtifactPath(args: ArtifactSource): Promise<void>
   saveArtifactAs(args: ArtifactSource): Promise<boolean>

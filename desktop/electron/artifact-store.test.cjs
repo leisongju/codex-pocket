@@ -183,3 +183,37 @@ test('unknown remote attachments open with metadata and share a cached copy for 
   assert.equal((await store.acquire(args)).filename, cached.filename);
   assert.equal(transfers, 1);
 });
+
+test('a refresh replaces cached bytes atomically and keeps the last copy when the source is offline', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-artifact-refresh-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const args = { cacheHost: 'remote', host: 'fixture', cwd: '/report', path: 'current.pdf' };
+  let content = Buffer.from('%PDF-1.4 old');
+  let modifiedAt = 1;
+  let online = true;
+  const codex = {
+    async fileInfo(options) {
+      if (!online) throw new Error('SSH unavailable');
+      return { path: options.path, size: content.length, modifiedAt, fileIdentity: String(modifiedAt) };
+    },
+    async streamFile({ offset }) {
+      const stream = Readable.from([content.subarray(offset)]);
+      return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+    },
+  };
+  const store = createArtifactStore({ root: path.join(directory, 'cache'), staging: path.join(directory, 'partial'), codex });
+  context.after(() => store.shutdown());
+  const old = await store.prepare(args);
+  content = Buffer.from('%PDF-1.4 new');
+  modifiedAt++;
+  const updated = await store.prepare({ ...args, refresh: true });
+  assert.notEqual(updated.url, old.url);
+  assert.equal((await store.serve(new Request(old.url))).status, 404);
+  assert.equal(await (await store.serve(new Request(updated.url))).text(), '%PDF-1.4 new');
+  online = false;
+  await assert.rejects(store.prepare({ ...args, refresh: true }), /SSH unavailable/);
+  const offline = await store.prepare(args);
+  assert.equal(offline.url, updated.url);
+  assert.equal(await (await store.serve(new Request(offline.url))).text(), '%PDF-1.4 new');
+  assert.equal((await store.info(args)).cacheState, 'cached');
+});

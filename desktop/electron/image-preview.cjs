@@ -106,7 +106,7 @@ function createImagePreview({ artifacts, nativeImage, platform = process.platfor
     if (!original || original.width <= 0 || original.height <= 0) return { name, url: await artifacts.imageUrl(record) };
     const target = fit(original, { width: viewportEdge(viewport?.width, 1536), height: viewportEdge(viewport?.height, 1024) });
     if (original.width <= target.width * 1.25 && original.height <= target.height * 1.25) {
-      return { name, url: await artifacts.imageUrl(record) };
+      return { name, url: await artifacts.imageUrl(record), ...original };
     }
     const variant = target.width + 'x' + target.height;
     const url = await artifacts.imageUrl(record, variant, () => renderThumbnail(nativeImage, record, target));

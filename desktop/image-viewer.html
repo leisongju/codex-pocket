@@ -3,44 +3,158 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src pocket-artifact: data:; media-src pocket-artifact:; frame-src pocket-artifact: chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai; font-src 'self' data:; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src pocket-artifact: data:; media-src pocket-artifact:; frame-src pocket-artifact: chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai; font-src 'self' data:; base-uri 'none'; form-action 'none'">
     <title>文件预览</title>
     <script type="module" src="/electron/image-viewer.js"></script>
+    <script type="module" src="/electron/viewer-library.js"></script>
+    <script type="module" src="/electron/viewer-file-tools.js"></script>
     <script type="module" src="/src/ArtifactWindowDocument.tsx"></script>
   </head>
   <body>
     <main class="viewer-stage" aria-label="图片" aria-busy="true">
-      <img id="viewer-image" class="viewer-image" alt="" decoding="async" draggable="false" hidden>
+      <div id="viewer-images" class="viewer-images" data-mode="single" data-bg="system">
+        <div id="viewer-primary-pane" class="viewer-image-pane">
+          <img id="viewer-image" class="viewer-image" alt="" decoding="async" draggable="false" hidden>
+          <canvas id="viewer-difference" class="viewer-image" aria-label="像素差异图" hidden></canvas>
+          <span class="viewer-image-caption" id="viewer-caption-a" hidden></span>
+          <div class="viewer-selection" hidden></div>
+          <button class="viewer-minimap" type="button" title="拖动或用方向键移动查看区域" aria-label="图片 A 导航图" hidden><img alt="" draggable="false"><span></span></button>
+        </div>
+        <div id="viewer-secondary-pane" class="viewer-image-pane" hidden>
+          <img id="viewer-image-b" class="viewer-image" alt="" decoding="async" draggable="false">
+          <span class="viewer-image-caption" id="viewer-caption-b"></span>
+          <div class="viewer-selection" hidden></div>
+          <button class="viewer-minimap" type="button" title="拖动或用方向键移动查看区域" aria-label="图片 B 导航图" hidden><img alt="" draggable="false"><span></span></button>
+        </div>
+      </div>
       <p id="viewer-status" class="viewer-status" role="status" data-mode="stage">正在加载文件…</p>
     </main>
+    <section id="viewer-comparison" class="viewer-comparison" aria-label="图像对比" hidden>
+      <label>对比方式 <select id="viewer-comparison-mode">
+        <option value="side">并排</option>
+        <option value="ab">A/B 切换</option>
+        <option value="wipe">滑杆叠加</option>
+        <option value="difference">像素差异</option>
+      </select></label>
+      <label id="viewer-comparison-sync"><input id="viewer-sync-views" type="checkbox" checked>同步视图</label>
+      <button type="button" class="viewer-pin" id="viewer-ab-switch" title="按空格切换 A/B" hidden>显示 B</button>
+      <label id="viewer-wipe-control" hidden>分界线 <input id="viewer-wipe" type="range" min="0" max="100" value="50"></label>
+      <label id="viewer-threshold-control" hidden>差异阈值 <input id="viewer-threshold" type="range" min="0" max="255" value="0"><output id="viewer-threshold-value">0</output></label>
+      <output id="viewer-comparison-status" role="status"></output>
+      <div class="viewer-comparison-actions">
+        <button class="viewer-pin" id="viewer-change-comparison" type="button">更换 B 图</button>
+        <button class="viewer-pin" id="viewer-close-comparison" type="button">退出对比</button>
+      </div>
+    </section>
     <div id="viewer-document" class="viewer-document" hidden></div>
     <div id="viewer-action-status" class="viewer-action-status" role="status" hidden></div>
+    <section id="viewer-library-strip" class="viewer-library-strip" aria-label="附件缩略图" hidden>
+      <div id="viewer-library-strip-items" class="viewer-library-strip-items"></div>
+      <button id="viewer-library-grid" class="viewer-pin" type="button">查看全部</button>
+    </section>
     <footer class="viewer-toolbar">
       <nav id="viewer-gallery" class="viewer-gallery" aria-label="切换文件" hidden>
         <button id="viewer-previous" class="viewer-arrow" type="button" aria-label="上一个文件" title="上一个文件 ←">‹</button>
-        <output id="viewer-index" class="viewer-index" aria-label="当前文件位置"></output>
+        <button id="viewer-library-toggle" class="viewer-pin viewer-library-toggle" type="button"
+          aria-label="显示附件缩略图" aria-expanded="false" aria-controls="viewer-library-strip">
+          <output id="viewer-index" class="viewer-index" aria-label="当前文件位置"></output>
+        </button>
         <button id="viewer-next" class="viewer-arrow" type="button" aria-label="下一个文件" title="下一个文件 →">›</button>
       </nav>
       <div id="viewer-size-controls" class="viewer-size-controls">
         <button id="viewer-zoom-out" class="viewer-pin" type="button" aria-label="缩小" title="缩小 −" disabled>−</button>
-        <output id="viewer-zoom" class="viewer-zoom" aria-label="当前缩放比例">—</output>
+        <form id="viewer-zoom-form" aria-label="调整缩放比例"><input id="viewer-zoom" class="viewer-zoom" aria-label="当前缩放比例" title="输入缩放比例并按回车" value="—" inputmode="decimal" autocomplete="off"></form>
         <button id="viewer-zoom-in" class="viewer-pin" type="button" aria-label="放大" title="放大 +" disabled>+</button>
         <button id="viewer-size" class="viewer-pin" type="button" aria-pressed="false" disabled>原尺寸</button>
         <button id="viewer-original" class="viewer-pin" type="button" title="查看原图" aria-pressed="false" hidden>原图</button>
       </div>
       <div class="viewer-actions">
+        <button id="viewer-library-open" class="viewer-pin" type="button" title="浏览附件、同目录和最近文件">文件</button>
+        <button id="viewer-compare" class="viewer-pin" type="button" title="选择另一张图片进行对比" hidden>对比</button>
+        <div class="viewer-view-wrap">
+          <button id="viewer-view-options" class="viewer-pin" type="button" popovertarget="viewer-view-menu" hidden>视图</button>
+          <div id="viewer-view-menu" class="viewer-file-actions" popover>
+            <button type="button" data-view="fit">适应窗口</button>
+            <button type="button" data-view="width">适应宽度</button>
+            <button type="button" data-view="fill">填满窗口</button>
+            <button type="button" data-view="actual">原尺寸</button>
+            <button type="button" id="viewer-select-zoom">框选局部放大</button>
+            <label>切图时
+              <select id="viewer-view-memory">
+                <option value="fit">适应窗口</option>
+                <option value="carry">保持倍率和位置</option>
+                <option value="file">记住每张图的位置</option>
+              </select>
+            </label>
+            <label>背景
+              <select id="viewer-image-background">
+                <option value="system">跟随主题</option>
+                <option value="checker">透明棋盘格</option>
+                <option value="black">黑色</option>
+                <option value="white">白色</option>
+              </select>
+            </label>
+          </div>
+        </div>
         <div class="viewer-more-wrap">
           <button id="viewer-more" class="viewer-pin" type="button" aria-label="文件操作" popovertarget="viewer-file-actions" disabled>•••</button>
           <div id="viewer-file-actions" class="viewer-file-actions" popover>
+            <button id="viewer-library-choose" type="button" title="打开文件 ⌘O">打开文件…</button>
             <button id="viewer-rotate" type="button" title="旋转 R" hidden>顺时针旋转 90°</button>
+            <button id="viewer-copy-image" type="button" hidden>复制原图</button>
+            <button id="viewer-copy-region" type="button" hidden>复制选区</button>
+            <button id="viewer-reference-image" type="button" hidden>引用图片到会话</button>
+            <button id="viewer-reference-region" type="button" hidden>引用选区到会话</button>
             <button type="button" data-action="open">用外部应用打开</button>
+            <button id="viewer-open-with" type="button">选择打开方式…</button>
+            <button id="viewer-file-info" type="button" title="文件信息 ⌘I">文件信息</button>
+            <button id="viewer-refresh" type="button">重新读取源文件</button>
             <button type="button" data-action="copyPath">复制文件路径</button>
             <button type="button" data-action="reveal">在 Finder 中显示</button>
+            <button id="viewer-drag-file" type="button" draggable="true">拖出文件到其他应用</button>
             <button type="button" data-action="saveAs">存储副本…</button>
           </div>
         </div>
+        <button id="viewer-on-top" class="viewer-pin" type="button" aria-label="窗口置顶" aria-pressed="false" title="窗口置顶">置顶</button>
         <button id="viewer-pin" class="viewer-pin" type="button" aria-label="锁定窗口" aria-pressed="false" disabled>锁定</button>
       </div>
     </footer>
+    <dialog id="viewer-library" class="viewer-library" aria-labelledby="viewer-library-title">
+      <header class="viewer-library-header">
+        <h1 id="viewer-library-title">浏览文件</h1>
+        <button id="viewer-library-close" type="button" class="viewer-arrow" aria-label="关闭文件浏览">×</button>
+      </header>
+      <div class="viewer-library-bar">
+        <nav id="viewer-library-modes" class="viewer-library-modes" aria-label="文件来源">
+          <button type="button" class="viewer-pin" data-mode="chat" aria-pressed="true">会话附件</button>
+          <button type="button" class="viewer-pin" data-mode="directory" aria-pressed="false">同目录</button>
+          <button type="button" class="viewer-pin" data-mode="recent" aria-pressed="false">最近打开</button>
+        </nav>
+        <div class="viewer-library-filters">
+          <label class="viewer-library-sort" id="viewer-library-sort-wrap" hidden>
+            <span class="viewer-library-sr">排序方式</span>
+            <select id="viewer-library-sort">
+              <option value="name">按名称</option>
+              <option value="modified">按修改时间</option>
+            </select>
+          </label>
+          <button type="button" class="viewer-pin" id="viewer-library-refresh" hidden>刷新目录</button>
+          <input type="search" id="viewer-library-query" aria-label="搜索文件名" placeholder="搜索文件名">
+        </div>
+      </div>
+      <p id="viewer-library-location" class="viewer-library-location" hidden></p>
+      <p id="viewer-library-status" class="viewer-library-status" role="status" aria-live="polite" hidden></p>
+      <div id="viewer-library-results" class="viewer-library-results" aria-label="文件"></div>
+      <footer class="viewer-library-footer">
+        <button id="viewer-library-previous-page" type="button" class="viewer-pin">上一页</button>
+        <span id="viewer-library-page"></span>
+        <button id="viewer-library-next-page" type="button" class="viewer-pin">下一页</button>
+      </footer>
+    </dialog>
+    <dialog id="viewer-inspector" class="viewer-inspector" aria-labelledby="viewer-inspector-heading">
+      <header><h1 id="viewer-inspector-heading">文件信息</h1><button id="viewer-inspector-close" type="button" class="viewer-arrow" aria-label="关闭文件信息">×</button></header>
+      <p id="viewer-inspector-status" role="status"></p>
+      <dl id="viewer-inspector-fields"></dl>
+    </dialog>
   </body>
 </html>

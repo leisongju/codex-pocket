@@ -1,0 +1,146 @@
+.viewer-library-toggle { display: grid; place-items: center; }
+.viewer-library-strip {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--viewer-border);
+  background: var(--viewer-panel);
+}
+
+.viewer-library-strip-items {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: stretch;
+  gap: 7px;
+  padding: 1px;
+  overflow: auto hidden;
+  scrollbar-width: thin;
+}
+
+.viewer-library {
+  position: fixed;
+  width: min(880px, calc(100vw - 28px));
+  max-height: calc(100vh - 28px);
+  min-height: min(330px, calc(100vh - 28px));
+  padding: 0;
+  overflow: hidden;
+  color: var(--viewer-text);
+  background: var(--viewer-panel);
+  border: 1px solid var(--viewer-border);
+  border-radius: 13px;
+  box-shadow: 0 18px 60px #0006;
+}
+
+.viewer-library[open] { display: flex; flex-direction: column; }
+.viewer-library::backdrop { background: #0006; }
+.viewer-library-header, .viewer-library-bar, .viewer-library-footer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 12px;
+}
+
+.viewer-library-header { justify-content: space-between; padding-block: 12px 7px; }
+.viewer-library-header h1 { margin: 0; font-size: 16px; font-weight: 650; }
+.viewer-library-bar { justify-content: space-between; flex-wrap: wrap; }
+.viewer-library-modes, .viewer-library-filters { display: flex; align-items: center; gap: 6px; }
+.viewer-library-filters { flex: 1 1 auto; }
+.viewer-library input, .viewer-library select {
+  min-height: 28px;
+  min-width: 0;
+  padding: 3px 7px;
+  font: inherit;
+  color: var(--viewer-text);
+  background: var(--viewer-stage);
+  border: 1px solid var(--viewer-border);
+  border-radius: 5px;
+}
+
+.viewer-library-filters input { flex: 1; width: 10em; }
+.viewer-library-location, .viewer-library-status {
+  margin: 0;
+  padding: 2px 12px 6px;
+  flex: 0 0 auto;
+  color: var(--viewer-muted);
+}
+
+.viewer-library-location { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.viewer-library-status { overflow-wrap: anywhere; }
+.viewer-library-status[data-error='true'] { color: var(--viewer-danger); }
+.viewer-library-results {
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+  align-content: start;
+  grid-template-columns: repeat(auto-fill, minmax(min(125px, 100%), 1fr));
+  gap: 8px;
+  padding: 6px 12px 12px;
+  overflow: auto;
+}
+
+.viewer-library-tile { min-width: 0; position: relative; }
+.viewer-library-item {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+  padding: 5px;
+  text-align: left;
+  background: var(--viewer-stage);
+  border: 1px solid var(--viewer-border);
+  border-radius: 7px;
+}
+
+.viewer-library-item:hover { background: var(--viewer-hover); }
+.viewer-library-item[aria-current='true'] { border-color: var(--viewer-accent); }
+.viewer-library-thumb {
+  display: grid;
+  height: 70px;
+  place-items: center;
+  color: var(--viewer-muted);
+  background: var(--viewer-hover);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.viewer-library-thumb img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.viewer-library-name, .viewer-library-meta {
+  display: block;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.viewer-library-name { padding-inline: 2px; font-size: 12px; }
+.viewer-library-meta { padding-inline: 2px; font-size: 10px; color: var(--viewer-muted); }
+.viewer-library-compare {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  height: 24px;
+  color: var(--viewer-text);
+  background: var(--viewer-panel);
+}
+.viewer-library-strip-items .viewer-library-tile { flex: 0 0 82px; }
+.viewer-library-strip-items .viewer-library-item { padding: 4px; }
+.viewer-library-strip-items .viewer-library-thumb { height: 41px; }
+.viewer-library-strip-items .viewer-library-name { font-size: 10px; }
+.viewer-library-footer { justify-content: end; border-top: 1px solid var(--viewer-border); }
+.viewer-library-footer span { min-width: 6em; text-align: center; font-size: 12px; color: var(--viewer-muted); }
+
+.viewer-library-sr {
+  position: absolute;
+  height: 1px;
+  width: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

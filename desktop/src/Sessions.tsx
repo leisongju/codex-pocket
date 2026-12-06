@@ -10,6 +10,7 @@ import {
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
+import { markDocumentChanges } from './documentDiff'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
@@ -76,7 +77,7 @@ type SessionsProps = {
   references?: SessionReference[]
   wakes?: (threadId: string, directory: string) => React.ReactNode
   workContext?: ChatWorkContext
-  externalDraft?: { id: string; text: string }
+  externalDraft?: { id: string; text: string; image?: string }
   onExternalDraftApplied?: (id: string) => void
   initialDirectory?: string
   openThreadId?: string | null
@@ -529,8 +530,8 @@ function remarkMathDelimiters(this: Processor) {
   }
 }
 
-export function Markdown({ text, openFile, onFileContextMenu }: {
-  text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu
+export function Markdown({ text, openFile, onFileContextMenu, changedLines }: {
+  text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu; changedLines?: number[]
 }) {
   const openReference = useRef(openFile)
   openReference.current = openFile
@@ -565,12 +566,14 @@ export function Markdown({ text, openFile, onFileContextMenu }: {
       const value = code?.type === 'element' ? code.children.flatMap(child => child.type === 'text' ? [child.value] : []).join('') : ''
       const classNames = code?.type === 'element' && Array.isArray(code.properties.className) ? code.properties.className : []
       const language = classNames.find(item => typeof item === 'string' && item.startsWith('language-'))?.toString().slice('language-'.length)
-      return <ChatCodeBlock value={value} language={language} />
+      const block = <ChatCodeBlock value={value} language={language} />
+      return node?.properties.dataDocumentChanged ? <div data-document-changed>{block}</div> : block
     },
   }), [canOpenFile])
 
+  const review = useMemo(() => changedLines?.length ? () => markDocumentChanges(changedLines) : undefined, [changedLines])
   return <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
-    rehypePlugins={[[rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
+    rehypePlugins={[...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
     urlTransform={(url, key) => key === 'href' && resolveKnowledgeHref(url) ? url : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
     components={components}>{text}</ReactMarkdown>
 }
@@ -1005,12 +1008,14 @@ function HostSessions({
     return [...new Set(actions)].slice(0, 3)
   }, [latestResponse])
   const transcriptRows = useMemo(() => timelineRows(allMessages), [allMessages])
-  const { sourceFor, gallery, documents } = useSessionArtifacts({
+  const { sourceFor, gallery, documents, collection } = useSessionArtifacts({
     messages: allMessages, cwd, host: alias, cacheHost: host.id, id: selectedId || undefined, olderCursor: artifactCursor,
   })
   const fileActions = useArtifactContextMenu({
     resolve: sourceFor,
-    open: onOpenArtifact && ((source, options) => onOpenArtifact(source, source.kind === 'image' ? gallery : documents, options)),
+    open: onOpenArtifact && ((source, options) => onOpenArtifact(source, source.kind === 'image' ? gallery : documents, {
+      ...options, collection, context: { ...options.context, chatTitle: thread?.title },
+    })),
     onError: setChatError,
     onSaved: () => setNotice('文件已保存。'),
     onCopied: () => setNotice('已复制文件路径。'),
@@ -1306,6 +1311,15 @@ function HostSessions({
     const target = openThreadId || draftKey
     appliedExternal.current = externalDraft.id
     setDrafts((old) => ({ ...old, [target]: [old[target], externalDraft.text].filter(Boolean).join('\n\n') }))
+    if (externalDraft.image) {
+      const source = externalDraft.image
+      setAttachments((old) => {
+        const prior = old[target] || []
+        if (prior.some(image => image.source === source)) return old
+        if (prior.length >= 6) return old
+        return { ...old, [target]: [...prior, { source, name: '引用图片' }] }
+      })
+    }
     onExternalDraftApplied?.(externalDraft.id)
     composer.current?.focus()
   }, [externalDraft, draftKey, onExternalDraftApplied, openThreadId])
@@ -1900,7 +1914,10 @@ function HostSessions({
   async function inspectFile(path: string, directory = cwd) {
     if (onOpenArtifact) {
       const source = sourceFor(path, directory)
-      if (source) { onOpenArtifact(source, gallery); return }
+      if (source) {
+        onOpenArtifact(source, gallery, { collection, context: { chatTitle: thread?.title } })
+        return
+      }
     }
     const generation = ++previewGeneration.current
     const cacheVersion = cacheGeneration.current

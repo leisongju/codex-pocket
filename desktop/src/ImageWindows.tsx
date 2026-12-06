@@ -19,12 +19,15 @@ export function useImageWindows(notify: (message: string) => void) {
 
   return useCallback((source: ArtifactSource, gallery: readonly ArtifactSource[], options?: ArtifactOpenOptions) => {
     const key = artifactKey(source)
-    const matched = gallery.findIndex((item) => item === source || artifactKey(item) === key)
-    const items = matched < 0 ? [...gallery, source] : gallery
+    const collection = options?.collection || gallery
+    const matched = collection.findIndex((item) => item === source || artifactKey(item) === key)
+    const items = matched < 0 ? [...collection, source] : collection
     const index = matched < 0 ? items.length - 1 : matched
     const galleryId = crypto.randomUUID()
     galleries.current.set(galleryId, items)
-    void pocket.openImageWindow({ ...options, galleryId, index, count: items.length, source }).catch((error) => {
+    const sources = items.map(item => item.path.startsWith('data:') ? null : item)
+    void pocket.openImageWindow({ independent: options?.independent, anchor: options?.anchor, context: options?.context,
+      galleryId, index, count: items.length, source, sources }).catch((error) => {
       galleries.current.delete(galleryId)
       notify(errorText(error))
     })

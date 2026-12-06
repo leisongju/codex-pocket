@@ -1,0 +1,19 @@
+.titlebar { position: relative; }
+
+.workspace-file-drop {
+  position: absolute;
+  z-index: 9;
+  inset: 4px max(16%, 100px);
+  -webkit-app-region: no-drag;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding-inline: 6px;
+  color: var(--text);
+  background: var(--selected);
+  border: 1px dashed var(--accent);
+  border-radius: 7px;
+  font-size: var(--text-small, 12px);
+  line-height: 1;
+}

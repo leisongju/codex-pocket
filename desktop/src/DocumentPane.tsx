@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, Download, FileCode2, FileText, LoaderCircle, PanelTop, RotateCw, X } from 'lucide-react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, X } from 'lucide-react'
 import { pocket } from './desktop'
-import type { ArtifactOpenOptions, ArtifactPreview, ArtifactSource } from './desktop'
+import type { ArtifactCitation, ArtifactInfo, ArtifactOpenOptions, ArtifactPreview, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
 import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
 import { Markdown } from './Sessions'
-import { errorText } from './components'
+import { Dialog, errorText } from './components'
 import { parsePreviewTable } from './previewTable'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
+import { comparableDocument, DocumentCompare } from './DocumentCompare'
+import { createDocumentFinder, htmlSearchBridge } from './documentFind'
 import './DocumentPane.css'
 
 function htmlPreview(input: string, interactive: boolean, positionKey: string) {
@@ -28,21 +30,10 @@ function htmlPreview(input: string, interactive: boolean, positionKey: string) {
     }
   }
   const scriptPolicy = interactive ? "'unsafe-inline'" : "'nonce-" + nonce + "'"
-  const scrollBridge = `
-    (() => {
-      const key = ${JSON.stringify(positionKey).replaceAll('<', '\\u003c')}
-      addEventListener('message', (event) => {
-        if (event.source === parent && event.data?.restoreReport === key) {
-          requestAnimationFrame(() => scrollTo(event.data.x, event.data.y))
-        }
-      })
-      addEventListener('load', () => requestAnimationFrame(() => parent.postMessage({ reportReady: key }, '*')), { once: true })
-      addEventListener('scroll', () => parent.postMessage({ reportPosition: key, x: scrollX, y: scrollY }, '*'), { passive: true })
-    })()
-  `
   return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptPolicy}; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">
-    <script nonce="${nonce}">${scrollBridge}</script>${markup.innerHTML}`
+    <style>::highlight(artifact-match){background:#ffe488;color:#17120b}::highlight(artifact-match-active){background:#eea84a;color:#17120b}</style>
+    <script nonce="${nonce}">${htmlSearchBridge(positionKey)}</script>${markup.innerHTML}`
 }
 
 interface DocProps {
@@ -51,15 +42,46 @@ interface DocProps {
   onBack?: () => void
   onForward?: () => void
   standalone?: boolean
+  active?: boolean
+  gallery?: readonly ArtifactSource[]
+  comparisonFiles?: () => Promise<ArtifactSource[]>
+  onCite?: (source: ArtifactSource, citation: ArtifactCitation) => void | Promise<void>
   onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
 }
 
-export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward, standalone }: DocProps) {
+export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward, standalone, active, gallery, comparisonFiles, onCite }: DocProps) {
   const [preview, setPreview] = useState<ArtifactPreview>()
   const [loadError, setLoadError] = useState('')
   const [externalError, setExternalError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [opening, setOpening] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [pdfRevision, setPdfRevision] = useState(0)
+  const [pdfPage, setPdfPage] = useState(0)
+  const [infoOpen, setInfoOpen] = useState(false)
+  const [info, setInfo] = useState<ArtifactInfo>()
+  const [infoError, setInfoError] = useState('')
+  const [comparing, setComparing] = useState(false)
+  const [outlineOpen, setOutlineOpen] = useState(false)
+  const [outline, setOutline] = useState<{ element: HTMLElement; title: string; level: number }[]>([])
+  const [activeHeading, setActiveHeading] = useState(0)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [request, setRequest] = useState(0)
+  const [match, setMatch] = useState({ count: 0, index: 0, limited: false })
+  const [citePage, setCitePage] = useState<{ page: string; total?: number; copy: boolean }>()
+  const [sendingQuote, setSendingQuote] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const findSerial = useRef(0)
+  const frameReady = useRef(false)
+  const currentFinder = useRef<ReturnType<typeof createDocumentFinder> | undefined>(undefined)
+  const requestedMatch = useRef(request)
+  requestedMatch.current = request
+  const searchInput = useRef<HTMLInputElement>(null)
+  const pane = useRef<HTMLElement>(null)
+  const highlightId = useId().replace(/[^a-z0-9]/gi, '-')
+  const matchName = 'doc-found-' + highlightId
+  const selectedMatchName = 'doc-found-current-' + highlightId
   const key = artifactKey(source)
   const positionKey = 'pocket-report-position:' + artifactKey({ ...source, id: undefined })
   const body = useRef<HTMLDivElement>(null)
@@ -72,7 +94,11 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const isTable = source.kind === 'text' && /\.(csv|tsv)$/i.test(source.path)
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const canFind = source.kind === 'markdown' || source.kind === 'text' || source.kind === 'html'
+  const canCite = onCite && ['markdown', 'text', 'pdf'].includes(source.kind)
   useEffect(() => () => clearTimeout(copyTimer.current), [])
+  useEffect(() => () => clearTimeout(feedbackTimer.current), [])
   async function copyPath() {
     try {
       await pocket.copyArtifactPath(source)
@@ -117,24 +143,10 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   }, [positionWriter])
 
   useEffect(() => {
-    if (!preview || source.kind === 'html') return
+    if (!preview || source.kind === 'html' || comparing) return
     const { x, y } = readPosition()
     body.current?.scrollTo(x, y)
-  }, [preview, source.kind, positionKey])
-
-  useEffect(() => {
-    function onPosition(event: MessageEvent) {
-      const current = frame.current?.contentWindow
-      if (!current || event.source !== current) return
-      if (event.data?.reportReady === positionKey) {
-        positionWriter.flush()
-        current.postMessage({ restoreReport: positionKey, ...readPosition() }, '*')
-      }
-      if (event.data?.reportPosition === positionKey) positionWriter.record(event.data.x, event.data.y)
-    }
-    window.addEventListener('message', onPosition)
-    return () => window.removeEventListener('message', onPosition)
-  }, [positionKey, positionWriter])
+  }, [preview, source.kind, positionKey, comparing])
 
   useEffect(() => {
     let alive = true
@@ -149,10 +161,54 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     return () => { alive = false }
   }, [key, attempt])
 
+  async function refresh() {
+    if (refreshing) return
+    setRefreshing(true)
+    setExternalError('')
+    positionWriter.flush()
+    try {
+      const location = source.kind === 'pdf' && preview?.url
+        ? await pocket.artifactPdfLocation(preview.url).catch(() => null) : null
+      const file = await pocket.prepareArtifact({ ...source, refresh: true })
+      setPreview(file)
+      if (source.kind === 'pdf') {
+        setPdfPage(location?.page || 0)
+        setPdfRevision(value => value + 1)
+      }
+      setLoadError('')
+      showFeedback('已刷新文件。')
+    } catch (error) {
+      setExternalError((preview ? '继续显示已打开的版本。' : '') + errorText(error))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!standalone) return
+    const listener = () => { void refresh() }
+    document.addEventListener('viewer-refresh-document', listener)
+    return () => document.removeEventListener('viewer-refresh-document', listener)
+  }, [standalone, refreshing, key, preview, positionWriter])
+
+  useEffect(() => {
+    if (!infoOpen) return
+    let active = true
+    setInfo(undefined)
+    setInfoError('')
+    const pdf = source.kind === 'pdf' && preview?.url
+      ? pocket.artifactPdfLocation(preview.url).catch(() => null) : null
+    void Promise.all([pocket.artifactInfo(source), pdf]).then(([value, location]) => {
+      if (active) setInfo({ ...value, pages: location?.pages ?? value.pages })
+    }).catch(error => { if (active) setInfoError(errorText(error)) })
+    return () => { active = false }
+  }, [key, infoOpen, preview])
+
   const html = useMemo(() => source.kind === 'html' && preview?.text != null ? htmlPreview(preview.text, interactive, positionKey) : undefined, [preview, source.kind, interactive, positionKey])
   useEffect(() => {
     if (!html) return
     let active = true
+    frameReady.current = false
     setFrameUrl(undefined)
     let currentUrl: string | undefined
     const release = (url: string) => { void pocket.releaseReportFrame(url).catch(() => {}) }
@@ -162,6 +218,99 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     }).catch(error => { if (active) setLoadError(errorText(error)) })
     return () => { active = false; if (currentUrl) release(currentUrl) }
   }, [html])
+
+  function openFind() {
+    setSearchOpen(true)
+    searchInput.current?.select()
+  }
+
+  function closeFind() {
+    setSearchOpen(false)
+    setQuery('')
+    setRequest(0)
+    pane.current?.focus({ preventScroll: true })
+  }
+
+  function changeMatch(step: number) {
+    if (match.count) setRequest(match.index + step)
+  }
+
+  useEffect(() => { if (searchOpen) searchInput.current?.focus() }, [searchOpen])
+
+  useEffect(() => {
+    function onFindShortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || !canFind || (!event.metaKey && !event.ctrlKey) || event.altKey) return
+      const inPane = pane.current?.contains(document.activeElement)
+      if (!standalone && active !== true && !inPane) return
+      if (event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        openFind()
+      } else if (searchOpen && event.key.toLowerCase() === 'g') {
+        event.preventDefault()
+        changeMatch(event.shiftKey ? -1 : 1)
+      }
+    }
+    window.addEventListener('keydown', onFindShortcut, true)
+    return () => window.removeEventListener('keydown', onFindShortcut, true)
+  }, [active, canFind, match, searchOpen, standalone])
+
+  useEffect(() => {
+    if (source.kind !== 'html') return
+    function postToReport() {
+      frame.current?.contentWindow?.postMessage({
+        report: positionKey, find: { serial: ++findSerial.current, value: query, index: request },
+      }, '*')
+    }
+    function onReportMessage(event: MessageEvent) {
+      const current = frame.current?.contentWindow
+      if (!current || event.source !== current || event.data?.report !== positionKey) return
+      if (event.data.ready === true) {
+        frameReady.current = true
+        positionWriter.flush()
+        current.postMessage({ report: positionKey, restore: readPosition() }, '*')
+        postToReport()
+      }
+      if (event.data.position) positionWriter.record(event.data.position.x, event.data.position.y)
+      if (event.data.showSearch === true) openFind()
+      const found = event.data.match
+      if (found?.serial === findSerial.current && Number.isSafeInteger(found.count) &&
+          found.count >= 0 && found.count <= 3000 && Number.isSafeInteger(found.index)) {
+        setMatch({ count: found.count, index: found.index, limited: found.limited === true })
+      }
+    }
+    window.addEventListener('message', onReportMessage)
+    const timer = setTimeout(() => { if (frameReady.current) postToReport() }, 100)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('message', onReportMessage)
+    }
+  }, [query, request, frameUrl, source.kind, positionKey, positionWriter])
+
+  useEffect(() => {
+    if (!body.current || source.kind === 'html') return
+    const current = createDocumentFinder(body.current, matchName, selectedMatchName)
+    currentFinder.current = current
+    function update(scroll = true) {
+      current.find(query)
+      setMatch(current.select(requestedMatch.current, scroll))
+    }
+    let timer = setTimeout(update, 100)
+    const watcher = new MutationObserver(() => {
+      clearTimeout(timer)
+      timer = setTimeout(() => update(false), 120)
+    })
+    if (query) watcher.observe(body.current, { childList: true, subtree: true, characterData: true })
+    return () => {
+      clearTimeout(timer)
+      watcher.disconnect()
+      current.clear()
+      currentFinder.current = undefined
+    }
+  }, [query, preview, raw, comparing, matchName, selectedMatchName, source.kind])
+
+  useEffect(() => {
+    if (currentFinder.current) setMatch(currentFinder.current.select(request))
+  }, [request])
   const table = useMemo(() => isTable && preview?.text != null
     ? parsePreviewTable(preview.text, /\.tsv$/i.test(source.path) ? '\t' : ',') : undefined, [isTable, preview, source.path])
   const tableRows = useMemo(() => {
@@ -181,6 +330,17 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   }, [directory, preview, source])
 
   useEffect(() => { if (related.length) prefetchArtifacts(related) }, [related])
+
+  const compareFiles = useMemo(() => [...(gallery || []), ...related], [gallery, related])
+  useEffect(() => {
+    const headings = source.kind === 'markdown' && !raw && !comparing
+      ? Array.from(body.current?.querySelectorAll<HTMLElement>('.artifact-markdown :is(h1,h2,h3,h4,h5,h6)') || [])
+      : []
+    setOutline(headings.map(element => ({
+      element, title: element.innerText.trim(), level: Number(element.tagName.slice(1)),
+    })).filter(item => item.title))
+    setActiveHeading(0)
+  }, [preview, comparing, raw, source.kind])
 
   function resolveReference(path: string) {
     return createArtifactSource(path, { ...source, cwd: directory })
@@ -209,6 +369,104 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     catch (error) { setExternalError(errorText(error)) }
   }
 
+  function showFeedback(message: string) {
+    clearTimeout(feedbackTimer.current)
+    setFeedback(message)
+    feedbackTimer.current = setTimeout(() => setFeedback(''), 2300)
+  }
+
+  function findHeading(anchor?: Node | null) {
+    let match = outline[0]
+    if (anchor && body.current?.contains(anchor)) {
+      let previous: (typeof outline)[number] | undefined
+      for (const item of outline) {
+        if (item.element.contains(anchor)) return item
+        if (!(item.element.compareDocumentPosition(anchor) & Node.DOCUMENT_POSITION_FOLLOWING)) break
+        previous = item
+      }
+      return previous
+    }
+    const top = body.current?.getBoundingClientRect().top ?? 0
+    for (const item of outline) {
+      if (item.element.getBoundingClientRect().top > top + 30) break
+      match = item
+    }
+    return match
+  }
+
+  function lineAtViewport(textRange?: Range) {
+    const code = body.current?.querySelector<HTMLElement>('.artifact-text > code')
+    const text = code?.firstChild
+    if (!code || !text || text.nodeType !== Node.TEXT_NODE) return undefined
+    if (textRange?.startContainer === text) {
+      return (text.nodeValue?.slice(0, textRange.startOffset).match(/\r\n|\n|\r/g) || []).length + 1
+    }
+    const top = body.current!.getBoundingClientRect().top + 1
+    const value = text.nodeValue || ''
+    const positions = [0, ...Array.from(value.matchAll(/\r\n|\n|\r/g), line => line.index + line[0].length)]
+    const caret = document.createRange()
+    let low = 0
+    let high = positions.length - 1
+    while (low < high) {
+      const middle = (low + high + 1) >>> 1
+      caret.setStart(text, positions[middle])
+      caret.setEnd(text, Math.min(value.length, positions[middle] + 1))
+      if (caret.getBoundingClientRect().top <= top) low = middle
+      else high = middle - 1
+    }
+    return low + 1
+  }
+
+  async function sendCitation(citation: ArtifactCitation) {
+    if (!onCite) return
+    setExternalError('')
+    setSendingQuote(true)
+    try {
+      await onCite(source, citation)
+      setCitePage(undefined)
+      showFeedback('已加入会话草稿。')
+    } catch (error) { setExternalError(errorText(error)) }
+    finally { setSendingQuote(false) }
+  }
+
+  async function copyCitation(citation: ArtifactCitation) {
+    const place = [
+      citation.page && '第 ' + citation.page + ' 页',
+      citation.heading && '章节「' + citation.heading + '」',
+      citation.line && '第 ' + citation.line + ' 行',
+    ].filter(Boolean).join(' · ')
+    const reference = [
+      (preview?.path || source.path) + (place ? ' · ' + place : ''),
+      citation.text && citation.text.split('\n').map(line => '> ' + line).join('\n'),
+    ].filter(Boolean).join('\n\n')
+    try {
+      await pocket.copyText(reference)
+      setCitePage(undefined)
+      showFeedback('已复制文件引用。')
+    } catch (error) { setExternalError(errorText(error)) }
+  }
+
+  async function quoteLocation(copy = false) {
+    const submit = copy ? copyCitation : sendCitation
+    if (source.kind === 'pdf') {
+      setSendingQuote(true)
+      let location: { page: number; pages: number } | null = null
+      try {
+        if (preview?.url) location = await pocket.artifactPdfLocation(preview.url)
+      } catch { /* Ask for the page number if the native PDF frame cannot be inspected. */ }
+      setSendingQuote(false)
+      if (location) void submit({ page: location.page })
+      else setCitePage({ page: '', total: info?.pages, copy })
+      return
+    }
+    const selection = window.getSelection()
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined
+    const readable = range && body.current?.contains(range.commonAncestorContainer) ? range : undefined
+    const text = readable?.toString().trim().slice(0, 1500) || undefined
+    const heading = source.kind === 'markdown' && !raw ? findHeading(readable?.startContainer)?.title : undefined
+    void submit({ heading, line: !heading ? lineAtViewport(readable) : undefined, text })
+  }
+
   const context = useArtifactContextMenu({
     resolve: resolveReference, open: openDocument, onError: setExternalError, allowSplit: !standalone,
     onCopied: () => {
@@ -221,7 +479,17 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const title = preview?.name || artifactName(source)
   const Icon = source.kind === 'html' || source.kind === 'text' ? FileCode2 : FileText
   const externalLabel = source.kind === 'text' ? '用文本编辑器打开' : source.kind === 'html' ? '用浏览器打开' : '用外部应用打开'
-  return <section className="artifact-document" aria-label="文档预览">
+  const citeNumber = Number(citePage?.page)
+  const validPage = !!citePage && /^[1-9]\d*$/.test(citePage.page.trim()) && Number.isSafeInteger(citeNumber) &&
+    (citePage.total == null || citeNumber <= citePage.total)
+  return <section className="artifact-document" aria-label="文档预览" tabIndex={-1} ref={pane} onKeyDown={event => {
+    if (event.key === 'Escape' && searchOpen && !citePage && !infoOpen) {
+      event.preventDefault()
+      event.stopPropagation()
+      closeFind()
+    }
+  }}>
+    <style>{'::highlight(' + matchName + '){background:#ffe488;color:#17120b}::highlight(' + selectedMatchName + '){background:#eea84a;color:#17120b}'}</style>
     {!standalone && <header className="artifact-header" onContextMenu={event => context.showSourceMenu(source, event)}>
       {(onBack || onForward) && <div className="artifact-navigation">
         <button className="icon-button" type="button" aria-label="上一份文档" disabled={!onBack} onClick={onBack}><ArrowLeft size={14} /></button>
@@ -237,17 +505,78 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       </button>
       <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>
     </header>}
-    {(['markdown', 'text', 'html'].includes(source.kind)) && <div className="artifact-tools">
+    {(canFind || canCite || !standalone) && <div className="artifact-tools" aria-label="文档工具">
+      {canFind && <button className="button secondary compact" type="button" aria-pressed={searchOpen} title="在文档中查找（⌘F）"
+        onClick={searchOpen ? closeFind : openFind}><Search size={14} />查找</button>}
+      {outline.length > 0 && !comparing && <button className="button secondary compact" type="button" aria-pressed={outlineOpen}
+        onClick={() => setOutlineOpen(!outlineOpen)}><ListTree size={14} />目录</button>}
+      {!standalone && <>
+        <button className="icon-button" type="button" aria-label="文件信息" title="文件信息" onClick={() => setInfoOpen(true)}><Info size={15} /></button>
+        <button className="icon-button" type="button" aria-label="刷新源文件" title="刷新源文件" disabled={refreshing}
+          onClick={() => void refresh()}><RotateCw size={15} className={refreshing ? 'artifact-spinner' : undefined} /></button>
+      </>}
+      {canCite && !comparing && <>
+        <button className="button secondary compact" type="button" disabled={!preview || sendingQuote}
+          onMouseDown={event => event.preventDefault()} onClick={() => void quoteLocation()}><MessageSquare size={14} />带到会话</button>
+        <button className="icon-button" type="button" disabled={!preview || sendingQuote} aria-label="复制位置引用"
+          title="复制位置引用" onMouseDown={event => event.preventDefault()} onClick={() => void quoteLocation(true)}><Copy size={15} /></button>
+      </>}
+      {comparableDocument(source) && preview?.text != null && <button type="button" className="button secondary compact"
+        aria-pressed={comparing} onClick={() => { positionWriter.flush(); setComparing(!comparing) }}><Columns2 size={14} />版本对比</button>}
+      {!comparing && <>
       {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button" onClick={() => setRaw(!raw)}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
       {(raw || (source.kind === 'text' && !isTable)) && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
       {source.kind === 'html' && <button className="button secondary compact" type="button" aria-pressed={interactive} onClick={() => setInteractive(!interactive)}>{interactive ? '返回静态预览' : '启用交互预览'}</button>}
+      </>}
+    </div>}
+    {searchOpen && <div className="artifact-search" role="search" aria-label="文档查找">
+      <Search size={14} />
+      <input ref={searchInput} type="search" aria-label="查找文档内容" value={query} placeholder="查找文档内容" maxLength={500}
+        onChange={event => { setQuery(event.target.value); setRequest(0) }}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            event.preventDefault()
+            closeFind()
+          } else if (event.key === 'Enter') {
+            event.preventDefault()
+            changeMatch(event.shiftKey ? -1 : 1)
+          }
+        }} />
+      {query && <output aria-live="polite">{match.count ? (match.index + 1) + ' / ' + match.count + (match.limited ? '+' : '') : '无匹配'}</output>}
+      <button className="icon-button" type="button" aria-label="上一个匹配" title="上一个匹配（Shift + Enter）"
+        disabled={!match.count} onClick={() => changeMatch(-1)}><ArrowUp size={15} /></button>
+      <button className="icon-button" type="button" aria-label="下一个匹配" title="下一个匹配（Enter）"
+        disabled={!match.count} onClick={() => changeMatch(1)}><ArrowDown size={15} /></button>
+      <button className="icon-button" type="button" aria-label="关闭查找" title="关闭查找（Esc）"
+        onClick={closeFind}><X size={15} /></button>
     </div>}
     {externalError && <div role="alert" className="artifact-warning">{externalError}</div>}
+    {feedback && <div role="status" className="artifact-warning">{feedback}</div>}
     {preview?.truncated && <div className="artifact-warning">这里只显示文件的开头。可用外部应用查看完整文件。</div>}
+    <div className="artifact-content">
+      {outlineOpen && outline.length > 0 && !comparing && <nav className="artifact-outline" aria-label="Markdown 目录">
+        {outline.map(({ element, title, level }, index) => <button type="button" key={index} title={title}
+          aria-current={index === activeHeading ? 'location' : undefined}
+          style={{ paddingInlineStart: (level - 1) * 9 + 8 }} onClick={() => {
+            const view = body.current
+            if (!view) return
+            view.scrollBy({ top: element.getBoundingClientRect().top - view.getBoundingClientRect().top - 12 })
+            setActiveHeading(index)
+          }}>{title}</button>)}
+      </nav>}
     <div className="artifact-body" ref={body} onScroll={(event) => {
-      if (source.kind !== 'html') positionWriter.record(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)
+      if (source.kind !== 'html' && !comparing) positionWriter.record(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)
+      if (outlineOpen && outline.length > 0) {
+        const heading = findHeading()
+        const index = heading ? outline.indexOf(heading) : -1
+        if (index >= 0) setActiveHeading(index)
+      }
     }}>
-      {loadError ? <div className="center-state artifact-message">
+      {comparing && preview?.text != null ? <DocumentCompare key={key} source={source} preview={preview} files={compareFiles}
+        loadFiles={comparisonFiles} onClose={() => setComparing(false)} /> :
+        loadError ? <div className="center-state artifact-message">
         <FileText size={23} /><h3>无法打开文件</h3><p>{loadError}</p>
         <button className="button secondary compact" onClick={() => setAttempt((value) => value + 1)}><RotateCw size={14} />重试</button>
       </div> : !preview ? <div className="center-state artifact-message" role="status">
@@ -281,8 +610,35 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
           <div><button className="button secondary compact" onClick={() => void openExternally()} disabled={opening}><ArrowUpRight size={14} />{externalLabel}</button>
             <button className="button secondary compact" onClick={() => void saveCopy()}><Download size={14} />保存副本</button></div>
         </div> :
-        preview.url || preview.dataUrl ? <iframe src={preview.url || preview.dataUrl} title={title} /> : null}
+        preview.url || preview.dataUrl ? <iframe key={pdfRevision} src={preview.url && pdfPage
+          ? preview.url + '#page=' + pdfPage : preview.url || preview.dataUrl} title={title} /> : null}
     </div>
+    </div>
+    {infoOpen && <Dialog title="文件信息" onClose={() => setInfoOpen(false)}>
+      {infoError ? <p role="alert">{infoError}</p> : !info ? <p role="status">正在读取文件信息…</p> :
+        <dl className="artifact-info">
+          <dt>名称</dt><dd>{info.name}</dd>
+          <dt>来源</dt><dd>{info.host || '本机'}</dd>
+          <dt>路径</dt><dd>{info.path}</dd>
+          <dt>格式</dt><dd>{info.mime}</dd>
+          {info.size != null && <><dt>大小</dt><dd>{info.size.toLocaleString('zh-CN')} 字节</dd></>}
+          {info.modifiedAt != null && <><dt>修改时间</dt><dd>{new Date(info.modifiedAt).toLocaleString()}</dd></>}
+          {info.cachedAt != null && <><dt>缓存时间</dt><dd>{new Date(info.cachedAt).toLocaleString()}</dd></>}
+          <dt>缓存状态</dt><dd>{{ local: '本机文件', cached: '已有本地副本', remote: '远端文件', unavailable: '暂不可用' }[info.cacheState]}</dd>
+          {info.width != null && info.height != null && <><dt>像素尺寸</dt><dd>{info.width} × {info.height}</dd></>}
+          {info.pages != null && <><dt>页数</dt><dd>{info.pages.toLocaleString('zh-CN')}</dd></>}
+        </dl>}
+    </Dialog>}
+    {citePage && <Dialog title="引用 PDF 页码" onClose={() => setCitePage(undefined)}>
+      <form className="form-stack" onSubmit={event => {
+        event.preventDefault()
+        if (validPage) void (citePage.copy ? copyCitation : sendCitation)({ page: citeNumber })
+      }}>
+        <label>页码{citePage.total ? '（共 ' + citePage.total + ' 页）' : ''}<input inputMode="numeric" autoFocus
+          value={citePage.page} onChange={event => setCitePage({ ...citePage, page: event.target.value })} /></label>
+        <button type="submit" className="button primary" disabled={!validPage || sendingQuote}>{citePage.copy ? '复制引用' : '带到会话'}</button>
+      </form>
+    </Dialog>}
     {context.menu}
   </section>
 }

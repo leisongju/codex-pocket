@@ -1,12 +1,17 @@
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 const fileAction = (name, source) => ipcRenderer.invoke('image-viewer:action', { name, source })
 
 contextBridge.exposeInMainWorld('pocket', {
   prepareArtifact: (source) => ipcRenderer.invoke('image-viewer:prepare', source),
+  artifactInfo: (source) => ipcRenderer.invoke('image-viewer:info', source),
+  artifactPdfLocation: (url) => ipcRenderer.invoke('image-viewer:pdf-location', url),
+  refreshArtifact: (source) => ipcRenderer.invoke('image-viewer:refresh-file', source),
+  chooseArtifactComparison: () => ipcRenderer.invoke('image-viewer:choose-comparison'),
   prefetchArtifacts: (sources) => ipcRenderer.invoke('image-viewer:prefetch', sources),
   stageReportFrame: (markup) => ipcRenderer.invoke('image-viewer:stage-report', markup),
   releaseReportFrame: (url) => ipcRenderer.invoke('image-viewer:release-report', url),
   openArtifactExternally: (source) => fileAction('open', source),
+  openArtifactWith: (source) => fileAction('openWith', source),
   revealArtifact: (source) => fileAction('reveal', source),
   copyArtifactPath: (source) => fileAction('copyPath', source),
   saveArtifactAs: (source) => fileAction('saveAs', source),
@@ -20,8 +25,31 @@ contextBridge.exposeInMainWorld('imageViewer', {
     ? ipcRenderer.invoke('image-viewer:navigate', step)
     : Promise.reject(new TypeError('请选择上一张或下一张图片。')),
   togglePin: () => ipcRenderer.invoke('image-viewer:pin'),
+  toggleOnTop: () => ipcRenderer.invoke('image-viewer:on-top'),
   close: () => ipcRenderer.invoke('image-viewer:close'),
   fileAction: (name) => fileAction(name),
+  libraryPage: (query) => ipcRenderer.invoke('image-viewer:library-page', query),
+  libraryOpen: (entry) => ipcRenderer.invoke('image-viewer:library-open', entry),
+  libraryThumbnail: (entry) => ipcRenderer.invoke('image-viewer:library-thumbnail', entry),
+  libraryClear: () => ipcRenderer.invoke('image-viewer:library-clear'),
+  libraryChoose: () => ipcRenderer.invoke('image-viewer:library-choose'),
+  libraryDrop: (files) => ipcRenderer.invoke('image-viewer:library-drop', [...files].map(file => webUtils.getPathForFile(file)).filter(Boolean)),
+  galleryEntries: () => ipcRenderer.invoke('image-viewer:gallery-entries'),
+  prepareImage: (index) => ipcRenderer.invoke('image-viewer:prepare-image', index),
+  comparisonFiles: () => ipcRenderer.invoke('image-viewer:comparison-files'),
+  getInfo: () => ipcRenderer.invoke('image-viewer:info'),
+  pdfLocation: (url) => ipcRenderer.invoke('image-viewer:pdf-location', url),
+  reloadImage: () => ipcRenderer.invoke('image-viewer:reload-image'),
+  copyImage: (args) => ipcRenderer.invoke('image-viewer:copy-image', args),
+  cite: (citation) => ipcRenderer.invoke('image-viewer:cite', citation),
+  sendReference: (citation) => ipcRenderer.invoke('image-viewer:cite', citation),
+  prepareDrag: () => ipcRenderer.invoke('image-viewer:prepare-drag'),
+  startDrag: () => ipcRenderer.send('image-viewer:drag-out'),
+  onCopyCommand: (listener) => {
+    const receive = () => listener()
+    ipcRenderer.on('image-viewer:copy-command', receive)
+    return () => ipcRenderer.removeListener('image-viewer:copy-command', receive)
+  },
   openRelated: (source, gallery, options) => ipcRenderer.invoke('image-viewer:related', { source, gallery, options }),
   onState: (listener) => {
     const receive = (_event, state) => listener(state)

@@ -2,6 +2,7 @@ const { randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { artifactScheme } = require('./artifact-store.cjs')
+const { sourceKey } = require('./viewer-library.cjs')
 
 const inlineHost = 'viewer-inline'
 const inlineImage = /^data:(image\/(?:png|jpeg|webp|gif|bmp|avif));base64,/i
@@ -12,7 +13,7 @@ const validSource = (source) => fileKinds.has(source?.kind) && typeof source.pat
   source.path.length > 0 && source.path.length <= (inlineImage.test(source.path) ? maxInlineLength : 8192)
 const clamped = (n, low, high) => Math.max(low, Math.min(n, high))
 
-function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents, actions, viewerSettingsPath, getTheme, sendOwner, icon }) {
+function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents, actions, library, viewerSettingsPath, getTheme, sendOwner, icon }) {
   const viewers = new Map()
   const inlineFiles = new Map()
   let useOrder = 0
@@ -63,6 +64,8 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
       reveal: !!actions?.reveal && !inlineImage.test(source.path),
       copyPath: !!actions?.copyPath && !inlineImage.test(source.path),
       saveAs: !!actions?.saveAs && !inlineImage.test(source.path),
+      openWith: !!actions?.openWith && !inlineImage.test(source.path),
+      info: true,
     }
   }
 
@@ -84,7 +87,11 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     clearTimeout(viewer.timeout)
     viewer.request = undefined
     dropInline(viewer)
-    if (!viewer.sources) sendOwner(viewer.owner, 'image-window:released', viewer.galleryId)
+    for (const token of viewer.extraInline.values()) inlineFiles.delete(token)
+    viewer.extraInline.clear()
+    for (const request of viewer.lookups.values()) request.finish(undefined)
+    viewer.lookups.clear()
+    if (viewer.ownerGallery) sendOwner(viewer.owner, 'image-window:released', viewer.galleryId)
   }
 
   function fail(viewer, error) {
@@ -101,6 +108,9 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     try {
       if (!validSource(source)) throw new Error('文件来源无效。')
       viewer.source = source
+      const viewKey = sourceKey(source)
+      publish(viewer, { viewKey, controls: fileControls(source) })
+      try { library?.recordRecent(source, viewer.context) } catch { /* History should never block viewing. */ }
       if (source.kind !== 'image') {
         const { path: reference } = source
         const title = (source.host ? path.posix : path).basename(reference) || '文件预览'
@@ -130,12 +140,13 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     }
   }
 
-  function select(viewer, index, source = viewer.sources?.[index], count = viewer.state.count) {
+  function select(viewer, index, source = viewer.sources?.[index], count = viewer.state.count, retainView = false) {
     const revision = ++viewer.revision
     clearTimeout(viewer.timeout)
     viewer.request = undefined
+    viewer.dragFile = undefined
     viewer.source = undefined
-    publish(viewer, { index, count, revision, kind: source?.kind, file: undefined, controls: undefined,
+    publish(viewer, { index, count, revision, retainView, viewKey: undefined, kind: source?.kind, file: undefined, controls: undefined,
       src: undefined, originalSrc: undefined, width: undefined, height: undefined, error: undefined, loading: true })
     if (source) {
       void load(viewer, source, revision)
@@ -152,13 +163,16 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     sendOwner(viewer.owner, 'image-window:request', { galleryId: viewer.galleryId, requestId, index })
   }
 
-  function open(options, owner, sources) {
-    const { galleryId, index, count, source, independent, anchor } = options || {}
+  function open(options, owner, ownSources) {
+    const { galleryId, index, count, source, independent, anchor, context } = options || {}
     if (typeof galleryId !== 'string' || galleryId.length > 64 || !galleryId ||
         !Number.isSafeInteger(count) || count <= 0 || count > 100000 ||
         !Number.isSafeInteger(index) || index < 0 || index >= count || !validSource(source)) {
       throw new Error('文件列表无效。')
     }
+    const supplied = ownSources || options.sources
+    const sources = Array.from({ length: count }, (_, at) => at === index ? source
+      : validSource(supplied?.[at]) ? supplied[at] : undefined)
     let viewer = !independent && source.kind === 'image' && [...viewers.values()]
       .filter((item) => item.owner === owner && item.reusable && !item.state.pinned)
       .sort((a, b) => b.order - a.order)[0]
@@ -166,7 +180,16 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
       releaseGallery(viewer)
       viewer.galleryId = galleryId
       viewer.sources = sources
+      viewer.chatSources = sources
+      viewer.ownerGallery = !ownSources
+      viewer.mode = 'chat'
+      viewer.context = context
+      viewer.chatContext = context
+      viewer.libraryRows = new Map()
+      viewer.admitted.clear()
+      viewer.directory = undefined
       viewer.order = ++useOrder
+      publish(viewer, { galleryId, mode: 'chat' })
       select(viewer, index, source, count)
       if (viewer.window.isMinimized()) viewer.window.restore()
       if (viewer.ready) {
@@ -193,13 +216,21 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
       },
     })
     viewer = {
-      owner, window, galleryId, placement, sources, reusable: placement === 'image', order: ++useOrder,
+      owner, window, galleryId, placement, sources, chatSources: sources, ownerGallery: !ownSources,
+      mode: 'chat', context, chatContext: context, libraryRows: new Map(), lookups: new Map(), extraInline: new Map(), admitted: new Map(),
+      reusable: placement === 'image', order: ++useOrder,
       revision: 0, ready: false, frames: new Set(),
-      state: { count, index, title: '文件预览', pinned: Boolean(independent), loading: true, theme },
+      state: { galleryId, count, index, title: '文件预览', pinned: Boolean(independent), onTop: false, loading: true, theme, mode: 'chat' },
     }
     const id = window.id
     viewers.set(id, viewer)
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    window.webContents.on('before-input-event', (event, input) => {
+      if (viewer.state.kind !== 'image' || input.type !== 'keyDown' || !(input.meta || input.control) ||
+          input.key.toLowerCase() !== 'c' || input.shift || input.alt) return
+      event.preventDefault()
+      if (!input.isAutoRepeat) window.webContents.send('image-viewer:copy-command')
+    })
     window.webContents.on('will-navigate', (event) => event.preventDefault())
     window.webContents.on('will-frame-navigate', (event) => {
       const allowedView = /^pocket-artifact:\/\/(?:reports|cache)\//.test(event.url)
@@ -239,21 +270,29 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
 
   function provideSource({ galleryId, requestId, source } = {}, owner) {
     const viewer = [...viewers.values()].find((item) =>
-      item.owner === owner && item.galleryId === galleryId && item.request?.id === requestId)
+      item.owner === owner && item.galleryId === galleryId && (item.request?.id === requestId || item.lookups.has(requestId)))
     if (!viewer) return
+    if (viewer.lookups.has(requestId)) {
+      viewer.lookups.get(requestId).finish(validSource(source) ? source : undefined)
+      return
+    }
     const { revision } = viewer.request
+    if (validSource(source) && viewer.mode === 'chat') viewer.sources[viewer.state.index] = source
     viewer.request = undefined
     clearTimeout(viewer.timeout)
     void load(viewer, source, revision)
   }
 
+  function eventViewer(event) {
+    const window = BrowserWindow.fromWebContents(event.sender)
+    const viewer = viewers.get(window?.id)
+    if (viewer && event.sender === viewer.window.webContents && event.senderFrame === event.sender.mainFrame) return viewer
+  }
+
   function viewerHandler(channel, handler) {
     ipcMain.handle(channel, (event, value) => {
-      const window = BrowserWindow.fromWebContents(event.sender)
-      const viewer = viewers.get(window?.id)
-      if (!viewer || event.sender !== viewer.window.webContents || event.senderFrame !== event.sender.mainFrame) {
-        throw new Error('Unknown preview window.')
-      }
+      const viewer = eventViewer(event)
+      if (!viewer) throw new Error('Unknown preview window.')
       return handler(viewer, value)
     })
   }
@@ -262,23 +301,30 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
   viewerHandler('image-viewer:navigate', (viewer, step) => {
     if ((step !== 1 && step !== -1) || viewer.state.count < 2) return
     const { count, index } = viewer.state
-    select(viewer, (index + count + step) % count)
+    const next = (index + count + step) % count
+    if (viewer.mode === 'recent') viewer.context = viewer.libraryRows.get('recent')?.[next]?.context
+    select(viewer, next)
   })
   viewerHandler('image-viewer:pin', (viewer) => publish(viewer, { pinned: !viewer.state.pinned }))
+  viewerHandler('image-viewer:on-top', (viewer) => {
+    viewer.window.setAlwaysOnTop(!viewer.state.onTop, 'floating')
+    publish(viewer, { onTop: viewer.window.isAlwaysOnTop() })
+  })
   viewerHandler('image-viewer:close', (viewer) => viewer.window.close())
 
   function scopedSource(viewer, requested = viewer.source) {
     const current = viewer.source
     if (!current || !validSource(requested)) throw new Error('当前预览文件已切换，请重试。')
-    return { kind: requested.kind, path: requested.path, cwd: requested.cwd, id: current.id, host: current.host, cacheHost: current.cacheHost }
+    return viewer.admitted.get(sourceKey(requested)) ||
+      { kind: requested.kind, path: requested.path, cwd: requested.cwd, id: current.id, host: current.host, cacheHost: current.cacheHost }
   }
 
   viewerHandler('image-viewer:action', (viewer, { name, source } = {}) => {
-    if (!['open', 'reveal', 'copyPath', 'saveAs'].includes(name) || typeof actions?.[name] !== 'function') return
+    if (!['open', 'openWith', 'reveal', 'copyPath', 'saveAs'].includes(name) || typeof actions?.[name] !== 'function') return
     const target = scopedSource(viewer, source)
     if (!inlineImage.test(target.path)) return actions[name](target, viewer.window)
   })
-  viewerHandler('image-viewer:prepare', (viewer, source) => documents.prepare(scopedSource(viewer, source)))
+  viewerHandler('image-viewer:prepare', (viewer, source) => documents.prepare({ ...scopedSource(viewer, source), refresh: source?.refresh === true }))
   viewerHandler('image-viewer:prefetch', (viewer, list) => {
     if (!Array.isArray(list)) throw new Error('文件列表无效。')
     return documents.prefetch(list.map(source => scopedSource(viewer, source)))
@@ -305,8 +351,181 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     const sources = prior < 0 ? [...entries, target] : entries
     return open({
       galleryId: randomUUID(), count: sources.length, index: prior < 0 ? sources.length - 1 : prior,
-      source: target, independent: true, anchor: options?.anchor,
+      source: target, independent: true, anchor: options?.anchor, context: viewer.context,
     }, viewer.owner, sources)
+  })
+
+  function gallerySource(viewer, index, mode) {
+    if (mode !== 'chat' || viewer.chatSources[index] || !viewer.ownerGallery) return Promise.resolve(
+      (mode === 'chat' ? viewer.chatSources : viewer.sources)[index])
+    const requestId = randomUUID()
+    return new Promise(resolve => {
+      const finish = (source) => {
+        clearTimeout(timeout)
+        viewer.lookups.delete(requestId)
+        resolve(source)
+      }
+      const timeout = setTimeout(() => finish(undefined), 5000)
+      timeout.unref()
+      viewer.lookups.set(requestId, { finish })
+      sendOwner(viewer.owner, 'image-window:request', { galleryId: viewer.galleryId, requestId, index })
+    })
+  }
+
+  function entryKey(source, index) {
+    if (!source || inlineImage.test(source.path)) return 'inline:' + index
+    try { return sourceKey(source) } catch { return 'file:' + index }
+  }
+
+  function galleryRows(sources) {
+    return sources.map((source, index) => {
+      const name = !source || inlineImage.test(source.path) ? '会话图片 ' + (index + 1)
+        : source.name || (source.host ? path.posix : path).basename(source.path)
+      return { index, key: entryKey(source, index), name, kind: source?.kind || 'image', source,
+        fileSize: source?.size, modifiedAt: source?.modifiedAt }
+    })
+  }
+
+  async function prepareComparison(viewer, source) {
+    if (!validSource(source) || source.kind !== 'image') throw new Error('请选择可比较的图片。')
+    const inline = inlineImage.exec(source.path)
+    if (!inline) return preview.prepare(source, displaySize(viewer.window))
+    const key = sourceKey(source)
+    if (!viewer.extraInline.has(key)) {
+      while (viewer.extraInline.size >= 3) {
+        const [old, token] = viewer.extraInline.entries().next().value
+        inlineFiles.delete(token)
+        viewer.extraInline.delete(old)
+      }
+      const token = randomUUID()
+      viewer.extraInline.set(key, token)
+      inlineFiles.set(token, { bytes: Buffer.from(source.path.slice(inline[0].length), 'base64'), mime: inline[1].toLowerCase() })
+    }
+    return { name: '会话图片', url: artifactScheme + '://' + inlineHost + '/' + viewer.extraInline.get(key) }
+  }
+
+  const publicRow = ({ source: _source, ...rest }) => rest
+  viewerHandler('image-viewer:gallery-entries', viewer => galleryRows(viewer.sources).map(publicRow))
+  viewerHandler('image-viewer:prepare-image', async (viewer, index) => {
+    if (!Number.isSafeInteger(index) || index < 0 || index >= viewer.sources.length) throw new Error('请选择列表中的图片。')
+    return prepareComparison(viewer, await gallerySource(viewer, index, viewer.mode))
+  })
+  viewerHandler('image-viewer:library-page', async (viewer, { mode = 'chat', offset = 0, limit = 60, sort, query, imagesOnly, refresh } = {}) => {
+    const revision = viewer.revision
+    const pageOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0
+    const pageLimit = Number.isSafeInteger(limit) ? clamped(limit, 1, 100) : 60
+    let rows
+    let title
+    let truncated = false
+    if (mode === 'recent') {
+      rows = library.listRecent().map(({ source, openedAt, context }, index) => ({
+        ...galleryRows([source])[0], index, key: entryKey(source, index), openedAt, context,
+      }))
+      title = '最近打开'
+    } else if (mode === 'directory') {
+      if (!viewer.source) throw new Error('当前文件尚未打开。')
+      const source = viewer.source
+      const directoryKey = JSON.stringify([source.host, source.cacheHost, source.id, path.posix.dirname(source.path), source.cwd, sort])
+      if (refresh || viewer.directory?.key !== directoryKey) {
+        viewer.directory = { key: directoryKey, request: library.listDirectory(source, sort).catch(error => {
+          if (viewer.directory?.key === directoryKey) viewer.directory = undefined
+          throw error
+        }) }
+      }
+      const directory = await viewer.directory.request
+      if (viewer.revision !== revision) throw new Error('文件已切换，请重新打开目录。')
+      rows = galleryRows(directory.entries)
+      title = directory.directory
+      truncated = directory.truncated
+    } else if (mode === 'chat') {
+      rows = galleryRows(viewer.chatSources)
+      title = viewer.chatContext?.chatTitle || '当前文件列表'
+    } else throw new Error('未知文件列表。')
+    viewer.libraryRows.set(mode, rows)
+    const needle = typeof query === 'string' ? query.slice(0, 500).trim().toLocaleLowerCase() : ''
+    const filtered = rows.filter(row => (!imagesOnly || row.kind === 'image') && (!needle || row.name.toLocaleLowerCase().includes(needle)))
+    const active = viewer.source && entryKey(viewer.source, viewer.state.index)
+    return { entries: filtered.slice(pageOffset, pageOffset + pageLimit).map(publicRow), total: filtered.length,
+      title, truncated, currentIndex: rows.find(row => row.key === active)?.index }
+  })
+
+  function libraryRow(viewer, mode, index, key) {
+    const rows = viewer.libraryRows.get(mode)
+    const row = rows?.[index]
+    if (!row || row.key !== key) throw new Error('文件列表已更新，请重新选择。')
+    return row
+  }
+
+  viewerHandler('image-viewer:library-open', async (viewer, { mode, index, key, compare } = {}) => {
+    const row = libraryRow(viewer, mode, index, key)
+    const source = row.source || await gallerySource(viewer, index, 'chat')
+    if (!source) throw new Error('无法从会话读取此文件。')
+    if (compare) return prepareComparison(viewer, source)
+    const rows = viewer.libraryRows.get(mode)
+    viewer.mode = mode
+    viewer.sources = mode === 'chat' ? viewer.chatSources : rows.map(entry => entry.source)
+    if (mode === 'chat') viewer.context = viewer.chatContext
+    if (mode === 'recent') viewer.context = row.context
+    publish(viewer, { mode, galleryId: mode === 'chat' ? viewer.galleryId : viewer.galleryId + ':' + mode })
+    select(viewer, index, source, viewer.sources.length)
+  })
+  viewerHandler('image-viewer:library-thumbnail', async (viewer, { mode, index, key } = {}) => {
+    const { source } = libraryRow(viewer, mode, index, key)
+    if (source?.kind !== 'image' || inlineImage.test(source.path)) return
+    return preview.thumbnail(source)
+  })
+  viewerHandler('image-viewer:library-clear', () => library.clearRecent())
+
+  async function openLocalFiles(paths, owner) {
+    const sources = await library.localSources(paths)
+    if (!sources.length) return
+    return open({ galleryId: randomUUID(), index: 0, count: sources.length, source: sources[0], independent: true }, owner, sources)
+  }
+  async function chooseFiles(owner, window = owner.window) {
+    const paths = await actions.choose(window)
+    return openLocalFiles(paths, owner)
+  }
+
+  viewerHandler('image-viewer:library-choose', viewer => chooseFiles(viewer.owner, viewer.window))
+  viewerHandler('image-viewer:library-drop', (viewer, paths) => openLocalFiles(paths, viewer.owner))
+  viewerHandler('image-viewer:comparison-files', viewer =>
+    viewer.sources.filter(file => file && ['markdown', 'text'].includes(file.kind)))
+  viewerHandler('image-viewer:choose-comparison', async viewer => {
+    const [file] = await library.localSources(await actions.choose(viewer.window, true))
+    if (!file) return null
+    if (!['markdown', 'text'].includes(file.kind)) throw new Error('请选择 Markdown 或文本文件。')
+    viewer.admitted.set(sourceKey(file), file)
+    return file
+  })
+  viewerHandler('image-viewer:info', async (viewer, source) => {
+    const file = scopedSource(viewer, source)
+    if (inlineImage.test(file.path)) return { name: '会话图片', mime: inlineImage.exec(file.path)[1], cacheState: 'local' }
+    const info = await actions.info(file)
+    const cachedView = viewer.source?.path === file.path
+    return { ...info, ...(cachedView && { width: viewer.state.width, height: viewer.state.height }) }
+  })
+  viewerHandler('image-viewer:pdf-location', (viewer, url) => actions.pdfLocation(viewer.window.webContents, url))
+  viewerHandler('image-viewer:refresh-file', (viewer, source) => actions.refresh(scopedSource(viewer, source)))
+  viewerHandler('image-viewer:reload-image', async viewer => {
+    const source = scopedSource(viewer)
+    if (source.kind !== 'image' || inlineImage.test(source.path)) return
+    const revision = viewer.revision
+    await actions.refresh(source)
+    if (viewer.revision === revision) select(viewer, viewer.state.index, source, viewer.state.count, true)
+  })
+  viewerHandler('image-viewer:cite', (viewer, citation) => actions.cite(scopedSource(viewer), citation, viewer.owner))
+  viewerHandler('image-viewer:copy-image', (viewer, { dataUrl } = {}) => actions.copyImage(scopedSource(viewer), dataUrl))
+  viewerHandler('image-viewer:prepare-drag', async viewer => {
+    const revision = viewer.revision
+    const source = scopedSource(viewer)
+    const file = await actions.dragFile(source)
+    if (viewer.revision !== revision) return false
+    viewer.dragFile = file
+    return !!file
+  })
+  ipcMain.on('image-viewer:drag-out', (event) => {
+    const viewer = eventViewer(event)
+    if (viewer?.dragFile) viewer.window.webContents.startDrag(viewer.dragFile)
   })
 
   function serveInline(request) {
@@ -314,12 +533,12 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     if (!file) return new Response(null, { status: 404 })
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 })
     return new Response(request.method === 'HEAD' ? null : file.bytes, {
-      headers: { 'Content-Type': file.mime, 'Content-Length': String(file.bytes.length), 'X-Content-Type-Options': 'nosniff' },
+      headers: { 'Content-Type': file.mime, 'Content-Length': String(file.bytes.length), 'X-Content-Type-Options': 'nosniff', 'Access-Control-Allow-Origin': 'null' },
     })
   }
 
   return {
-    open, provideSource, serveInline,
+    open, provideSource, serveInline, chooseFiles, openLocalFiles,
     isInlineRequest: (request) => new URL(request.url).hostname === inlineHost,
     closeFocused(window) {
       const viewer = viewers.get(window?.id)

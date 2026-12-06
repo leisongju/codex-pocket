@@ -68,22 +68,26 @@
 .work-format button:hover { color: var(--text); }
 .work-format button[aria-pressed="true"] { background: var(--selected); color: var(--text); }
 .work-board {
-  display: grid; flex: 1; grid-auto-flow: column; grid-auto-columns: 280px;
+  display: flex; flex: 1;
   min-width: 0; min-height: 0; gap: 10px; padding: 11px 12px 13px;
   overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain;
 }
 .work-board:not([data-archive='true']) { cursor: grab; }
 .work-board[data-panning='true'] { cursor: grabbing; user-select: none; }
-.work-column { --work-column-color: var(--muted); display: flex; flex-direction: column; min-height: 0; min-width: 0; border: 1px solid transparent; border-radius: calc(var(--radius-panel, 10px) + 1px); background: var(--work-lane); }
+.work-column { --work-column-color: var(--muted); position: relative; display: flex; flex: 0 0 auto; flex-direction: column; min-height: 0; min-width: 0; border: 1px solid transparent; border-radius: calc(var(--radius-panel, 10px) + 1px); background: var(--work-lane); }
 .work-column[data-lane='running'] { --work-column-color: var(--work-active); }
 .work-column[data-lane='review'] { --work-column-color: var(--work-review); }
 .work-column[data-lane='blocked'] { --work-column-color: var(--work-blocked); }
 .work-column[data-lane='done'] { --work-column-color: var(--work-done); }
 .work-column.work-drop-target { border-color: color-mix(in oklab, var(--accent) 72%, var(--border)); background: color-mix(in oklab, var(--work-lane) 94%, var(--accent)); }
 .work-column > header { display: flex; align-items: center; flex-shrink: 0; min-height: 39px; gap: 7px; padding: 0 6px 0 9px; color: var(--work-column-color); }
-.work-column > header h2 { min-width: 0; color: var(--text); font-size: var(--text-caption, .86rem); font-weight: 600; line-height: 1.4; }
+.work-column > header h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--text-caption, .86rem); font-weight: 600; line-height: 1.4; }
 .work-column > header > span { color: var(--muted); font-size: var(--text-micro, .79rem); font-variant-numeric: tabular-nums; }
 .work-column > header > button { margin-left: auto; width: 25px; height: 25px; flex-shrink: 0; }
+.work-column-resizer { position: absolute; z-index: 1; inset-block: 0; inset-inline-end: -10px; width: 10px; cursor: col-resize; touch-action: none; }
+.work-column-resizer::after { position: absolute; inset: 5px 4px; border-radius: 3px; background: var(--work-hairline); content: ''; }
+.work-column-resizer:is(:hover, :focus-visible, [data-resizing])::after { background: var(--accent); }
+.work-column-resizer:focus-visible { outline: none; }
 .work-column-rows { display: grid; align-content: start; flex: 1; min-height: 0; gap: 7px; padding: 2px 6px 8px; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; }
 .work-card { position: relative; min-width: 0; border: 1px solid var(--work-hairline); border-radius: var(--radius-control, 7px); background: var(--work-card); color: var(--text); box-shadow: var(--panel-shadow, 0 1px 3px #0001); cursor: default; }
 .work-card-main { display: grid; width: 100%; min-width: 0; gap: 6px; padding: 9px 9px 10px; text-align: left; pointer-events: none; }

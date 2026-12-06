@@ -292,3 +292,57 @@ test('planning and blocked states persist without dispatch, while an explicit st
   assert.equal(work.get(planned.id).status, 'queued');
   assert.equal(work.get(blocked.id).status, 'running');
 });
+
+test('a running-column drop applies its handoff and queues one dependency-aware Codex run', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-board-dispatch-'));
+  const host = { id: 'local', cwd: directory };
+  const agents = ['prepare', 'execute'].map((id) => ({ id, name: id, workspaceId: 'personal', hostId: host.id }));
+  const project = { id: 'project', workspaceId: 'personal', hostId: host.id, directory,
+    customStages: [{ id: 'custom-run', status: 'running' }, { id: 'custom-queue', status: 'queued' }],
+    stageHandoffs: {
+      queued: { assignee: { kind: 'agent', id: 'prepare' } },
+      running: { assignee: { kind: 'agent', id: 'execute' }, autoDispatch: true, instructions: 'Use the execution handoff.' },
+    },
+  };
+  const runs = new Map();
+  const team = {
+    load: () => ({ workspaces: [{ id: 'personal', taskPrefix: 'CP' }], projects: [project], members: [], agents, squads: [], runs: [...runs.values()] }),
+    recordRun: (run) => runs.set(run.id, { ...runs.get(run.id), ...run }),
+  };
+  let dispatcher;
+  const work = createWorkItems({ directory, getTeam: team.load, getHosts: () => [host], events: () => dispatcher?.schedule() });
+  context.after(async () => { dispatcher?.shutdown(); work.shutdown(); await fs.rm(directory, { recursive: true, force: true }); });
+  const base = { workspaceId: 'personal', projectId: project.id, status: 'backlog' };
+  const prerequisite = work.save({ ...base, title: 'Prerequisite' });
+  const source = work.save({ ...base, title: 'Dragged card', dependencies: [prerequisite.id], workflowId: 'linked-workflow',
+    sourceSessionId: 'source-thread', sourceHostId: host.id, reuseSourceSession: true });
+  const launches = [];
+  const execute = createTeamExecution({ work, team, workspace: { load: () => ({ hosts: [host] }), start: () => assert.fail('A board drop must launch Codex directly.') },
+    codex: { startRun(options, emit) {
+      launches.push(options);
+      queueMicrotask(() => emit({ type: 'thread', runId: 'native', sessionId: options.sessionId }));
+      return { id: 'native', completion: new Promise(() => {}) };
+    } },
+  });
+  dispatcher = createWorkDispatcher({ work, launchWork: execute.launchWork, dispatchBlock: execute.dispatchBlock });
+  const drop = { id: source.id, workspaceId: source.workspaceId, dispatchToRunning: true, customStageId: 'custom-run' };
+  assert.throws(() => work.enqueue({ ...drop, customStageId: 'custom-queue' }), /进行中/);
+  const pending = work.enqueue(drop);
+  assert.equal(pending.status, 'queued');
+  assert.equal(pending.customStageId, 'custom-run');
+  assert.equal(pending.assignee.id, 'execute');
+  assert.equal(pending.stageHandoff.stage, 'running');
+  assert.equal(work.enqueue(drop).dispatchRequestedAt, pending.dispatchRequestedAt);
+  await tick();
+  assert.match(work.get(source.id).queueReason, /等待前置任务完成/);
+  assert.equal(launches.length, 0);
+
+  work.save({ id: prerequisite.id, status: 'done' });
+  await tick();
+  const active = work.enqueue(drop);
+  assert.equal(active.status, 'running');
+  assert.equal(active.customStageId, 'custom-run');
+  assert.equal(active.sessionId, 'source-thread');
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].sessionId, 'source-thread');
+});

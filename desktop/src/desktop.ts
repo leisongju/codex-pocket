@@ -568,7 +568,7 @@ export interface PocketAPI {
   manageWorktree(args: { id: string; remove?: boolean }): Promise<{ exists: boolean; directory?: string; branch?: string; dirty?: boolean }>
   projectMemory(args: { workspaceId: string; projectId: string; workId?: string; body?: string }): Promise<string>
   discussWorkItem(args: { workspaceId: string; id: string; entryId: string; action: 'comment' | 'changes_requested' | 'edit' | 'remove'; body?: string; expectedBody?: string; replyTo?: string; quote?: string }): Promise<WorkItem>
-  enqueueWorkItem(item: WorkDraft): Promise<WorkItem>
+  enqueueWorkItem(item: WorkDraft | { id: string; workspaceId: string; hostId?: string; customStageId?: string; dispatchToRunning: true }): Promise<WorkItem>
   reorderWorkItems(args: { ids: string[] }): Promise<WorkData>
   manageWorkItems(args: { workspaceId: string; ids: string[]; action: WorkLifecycleAction; from?: 'archive' | 'trash'; direct?: boolean }): Promise<WorkData & { results?: { id: string; ok: boolean; error?: string }[] }>
   updateWorkItems(args: { ids: string[]; workspaceId?: string; patch: WorkBulkPatch; addLabels?: string[]; removeLabels?: string[]; perItem?: boolean }): Promise<WorkData & { results?: { id: string; ok: boolean; error?: string }[] }>

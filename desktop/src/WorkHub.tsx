@@ -1,6 +1,7 @@
 import { AgentAvatar } from './AgentAvatar'
 import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { BoardShare } from './BoardShare'
+import { WorkBoardColumn } from './WorkBoardColumn'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
@@ -55,6 +56,10 @@ const runStatuses: Record<string, string> = {
   queued: '已排队', running: '执行中', succeeded: '成功', completed: '完成', done: '完成',
   failed: '失败', canceled: '取消', interrupted: '中断',
 }
+type BoardLane = { id: string; status: WorkStatus; customStageId?: string; projectId?: string }
+type CardPlacement = { id?: string; after: boolean }
+type BoardMove = { item: WorkItem; lane: BoardLane; placement: CardPlacement }
+const hasLiveRun = (item: WorkItem) => item.status === 'running' && !!(item.runId || item.workflowRunId)
 
 function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archived: boolean; storageKey: string }>) {
   const scrollMemory = useRef<HTMLDivElement>(null)
@@ -64,6 +69,11 @@ function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archi
     board.scrollLeft = loadLocalWork(storageKey, 0)
   }, [storageKey])
   const gesture = useRef<{ board: HTMLDivElement; pointerId: number; lastX: number; panning: boolean } | undefined>(undefined)
+  const dragScroll = useRef({ speed: 0, frame: 0 })
+  const stopDragScroll = useCallback(() => {
+    cancelAnimationFrame(dragScroll.current.frame)
+    dragScroll.current = { speed: 0, frame: 0 }
+  }, [])
 
   const finishPan = useCallback((pointerId?: number) => {
     const drag = gesture.current
@@ -74,13 +84,13 @@ function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archi
   }, [])
 
   useEffect(() => {
-    const onBlur = () => finishPan()
+    const onBlur = () => { finishPan(); stopDragScroll() }
     window.addEventListener('blur', onBlur)
     return () => {
       window.removeEventListener('blur', onBlur)
-      finishPan()
+      onBlur()
     }
-  }, [finishPan])
+  }, [finishPan, stopDragScroll])
 
   function beginPan(event: PointerEvent<HTMLDivElement>) {
     const board = event.currentTarget
@@ -113,8 +123,30 @@ function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archi
   }
 
   const endPan = (event: PointerEvent<HTMLDivElement>) => finishPan(event.pointerId)
+  function scrollDuringDrag(event: DragEvent<HTMLDivElement>) {
+    if (!event.dataTransfer.types.includes(itemMime)) return
+    const board = event.currentTarget
+    const { left, right } = board.getBoundingClientRect()
+    const nearLeft = Math.max(0, 46 - (event.clientX - left))
+    const nearRight = Math.max(0, 46 - (right - event.clientX))
+    dragScroll.current.speed = Math.max(-18, Math.min(18, (nearRight - nearLeft) * .4))
+    if (!dragScroll.current.speed) { stopDragScroll(); return }
+    if (dragScroll.current.frame) return
+    function scroll() {
+      const previous = board.scrollLeft
+      board.scrollLeft += dragScroll.current.speed
+      if (board.scrollLeft === previous) stopDragScroll()
+      else dragScroll.current.frame = requestAnimationFrame(scroll)
+    }
+    dragScroll.current.frame = requestAnimationFrame(scroll)
+  }
   return <div className="work-board" ref={scrollMemory} onScroll={(event) => saveLocalWork(storageKey, event.currentTarget.scrollLeft)} data-archive={archived} aria-label="任务看板" role="region" tabIndex={0}
-    onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
+    onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}
+    onDragOver={scrollDuringDrag} onDropCapture={stopDragScroll} onDragEndCapture={stopDragScroll}
+    onDragLeave={event => {
+      const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect()
+      if (event.clientX <= left || event.clientX >= right || event.clientY <= top || event.clientY >= bottom) stopDragScroll()
+    }}>
     {children}
   </div>
 }
@@ -270,12 +302,15 @@ export function WorkHub({
   const [projectEditor, setProjectEditor] = useState<LocalProject>()
   const [artifact, setArtifact] = useState<ArtifactSource>()
   const [inspectionId, setInspectionId] = useState<string>()
-  const [stageConfirm, setStageConfirm] = useState<{ item: WorkItem; patch: Partial<WorkDraft>; after?: () => void }>()
+  const [stageConfirm, setStageConfirm] = useState<{ item: WorkItem; patch: Partial<WorkDraft>; after?: (saved: WorkItem) => void }>()
+  const [moveConfirm, setMoveConfirm] = useState<BoardMove>()
   const [handoff, setHandoff] = useState<{ agentId: string; note: string }>()
   const [workflowTarget, setWorkflowTarget] = useState<string>()
   const [movingTo, setMovingTo] = useState<string>()
   const [draggingId, setDraggingId] = useState<string>()
   const [launching, setLaunching] = useState<string>()
+  const pendingBoardMoves = useRef(new Set<string>())
+  const [pendingPlacements, setPendingPlacements] = useState<BoardMove[]>([])
   const draftBase = useRef<WorkDraft | undefined>(undefined)
   const cardClick = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(() => () => clearTimeout(cardClick.current), [])
@@ -286,6 +321,7 @@ export function WorkHub({
     setBulkMode(false)
     setBulk(new Set())
     setBulkAction('')
+    setMoveConfirm(undefined)
   }, [scope.id, selectedView])
   useEffect(() => {
     if (!selectionRevision) return
@@ -608,10 +644,10 @@ export function WorkHub({
     return status ? projectMap.get(item.projectId || '')?.stageHandoffs?.[status as WorkStage] : undefined
   }
 
-  function transition(item: WorkItem, patch: Partial<WorkDraft>, after?: () => void) {
+  function transition(item: WorkItem, patch: Partial<WorkDraft>, after?: (saved: WorkItem) => void) {
     if ((patch.status !== item.status || patch.customStageId && patch.customStageId !== item.customStageId) && stageRule(item, patch.status)?.autoDispatch) {
       setStageConfirm({ item, patch, after })
-    } else void change(item, patch).then((saved) => { if (saved) after?.() })
+    } else void change(item, patch).then((saved) => { if (saved) after?.(saved) })
   }
 
   function withExecutionHost(draft: WorkDraft) {
@@ -632,39 +668,105 @@ export function WorkHub({
     catch (error) { notify(errorText(error)) }
   }
 
-  function laneIds(status: WorkStatus) {
-    return sortWorkItems(items.filter((item) => boardLane(item, blocked(item)) === status && (!project || item.projectId === project.id)), 'manual')
-      .map(({ id }) => id)
+  function laneContains(lane: BoardLane, item: WorkItem) {
+    if (lane.projectId && item.projectId !== lane.projectId) return false
+    if (lane.customStageId) return item.customStageId === lane.customStageId
+    const inCustomLane = lane.projectId && projectMap.get(lane.projectId)?.customStages?.some(stage => stage.id === item.customStageId)
+    return !inCustomLane && boardLane(item, blocked(item)) === lane.status
   }
 
-  async function reorder(item: WorkItem, status: WorkStatus, target?: string, after = false) {
-    if (sort !== 'manual') return
-    const ids = reorderWorkLane(laneIds(status), item.id, target, after)
+  async function placeCard(item: WorkItem, lane: BoardLane, placement: CardPlacement) {
+    if (!laneContains(lane, item)) return
+    const laneItems = items.filter(candidate => candidate.id !== item.id && laneContains(lane, candidate))
+    const order = sortWorkItems([...laneItems, item], 'manual').map(card => card.id)
+    const target = placement.id && order.includes(placement.id) ? placement.id : undefined
+    const ids = reorderWorkLane(order, item.id, target, placement.after)
     if (!ids) return
     try { await pocket.reorderWorkItems({ ids }) }
     catch (error) { notify(errorText(error)) }
   }
 
-  function drop(event: DragEvent, status: WorkStatus, target?: string, after = false) {
+  useEffect(() => {
+    if (!pendingPlacements.length) return
+    const settled = pendingPlacements.filter(move => {
+      const current = work.items.find(candidate => candidate.id === move.item.id)
+      return move.item.workspaceId !== scope.id || !current || current.status === 'running' ||
+        current.updatedAt >= move.item.updatedAt && current.dispatchRequestedAt !== move.item.dispatchRequestedAt
+    })
+    if (!settled.length) return
+    setPendingPlacements(previous => previous.filter(move => !settled.includes(move)))
+    for (const move of settled) {
+      if (move.item.workspaceId !== scope.id) continue
+      const current = work.items.find(candidate => candidate.id === move.item.id)
+      if (current?.status === 'running') void placeCard(current, move.lane, move.placement)
+    }
+  }, [pendingPlacements, work.items, scope.id])
+
+  async function dispatchFromBoard(item: WorkItem, lane: BoardLane, placement: CardPlacement) {
+    if (pendingBoardMoves.current.has(item.id)) return
+    pendingBoardMoves.current.add(item.id)
+    try {
+      const { id, title, workspaceId, hostId, projectId, assignee } = item
+      const saved = await pocket.enqueueWorkItem({ ...withExecutionHost({ id, title, workspaceId, hostId, projectId, assignee }),
+        customStageId: lane.customStageId, dispatchToRunning: true })
+      if (sort === 'manual' && saved.dispatchRequestedAt !== undefined) {
+        setPendingPlacements(previous => [...previous.filter(move => move.item.id !== saved.id), { item: saved, lane, placement }])
+      }
+    } catch (error) { notify(errorText(error)) }
+    finally { pendingBoardMoves.current.delete(item.id) }
+  }
+
+  function moveCard(item: WorkItem, lane: BoardLane, placement: CardPlacement, confirmed = false) {
+    if (laneContains(lane, item)) {
+      if (sort === 'manual') void placeCard(item, lane, placement)
+      return
+    }
+    if (hasLiveRun(item) && !confirmed) {
+      if (lane.status === 'running') { notify('这张任务卡已有执行中的会话。'); return }
+      setMoveConfirm({ item, lane, placement })
+      return
+    }
+    if (lane.status === 'running') {
+      void dispatchFromBoard(item, lane, placement)
+      return
+    }
+    transition(item, { status: lane.status, customStageId: lane.customStageId, moveWhileRunning: confirmed },
+      sort === 'manual' ? saved => void placeCard(saved, lane, placement) : undefined)
+  }
+
+  function placementAt(event: DragEvent<HTMLElement>): CardPlacement {
+    const card = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-work-card-id]') : null
+    if (!card || !event.currentTarget.contains(card) || sort !== 'manual') return { after: false }
+    const bounds = card.getBoundingClientRect()
+    return { id: card.dataset.workCardId, after: event.clientY > bounds.top + bounds.height / 2 }
+  }
+
+  function hoverLane(event: DragEvent<HTMLElement>, lane: BoardLane) {
+    if (!event.dataTransfer.types.includes(itemMime)) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    setMovingTo(lane.id)
+    const { id, after } = placementAt(event)
+    setInsert(previous => id && id !== draggingId ? previous?.id === id && previous.after === after ? previous : { id, after } : undefined)
+  }
+
+  function leaveLane(event: DragEvent<HTMLElement>, lane: BoardLane) {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+    setMovingTo(previous => previous === lane.id ? undefined : previous)
+    setInsert(undefined)
+  }
+
+  function drop(event: DragEvent<HTMLElement>, lane: BoardLane) {
+    if (!event.dataTransfer.types.includes(itemMime)) return
     event.preventDefault()
     event.stopPropagation()
     const source = event.dataTransfer.getData(itemMime)
     const item = items.find(({ id }) => id === source)
+    const placement = placementAt(event)
     setMovingTo(undefined)
     setDraggingId(undefined)
     setInsert(undefined)
-    if (!item) return
-    const targetStage = target ? project?.customStages?.find(({ id }) => id === itemsById.get(target)?.customStageId) : undefined
-    if (targetStage) { transition(item, { status: targetStage.status, customStageId: targetStage.id }); return }
-    if (item.customStageId && boardLane(item, blocked(item)) === status) { transition(item, { status, customStageId: undefined }); return }
-    if (boardLane(item, blocked(item)) === status) { void reorder(item, status, target, after); return }
-    if (item.status === 'running' && (item.runId || item.workflowRunId)) return
-    if (stageRule(item, status)?.autoDispatch) { transition(item, { status }); return }
-    if (status === 'running' && item.assignee?.kind !== 'member') {
-      void dispatch(item)
-      return
-    }
-    transition(item, { status })
+    if (item && placement.id !== item.id) moveCard(item, lane, placement)
   }
 
   function toggleBulk(id: string) {
@@ -857,10 +959,10 @@ export function WorkHub({
       show('labels') && item.labels.length > 2 && item.labels.join('、'),
     ].filter(Boolean).join('\n')
     const overdue = item.dueAt && item.dueAt < Date.now() && item.status !== 'done' && item.status !== 'canceled'
-    const lane = boardLane(item, blocked(item))
     return <article key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)} data-insert={insert?.id === item.id ? (insert.after ? 'after' : 'before') : undefined}
+      data-work-card-id={item.id}
       onContextMenu={(event) => showMenu(item, event, event.currentTarget.querySelector<HTMLButtonElement>('.work-actions-trigger') || event.currentTarget)}
-      className={'work-card' + (draggingId === item.id ? ' is-dragging' : '')} draggable={!display.group && !bulkMode && !(item.status === 'running' && (item.runId || item.workflowRunId))}
+      className={'work-card' + (draggingId === item.id ? ' is-dragging' : '')} draggable={!display.group && !bulkMode}
       onDragStart={(event) => {
         if (event.target instanceof Element && event.target.closest('.work-card-picker, .work-card-dependencies')) {
           event.preventDefault()
@@ -869,15 +971,7 @@ export function WorkHub({
         event.dataTransfer.setData(itemMime, item.id)
         event.dataTransfer.effectAllowed = 'move'
         setDraggingId(item.id)
-      }} onDragEnd={() => { setMovingTo(undefined); setDraggingId(undefined); setInsert(undefined) }}
-      onDragOver={(event) => {
-        if (sort !== 'manual' || !draggingId || draggingId === item.id || !event.dataTransfer.types.includes(itemMime)) return
-        const dragged = itemsById.get(draggingId)
-        if (!dragged || boardLane(dragged, blocked(dragged)) !== lane) return
-        const box = event.currentTarget.getBoundingClientRect()
-        const after = event.clientY > box.top + box.height / 2
-        setInsert((previous) => previous?.id === item.id && previous.after === after ? previous : { id: item.id, after })
-      }} onDrop={(event) => drop(event, lane, item.id, insert?.id === item.id ? insert.after : false)}>
+      }} onDragEnd={() => { setMovingTo(undefined); setDraggingId(undefined); setInsert(undefined) }}>
       {selectionButton(item)}
       <button type="button" className="work-card-open" aria-label={taskNumber(item) + ' ' + item.title}
         title={cardTooltip || undefined}
@@ -1058,9 +1152,10 @@ export function WorkHub({
     if (!stageConfirm || launching) return
     const { item, patch, after } = stageConfirm
     const saved = await perform(item, async () => {
-      await pocket.saveWorkItem({ id: item.id, title: item.title, workspaceId: item.workspaceId, ...patch, confirmStageDispatch })
+      const updated = await pocket.saveWorkItem({ id: item.id, title: item.title, workspaceId: item.workspaceId, ...patch, confirmStageDispatch })
+      after?.(updated)
     })
-    if (saved) { setStageConfirm(undefined); after?.() }
+    if (saved) setStageConfirm(undefined)
   }
 
   function groupKey(item: WorkItem) { return (display.group === 'agent' ? item.assignee?.id : item.parentId) || '' }
@@ -1264,40 +1359,36 @@ export function WorkHub({
         {[...new Set(rows.map(groupKey))].map((key) => {
           const cards = rows.filter((item) => groupKey(item) === key)
           const label = display.group === 'agent' ? key ? ownerMap.get(key) || '执行者已移除' : '默认 Codex' : allById.get(key)?.title || '无父任务'
-          return <section className="work-column" key={key}><header>{display.group === 'agent' && assigneeIcon(cards[0], 16)}<h2>{label}</h2><span>{cards.length}</span></header>
-            <WorkLaneScroll storageKey={laneMemory(display.group + ':' + key)}>{cards.map(showCard)}</WorkLaneScroll></section>
+          const widthKey = laneMemory('width:' + display.group + ':' + key)
+          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label}>
+            <header>{display.group === 'agent' && assigneeIcon(cards[0], 16)}<h2>{label}</h2><span>{cards.length}</span></header>
+            <WorkLaneScroll storageKey={laneMemory(display.group + ':' + key)}>{cards.map(showCard)}</WorkLaneScroll>
+          </WorkBoardColumn>
         })}
       </WorkBoard> : !shelf && format === 'board' ? <WorkBoard archived={statusFilter === 'canceled'} storageKey={laneMemory('horizontal')}>
         {baseColumnIds.map(({ id, label, icon: Icon }) => {
-          const cards = rows.filter((item) => !customStages.some((stage) => stage.id === item.customStageId) && boardLane(item, blocked(item)) === id)
-          return <section key={id} aria-label={label} data-lane={id} className={'work-column' + (movingTo === id ? ' work-drop-target' : '')}
-            onDragOver={(event) => {
-              if (event.dataTransfer.types.includes(itemMime)) {
-                event.preventDefault()
-                event.dataTransfer.dropEffect = 'move'
-                setMovingTo(id)
-              }
-            }}
-            onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) { setMovingTo(undefined); setInsert(undefined) } }}
-            onDrop={(event) => drop(event, id)}>
+          const lane = { id, status: id, projectId: project?.id }
+          const cards = rows.filter(item => laneContains(lane, item))
+          const widthKey = laneMemory('width:status:' + id)
+          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label} data-lane={id} className={movingTo === id ? 'work-drop-target' : undefined}
+            onDragOver={event => hoverLane(event, lane)} onDragLeave={event => leaveLane(event, lane)} onDrop={event => drop(event, lane)}>
             <header><Icon size={14} aria-hidden="true" /><h2>{label}</h2><span>{cards.length}</span>
               {id !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(id)}><Plus size={14} /></button>}
             </header>
             <WorkLaneScroll storageKey={laneMemory(id)}>{cards.map(showCard)}</WorkLaneScroll>
-          </section>
+          </WorkBoardColumn>
         })}
         {customColumnIds.map(({ id, label, color, status }) => {
-          const cards = rows.filter((item) => item.customStageId === id)
-          return <section key={id} className="work-column" aria-label={label} onDragOver={(event) => {
-            if (event.dataTransfer.types.includes(itemMime)) event.preventDefault()
-          }} onDrop={(event) => {
-            event.preventDefault()
-            const item = itemsById.get(event.dataTransfer.getData(itemMime))
-            if (item) transition(item, { status, customStageId: id })
-          }}><header><Circle size={14} style={{ color }} /><h2>{label}</h2><span>{cards.length}</span>
+          const lane = { id, status, customStageId: id, projectId: project?.id }
+          const cards = rows.filter(item => laneContains(lane, item))
+          const widthKey = laneMemory('width:stage:' + id)
+          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label} className={movingTo === id ? 'work-drop-target' : undefined}
+            onDragOver={event => hoverLane(event, lane)} onDragLeave={event => leaveLane(event, lane)} onDrop={event => drop(event, lane)}>
+          <header><Circle size={14} style={{ color }} /><h2>{label}</h2><span>{cards.length}</span>
             {status !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(status, id)}><Plus size={14} /></button>}
           </header>
-            <WorkLaneScroll storageKey={laneMemory(id)}>{cards.map(showCard)}</WorkLaneScroll></section>
+            <WorkLaneScroll storageKey={laneMemory(id)}>{cards.map(showCard)}</WorkLaneScroll>
+          </WorkBoardColumn>
         })}
       </WorkBoard> : <div className="work-rows">
         {rows.length > 0 && <div className="work-list-heading"><span>编号</span><span>任务</span><span>{shelf === 'trash' ? '删除时间' : shelf ? '归档时间' : '状态'}</span></div>}
@@ -1534,12 +1625,14 @@ export function WorkHub({
             agents.some(({ id }) => detail.assignee?.kind !== 'agent' || detail.assignee.id !== id) &&
             <button className="button secondary compact" onClick={() => setHandoff({ agentId: '', note: '' })}><UserRound size={14} />交接给智能体</button>}
           {format === 'board' && sort === 'manual' && (() => {
-            const lane = boardLane(detail, blocked(detail))
-            const ids = laneIds(lane)
+            const status = boardLane(detail, blocked(detail))
+            const customStageId = customStages.find(stage => stage.id === detail.customStageId)?.id
+            const lane = { id: customStageId || status, status, customStageId, projectId: project?.id }
+            const ids = sortWorkItems(items.filter(item => laneContains(lane, item)), 'manual').map(item => item.id)
             const index = ids.indexOf(detail.id)
             return <>
-              <button className="icon-button" aria-label="上移任务" title="上移任务" disabled={index < 1} onClick={() => void reorder(detail, lane, ids[index - 1])}><ArrowUp size={15} /></button>
-              <button className="icon-button" aria-label="下移任务" title="下移任务" disabled={index < 0 || index >= ids.length - 1} onClick={() => void reorder(detail, lane, ids[index + 1], true)}><ArrowDown size={15} /></button>
+              <button className="icon-button" aria-label="上移任务" title="上移任务" disabled={index < 1} onClick={() => void placeCard(detail, lane, { id: ids[index - 1], after: false })}><ArrowUp size={15} /></button>
+              <button className="icon-button" aria-label="下移任务" title="下移任务" disabled={index < 0 || index >= ids.length - 1} onClick={() => void placeCard(detail, lane, { id: ids[index + 1], after: true })}><ArrowDown size={15} /></button>
             </>
           })()}
         </div>
@@ -1600,6 +1693,18 @@ export function WorkHub({
         <label>视图名称<input autoFocus required maxLength={64} value={saveViewName} onChange={(event) => setSaveViewName(event.target.value)} /></label>
         <div className="form-actions"><button type="button" className="button secondary" onClick={() => setSaveViewName(undefined)}>取消</button><button type="submit" className="button primary">保存</button></div>
       </form>
+    </Dialog>}
+    {moveConfirm && <Dialog title="移动执行中的任务" onClose={() => setMoveConfirm(undefined)}>
+      <div className="form-stack">
+        <p>移动「{moveConfirm.item.title}」后，这次执行会在原会话继续。结果会保留在执行记录中。</p>
+        <div className="form-actions"><button type="button" className="button secondary" onClick={() => setMoveConfirm(undefined)}>取消</button>
+          <button type="button" className="button primary" onClick={() => {
+            const { item, lane, placement } = moveConfirm
+            setMoveConfirm(undefined)
+            const current = itemsById.get(item.id)
+            if (current && (!hasLiveRun(current) || item.runId === current.runId)) moveCard(current, lane, placement, true)
+          }}>移动任务</button></div>
+      </div>
     </Dialog>}
     {stageConfirm && <Dialog title={'进入' + statuses[stageConfirm.patch.status || 'queued']} onClose={() => { if (!launching) setStageConfirm(undefined) }}>
       <div className="form-stack">

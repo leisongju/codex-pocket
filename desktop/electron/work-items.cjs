@@ -319,6 +319,10 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     const explicitCustom = !internal && Object.hasOwn(draft, 'customStageId') && input.customStageId !== before?.customStageId
     if (explicitCustom && input.customStageId && !customStage) throw new Error('自定义阶段不属于该项目。')
     if (explicitCustom && customStage) status = customStage.status
+    const dispatchToRunning = requestDispatch === 'running'
+    if (dispatchToRunning && (status !== 'running' || customStage && customStage.status !== 'running')) {
+      throw new Error('请选择进行中的阶段来启动 Codex。')
+    }
     const defaultCustom = !internal && changesProject && !Object.hasOwn(draft, 'status') && !Object.hasOwn(draft, 'customStageId')
       ? project?.customStages?.find((entry) => entry.status === baseLane(status)) : undefined
     const nextCustomStage = defaultCustom?.id || (customStage && (customStage.status === baseLane(status) || internal && before?.customStageId === customStage.id &&
@@ -335,7 +339,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (rule?.assignee && !internal) input.assignee = rule.assignee
     const dispatchStage = !internal && !!rule?.autoDispatch && draft.confirmStageDispatch === true &&
       ['agent', 'squad'].includes(input.assignee?.kind)
-    if (dispatchStage) status = 'queued'
+    if (dispatchStage || dispatchToRunning) status = 'queued'
     if (input.assignee) {
       const collection = { member: team.members, agent: team.agents, squad: team.squads }
       const selected = assigneeKinds.includes(input.assignee.kind) && collection[input.assignee.kind].find(entry => entry.workspaceId === workspaceId && entry.id === input.assignee.id)
@@ -428,6 +432,14 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (!draft || typeof draft !== 'object') throw new Error('任务数据无效。')
     const previous = draft.id && data.items.find((item) => item.id === draft.id)
     if (previous?.dispatchRequestedAt && previous.automationRunId) throw new Error('此任务已由自动化排队。可在任务详情中撤回。')
+    if (draft.dispatchToRunning === true) {
+      if (!previous || previous.workspaceId !== draft.workspaceId || !isActive(previous)) throw new Error('只能启动当前工作区的有效任务。')
+      if (previous.remoteBoard) throw new Error('请先从 SSH 看板队列撤回该任务。')
+      if (validDispatchTime(previous.dispatchRequestedAt) || previous.status === 'running' && (previous.runId || previous.workflowRunId)) return previous
+      // Resolve the destination's handoff and custom stage now. Only a native run can mark it running.
+      return save({ id: previous.id, status: 'running', customStageId: draft.customStageId,
+        hostId: previous.hostId || draft.hostId }, false, 'running')
+    }
     return save({ ...draft, status: 'queued' }, false, true)
   }
 

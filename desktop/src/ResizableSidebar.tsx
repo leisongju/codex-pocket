@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { PointerEvent } from 'react'
+import { useDividerDrag } from './DividerDrag'
 
 interface SidebarOptions {
   initial?: number
@@ -10,6 +11,7 @@ interface SidebarOptions {
 }
 
 export function useResizableSidebar({ initial = 228, min = 150, max = 520, label = '调整侧栏宽度', storageKey }: SidebarOptions = {}) {
+  const dragDivider = useDividerDrag()
   const clamp = (value: number) => Math.min(max, Math.max(min, value))
   const [width, setWidth] = useState(() => {
     const stored = storageKey && window.localStorage.getItem(storageKey)
@@ -18,19 +20,27 @@ export function useResizableSidebar({ initial = 228, min = 150, max = 520, label
 
   function changeWidth(value: number) {
     const next = clamp(Math.round(value))
+    if (next === width) return
     setWidth(next)
     if (storageKey) window.localStorage.setItem(storageKey, String(next))
   }
 
   function drag(event: PointerEvent<HTMLDivElement>) {
-    const bounds = event.currentTarget.parentElement?.getBoundingClientRect()
-    if (bounds) changeWidth(Math.min(event.clientX - bounds.left, bounds.width - 220))
+    const divider = event.currentTarget
+    const bounds = divider.parentElement?.getBoundingClientRect()
+    if (!bounds) return
+    const start = divider.getBoundingClientRect().left - bounds.left
+    dragDivider(event, {
+      horizontal: true,
+      minOffset: min - start,
+      maxOffset: clamp(bounds.width - 220) - start,
+      commit: (offset) => changeWidth(start + offset),
+    })
   }
 
   const divider = <div className="sidebar-resizer" role="separator" aria-label={label} aria-orientation="vertical"
     aria-valuemin={min} aria-valuemax={max} aria-valuenow={width} tabIndex={0}
-    onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); drag(event) }}
-    onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) drag(event) }}
+    onPointerDown={drag}
     onDoubleClick={() => changeWidth(initial)}
     onKeyDown={(event) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return

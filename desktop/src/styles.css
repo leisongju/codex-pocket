@@ -491,7 +491,8 @@ time { font-variant-numeric: tabular-nums; }
   cursor: col-resize;
 }
 .sidebar-resizer::after { position: absolute; inset: 0 -4px; content: ""; }
-.sidebar-resizer:hover, .sidebar-resizer:focus-visible { background: var(--accent); }
+.sidebar-resizer:hover, .sidebar-resizer:focus-visible, .sidebar-resizer[data-resizing] { background: var(--accent); }
+.sidebar-resizer[data-resizing] { will-change: transform; }
 .sidebar-resizer:focus-visible { outline: 0; box-shadow: 0 0 0 1px var(--accent); }
 .chat-workspace {
   position: relative;

@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, Palette, PanelTop, RotateCw, Search, X } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactCitation, ArtifactInfo, ArtifactOpenOptions, ArtifactPreview, ArtifactSource } from './desktop'
@@ -454,9 +454,10 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     setActiveHeading(index)
   }, [preview, comparing, raw, source.kind])
 
-  function resolveReference(path: string) {
-    return createArtifactSource(path, { ...source, cwd: directory })
-  }
+  const { host, cacheHost, id } = source
+  const resolveReference = useCallback((path: string) => (
+    createArtifactSource(path, { host, cacheHost, id, cwd: directory })
+  ), [host, cacheHost, id, directory])
 
   function openDocument(reference: ArtifactSource, options?: ArtifactOpenOptions) {
     const gallery = related.filter((entry) => (entry.kind === 'image') === (reference.kind === 'image'))

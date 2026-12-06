@@ -61,9 +61,20 @@
 
 .artifact-markdown {
   width: 100%;
-  max-width: 820px;
-  margin: 0 auto;
-  padding: 24px clamp(16px, 5%, 34px) 30px;
+  padding: clamp(22px, 4.8cqw, 45px) clamp(12px, 2.5cqw, 32px) clamp(28px, 4.8cqw, 45px);
+}
+
+.artifact-markdown .session-table-scroll {
+  overscroll-behavior-inline: contain;
+}
+
+.artifact-markdown .session-table-scroll :is(th, td) {
+  min-width: 9ch;
+}
+
+.artifact-markdown .session-table-scroll th {
+  min-width: 13ch;
+  overflow-wrap: break-word;
 }
 
 .artifact-text {
@@ -284,7 +295,6 @@
   --selection-fill: #e6caa5;
   --scroll-thumb: #90744e6b;
   --markdown-font: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
-  --markdown-width: 760px;
   --markdown-leading: 1.86;
 }
 .artifact-document[data-markdown-appearance="dark"] .artifact-content {
@@ -302,11 +312,8 @@
   --accent: #9fc5f1;
   --selection-fill: #344861;
   --scroll-thumb: #a1b3cd54;
-  --markdown-width: 850px;
 }
 .artifact-document[data-markdown-appearance] .artifact-markdown {
-  width: min(100%, var(--markdown-width, 820px));
-  padding: clamp(22px, 4.8cqw, 45px) clamp(14px, 6cqw, 52px) clamp(28px, 4.8cqw, 45px);
   font-family: var(--markdown-font, var(--font-interface));
   font-size: calc(15px * var(--font-scale, 1));
   line-height: var(--markdown-leading, 1.77);

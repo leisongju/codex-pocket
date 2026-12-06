@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, KeyboardEvent, PointerEvent, ReactNode } from 'react'
 import { PanelBottomOpen, PanelRightOpen, Plus, Pin, X } from 'lucide-react'
+import { useDividerDrag } from './DividerDrag'
 import './EditorWorkspace.css'
 
 export interface EditorTab { id: string; title: string; pinned?: boolean }
@@ -308,7 +309,7 @@ function insertionIndex(event: DragEvent, count: number) {
 
 export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab }: EditorWorkspaceProps<T>) {
   const surface = useRef<HTMLDivElement>(null)
-  const cancelResize = useRef<(() => void) | undefined>(undefined)
+  const dragDivider = useDividerDrag()
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
   const [tabMenu, setTabMenu] = useState<{ tab: T; group: Group<T>; trigger: HTMLElement; left: number }>()
   const [dropTarget, setDropTarget] = useState<DropTarget>()
@@ -316,7 +317,10 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
   useLayoutEffect(() => {
     const element = surface.current
     if (!element) return
-    const update = () => setDimensions({ width: element.clientWidth, height: element.clientHeight })
+    const update = () => {
+      const { clientWidth: width, clientHeight: height } = element
+      setDimensions((previous) => previous.width === width && previous.height === height ? previous : { width, height })
+    }
     const observer = new ResizeObserver(update)
     observer.observe(element)
     update()
@@ -339,7 +343,6 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
     const left = Math.max(4, Math.min(trigger.getBoundingClientRect().left - pane.left, pane.width - 156))
     setTabMenu({ tab, group, trigger, left })
   }
-  useEffect(() => () => cancelResize.current?.(), [])
   useEffect(() => {
     if (!tabMenu) return
     surface.current?.querySelector<HTMLElement>('.editor-tab-menu button')?.focus({ preventScroll: true })
@@ -408,33 +411,13 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
   }
 
   function sizeDivider(event: PointerEvent<HTMLDivElement>, divider: DividerPlacement) {
-    if (event.button !== 0 || !divider.available) return
-    event.preventDefault()
-    const horizontal = divider.axis === 'horizontal'
-    const begin = horizontal ? event.clientX : event.clientY
-    const pointerId = event.pointerId
-    cancelResize.current?.()
-    const move = (pointer: globalThis.PointerEvent) => {
-      if (pointer.pointerId !== pointerId) return
-      const amount = (horizontal ? pointer.clientX : pointer.clientY) - begin
-      workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, divider.ratio + amount / divider.available)))
-    }
-    const finish = (pointer: globalThis.PointerEvent) => {
-      if (pointer.pointerId === pointerId) cancelResize.current?.()
-    }
-    const cleanup = () => {
-      window.removeEventListener('pointermove', move, true)
-      window.removeEventListener('pointerup', finish, true)
-      window.removeEventListener('pointercancel', finish, true)
-      window.removeEventListener('blur', cleanup)
-      cancelResize.current = undefined
-    }
-    cancelResize.current = cleanup
-    window.addEventListener('pointermove', move, true)
-    window.addEventListener('pointerup', finish, true)
-    window.addEventListener('pointercancel', finish, true)
-    window.addEventListener('blur', cleanup)
-    event.currentTarget.setPointerCapture(pointerId)
+    if (!divider.available) return
+    dragDivider(event, {
+      horizontal: divider.axis === 'horizontal',
+      minOffset: (divider.min - divider.ratio) * divider.available,
+      maxOffset: (divider.max - divider.ratio) * divider.available,
+      commit: (offset) => workspace.resize(divider.id, divider.ratio + offset / divider.available),
+    })
   }
 
   function resizeByKey(event: KeyboardEvent<HTMLDivElement>, divider: DividerPlacement) {
@@ -571,7 +554,8 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
         <div key={divider.id} className={'editor-divider editor-divider-' + divider.axis} style={divider.rectangle}
           role="separator" aria-orientation={divider.axis === 'horizontal' ? 'vertical' : 'horizontal'}
           title="拖动调整，双击或按 Enter 均分" onDoubleClick={() => workspace.resize(divider.id, Math.max(divider.min, Math.min(divider.max, .5)))}
-          aria-label="调整编辑器组大小" aria-valuenow={Math.round(divider.ratio * 100)} tabIndex={0}
+          aria-label="调整编辑器组大小" aria-valuemin={Math.round(divider.min * 100)} aria-valuemax={Math.round(divider.max * 100)}
+          aria-valuenow={Math.round(divider.ratio * 100)} tabIndex={0}
           onPointerDown={(event) => sizeDivider(event, divider)} onKeyDown={(event) => resizeByKey(event, divider)} />
       ))}
     </div>

@@ -72,7 +72,7 @@ const MAX_EVIDENCE_PAGES = 40
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
 type FileContextMenu = (path: string, event: ArtifactContextEvent) => void
-type ImageSource = (path: string) => ArtifactSource | undefined
+type ImageSource = (path: string, directory?: string) => ArtifactSource | undefined
 type SessionsProps = {
   host: HostProfile
   agent?: TeamAgent
@@ -122,12 +122,22 @@ type HistoryAnchor = {
 function captureHistoryAnchor(view: HTMLDivElement): HistoryAnchor {
   const viewport = view.getBoundingClientRect()
   const anchor = { view, scrollTop: view.scrollTop, scrollHeight: view.scrollHeight }
-  const container = view.querySelector('.session-transcript-inner')
-  for (const row of container?.children || []) {
-    if (row.matches('.session-earlier, .session-empty, .session-working')) continue
-    const bounds = row.getBoundingClientRect()
-    if (bounds.bottom > viewport.top && bounds.top < viewport.bottom) {
-      return { ...anchor, row, offset: bounds.top - viewport.top }
+  const rows = view.querySelector('.session-transcript-inner')?.children
+  if (rows) {
+    let low = 0
+    let high = rows.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      if (rows[middle].getBoundingClientRect().bottom <= viewport.top) low = middle + 1
+      else high = middle
+    }
+    for (let index = low; index < rows.length; index++) {
+      const row = rows[index]
+      const bounds = row.getBoundingClientRect()
+      if (bounds.top >= viewport.bottom) break
+      if (!row.matches('.session-earlier, .session-empty, .session-working')) {
+        return { ...anchor, row, offset: bounds.top - viewport.top }
+      }
     }
   }
   return { ...anchor, offset: 0 }
@@ -538,15 +548,14 @@ function remarkMathDelimiters(this: Processor) {
   }
 }
 
-export function Markdown({ text, openFile, onFileContextMenu, imageSource, changedLines }: {
-  text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu; imageSource?: ImageSource; changedLines?: number[]
+export function Markdown({ text, openFile, onFileContextMenu, imageSource, imageDirectory, changedLines }: {
+  text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu; imageSource?: ImageSource;
+  imageDirectory?: string; changedLines?: number[]
 }) {
   const openReference = useRef(openFile)
   openReference.current = openFile
   const contextReference = useRef(onFileContextMenu)
   contextReference.current = onFileContextMenu
-  const resolveImage = useRef(imageSource)
-  resolveImage.current = imageSource
   const canOpenFile = !!openFile
   const components = useMemo<Components>(() => ({
     a: ({ children, href, node }) => {
@@ -564,7 +573,7 @@ export function Markdown({ text, openFile, onFileContextMenu, imageSource, chang
         const link = <a href="#" {...artifactContextTrigger(event => context(href, event))}
           onClick={event => { event.preventDefault(); open(href) }}>{linked}</a>
         // Codex often emits a normal file link for a generated image.
-        const source = resolveImage.current?.(href)
+        const source = imageSource?.(href, imageDirectory)
         if (source?.kind !== 'image' || withImage) return link
         return <span className="inline-artifact-captioned">
           <InlineArtifactImage reference={href} label={label}
@@ -581,7 +590,7 @@ export function Markdown({ text, openFile, onFileContextMenu, imageSource, chang
       </span> : link
     },
     img: ({ alt, src, title }) => typeof src === 'string' && src ? <InlineArtifactImage reference={src}
-      label={alt} title={title} source={resolveImage.current?.(src)}
+      label={alt} title={title} source={imageSource?.(src, imageDirectory)}
       openFile={canOpenFile ? path => openReference.current?.(path) : undefined}
       onFileContextMenu={(path, event) => contextReference.current?.(path, event)} /> : null,
     code: ({ className, children }) => !className && typeof children === 'string' && canOpenFile && isInlineArtifactReference(children)
@@ -599,15 +608,15 @@ export function Markdown({ text, openFile, onFileContextMenu, imageSource, chang
       const block = <ChatCodeBlock value={value} language={language} />
       return node?.properties.dataDocumentChanged ? <div data-document-changed>{block}</div> : block
     },
-  }), [canOpenFile])
+  }), [canOpenFile, imageDirectory, imageSource])
 
   const review = useMemo(() => changedLines?.length ? () => markDocumentChanges(changedLines) : undefined, [changedLines])
-  return <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
+  return useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
     rehypePlugins={[...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
     urlTransform={(url, key) => key === 'href' && resolveKnowledgeHref(url) ? url
       : key === 'src' && isInlineImageData(url) ? url
       : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
-    components={components}>{text}</ReactMarkdown>
+    components={components}>{text}</ReactMarkdown>, [canOpenFile, components, review, text])
 }
 
 function ChatCodeBlock({ value, language }: { value: string; language?: string }) {
@@ -704,7 +713,7 @@ function ActivityCard({ message, openFile, onFileContextMenu, imageSource, openR
     </header>
     <NativeAgentBadges agents={message.nativeAgents} onOpen={openRelated} />
     {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={open}
-      imageSource={resolve} onFileContextMenu={context} /></div>
+      imageSource={imageSource} imageDirectory={message.cwd} onFileContextMenu={context} /></div>
       : output && <pre>{output}</pre>}
     <MessageImages images={message.images} openFile={open} imageSource={resolve} onFileContextMenu={context} />
   </article>
@@ -891,7 +900,9 @@ function HostSessions({
   const [savingFile, setSavingFile] = useState(false)
   const [download, setDownload] = useState<DownloadState | null>(null)
   const [listOpen, setListOpen] = useState(defaultListOpen)
-  const [atBottom, setAtBottom] = useState(() => !readStored<Record<string, ScrollPosition>>(scope, 'positions', {})[selectedId])
+  const storedPositions = useRef<Record<string, ScrollPosition> | null>(null)
+  const readPositions = storedPositions.current ??= readStored<Record<string, ScrollPosition>>(scope, 'positions', {})
+  const [atBottom, setAtBottom] = useState(() => !readPositions[selectedId])
   const followsLiveEnd = useRef(atBottom)
   const lastTranscriptScroll = useRef({ top: 0, end: 0 })
   const transcriptInputUntil = useRef(0)
@@ -913,8 +924,28 @@ function HostSessions({
   const readGeneration = useRef(0)
   const olderLoaded = useRef(false)
   const pagesLoaded = useRef(0)
-  const readPositions = useRef(readStored<Record<string, ScrollPosition>>(scope, 'positions', {}))
-  const pendingPosition = useRef<ScrollPosition | undefined>(readPositions.current[selectedId])
+  const latestHistoryLoaded = useRef(false)
+  const pendingPosition = useRef<ScrollPosition | undefined>(readPositions[selectedId])
+  const positionWriter = useMemo(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function flush() {
+      if (timer === undefined) return
+      clearTimeout(timer)
+      timer = undefined
+      writePreference(scope, 'positions', JSON.stringify(readPositions))
+    }
+    return { flush, queue() { timer ??= setTimeout(flush, 160) } }
+  }, [readPositions, scope])
+  useEffect(() => {
+    const hidden = () => { if (document.hidden) positionWriter.flush() }
+    window.addEventListener('pagehide', positionWriter.flush)
+    document.addEventListener('visibilitychange', hidden)
+    return () => {
+      positionWriter.flush()
+      window.removeEventListener('pagehide', positionWriter.flush)
+      document.removeEventListener('visibilitychange', hidden)
+    }
+  }, [positionWriter])
   const submitted = useRef(new Map<string, StoppedDraft>())
   const stopped = useRef(new Set<string>())
   const errorRow = useRef<HTMLDetailsElement>(null)
@@ -1101,7 +1132,10 @@ function HostSessions({
         if (reconciled) setRuns({ ...runBook.current })
       }
       setSelectedThread(result.thread)
-      if (!older) setHasCachedHistory(fromCache)
+      if (!older) {
+        latestHistoryLoaded.current = true
+        setHasCachedHistory(fromCache)
+      }
       if (!fromCache && !older) {
         setConnectionError('')
         setHistoryError(undefined)
@@ -1137,13 +1171,15 @@ function HostSessions({
       if (fromCache && !older) setHistoryBusy(false)
       return messages
     }
-    const cached = disk.cacheRead?.(entry).then(value => {
+    // The disk snapshot hydrates a newly opened page. Polling should retain the
+    // visible history while Codex reads its latest items.
+    const cached = (older || !latestHistoryLoaded.current) ? disk.cacheRead?.(entry).then(value => {
       if (authoritative || cacheVersion !== cacheGeneration.current || !currentRead() || !value) return
       const snapshot = value as HistorySnapshot
       if (snapshot.thread?.id !== id || !Array.isArray(snapshot.messages)) return
       hydrated = true
       apply(snapshot, true)
-    }, () => {})
+    }, () => {}) : undefined
     try {
       const result = await pocket.readThread({ id, host: alias, cursor: older, limit: 70 })
       authoritative = true
@@ -1156,7 +1192,7 @@ function HostSessions({
       await cached
       if (currentRead()) {
         historyReadFailed.current = true
-        setHasCachedHistory(hydrated || olderLoaded.current)
+        if (!latestHistoryLoaded.current) setHasCachedHistory(hydrated || olderLoaded.current)
         const message = errorText(error)
         const missing = message.includes('[POCKET_THREAD_UNAVAILABLE]')
         if (older) setChatError(message.replace(/\[POCKET_THREAD_UNAVAILABLE\]\s*/, ''))
@@ -1186,9 +1222,10 @@ function HostSessions({
     }
     selection.current = id
     historyGeneration.current += 1
+    latestHistoryLoaded.current = false
     olderLoaded.current = false
     pagesLoaded.current = 0
-    pendingPosition.current = readPositions.current[id]
+    pendingPosition.current = readPositions[id]
     setConnectionError('')
     setHistoryError(undefined)
     setHasCachedHistory(false)
@@ -1219,7 +1256,7 @@ function HostSessions({
     lastTranscriptScroll.current = { top: 0, end: 0 }
     transcriptInputUntil.current = 0
     setAtBottom(followsLiveEnd.current)
-  }, [])
+  }, [readPositions])
 
   function openRelatedThread(id: string) {
     if (onOpenRelatedThread) onOpenRelatedThread(id, cwd)
@@ -1633,18 +1670,20 @@ function HostSessions({
 
   function rememberTranscriptPosition(view: HTMLDivElement, bottom: boolean) {
     if (!selectedId || selection.current !== selectedId || pendingPosition.current || !view.clientHeight) return
-    if (bottom && !readPositions.current[selectedId]) return
-    if (bottom) delete readPositions.current[selectedId]
+    if (bottom && !readPositions[selectedId]) return
+    if (bottom) delete readPositions[selectedId]
     else {
+      const previous = readPositions[selectedId]
+      if (previous?.scrollTop === view.scrollTop && previous.pages === pagesLoaded.current) return
       const { row, offset, scrollTop } = captureHistoryAnchor(view)
-      readPositions.current[selectedId] = {
+      readPositions[selectedId] = {
         row: row instanceof HTMLElement ? row.dataset.sessionRow : undefined,
         offset,
         scrollTop,
         pages: pagesLoaded.current,
       }
     }
-    writePreference(scope, 'positions', JSON.stringify(readPositions.current))
+    positionWriter.queue()
   }
 
   function jumpToLatest(focus = false) {
@@ -2646,7 +2685,7 @@ function HostSessions({
                 <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}
               </div>}
               <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
-                imageSource={imageSource} onFileContextMenu={context} />
+                imageSource={sourceFor} imageDirectory={message.cwd} onFileContextMenu={context} />
                 <MessageImages images={attachedImages(message)} openFile={open} imageSource={imageSource} onFileContextMenu={context} />
               </div>
               {user ? <footer className="session-message-actions">

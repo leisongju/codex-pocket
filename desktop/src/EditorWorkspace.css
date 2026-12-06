@@ -154,6 +154,10 @@
 .editor-divider:hover,
 .editor-divider:active,
 .editor-divider:focus-visible { background: color-mix(in srgb, var(--panel), var(--accent) 30%); }
+.editor-divider[data-resizing] { background: transparent; will-change: transform; }
+.editor-divider[data-resizing]::before { background: var(--accent); }
+.editor-divider-horizontal[data-resizing]::before { width: 2px; }
+.editor-divider-vertical[data-resizing]::before { height: 2px; }
 
 .editor-drop-preview {
   position: absolute;

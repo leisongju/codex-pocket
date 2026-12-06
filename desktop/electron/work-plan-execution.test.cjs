@@ -163,6 +163,90 @@ test('an invalid edited assignment leaves the whole draft plan unqueued', async 
   assert.equal(calls.length, 0)
 })
 
+test('the plan preview shows persisted owners and dependencies and commits reassignment with dispatch', async (context) => {
+  const { work, execution, scope, calls, savePlan } = await fixture(context)
+  const input = { workspaceId: scope.workspaceId, requestId: 'preview-render-plan' }
+  const { items: [audit, fix] } = savePlan(execution, input.requestId, auditAndFix(true))
+  const readFiles = () => Promise.all([audit, fix].map(({ id }) => fs.readFile(work.filename(id), 'utf8')))
+  const before = await readFiles()
+  const preview = await execution.previewWorkPlan(input)
+  assert.equal(preview.title, '渲染审计和修复')
+  assert.equal(preview.requestId, input.requestId)
+  assert.ok(preview.revision)
+  const [auditRow, fixRow] = preview.items
+  assert.equal(auditRow.id, audit.id)
+  assert.equal(fixRow.id, fix.id)
+  assert.deepEqual(auditRow.assignee, { kind: 'agent', id: 'auditor' })
+  assert.deepEqual(fixRow.assignee, { kind: 'agent', id: 'original-worker' })
+  assert.equal(fixRow.assigneeName, 'original-worker')
+  assert.ok(auditRow.canQueue && fixRow.canQueue)
+  assert.deepEqual(auditRow.prerequisites, [])
+  assert.deepEqual(fixRow.prerequisites, [{ id: audit.id, number: audit.number, title: audit.title, status: 'backlog' }])
+  assert.ok(fixRow.assignees.some(({ kind, id, name }) => kind === 'agent' && id === 'updated-worker' && name === 'updated-worker'))
+  assert.ok(!fixRow.assignees.some(({ id }) => id === 'remote-worker'))
+  assert.deepEqual(await readFiles(), before, 'opening a preview must leave both task files untouched')
+  await tick()
+  assert.equal(calls.length, 0)
+
+  const assignee = { kind: 'agent', id: 'updated-worker' }
+  const result = await execution.executeWorkPlan({
+    ...input, revision: preview.revision, assignments: [{ id: fix.id, assignee }],
+  })
+  assert.deepEqual(result.queued.map(({ id }) => id), [audit.id, fix.id])
+  assert.deepEqual(work.get(fix.id).assignee, assignee)
+  assert.deepEqual(work.get(fix.id).dependencies, [audit.id])
+  await tick()
+  assert.equal(work.get(fix.id).status, 'queued')
+  assert.equal(calls.length, 1)
+  await calls[0].complete('已核实的渲染瓶颈。', audit.acceptance)
+  await tick()
+  assert.equal(work.get(audit.id).status, 'review')
+  assert.equal(work.get(fix.id).status, 'queued')
+  assert.equal(calls.length, 1)
+  const active = await execution.previewWorkPlan(input)
+  assert.ok(active.items.every(({ canQueue }) => !canQueue))
+  work.save({ id: audit.id, status: 'done' })
+  await tick()
+  assert.equal(work.get(fix.id).status, 'running')
+  assert.match(calls[1].options.instructions, /Role instructions: updated-worker/)
+  assert.match(calls[1].options.prompt, /前置任务交付[\s\S]*已核实的渲染瓶颈/)
+  await calls[1].complete('修复完成并复测。', fix.acceptance)
+  await tick()
+  assert.equal(work.get(fix.id).status, 'done')
+})
+
+test('a stale preview or invalid owner never applies partial work-plan changes', async (context) => {
+  const { work, execution, scope, calls, savePlan } = await fixture(context)
+  const input = { workspaceId: scope.workspaceId, requestId: 'invalid-preview-plan' }
+  const { items: [audit, fix] } = savePlan(execution, input.requestId, auditAndFix())
+  const { items: [outside] } = savePlan(execution, 'unrelated-plan', auditAndFix().slice(0, 1)
+    .map((draft) => ({ ...draft, title: '另一份计划的独立审计' })))
+  const preview = await execution.previewWorkPlan(input)
+  const updatedOwner = { kind: 'agent', id: 'updated-worker' }
+  work.save({ id: audit.id, assignee: updatedOwner })
+  const before = [audit, fix, outside].map(({ id }) => structuredClone(work.get(id)))
+
+  await assert.rejects(async () => execution.executeWorkPlan({
+    ...input, revision: preview.revision, assignments: [{ id: fix.id, assignee: updatedOwner }],
+  }), /刷新|变化|变更|过期|更新/)
+
+  const refreshed = await execution.previewWorkPlan(input)
+  assert.notEqual(refreshed.revision, preview.revision)
+  await assert.rejects(async () => execution.executeWorkPlan({
+    ...input, revision: refreshed.revision,
+    assignments: [
+      { id: audit.id, assignee: { kind: 'agent', id: 'auditor' } },
+      { id: fix.id, assignee: { kind: 'agent', id: 'remote-worker' } },
+    ],
+  }), /Agent|负责人|主机|环境/)
+  await assert.rejects(async () => execution.executeWorkPlan({
+    ...input, revision: refreshed.revision, assignments: [{ id: outside.id, assignee: updatedOwner }],
+  }), /计划|范围|任务/)
+  await tick()
+  assert.deepEqual([audit, fix, outside].map(({ id }) => work.get(id)), before)
+  assert.equal(calls.length, 0)
+})
+
 test('the persisted plan receipt includes reused cards but excludes external prerequisites', async (context) => {
   const initial = await fixture(context)
   const outside = initial.work.save({ ...initial.scope, title: '独立输入', status: 'backlog' })

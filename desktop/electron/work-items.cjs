@@ -542,8 +542,12 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       hostId: previous.hostId || draft.hostId }, false, 'running', preview)
   }
 
-  function enqueueBatch(ids) {
+  function enqueueBatch(ids, assignments = new Map()) {
     const items = selectItems(ids)
+    const selected = new Set(ids)
+    if (!(assignments instanceof Map) || [...assignments.keys()].some((id) => !selected.has(id))) {
+      throw new Error('只能更改本次入队任务的负责人。')
+    }
     const originals = new Map()
     const pending = items.map((item) => {
       if (!['backlog', 'queued', 'claimed'].includes(item.status) || validDispatchTime(item.dispatchRequestedAt)) {
@@ -554,7 +558,19 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
         throw Object.assign(new Error('任务 Markdown 已在外部修改，请重新打开后再执行计划。'), { code: 'POCKET_WORK_CONFLICT' })
       }
       originals.set(item.id, source)
-      return save({ id: item.id, status: 'queued' }, false, 'plan', true)
+      const draft = { id: item.id, status: 'queued' }
+      if (assignments.has(item.id)) {
+        const assignee = assignments.get(item.id)
+        if (assignee !== null && (!['agent', 'squad'].includes(assignee?.kind) || typeof assignee.id !== 'string')) {
+          throw new Error('请选择 Agent、小队或默认 Codex。')
+        }
+        draft.assignee = assignee ? { kind: assignee.kind, id: assignee.id } : undefined
+      }
+      const result = save(draft, false, 'plan', true)
+      if (draft.assignee?.kind === 'agent' && draft.assignee.id === item.planRequest?.agentId && !item.planRequest.separateWorkers) {
+        result.planAssigneeConfirmed = true
+      }
+      return result
     })
     const written = []
     try {

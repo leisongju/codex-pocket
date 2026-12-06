@@ -469,6 +469,28 @@ export interface WorkPlanResult {
   sourceContext?: 'included' | 'different-host' | 'different-project' | 'empty' | 'unavailable'
 }
 export interface WorkPlanDispatchResult { title: string; queued: WorkPlanItem[]; skipped: number }
+export type WorkPlanOwner = { kind: 'agent' | 'squad'; id: string }
+export interface WorkPlanPreviewItem {
+  id: string
+  number?: number
+  title: string
+  status?: WorkStatus
+  statusLabel?: string
+  assignee?: WorkItem['assignee']
+  assigneeName?: string
+  defaultAssigneeName?: string
+  assignees: (WorkPlanOwner & { name: string })[]
+  prerequisites: (WorkPlanDependency & { status?: WorkStatus })[]
+  canQueue: boolean
+  issue?: string
+}
+export interface WorkPlanPreviewData {
+  title: string
+  requestId: string
+  taskPrefix: string
+  revision: string
+  items: WorkPlanPreviewItem[]
+}
 export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'dueAt' | 'labels' | 'status' | 'assignee' | 'customStageId'>>
 
 export interface KnowledgeScope { projectId: string; location: string }
@@ -574,7 +596,9 @@ export interface PocketAPI {
   listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>
   launchAgent(args: { agentId: string; prompt: string; squadId?: string }): Promise<{ hostId: string; sessionId?: string; directory: string }>
   planWork(request: WorkPlanRequest): Promise<WorkPlanResult>
-  executeWorkPlan(args: { workspaceId: string; requestId: string }): Promise<WorkPlanDispatchResult>
+  previewWorkPlan(args: { workspaceId: string; requestId: string }): Promise<WorkPlanPreviewData>
+  executeWorkPlan(args: { workspaceId: string; requestId: string; revision?: string;
+    assignments?: { id: string; assignee: WorkPlanOwner | null }[] }): Promise<WorkPlanDispatchResult>
   getPlanningChat(scope: Omit<WorkPlanRequest, 'prompt' | 'requestId' | 'dispatch'>): Promise<{ sessionId: string; hostId: string; directory: string } | null>
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft | ({ id: string; workspaceId: string } & Partial<WorkDraft>)): Promise<WorkItem>

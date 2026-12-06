@@ -1,0 +1,140 @@
+.app-dialog:has(> .work-plan-preview) {
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 100%);
+}
+
+.work-plan-preview {
+  min-height: 0;
+  min-width: 0;
+}
+
+.work-plan-preview-title {
+  color: var(--text);
+  font-size: var(--text-heading);
+  font-weight: 580;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.work-plan-preview-scroll {
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--background);
+}
+
+.work-plan-preview-scroll:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.work-plan-preview-table {
+  width: 100%;
+  min-width: 620px;
+  table-layout: fixed;
+  border-spacing: 0;
+  color: var(--body-text);
+  font-size: var(--text-label);
+  line-height: 1.45;
+}
+
+.work-plan-preview-table col:nth-child(1) { width: 27%; }
+.work-plan-preview-table col:nth-child(2) { width: 23%; }
+.work-plan-preview-table col:nth-child(3) { width: 31%; }
+.work-plan-preview-table col:nth-child(4) { width: 19%; }
+
+.work-plan-preview-table :is(th, td) {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.work-plan-preview-table thead th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: var(--surface);
+  color: var(--muted);
+  font-weight: 550;
+}
+
+.work-plan-preview-table tbody tr:last-child > * { border-bottom: 0; }
+.work-plan-preview-table tbody th { font-weight: 550; }
+.work-plan-preview-table tbody th span { display: block; }
+.work-plan-preview-table small {
+  color: var(--muted);
+  font-size: var(--text-caption);
+  font-weight: 400;
+}
+
+.work-plan-preview-table th > small {
+  display: block;
+  margin-bottom: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.work-plan-preview-table select {
+  min-height: 30px;
+  padding: 4px 7px;
+  font: inherit;
+}
+
+.work-plan-preview-table ul {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.work-plan-preview-table .work-state {
+  display: inline-block;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: var(--text-caption);
+  white-space: normal;
+}
+.work-plan-preview-table :is(.state-running, .state-claimed) { color: var(--accent); }
+.work-plan-preview-table :is(.state-review, .state-blocked) { color: var(--work-review, var(--warning)); }
+.work-plan-preview-table .state-failed { color: var(--danger); }
+.work-plan-preview-table .state-done { color: var(--success); }
+
+.work-plan-preview-table .work-plan-preview-issue {
+  display: block;
+  margin-top: 4px;
+}
+
+.work-plan-preview-error,
+.work-plan-preview-actions {
+  flex-wrap: wrap;
+}
+
+.work-plan-preview-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.work-plan-preview-error p {
+  flex: 1 1 260px;
+  min-width: 0;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.work-plan-preview-actions > [role="status"] {
+  margin-right: auto;
+  font-size: var(--text-caption);
+}
+
+@media (max-width: 680px) {
+  .dialog-backdrop:has(> .app-dialog > .work-plan-preview) { padding: 10px; }
+  .work-plan-preview.form-stack { padding: 11px; }
+  .work-plan-preview-table :is(th, td) { padding: 8px; }
+}

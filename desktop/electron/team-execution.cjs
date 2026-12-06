@@ -940,7 +940,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   function hasLegacyPlannerAssignment(item) {
-    return !!item.planRequest?.agentId && !item.planRequest.separateWorkers
+    return !!item.planRequest?.agentId && !item.planRequest.separateWorkers && !item.planAssigneeConfirmed
       && item.assignee?.kind === 'agent' && item.assignee.id === item.planRequest.agentId
   }
 
@@ -1044,11 +1044,11 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     return work.enqueue(draft)
   }
 
-  function executeWorkPlan({ workspaceId, requestId } = {}) {
+  function workPlanBatch(workspaceId, requestId) {
     validatePlanKey(requestId)
     const state = team.load()
-    const workspace = state.workspaces.find(({ id }) => id === workspaceId)
-    if (!workspace) throw new Error('工作区不存在。')
+    const area = state.workspaces.find(({ id }) => id === workspaceId)
+    if (!area) throw new Error('工作区不存在。')
     const cards = work.allItems().filter((card) => card.workspaceId === workspaceId)
     const members = cards.filter((card) => card.planRequest?.id === requestId)
       .sort((left, right) => left.planRequest.index - right.planRequest.index)
@@ -1060,51 +1060,127 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     if (!request) throw new Error('找不到这组任务计划。')
     if (request.squadId) throw new Error('小队分工由父任务派发，请从父任务查看执行安排。')
 
-    const references = new Map(members.map(({ id }) => [id, false]))
+    const references = new Map()
     for (const reference of Array.isArray(request.receipt) ? request.receipt : []) {
-      if (reference?.reused && !references.has(reference.id)) references.set(reference.id, true)
+      if (reference?.id) references.set(reference.id, !!reference.reused)
     }
+    for (const { id } of members) references.set(id, false)
     const anchor = memberWithReceipt || members[0] || reuseReceiptOwner
     const originalScope = request.executionScope || {
       projectId: anchor?.projectId, hostId: request.hostId || anchor?.hostId, directory: anchor?.directory || request.directory,
     }
-    const reserved = new Set(chatWork.reservations().map(({ workId }) => workId))
-    const eligible = []
-    for (const [id, reused] of references) {
-      const card = work.get(id)
-      if (card?.workspaceId !== workspaceId || !['backlog', 'queued', 'claimed'].includes(card.status) ||
-          card.dispatchRequestedAt || workRunning.has(id) || card.remoteBoard || remoteOwnsCard(id)) continue
-      const label = (workspace.taskPrefix || 'TASK') + '-' + card.number + ' ' + card.title
-      if (card.workflowId || card.assignee?.kind === 'member' || reserved.has(id)) {
-        throw new Error(label + '已有工作流、人员或会话负责，请先处理该卡的执行安排。')
-      }
-      try {
-        const target = targetFor({ ...card, retryAttemptId: undefined })
-        if (target.host.alias === 'pocket-demo' || target.selected && target.selected.agent.workspaceId !== workspaceId) {
-          throw new Error('请选择本工作区的 Agent 和真实执行环境。')
-        }
-        const directory = validateDirectory(target.host, target.directory)
-        if (reused && (card.projectId !== originalScope.projectId || target.host.id !== originalScope.hostId ||
-            directory !== validateDirectory(target.host, originalScope.directory))) {
-          throw new Error('执行范围与原计划不同，请核对复用卡片。')
-        }
-        for (const dependencyId of card.dependencies || []) {
-          const dependency = work.getDependency(dependencyId)
-          if (!dependency || dependency.workspaceId !== workspaceId) {
-            throw new Error('有前置任务不可用，请恢复该卡或更新依赖。')
-          }
-        }
-      } catch (error) {
-        throw new Error(label + '，' + error.message)
-      }
-      eligible.push({ id, reused })
+    const allById = new Map(cards.map((card) => [card.id, card]))
+    const rows = [...references].map(([id, reused]) => {
+      const card = allById.get(id)
+      const managedRemotely = !!card && (!!card.remoteBoard || remoteOwnsCard(id))
+      const canQueue = !!card && !!work.get(id) && ['backlog', 'queued', 'claimed'].includes(card.status) &&
+        !card.dispatchRequestedAt && !workRunning.has(id) && !managedRemotely
+      return { id, reused, card, canQueue, managedRemotely }
+    })
+    return { area, request, originalScope, state, rows, reserved: new Set(chatWork.reservations().map(({ workId }) => workId)) }
+  }
+
+  function planDispatchTarget(batch, card, reused) {
+    const { area, originalScope, reserved } = batch
+    if (card.workflowId || card.assignee?.kind === 'member' || reserved.has(card.id)) {
+      throw new Error('已有工作流、人员或会话负责，请先处理该卡的执行安排。')
     }
-    if (!eligible.length) return { title: request.title, queued: [], skipped: references.size }
-    work.enqueueBatch(eligible.map(({ id }) => id))
+    const target = targetFor({ ...card, retryAttemptId: undefined })
+    if (target.host.alias === 'pocket-demo' || target.selected && target.selected.agent.workspaceId !== area.id) {
+      throw new Error('请选择本工作区的 Agent 和真实执行环境。')
+    }
+    const directory = validateDirectory(target.host, target.directory)
+    if (reused && (card.projectId !== originalScope.projectId || target.host.id !== originalScope.hostId ||
+        directory !== validateDirectory(target.host, originalScope.directory))) {
+      throw new Error('执行范围与原计划不同，请核对复用卡片。')
+    }
+    for (const id of card.dependencies || []) {
+      if (work.getDependency(id)?.workspaceId !== area.id) throw new Error('有前置任务不可用，请恢复该卡或更新依赖。')
+    }
+    return target
+  }
+
+  function planOwnerOptions(batch, card, reused) {
+    const { state, area, originalScope } = batch
+    const project = state.projects.find(({ id }) => id === card.projectId)
+    const owner = card.assignee?.kind === 'squad'
+      ? state.squads.find(({ id }) => id === card.assignee.id)?.leadId : card.assignee?.id
+    const hostId = card.hostId || project?.hostId || (reused && originalScope.hostId) ||
+      state.agents.find(({ id }) => id === owner)?.hostId || 'local'
+    return delegationRoster({ workspaceId: area.id, projectId: card.projectId, hostId }).map((entry) => entry.kind === 'squad'
+      ? { id: entry.squadId, kind: 'squad', name: entry.name }
+      : { id: entry.id, kind: 'agent', name: entry.name })
+  }
+
+  function previewPlanBatch(batch) {
+    const { area, request, rows, reserved, state } = batch
+    const collections = { agent: state.agents, squad: state.squads, member: state.members || [] }
+    const items = rows.map(({ id, card, reused, canQueue, managedRemotely }) => {
+      if (!card) return { id, title: '任务已移除', statusLabel: '不可用', assignees: [], prerequisites: [], canQueue: false }
+      const { number, title, status, workerRole, dispatchRequestedAt } = card
+      const assignee = hasLegacyPlannerAssignment(card) ? undefined : card.assignee
+      const defaultAgentId = !card.planRequest && state.projects.find((project) => project.id === card.projectId)?.defaultAgentId
+      const defaultAgent = defaultAgentId && state.agents.find((entry) => entry.id === defaultAgentId)
+      const defaultAssigneeName = defaultAgent ? defaultAgent.name + '（项目默认）' : workerRole ? workerRole + ' · 默认 Codex' : '默认 Codex'
+      const assigneeName = assignee
+        ? collections[assignee.kind]?.find((entry) => entry.id === assignee.id)?.name || '原负责人已移除'
+        : defaultAssigneeName
+      const prerequisites = (card.dependencies || []).map((id) => {
+        const before = work.getDependency(id)
+        return before?.workspaceId === area.id ? { id, number: before.number, title: before.title, status: before.status } : { id }
+      })
+      let issue
+      if (canQueue) {
+        try { planDispatchTarget(batch, card, reused) } catch (error) { issue = error.message }
+      }
+      const statusLabel = card.trashedAt ? '已移入回收站' : card.archivedAt ? '已归档'
+        : managedRemotely ? '由 SSH 队列管理' : status === 'queued' && dispatchRequestedAt ? '已入队' : workStatusLabels[status]
+      const editable = canQueue && !card.workflowId && !reserved.has(id)
+      return { id, number, title, status, statusLabel, assignee, assigneeName, defaultAssigneeName, prerequisites, canQueue: editable, issue,
+        assignees: editable ? planOwnerOptions(batch, card, reused) : [] }
+    })
+    const revision = digest([area.id, request.id, items, rows.map(({ card }) => card && [
+      card.projectId, card.hostId, card.directory, card.stageRevision, card.description, card.acceptance, card.readOnly, card.reviewRequired, card.isolate,
+    ])])
+    return { title: request.title, requestId: request.id, taskPrefix: area.taskPrefix || 'TASK', revision, items }
+  }
+
+  function previewWorkPlan({ workspaceId, requestId } = {}) {
+    return previewPlanBatch(workPlanBatch(workspaceId, requestId))
+  }
+
+  function executeWorkPlan({ workspaceId, requestId, revision, assignments = [] } = {}) {
+    if (!Array.isArray(assignments) || assignments.length && typeof revision !== 'string') throw new Error('请先打开计划预览。')
+    const batch = workPlanBatch(workspaceId, requestId)
+    const { area, request, rows } = batch
+    const changes = new Map()
+    if (revision !== undefined) {
+      const preview = previewPlanBatch(batch)
+      if (preview.revision !== revision) throw new Error('计划已更新，请刷新预览后再确认。')
+      const byId = new Map(preview.items.map((item) => [item.id, item]))
+      for (const change of assignments) {
+        const item = byId.get(change?.id)
+        const assignee = change?.assignee
+        if (!item?.canQueue || changes.has(item.id)) throw new Error('只能为本组待执行任务选择负责人。')
+        if (assignee !== null && !item.assignees.some(({ kind, id }) => kind === assignee?.kind && id === assignee?.id)) {
+          throw new Error('此负责人无法在任务的项目和执行环境中运行。')
+        }
+        changes.set(item.id, assignee && { kind: assignee.kind, id: assignee.id })
+      }
+    }
+    const eligible = rows.filter(({ canQueue }) => canQueue)
+    if (!eligible.length) return { title: request.title, queued: [], skipped: rows.length }
+    for (const { id, card, reused } of eligible) {
+      const choice = changes.get(id)
+      const draft = changes.has(id) ? { ...card, assignee: choice || undefined, planAssigneeConfirmed: true } : card
+      try { planDispatchTarget(batch, draft, reused) }
+      catch (error) { throw new Error((area.taskPrefix || 'TASK') + '-' + card.number + ' ' + card.title + '，' + error.message) }
+    }
+    work.enqueueBatch(eligible.map(({ id }) => id), changes)
     return {
       title: request.title,
       queued: planResult(request, eligible).items,
-      skipped: references.size - eligible.length,
+      skipped: rows.length - eligible.length,
     }
   }
 
@@ -1747,7 +1823,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       prompt: contextPrompt(workspaceId, null, prompt) }))
   }
 
-  return { launchAgent, launchAgentChat, planWork, executeWorkPlan, getPlanningChat, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,
+  return { launchAgent, launchAgentChat, planWork, previewWorkPlan, executeWorkPlan, getPlanningChat, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,
     enqueueWork, handoffWork, bindWorkChat, workBindingOptions,
     launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt, replanSquad, previewWork, consultWork, steerWork, handoffDirect, manageWorktree, planRemoteBoard, applyRemoteBoard, chatWork }
 }

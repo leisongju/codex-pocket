@@ -63,6 +63,43 @@ test('plan queue keeps the current assignees and dependencies with a single boar
   assert.deepEqual(work.enqueue({ id: single.id }).assignee, stageAssignee)
 })
 
+test('plan preview assignments and queue entries are saved together', (t) => {
+  const workspaceId = 'personal'
+  const current = { kind: 'agent', id: 'current' }
+  const replacement = { kind: 'agent', id: 'replacement' }
+  const { work, events, draft } = fixture(t, { getTeam: () => ({
+    workspaces: [{ id: workspaceId }], projects: [], squads: [], members: [],
+    agents: [current.id, replacement.id].map(id => ({ id, workspaceId })),
+  }) })
+  const previous = { id: 'old-run', status: 'failed', sessionId: 'old-session' }
+  const first = work.save(draft('Audit', { status: 'backlog', assignee: current, sessionId: 'old-session',
+    runId: previous.id, manualBinding: { sessionId: 'old-session' }, attempts: [previous],
+    planRequest: { agentId: replacement.id } }), true)
+  const second = work.save(draft('Implement', { status: 'backlog', assignee: current, dependencies: [first.id] }))
+  const ids = [first.id, second.id]
+  const base = events.length
+  assert.throws(() => work.enqueueBatch(ids, new Map([[first.id, replacement], [second.id, { kind: 'agent', id: 'missing' }]])),
+    /负责人必须属于当前工作区/)
+  assert.deepEqual(work.get(first.id).assignee, current)
+  assert.equal(work.get(first.id).planAssigneeConfirmed, undefined)
+  assert.equal(work.get(first.id).dispatchRequestedAt, undefined)
+  assert.equal(events.length, base)
+
+  assert.throws(() => work.enqueueBatch(ids, new Map([['other-card', replacement]])), /本次入队任务/)
+  const [audit, implement] = work.enqueueBatch(ids, new Map([[first.id, replacement], [second.id, null]]))
+  assert.equal(events.length, base + 1)
+  assert.ok(audit.dispatchRequestedAt < implement.dispatchRequestedAt)
+  assert.deepEqual(audit.assignee, replacement)
+  assert.equal(audit.planAssigneeConfirmed, true)
+  assert.deepEqual(audit.attempts, [previous])
+  assert.equal(audit.sessionId, undefined)
+  assert.equal(audit.runId, undefined)
+  assert.equal(audit.manualBinding, undefined)
+  assert.equal(implement.assignee, undefined)
+  assert.equal(implement.planAssigneeConfirmed, undefined)
+  assert.deepEqual(implement.dependencies, [audit.id])
+})
+
 test('plan queue rejects externally edited cards and rolls back writes if a later write fails', (t) => {
   const { work, events, draft } = fixture(t)
   const first = work.save(draft('Audit', { status: 'backlog' }))

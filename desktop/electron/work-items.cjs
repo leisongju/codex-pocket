@@ -2,6 +2,7 @@ const { createHash, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
+const { settingsPatch } = require('../runtime/codex-thread-profile.cjs')
 
 const workStatusLabels = {
   backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中',
@@ -13,7 +14,7 @@ const validId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
 const persistedFields = ['workspaceId', 'status', 'priority', 'projectId', 'hostId', 'directory', 'assignee', 'subscribers', 'labels',
   'sourceSessionId', 'sourceHostId', 'sourceDirectory', 'reuseSourceSession', 'parentId', 'dependencies', 'acceptance', 'summary',
-  'reviewRequired', 'readOnly', 'isolate', 'plannedStartAt', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies', 'customFields', 'customStageId', 'serviceUrl']
+  'reviewRequired', 'readOnly', 'isolate', 'plannedStartAt', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies', 'customFields', 'customStageId', 'serviceUrl', 'executionSettings']
 const editableFields = ['title', 'description', 'workerRole', ...persistedFields]
 const bulkFields = ['projectId', 'priority', 'dueAt', 'labels', 'status', 'assignee', 'customStageId']
 const windowDate = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 ? value : undefined
@@ -25,6 +26,22 @@ function serviceUrl(value) {
   const url = new URL(text(value, 3000))
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请输入不含凭据的 HTTP 或 HTTPS 服务地址。')
   return url.href
+}
+
+function normalizeWorkExecutionSettings(value) {
+  if (value == null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some((key) => !['model', 'effort', 'tier'].includes(key))) {
+    throw new Error('任务的 Codex 模型配置无效。')
+  }
+  try {
+    const { model, effort, serviceTier: tier } = settingsPatch({
+      model: value.model ?? undefined, effort: value.effort ?? undefined, tier: value.tier ?? undefined,
+    })
+    return model || effort || tier ? Object.fromEntries(Object.entries({ model, effort, tier }).filter(([, entry]) => entry !== undefined)) : undefined
+  } catch {
+    throw new Error('任务的 Codex 模型配置无效。')
+  }
 }
 
 const baseLane = (status) => ({ claimed: 'queued', failed: 'blocked' })[status] || status
@@ -125,6 +142,7 @@ function parse(source, id) {
   const description = firstNewline < 0 ? '' : body.slice(firstNewline + 1).replace(/^\s*<!-- [^\n]* -->\s*/, '')
     .split(/^<!-- codex-pocket-task-details -->$/m)[0].trim()
   if (!isActive(state) || state.status !== 'queued' || !validDispatchTime(state.dispatchRequestedAt)) delete state.dispatchRequestedAt
+  if (Object.hasOwn(state, 'executionSettings')) state.executionSettings = normalizeWorkExecutionSettings(state.executionSettings)
   return { ...state, title, description, labels: state.labels || [], subscribers: state.subscribers || [] }
 }
 
@@ -368,6 +386,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (!before && fs.existsSync(filename(id))) throw new Error('已有同名任务文件，请先检查文件格式。')
     const edited = internal ? draft : Object.fromEntries(editableFields.filter((name) => Object.hasOwn(draft, name)).map((name) => [name, draft[name]]))
     const input = { ...before, ...edited }
+    const executionSettings = normalizeWorkExecutionSettings(input.executionSettings)
     if (!internal && before?.status === 'running' && before.runId &&
         (input.assignee?.id !== before.assignee?.id || input.assignee?.kind !== before.assignee?.kind ||
           ['hostId', 'directory', 'projectId', 'isolate', 'workerRole', 'readOnly'].filter((key) => !draft.moveWhileRunning || !['hostId', 'directory', 'projectId'].includes(key)).some((key) => (input[key] || undefined) !== (before[key] || undefined)))) {
@@ -493,6 +512,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
         automationChain: undefined, dispatchPrompt: undefined, retryAfter: undefined, retryAttemptId: undefined } : {}),
       priority: priorities.includes(input.priority) ? input.priority : 'normal',
       workerRole: text(input.workerRole, 120) || undefined,
+      executionSettings,
       projectId, customStageId: nextCustomStage,
       plannedStartAt: windowDate(input.plannedStartAt),
       customFields: Object.keys(input.customFields || {}).length ? normalizeFields(input.customFields) : undefined,
@@ -539,14 +559,18 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function runningDispatch(previous, draft, preview = false) {
     return save({ id: previous.id, status: 'running', customStageId: draft.customStageId,
-      hostId: previous.hostId || draft.hostId }, false, 'running', preview)
+      hostId: previous.hostId || draft.hostId,
+      ...(Object.hasOwn(draft, 'executionSettings') && { executionSettings: draft.executionSettings }) }, false, 'running', preview)
   }
 
-  function enqueueBatch(ids, assignments = new Map()) {
+  function enqueueBatch(ids, assignments = new Map(), settings = new Map()) {
     const items = selectItems(ids)
     const selected = new Set(ids)
     if (!(assignments instanceof Map) || [...assignments.keys()].some((id) => !selected.has(id))) {
       throw new Error('只能更改本次入队任务的负责人。')
+    }
+    if (!(settings instanceof Map) || [...settings.keys()].some((id) => !selected.has(id))) {
+      throw new Error('只能更改本次入队任务的执行设置。')
     }
     const originals = new Map()
     const pending = items.map((item) => {
@@ -559,6 +583,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       }
       originals.set(item.id, source)
       const draft = { id: item.id, status: 'queued' }
+      if (settings.has(item.id)) draft.executionSettings = settings.get(item.id)
       if (assignments.has(item.id)) {
         const assignee = assignments.get(item.id)
         if (assignee !== null && (!['agent', 'squad'].includes(assignee?.kind) || typeof assignee.id !== 'string')) {
@@ -1135,4 +1160,4 @@ function finishLinkedWorkflow(work, itemId, runId, hostId, result) {
   }, true)
 }
 
-module.exports = { createWorkItems, workStatusLabels, workRunOwnsCard, finishLinkedWorkflow, deliveryAttempt, handoffSource }
+module.exports = { createWorkItems, workStatusLabels, workRunOwnsCard, finishLinkedWorkflow, deliveryAttempt, handoffSource, normalizeWorkExecutionSettings }

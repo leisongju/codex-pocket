@@ -844,6 +844,14 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     return modelReads.get(connection);
   }
 
+  async function getCodexDefaults({ host: rawHost, cwd } = {}) {
+    const connection = await acquire(normalizeHost(rawHost));
+    const { config } = await connection.request('config/read', { includeLayers: false,
+      ...(typeof cwd === 'string' && cwd && { cwd }) });
+    return Object.fromEntries([['model', config?.model], ['effort', config?.model_reasoning_effort], ['tier', config?.service_tier]]
+      .filter(([, value]) => typeof value === 'string' && value));
+  }
+
   async function readModelCatalog(connection) {
     const models = [];
     const cursors = new Set();
@@ -1792,6 +1800,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     inspectExecution,
     readRateLimits,
     listModels,
+    getCodexDefaults,
     startRun,
     updateThreadSettings,
     cancelRun,

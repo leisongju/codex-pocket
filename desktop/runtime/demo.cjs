@@ -126,6 +126,7 @@ function createDemoRuntime({ onEvent = () => {} } = {}) {
         nextCursor: start > 0 ? String(thread.messages.length - start) : null,
       };
     },
+    getCodexDefaults: () => ({ model: 'pocket-demo', effort: 'medium' }),
     listModels: () => [{
       id: 'pocket-demo', model: 'pocket-demo', displayName: '演示模型', isDefault: true, defaultReasoningEffort: 'medium',
       supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], serviceTiers: [],

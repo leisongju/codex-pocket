@@ -1,3 +1,4 @@
+import { effortLabels, modelTiers, tierLabel } from './codexModelOptions'
 import { openKnowledgeEvent, resolveKnowledgeHref } from './knowledgeReference'
 import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
@@ -175,9 +176,6 @@ const voice = pocket as typeof pocket & {
 
 const disk: Partial<typeof pocket> = pocket
 
-const effortLabels: Record<string, string> = {
-  none: '无', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高',
-}
 const tokenFormatter = new Intl.NumberFormat('zh-CN')
 const messageTimeFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const messageDateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' })
@@ -203,25 +201,6 @@ const activityLabel = (kind?: string) => ({
   plan: '计划', error: '错误', imageView: '图片', imageGeneration: '生成图片', contextCompaction: '上下文已压缩',
 }[kind || ''] || 'Codex 活动')
 
-function tierLabel(id: string, name?: string) {
-  const names = [id, name].map(value => (value || '').toLowerCase().replace(/[^a-z]/g, ''))
-  if (names.includes('unknown')) return '默认'
-  if (id === 'default') return '标准'
-  if (names.includes('ultrafast')) return '超快'
-  if (names.includes('priority') || names.includes('fast')) return '快速'
-  return name || id
-}
-
-function modelTiers(model?: NativeModel) {
-  const tiers = model?.serviceTiers?.length ? model.serviceTiers : model?.supportedServiceTiers || []
-  const distinct = new Map<string, string>()
-  for (const tier of tiers) {
-    const id = typeof tier === 'string' ? tier : tier.id
-    if (id) distinct.set(id, tierLabel(id, typeof tier === 'string' ? undefined : tier.displayName || tier.name))
-  }
-  if (distinct.size && !distinct.has('default')) distinct.set('default', '标准')
-  return [...distinct].map(([id, name]) => ({ id, name }))
-}
 
 function ContextMeter({ usage }: { usage?: ContextUsage | null }) {
   const tooltip = useId()

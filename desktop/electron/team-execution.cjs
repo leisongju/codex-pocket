@@ -18,9 +18,22 @@ const { readablePlanFormat, readPlanningReply } = require('./work-plan-markdown.
 
 const directoryBusy = '等待同一工作目录空闲'
 const hostOffline = '等待 SSH 执行环境恢复'
+const executionFields = ['model', 'effort', 'tier']
 
 function requiredCheckKeys(acceptance) {
   return acceptanceCriteria(acceptance).map(({ key }) => key)
+}
+
+function workExecutionProfile(override, agent, defaults) {
+  const baseModel = agent?.model ?? defaults?.model
+  const model = override?.model ?? baseModel
+  const agentProfile = model === baseModel ? agent : undefined
+  const hostProfile = model === defaults?.model ? defaults : undefined
+  return {
+    model,
+    effort: override?.effort ?? agentProfile?.effort ?? hostProfile?.effort,
+    tier: override?.tier ?? agentProfile?.tier ?? hostProfile?.tier,
+  }
 }
 
 function createTeamExecution({ codex, team, work, workspace, prepareWorktree, projectMemory, remoteOwnsHost = () => false, remoteOwnsCard = () => false, onAvailable = () => {} }) {
@@ -982,13 +995,20 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         (other.sessionHostId || other.hostId || 'local') === host.id)
       ? item.sourceSessionId : undefined
     const bound = item.manualBinding?.workScope === workScope && item.sessionHostId === host.id ? item.sessionId : undefined
-    const sessionId = retry ? retry.sessionId : legacyPlannerAssignment || item.retryNewSession ? undefined : bound || previous?.sessionId || source
+    const profile = retry || workExecutionProfile(item.executionSettings, selected?.agent, host.workExecutionDefaults)
+    const candidate = retry ? retry.sessionId : legacyPlannerAssignment || item.retryNewSession ? undefined : bound || previous?.sessionId || source
+    const formerProfile = candidate && attempts.findLast((attempt) => attempt.sessionId === candidate && attempt.hostId === host.id)
+    // Omitted native settings inherit the resumed thread's values. Resetting a
+    // card to the defaults requires a fresh thread when an override was applied.
+    const resetProfile = formerProfile && executionFields.some((field) => formerProfile[field] && !profile[field])
+    const sessionId = resetProfile ? undefined : candidate
     const last = attempts.filter((attempt) => attempt.workScope === workScope).at(-1)
-    const continuity = !retry && last && (!sessionId || last.id !== previous?.id || !last.turnId || last.status === 'interrupted')
+    const continuity = resetProfile ? '任务的 Codex 执行配置已恢复默认，已新建会话。请依据本卡简报延续工作。'
+      : !retry && last && (!sessionId || last.id !== previous?.id || !last.turnId || last.status === 'interrupted')
       ? (sessionId && previous?.turnId ? '从轮次 ' + previous.turnId + ' 恢复。' : '新建会话。') +
         ' 上次执行 ' + (last.turnId || last.id) + ' 未确认完整继承，请从本卡简报重述目标和最新结果。'
       : undefined
-    return { selected, project, host, directory, sessionId, workScope, retry, continuity }
+    return { selected, project, host, directory, sessionId, workScope, retry, profile, continuity }
   }
 
   function prerequisiteBlock(item) {
@@ -1100,14 +1120,17 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     return target
   }
 
-  function planOwnerOptions(batch, card, reused) {
-    const { state, area, originalScope } = batch
+  function planHostId(batch, card, reused) {
+    const { state, originalScope } = batch
     const project = state.projects.find(({ id }) => id === card.projectId)
     const owner = card.assignee?.kind === 'squad'
       ? state.squads.find(({ id }) => id === card.assignee.id)?.leadId : card.assignee?.id
-    const hostId = card.hostId || project?.hostId || (reused && originalScope.hostId) ||
+    return card.hostId || project?.hostId || (reused && originalScope.hostId) ||
       state.agents.find(({ id }) => id === owner)?.hostId || 'local'
-    return delegationRoster({ workspaceId: area.id, projectId: card.projectId, hostId }).map((entry) => entry.kind === 'squad'
+  }
+
+  function planOwnerOptions(batch, card, hostId) {
+    return delegationRoster({ workspaceId: batch.area.id, projectId: card.projectId, hostId }).map((entry) => entry.kind === 'squad'
       ? { id: entry.squadId, kind: 'squad', name: entry.name }
       : { id: entry.id, kind: 'agent', name: entry.name })
   }
@@ -1129,15 +1152,18 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         const before = work.getDependency(id)
         return before?.workspaceId === area.id ? { id, number: before.number, title: before.title, status: before.status } : { id }
       })
-      let issue
+      let issue, target
       if (canQueue) {
-        try { planDispatchTarget(batch, card, reused) } catch (error) { issue = error.message }
+        try { target = planDispatchTarget(batch, card, reused) } catch (error) { issue = error.message }
       }
       const statusLabel = card.trashedAt ? '已移入回收站' : card.archivedAt ? '已归档'
         : managedRemotely ? '由 SSH 队列管理' : status === 'queued' && dispatchRequestedAt ? '已入队' : workStatusLabels[status]
       const editable = canQueue && !card.workflowId && !reserved.has(id)
+      const hostId = target?.host.id || planHostId(batch, card, reused)
+      const directory = target?.directory || card.directory
       return { id, number, title, status, statusLabel, assignee, assigneeName, defaultAssigneeName, prerequisites, canQueue: editable, issue,
-        assignees: editable ? planOwnerOptions(batch, card, reused) : [] }
+        hostId, directory, defaultAgentId: defaultAgent?.id, executionSettings: card.executionSettings,
+        assignees: editable ? planOwnerOptions(batch, card, hostId) : [] }
     })
     const revision = digest([area.id, request.id, items, rows.map(({ card }) => card && [
       card.projectId, card.hostId, card.directory, card.stageRevision, card.description, card.acceptance, card.readOnly, card.reviewRequired, card.isolate,
@@ -1149,11 +1175,13 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     return previewPlanBatch(workPlanBatch(workspaceId, requestId))
   }
 
-  function executeWorkPlan({ workspaceId, requestId, revision, assignments = [] } = {}) {
-    if (!Array.isArray(assignments) || assignments.length && typeof revision !== 'string') throw new Error('请先打开计划预览。')
+  function executeWorkPlan({ workspaceId, requestId, revision, assignments = [], executionSettings = [] } = {}) {
+    if (!Array.isArray(assignments) || !Array.isArray(executionSettings) ||
+        (assignments.length || executionSettings.length) && typeof revision !== 'string') throw new Error('请先打开计划预览。')
     const batch = workPlanBatch(workspaceId, requestId)
     const { area, request, rows } = batch
     const changes = new Map()
+    const settings = new Map()
     if (revision !== undefined) {
       const preview = previewPlanBatch(batch)
       if (preview.revision !== revision) throw new Error('计划已更新，请刷新预览后再确认。')
@@ -1167,6 +1195,13 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         }
         changes.set(item.id, assignee && { kind: assignee.kind, id: assignee.id })
       }
+      for (const change of executionSettings) {
+        const item = byId.get(change?.id)
+        if (!item?.canQueue || settings.has(item.id) || !Object.hasOwn(change, 'settings')) {
+          throw new Error('只能更改本组待执行任务的执行设置。')
+        }
+        settings.set(item.id, change.settings)
+      }
     }
     const eligible = rows.filter(({ canQueue }) => canQueue)
     if (!eligible.length) return { title: request.title, queued: [], skipped: rows.length }
@@ -1176,7 +1211,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       try { planDispatchTarget(batch, draft, reused) }
       catch (error) { throw new Error((area.taskPrefix || 'TASK') + '-' + card.number + ' ' + card.title + '，' + error.message) }
     }
-    work.enqueueBatch(eligible.map(({ id }) => id), changes)
+    work.enqueueBatch(eligible.map(({ id }) => id), changes, settings)
     return {
       title: request.title,
       queued: planResult(request, eligible).items,
@@ -1357,7 +1392,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         ...(resumeSessionId ? { resumeSessionId, resumeDirectory: previousAttempt?.directory || item.sourceDirectory || directory } : {}),
         review: !!(coordination && !item.planRequest?.autoAcceptSynthesis || item.reviewRequired || item.acceptance && !plannedWorker), agentId: agent?.id,
         squadId: target.selected?.squad?.id, squadPhase: coordination?.phase, squadGeneration: coordination?.generation, workScope: target.workScope,
-        model: agent?.model, effort: agent?.effort, tier: agent?.tier,
+        ...target.profile,
         environment: Object.fromEntries((agent?.environment || []).map(({ name, value }) => [name, value])),
       })
       visiting.delete(id)
@@ -1542,7 +1577,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     if (blocked) throw new Error(blocked)
     if (hasLegacyPlannerAssignment(item)) item = work.save({ id, assignee: undefined, workerRole: '执行 Agent',
       sessionId: undefined, sessionHostId: undefined, reuseSourceSession: undefined, retryAttemptId: undefined }, true)
-    const { selected, project, host, directory, sessionId, workScope, retry, continuity } = targetFor(item)
+    const { selected, project, host, directory, sessionId, workScope, retry, profile, continuity } = targetFor(item)
     const execution = { hostId: host.id, agentId: selected?.agent.id, projectId: project?.id, directory }
     workRunning.set(id, execution)
     function release() {
@@ -1551,7 +1586,6 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       onAvailable()
     }
     function start(cwd) {
-      const profile = retry || selected?.agent
       const coordination = squadTurn(item, selected, host.id)
       const acceptanceAtStart = retry?.acceptanceAtStart ?? (item.acceptance || '')
       const structuredReport = retry?.structuredReport ?? (item.planRequest?.separateWorkers || item.acceptance || item.reviewRequired)
@@ -1593,7 +1627,9 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       if (signal.aborted || current?.dispatchRequestedAt !== item.dispatchRequestedAt || current?.status !== item.status) {
         throw new Error('任务已撤回。')
       }
-      if (targetFor(current).workScope !== workScope || prerequisiteBlock(current) ||
+      const currentTarget = targetFor(current)
+      if (currentTarget.workScope !== workScope || executionFields.some((field) => currentTarget.profile[field] !== profile[field]) ||
+          prerequisiteBlock(current) ||
           current.updatedAt !== item.updatedAt || current.events?.at(-1)?.id !== item.events?.at(-1)?.id ||
           current.comments?.length !== item.comments?.length || current.dependencies?.join() !== item.dependencies?.join()) {
         throw Object.assign(new Error('任务在准备目录期间已更新，按最新任务重新派发。'), { code: 'POCKET_WORK_CHANGED' })

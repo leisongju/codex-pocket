@@ -546,6 +546,53 @@ test('reassignment keeps private threads per worker and project, sharing evidenc
   assert.equal(calls[4].sessionId, undefined)
 })
 
+test('work execution resolves per-card settings, worker and host defaults while preserving exact retry', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  host.workExecutionDefaults = { model: 'host-model', effort: 'low', tier: 'flex' }
+  const author = team.load().agents.find(({ id }) => id === 'author')
+  team.save({ kind: 'agent', record: { ...author, model: 'author-model', effort: 'high', tier: 'priority' } })
+  const draft = { workspaceId: 'personal', hostId: host.id }
+  const native = work.save({ ...draft, title: '默认 Codex', executionSettings: { effort: ' high ' } })
+  const assigned = work.save({ ...draft, title: '指定 Agent', assignee: { kind: 'agent', id: 'author' },
+    executionSettings: { model: 'different-model', effort: null } })
+  const calls = []
+  const execution = createTeamExecution({ team, workspace, work, codex: { startRun(options) {
+    calls.push(options)
+    const id = 'profile-run-' + calls.length
+    return { id, completion: Promise.resolve({ status: 'succeeded', sessionId: options.sessionId || 'thread-' + id, turnId: 'turn-' + id }) }
+  } } })
+
+  const reopening = openWork()
+  try { assert.deepEqual(reopening.get(native.id).executionSettings, { effort: 'high' }) }
+  finally { reopening.shutdown() }
+  assert.throws(() => work.save({ id: native.id, executionSettings: { effort: 2 } }), /模型配置无效/)
+  assert.deepEqual(execution.planRemoteBoard({ workspaceId: 'personal', ids: [native.id, assigned.id] }).cards
+    .map(({ model, effort, tier }) => [model, effort, tier]), [
+    ['host-model', 'high', 'flex'], ['different-model', undefined, undefined],
+  ])
+
+  await execution.launchWork(native.id).completion
+  await execution.launchWork(assigned.id).completion
+  assert.deepEqual(calls.map(({ model, effort, tier }) => [model, effort, tier]), [
+    ['host-model', 'high', 'flex'], ['different-model', undefined, undefined],
+  ])
+  work.save({ id: assigned.id, executionSettings: null })
+  await execution.launchWork(assigned.id).completion
+  assert.deepEqual([calls[2].model, calls[2].effort, calls[2].tier], ['author-model', 'high', 'priority'])
+  execution.retryAttempt({ id: assigned.id, attemptId: 'profile-run-2' })
+  await execution.launchWork(assigned.id).completion
+  assert.deepEqual([calls[3].model, calls[3].effort, calls[3].tier], ['different-model', undefined, undefined])
+  assert.equal(calls[3].sessionId, undefined)
+
+  delete host.workExecutionDefaults
+  work.save({ id: native.id, executionSettings: undefined })
+  await execution.launchWork(native.id).completion
+  assert.deepEqual([calls[4].model, calls[4].effort, calls[4].tier, calls[4].sessionId],
+    [undefined, undefined, undefined, undefined])
+})
+
 test('an old card with a thread previously shared across worker identities starts a clean thread', async (context) => {
   const { openWork, team, workspace, host, remove } = fixture()
   const work = openWork()

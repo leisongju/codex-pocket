@@ -189,11 +189,14 @@ test('the plan preview shows persisted owners and dependencies and commits reass
   assert.equal(calls.length, 0)
 
   const assignee = { kind: 'agent', id: 'updated-worker' }
+  const settings = { model: 'fixture-review-model', effort: 'high' }
   const result = await execution.executeWorkPlan({
     ...input, revision: preview.revision, assignments: [{ id: fix.id, assignee }],
+    executionSettings: [{ id: fix.id, settings }],
   })
   assert.deepEqual(result.queued.map(({ id }) => id), [audit.id, fix.id])
   assert.deepEqual(work.get(fix.id).assignee, assignee)
+  assert.deepEqual(work.get(fix.id).executionSettings, settings)
   assert.deepEqual(work.get(fix.id).dependencies, [audit.id])
   await tick()
   assert.equal(work.get(fix.id).status, 'queued')
@@ -208,6 +211,8 @@ test('the plan preview shows persisted owners and dependencies and commits reass
   work.save({ id: audit.id, status: 'done' })
   await tick()
   assert.equal(work.get(fix.id).status, 'running')
+  assert.equal(calls[1].options.model, settings.model)
+  assert.equal(calls[1].options.effort, settings.effort)
   assert.match(calls[1].options.instructions, /Role instructions: updated-worker/)
   assert.match(calls[1].options.prompt, /前置任务交付[\s\S]*已核实的渲染瓶颈/)
   await calls[1].complete('修复完成并复测。', fix.acceptance)
@@ -242,6 +247,10 @@ test('a stale preview or invalid owner never applies partial work-plan changes',
   await assert.rejects(async () => execution.executeWorkPlan({
     ...input, revision: refreshed.revision, assignments: [{ id: outside.id, assignee: updatedOwner }],
   }), /计划|范围|任务/)
+  await assert.rejects(async () => execution.executeWorkPlan({
+    ...input, revision: refreshed.revision,
+    executionSettings: [{ id: audit.id, settings: { model: 'fixture-review-model' } }, { id: fix.id, settings: { effort: 9 } }],
+  }), /模型配置无效/)
   await tick()
   assert.deepEqual([audit, fix, outside].map(({ id }) => work.get(id)), before)
   assert.equal(calls.length, 0)

@@ -6,7 +6,7 @@ import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes,
   CircleCheck, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
   Settings2, Terminal, Users, X, Zap } from 'lucide-react'
 import { basename, pocket } from './desktop'
-import type { AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
+import type { AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkExecutionSettings, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
 import type { TaskComposerSeed } from './TaskComposer'
 import type { PlanningChat, TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
@@ -31,6 +31,7 @@ import { useWindowNavigation } from './useWindowNavigation'
 import { usePaletteSearch } from './usePaletteSearch'
 import { shortcutAction, useShortcutLabel } from './Shortcuts'
 import { SessionWakes } from './SessionWakes'
+import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
 
 const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
 const WorkHub = lazy(() => import('./WorkHub').then(({ WorkHub }) => ({ default: WorkHub })))
@@ -1480,6 +1481,8 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
   onConnect: (alias: string) => void; onReload: () => void
 }) {
   const [editing, setEditing] = useState<HostProfile>()
+  const [editingDefaults, setEditingDefaults] = useState<{ hostId: string; value?: WorkExecutionSettings }>()
+  const defaultsHost = hosts.find((host) => host.id === editingDefaults?.hostId)
   const [status, setStatus] = useState<Record<string, CodexStatus>>({})
   const [checking, setChecking] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
@@ -1490,7 +1493,12 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
   const saved = hosts.filter((host) => matches(host.name, host.alias, host.cwd))
   const discovered = unsavedSsh.filter((host) => matches(host.alias, host.hostname, host.user))
   const [removing, setRemoving] = useState<HostProfile>()
-  const close = useCallback(() => { if (!writing.current) { setEditing(undefined); setSaveError('') } }, [])
+  const close = useCallback(() => {
+    if (writing.current) return
+    setEditing(undefined)
+    setEditingDefaults(undefined)
+    setSaveError('')
+  }, [])
   const closeRemove = useCallback(() => setRemoving(undefined), [])
 
   async function check(host: HostProfile) {
@@ -1505,13 +1513,15 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!editing || writing.current) return
+    const profile = editing ?? (defaultsHost && { ...defaultsHost, workExecutionDefaults: editingDefaults?.value })
+    if (!profile || writing.current) return
     writing.current = true
     setSaving(true)
     setSaveError('')
     try {
-      await pocket.saveHost(editing)
+      await pocket.saveHost(profile)
       setEditing(undefined)
+      setEditingDefaults(undefined)
     } catch (error) { setSaveError(errorText(error)) }
     finally { writing.current = false; setSaving(false) }
   }
@@ -1534,7 +1544,12 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
         {host.cwd && <div className="host-path" title={host.cwd}><Folder size={15} /><span>{basename(host.cwd)}</span></div>}
         {status[host.id] && <span className={status[host.id].available ? 'check-ok' : 'check-error'} title={status[host.id].error}>{status[host.id].available ? status[host.id].version || '可连接' : status[host.id].error || '连接失败'}</span>}
         <button className="button secondary compact" disabled={checking.has(host.id)} onClick={() => void check(host)}>{checking.has(host.id) ? '检测中…' : '检测'}</button>
-        <button className="button secondary compact" onClick={() => setEditing(host)}>编辑</button>
+        <button className="button secondary compact" onClick={() => setEditingDefaults({ hostId: host.id, value: host.workExecutionDefaults })}
+          aria-label={host.name + '的任务默认模型'}>任务默认模型</button>
+        <button className="button secondary compact" onClick={() => {
+          const { workExecutionDefaults: _defaults, ...connection } = host
+          setEditing(connection)
+        }}>编辑</button>
         <button className="button secondary compact" disabled={activeHost === host.id} onClick={() => onSelect(host.id)}>{activeHost === host.id ? <><CircleCheck size={14} />当前连接</> : '切换'}</button>
       </article>)}
     </div>
@@ -1566,6 +1581,19 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
         <div className="form-actions">
           {editing.id !== 'local' && hosts.some((host) => host.id === editing.id) && <button className="button danger text-button push-left" type="button" disabled={saving} onClick={() => { setRemoving(editing); close() }}>移除配置</button>}
           <button className="button secondary" type="button" disabled={saving} onClick={close}>取消</button><button className="button primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Dialog>}
+    {editingDefaults && defaultsHost && <Dialog title={'任务默认模型 · ' + defaultsHost.name} onClose={close}>
+      <form className="form-stack" onSubmit={save}>
+        <p>应用于在此执行环境中运行的任务。留空的选项沿用该环境的 Codex 配置。</p>
+        <WorkExecutionSettingsFields host={{ ...defaultsHost, workExecutionDefaults: undefined }}
+          cwd={defaultsHost.cwd || undefined} label="默认 Codex 设置" value={editingDefaults.value}
+          onChange={(value) => setEditingDefaults({ ...editingDefaults, value })} disabled={saving} />
+        {saveError && <p role="alert" className="check-error">{saveError}</p>}
+        <div className="form-actions">
+          <button className="button secondary" type="button" disabled={saving} onClick={close}>取消</button>
+          <button className="button primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
         </div>
       </form>
     </Dialog>}

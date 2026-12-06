@@ -8,7 +8,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { CSSProperties, Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
-import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
+import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkExecutionSettings, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { WorkActionMenu, type WorkMenuAction, type WorkMenuAnchor } from './WorkActionMenu'
 import { Dialog, errorText } from './components'
@@ -19,6 +19,7 @@ import { WorkBindChat, WorkOrganize, WorkCustomFields, WorkPromptActions } from 
 import { WorkStageDirectory, stageBehaviors } from './WorkStageDirectory'
 import { WorkOverview } from './WorkOverview'
 import { WorkPlanPreview } from './WorkPlanPreview'
+import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
 import { RequestChanges, WorkDiscussion, type DiscussionDraft } from './WorkDiscussion'
 import { WorkCollaboration } from './WorkCollaboration'
 import { MiniWorkInbox, WorkInbox, type InboxTarget, type WorkInboxModel } from './WorkInbox'
@@ -276,6 +277,7 @@ export function WorkHub({
   const [purgeIds, setPurgeIds] = useState<string[]>([])
   const lifecycleBusy = useRef(false)
   const [editing, setEditing] = useState<WorkDraft>()
+  const [dispatchDraft, setDispatchDraft] = useState<{ id: string; settings?: WorkExecutionSettings }>()
   const [dependencyQuery, setDependencyQuery] = useState('')
   const [detailHistory, setDetailHistory] = useState<{ id: string; title: string; view: string; scrollTop: number }[]>([])
   const [detailLanding, setDetailLanding] = useState<{ id: string; section?: DetailLanding; scrollTop?: number }>()
@@ -683,10 +685,22 @@ export function WorkHub({
     return { ...draft, hostId: activeHost.id }
   }
 
-  async function dispatch(item: WorkItem) {
-    if (item.status === 'queued' && item.dispatchRequestedAt !== undefined) return
+  function executionScope(item: WorkDraft) {
+    const project = projectMap.get(item.projectId || '')
+    const legacyPlanner = item.planRequest?.agentId && !item.planRequest.separateWorkers && !item.planAssigneeConfirmed &&
+      item.assignee?.kind === 'agent' && item.assignee.id === item.planRequest.agentId
+    const agentId = legacyPlanner ? undefined : item.assignee?.kind === 'agent' ? item.assignee.id
+      : !item.assignee && !item.planRequest ? project?.defaultAgentId : undefined
+    const agent = agentId ? agentMap.get(agentId) : undefined
+    const host = hosts.find(({ id }) => id === (item.hostId || project?.hostId || agent?.hostId || activeHost?.id))
+    return { host, agent, cwd: item.directory || project?.directory || agent?.directory || host?.cwd }
+  }
+
+  async function dispatch(item: WorkItem, settings?: WorkExecutionSettings) {
+    if (item.status === 'queued' && item.dispatchRequestedAt !== undefined) return false
     const { id, title, workspaceId, hostId, projectId, assignee } = item
-    await perform(item, () => pocket.enqueueWorkItem({ ...withExecutionHost({ id, title, workspaceId, hostId, projectId, assignee }), dispatchToRunning: true }))
+    return perform(item, () => pocket.enqueueWorkItem({ ...withExecutionHost({ id, title, workspaceId, hostId, projectId, assignee }),
+      ...(settings && { executionSettings: settings }), dispatchToRunning: true }))
   }
 
   async function withdraw(id: string) {
@@ -867,7 +881,7 @@ export function WorkHub({
 
   async function duplicateTask(item: WorkItem) {
     const { workspaceId, description, assignee, workerRole, projectId, directory, hostId, acceptance, reviewRequired, readOnly, priority,
-      labels, parentId, dependencies, allowCanceledDependencies, isolate, dueAt, workflowId } = item
+      labels, parentId, dependencies, allowCanceledDependencies, isolate, dueAt, workflowId, executionSettings } = item
     try {
       if ([...(dependencies || []), ...(parentId ? [parentId] : [])].some((id) => !itemsById.has(id))) {
         throw new Error('请先恢复或解除已删除的关联任务，再创建副本。')
@@ -875,7 +889,7 @@ export function WorkHub({
       const suffix = '（副本）'
       const copy = await pocket.saveWorkItem({ workspaceId, title: item.title.slice(0, 180 - suffix.length) + suffix, status: 'backlog',
         description, assignee, workerRole, projectId, directory, hostId, acceptance, reviewRequired, readOnly, priority, labels, parentId,
-        dependencies, allowCanceledDependencies, isolate, dueAt, workflowId })
+        dependencies, allowCanceledDependencies, isolate, dueAt, workflowId, executionSettings })
       setDetailId(copy.id)
     } catch (error) { notify(errorText(error)) }
   }
@@ -1150,6 +1164,8 @@ export function WorkHub({
   const editingAutoAcceptance = editing?.planRequest?.separateWorkers && !editing.workflowId
     && (editing.assignee?.kind !== 'squad' || editing.planRequest.autoAcceptSynthesis)
   const editingRequiresReview = !editingAutoAcceptance && (editing?.assignee?.kind === 'squad' || !!editing?.acceptance?.trim())
+  const dispatchItem = dispatchDraft && itemsById.get(dispatchDraft.id)
+  const dispatchAssignee = detail && (stageRule(detail, 'running')?.assignee || detail.assignee)
 
   function openDelivery(source: ArtifactSource, images?: ArtifactSource[], options?: ArtifactOpenOptions) {
     if (source.kind === 'image' || options?.independent) {
@@ -1214,7 +1230,7 @@ export function WorkHub({
   return <div className="work-page" inert={hidden} style={workSidebar.preferredWidth === undefined
     ? undefined : { '--sidebar-width': workSidebar.preferredWidth + 'px' } as CSSProperties}>
     {fileActions.menu}
-    {!hidden && planPreview?.workspaceId === scope.id && <WorkPlanPreview {...planPreview}
+    {!hidden && planPreview?.workspaceId === scope.id && <WorkPlanPreview {...planPreview} hosts={hosts} agents={agents} squads={squads}
       onClose={() => setPlanPreview(undefined)} onExecuted={({ queued }) => {
         setPlanDispatchSummary({ ...planPreview, message: queued.length
           ? '已将 ' + queued.length + ' 张卡加入执行队列。' : '这组计划没有待入队的任务。' })
@@ -1491,7 +1507,10 @@ export function WorkHub({
             {waitingInput(detail) ? '在会话中处理' : detailRunning ? '打开执行会话' : '在会话中继续'}</button>
             : !detailRunning && !detailPending && !detail.remoteBoard && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
               <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined}
-                onClick={() => void dispatch(detail)}><Terminal size={14} />交给 Codex</button>}
+                onClick={() => {
+                  if (detail.workflowId || dispatchAssignee?.kind === 'squad' || dispatchAssignee?.kind === 'member') void dispatch(detail)
+                  else setDispatchDraft({ id: detail.id, settings: detail.executionSettings })
+                }}><Terminal size={14} />交给 {executionScope({ ...detail, assignee: dispatchAssignee }).agent?.name || 'Codex'}</button>}
           {detailPlan && <button className="button secondary compact" type="button" disabled={!!launching || !!editing}
             title={'查看「' + detailPlan.title + '」的卡片、负责人和依赖'} onClick={() => {
               setPlanDispatchSummary(undefined)
@@ -1854,6 +1873,23 @@ export function WorkHub({
           <button type="submit" disabled={!workflowTarget || !!launching} className="button primary">运行工作流</button></div>
       </form>
     </Dialog>}
+    {dispatchDraft && dispatchItem && <Dialog title="派发任务" onClose={() => { if (!launching) setDispatchDraft(undefined) }}>
+      <form className="form-stack" onSubmit={(event) => {
+        event.preventDefault()
+        void dispatch(dispatchItem, dispatchDraft.settings || {}).then((saved) => {
+          if (saved) setDispatchDraft(undefined)
+        })
+      }}>
+        <div>{taskNumber(dispatchItem)} · {dispatchItem.title}</div>
+        <WorkExecutionSettingsFields {...executionScope({ ...dispatchItem, assignee: stageRule(dispatchItem, 'running')?.assignee || dispatchItem.assignee })}
+          value={dispatchDraft.settings} disabled={!!launching}
+          onChange={(settings) => setDispatchDraft({ id: dispatchItem.id, settings })} />
+        <div className="form-actions">
+          <button type="button" className="button secondary" disabled={!!launching} onClick={() => setDispatchDraft(undefined)}>取消</button>
+          <button type="submit" className="button primary" disabled={!!launching || blocked(dispatchItem)}>确认派发</button>
+        </div>
+      </form>
+    </Dialog>}
     {editing && !stageConfirm && <Dialog title="编辑任务" onClose={() => setEditing(undefined)}>
       <form className="form-stack work-edit-form" onSubmit={(event) => { event.preventDefault(); void saveTask() }}>
         <label>任务名称<input autoFocus required value={editing.title} onChange={(event) => setEditing({ ...editing, title: event.target.value })} /></label>
@@ -1898,6 +1934,9 @@ export function WorkHub({
             </select>
           </label>}
         </div>
+        {!editing.workflowId && editing.assignee?.kind !== 'squad' && editing.assignee?.kind !== 'member' &&
+          <WorkExecutionSettingsFields {...executionScope(editing)} value={editing.executionSettings} disabled={!!launching || !!detailPending}
+            onChange={(executionSettings) => setEditing({ ...editing, executionSettings: executionSettings || {} })} />}
         <label>运行中的服务地址<input type="url" placeholder="https://…" value={editing.serviceUrl || ''} onChange={(event) => setEditing({ ...editing, serviceUrl: event.target.value })} /></label>
         <WorkCustomFields fields={editing.customFields || {}} onChange={(customFields) => setEditing({ ...editing, customFields })} />
         <label>验收标准<textarea rows={3} maxLength={12000} value={editing.acceptance || ''}

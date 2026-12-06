@@ -9,6 +9,26 @@ const { createWorkspace } = require('../electron/workspace.cjs');
 const { createCodexRuntime } = require('./codex.cjs');
 const { draftWorkflowFromChat, readSuggestedWorkflow, workflowDraftSchema } = require('../dist/workflow-engine.cjs');
 
+test('host task defaults survive connection edits and can be cleared independently', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pocket-host-defaults-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, 'workspace.json');
+  const open = () => createWorkspace({ directory, filename, events: () => {} });
+  const workspace = open();
+  const connection = { id: 'ssh', name: 'Remote host', alias: 'remote', cwd: '/srv/project',
+    maxConcurrent: 2, serializeDirectory: true };
+  const defaults = { model: 'gpt-example', effort: 'high', tier: 'priority' };
+  workspace.saveHost({ ...connection, workExecutionDefaults: { ...defaults, model: ' gpt-example ' } });
+  const renamed = { ...connection, name: 'Renamed host' };
+  workspace.saveHost(renamed);
+  assert.throws(() => workspace.saveHost({ ...renamed, workExecutionDefaults: { effort: 1 } }), /模型配置无效/);
+  const reopened = open();
+  assert.deepEqual(reopened.load().hosts.find(({ id }) => id === 'ssh'), { ...renamed, workExecutionDefaults: defaults });
+  assert.equal(Object.hasOwn(reopened.load().hosts[0], 'workExecutionDefaults'), false);
+  reopened.saveHost({ ...renamed, workExecutionDefaults: undefined });
+  assert.deepEqual(open().load().hosts.find(({ id }) => id === 'ssh'), renamed);
+});
+
 test('AI workflow drafts must meet their structured contract before becoming executable nodes', () => {
   const task = { id: 'audit', title: 'Audit', prompt: 'Read project files.', dependencies: [], deliverables: [],
     execution: 'codex', readOnly: true };

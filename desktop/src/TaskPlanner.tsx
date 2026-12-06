@@ -144,7 +144,8 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
     }
   }
 
-  if (result && previewOpen) return <WorkPlanPreview workspaceId={workspaceId} requestId={result.requestId} onClose={() => setPreviewOpen(false)}
+  if (result && previewOpen) return <WorkPlanPreview workspaceId={workspaceId} requestId={result.requestId} hosts={hosts}
+    agents={team.agents} squads={team.squads} onClose={() => setPreviewOpen(false)}
     onExecuted={({ queued }) => {
       const updated = new Map(queued.map((item) => [item.id, item]))
       setResult({ ...result, items: result.items.map((item) => updated.has(item.id)

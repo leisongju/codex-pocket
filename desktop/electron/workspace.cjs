@@ -2,6 +2,7 @@ const { createHash, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { createMarkdownWorkflowStore } = require('./markdown-store.cjs')
+const { normalizeWorkExecutionSettings } = require('./work-items.cjs')
 const { resetWorkflowTask, runWorkflow, validateWorkflow, workflowTargets } = require('../dist/workflow-engine.cjs')
 
 function sampleWorkflow(directory) {
@@ -351,6 +352,9 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     if (host.alias === 'pocket-demo') throw new Error('请选择其他 SSH 主机别名。')
     const index = workspace.hosts.findIndex(({ id }) => id === host.id)
     const former = workspace.hosts[index]
+    const defaults = Object.hasOwn(host, 'workExecutionDefaults') ? host.workExecutionDefaults : former?.workExecutionDefaults
+    host.workExecutionDefaults = normalizeWorkExecutionSettings(defaults)
+    if (!host.workExecutionDefaults) delete host.workExecutionDefaults
     const changed = former && (former.alias !== host.alias || former.cwd !== host.cwd)
     if (changed && remoteOwnsHost(host.id)) throw new Error('此环境由 SSH 看板队列接管，请等待批次结束后再修改。')
     if (changed && workspace.workflows.some((workflow) => workflow.hostId === host.id && active.has(workflow.id))) {

@@ -1,14 +1,18 @@
-import { useEffect, useRef, useState } from 'react'
-import { LoaderCircle } from 'lucide-react'
+import { Fragment, useEffect, useRef, useState } from 'react'
+import { LoaderCircle, SlidersHorizontal } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
-import type { WorkAssignee, WorkPlanDispatchResult, WorkPlanOwner, WorkPlanPreviewData, WorkPlanPreviewItem } from './desktop'
+import type { HostProfile, TeamAgent, TeamSquad, WorkAssignee, WorkExecutionSettings, WorkPlanDispatchResult, WorkPlanOwner, WorkPlanPreviewData, WorkPlanPreviewItem } from './desktop'
+import { WorkExecutionSettingsFields, WorkExecutionSettingsSummary } from './WorkExecutionSettingsFields'
 import { workStatusLabels } from './WorkViews'
 import './WorkPlanPreview.css'
 
 interface Props {
   workspaceId: string
   requestId: string
+  hosts: HostProfile[]
+  agents: TeamAgent[]
+  squads: TeamSquad[]
   onClose: () => void
   onExecuted: (result: WorkPlanDispatchResult) => void
 }
@@ -39,9 +43,11 @@ function PlanOwner({ item, number, value, onChange, disabled }: {
   </select>
 }
 
-export function WorkPlanPreview({ workspaceId, requestId, onClose, onExecuted }: Props) {
+export function WorkPlanPreview({ workspaceId, requestId, hosts, agents, squads, onClose, onExecuted }: Props) {
   const [preview, setPreview] = useState<{ workspaceId: string; data: WorkPlanPreviewData }>()
   const [assignments, setAssignments] = useState<Record<string, WorkPlanOwner | null>>({})
+  const [settings, setSettings] = useState<Record<string, WorkExecutionSettings | null>>({})
+  const [editingSettings, setEditingSettings] = useState<string>()
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
   const [executing, setExecuting] = useState(false)
@@ -52,6 +58,8 @@ export function WorkPlanPreview({ workspaceId, requestId, onClose, onExecuted }:
     void pocket.previewWorkPlan({ workspaceId, requestId }).then((result) => {
       if (!active) return
       setAssignments({})
+      setSettings({})
+      setEditingSettings(undefined)
       setError('')
       setPreview({ workspaceId, data: result })
     }).catch((failure: unknown) => {
@@ -76,6 +84,7 @@ export function WorkPlanPreview({ workspaceId, requestId, onClose, onExecuted }:
   function refreshPreview() {
     setPreview(undefined)
     setAssignments({})
+    setSettings({})
     setError('')
     setReload((number) => number + 1)
   }
@@ -89,6 +98,7 @@ export function WorkPlanPreview({ workspaceId, requestId, onClose, onExecuted }:
       const result = await pocket.executeWorkPlan({
         workspaceId, requestId, revision: current.revision,
         assignments: Object.entries(assignments).map(([id, assignee]) => ({ id, assignee })),
+        executionSettings: Object.entries(settings).map(([id, settings]) => ({ id, settings })),
       })
       onExecuted(result)
     } catch (failure: unknown) {
@@ -115,10 +125,24 @@ export function WorkPlanPreview({ workspaceId, requestId, onClose, onExecuted }:
             <tbody>{current.items.map((item) => {
               const number = taskNumber(item.number)
               const selected = Object.hasOwn(assignments, item.id) ? assignments[item.id] : item.assignee
-              return <tr key={item.id}>
+              const selectedAgent = selected?.kind === 'agent' ? selected.id : selected?.kind === 'squad'
+                ? squads.find(({ id }) => id === selected.id)?.leadId : item.defaultAgentId
+              const profile = {
+                host: hosts.find(({ id }) => id === item.hostId), cwd: item.directory,
+                agent: agents.find(({ id }) => id === selectedAgent),
+                value: Object.hasOwn(settings, item.id) ? settings[item.id] || undefined : item.executionSettings,
+              }
+              const expanded = editingSettings === item.id
+              return <Fragment key={item.id}><tr>
                 <th scope="row"><small>{number}</small><span>{item.title}</span></th>
                 <td><PlanOwner item={item} number={number || item.title} value={selected} disabled={executing}
-                  onChange={(assignee) => changeAssignee(item, assignee)} /></td>
+                  onChange={(assignee) => changeAssignee(item, assignee)} />
+                  {item.canQueue && <button type="button" className="work-plan-execution-toggle" aria-expanded={expanded}
+                    aria-label={(number || item.title) + ' 执行设置'} disabled={executing}
+                    onClick={() => setEditingSettings(expanded ? undefined : item.id)}>
+                    <SlidersHorizontal size={13} /><WorkExecutionSettingsSummary {...profile} />
+                  </button>}
+                </td>
                 <td>{item.prerequisites.length ? <ul>{item.prerequisites.map((dependency) => {
                   const name = [taskNumber(dependency.number), dependency.title].filter(Boolean).join(' ')
                   return <li key={dependency.id}>
@@ -132,7 +156,10 @@ export function WorkPlanPreview({ workspaceId, requestId, onClose, onExecuted }:
                   </span>
                   {item.issue && <small className="work-plan-preview-issue">{item.issue}</small>}
                 </td>
-              </tr>
+              </tr>{item.canQueue && expanded && <tr className="work-plan-settings-row"><td colSpan={4}>
+                <WorkExecutionSettingsFields {...profile} label={(number || item.title) + ' 执行设置'} disabled={executing}
+                  onChange={(value) => setSettings((previous) => ({ ...previous, [item.id]: value ?? null }))} />
+              </td></tr>}</Fragment>
             })}{!current.items.length && <tr><td colSpan={4}>这组计划暂无任务。</td></tr>}</tbody>
           </table>
         </div>
@@ -140,7 +167,7 @@ export function WorkPlanPreview({ workspaceId, requestId, onClose, onExecuted }:
       {error && <div className="work-plan-preview-error">
         <p className="check-error" role="alert">{error}</p>
         <button className="button secondary compact" type="button" onClick={refreshPreview}
-          title={Object.keys(assignments).length ? '舍弃尚未确认的负责人修改' : undefined}>重新加载</button>
+          title={Object.keys(assignments).length || Object.keys(settings).length ? '舍弃尚未确认的修改' : undefined}>重新加载</button>
       </div>}
       <div className="form-actions work-plan-preview-actions">
         {current && <span className="quiet" role="status">{current.items.length} 张卡 · {queueable} 张待入队</span>}

@@ -123,6 +123,7 @@ const requests = {
   listThreads: 'codex:list-threads',
   readThread: 'codex:read-thread',
   listModels: 'codex:list-models',
+  getCodexDefaults: 'codex:get-defaults',
   updateThreadSettings: 'codex:update-thread-settings',
   startRun: 'codex:start-run',
   cancelRun: 'codex:cancel-run',

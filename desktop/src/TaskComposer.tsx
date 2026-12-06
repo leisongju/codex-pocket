@@ -4,8 +4,9 @@ import { useId, useRef, useState } from 'react'
 import { Bot, ChevronRight, Folder, LoaderCircle, Server, SlidersHorizontal, Terminal } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { basename } from './desktop'
-import type { HostProfile, LocalProject, TeamData, WorkAssignee, WorkDraft, WorkPriority, WorkStatus } from './desktop'
+import type { HostProfile, LocalProject, TeamData, WorkAssignee, WorkDraft, WorkExecutionSettings, WorkPriority, WorkStatus } from './desktop'
 import { taskDueAt } from './workDates'
+import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
 import './TaskComposer.css'
 
 export interface TaskComposerSeed {
@@ -76,6 +77,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const [title, setTitle] = useState('')
   const [location, setLocation] = useState(() => initialLocation(seed, hosts, projects))
   const [assignment, setAssignment] = useState<string>()
+  const [executionSettings, setExecutionSettings] = useState<WorkExecutionSettings>()
   const [priority, setPriority] = useState<WorkPriority>('normal')
   const dateErrorId = useId()
   const [plannedStart, setPlannedStart] = useState('')
@@ -100,6 +102,8 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
     .find((candidate) => assignmentKey(candidate) === (assignment ?? inheritedAssignment))
   const assigneeName = assignee?.kind === 'agent' ? agents.find(({ id }) => id === assignee.id)?.name
     : assignee?.kind === 'squad' ? squads.find(({ id }) => id === assignee.id)?.name : undefined
+  const executionAgentId = assignee?.id || project?.defaultAgentId
+  const executionAgent = agents.find(({ id }) => id === executionAgentId)
   const invalidDates = !!(plannedStart && due && plannedStart > due)
   const acceptanceText = acceptance.trim()
   const canDispatch = status === 'queued' || status === 'running'
@@ -162,6 +166,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
         hostId: host?.id,
         directory: directory || undefined,
         assignee,
+        executionSettings,
         parentId: seed.parentId,
         plannedStartAt: plannedStart ? new Date(plannedStart + 'T00:00:00').getTime() : undefined,
         dueAt: taskDueAt(due),
@@ -228,6 +233,8 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
           </select>
         </label>
       </div>
+      {!assignee || assignee.kind === 'agent' ? <WorkExecutionSettingsFields host={host} cwd={directory}
+        agent={executionAgent} value={executionSettings} onChange={setExecutionSettings} disabled={!!busy} /> : null}
       {seed.sourceSessionId && <div className="task-composer-source">
         <label className="task-composer-toggle">
           <input type="checkbox" checked={sourceCompatible && reuseSource} disabled={!sourceCompatible || !!busy}

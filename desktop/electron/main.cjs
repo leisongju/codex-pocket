@@ -925,6 +925,7 @@ function registerHandlers() {
     'codex:list-threads': 'listThreads',
     'codex:read-thread': 'readThread',
     'codex:list-models': 'listModels',
+    'codex:get-defaults': 'getCodexDefaults',
     'codex:list-skills': 'listSkills',
     'codex:update-thread-settings': 'updateThreadSettings',
     'codex:respond': 'respondToRequest',

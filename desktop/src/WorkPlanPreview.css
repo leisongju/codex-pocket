@@ -83,6 +83,23 @@
   font: inherit;
 }
 
+.work-plan-execution-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 3px 1px;
+  text-align: left;
+  color: var(--muted);
+  font-size: var(--text-caption);
+}
+
+.work-plan-execution-toggle:hover,
+.work-plan-execution-toggle[aria-expanded="true"] { color: var(--accent); }
+.work-plan-execution-toggle > svg { flex: none; }
+.work-plan-settings-row { background: var(--surface); }
+
 .work-plan-preview-table ul {
   display: grid;
   gap: 5px;

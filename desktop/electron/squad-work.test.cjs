@@ -11,7 +11,7 @@ const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
 const { acceptanceCriteria } = require('./work-acceptance.cjs')
 
-function squadFixture(context, { fromPlan, reviewRequired = false } = {}) {
+function squadFixture(context, { fromPlan, reviewRequired = false, executionSettings } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-squad-'))
   const host = { id: 'ssh-machine', alias: 'squad-test', cwd: '/project' }
   const hosts = () => [host]
@@ -95,7 +95,7 @@ function squadFixture(context, { fromPlan, reviewRequired = false } = {}) {
       { id: 'audit', title, description, acceptance, reviewRequired, dependencies: [], agentId: 'squad:delivery' },
       { id: 'execute', title: 'Apply the verified changes', description: 'Implement the changes based on the accepted evidence.',
         acceptance: 'Verify the changes.', dependencies: ['audit'], agentId: 'outsider' },
-    ] } }).items[0] : work.enqueue({ ...scope, title, description, acceptance, assignee: { kind: 'squad', id: 'delivery' } })
+    ] } }).items[0] : work.enqueue({ ...scope, title, description, acceptance, executionSettings, assignee: { kind: 'squad', id: 'delivery' } })
   context.after(() => {
     dispatcher.shutdown()
     codex.shutdown()
@@ -117,10 +117,12 @@ const report = (summary, criterion, passed = true) => ({ outcome: passed ? 'comp
   checks: [{ criterion, criterionId: acceptanceCriteria(criterion)[0].id, evidence: summary, evidenceRef: 'records.md:5', passed }] })
 
 test('squad runs its leader, distinct dependent members and the same leader for review through the Codex RPC surface', async (context) => {
-  const { work, turns, task, execution } = squadFixture(context)
+  const { work, turns, task, execution } = squadFixture(context,
+    { executionSettings: { model: 'leader-model', effort: 'high', tier: 'priority' } })
   await nextTick()
   assert.equal(turns.length, 1)
   const planning = turns[0]
+  assert.deepEqual([planning.params.model, planning.params.effort, planning.params.serviceTier], ['leader-model', 'high', 'priority'])
   assert.equal(planning.params.outputSchema, undefined)
   assert.deepEqual(planning.params.sandboxPolicy, { type: 'readOnly', networkAccess: false })
   assert.match(planning.instructions, /Private instructions for lead/)
@@ -143,6 +145,7 @@ test('squad runs its leader, distinct dependent members and the same leader for 
   assert.throws(() => execution.retryAttempt({ id: task.id, attemptId: work.get(task.id).attempts[0].id }), /已建立子卡/)
   assert.equal(turns.length, 2)
   const build = turns[1]
+  assert.equal(build.params.model, undefined)
   assert.notEqual(build.params.threadId, planning.params.threadId)
   assert.match(build.instructions, /Private instructions for builder/)
   assert.match(build.instructions, /Common team convention/)
@@ -178,6 +181,7 @@ test('squad runs its leader, distinct dependent members and the same leader for 
   await nextTick()
   const synthesis = turns[4]
   assert.equal(synthesis.params.threadId, planning.params.threadId)
+  assert.deepEqual([synthesis.params.model, synthesis.params.effort, synthesis.params.serviceTier], ['leader-model', 'high', 'priority'])
   assert.equal(synthesis.params.outputSchema, undefined)
   assert.match(synthesis.params.input[0].text, /Evidence from build #21/)
   assert.match(synthesis.params.input[0].text, /Checked manifest and counts #22/)

@@ -1,5 +1,7 @@
 import type { Workflow, WorkflowTask } from './workflow'
 
+export interface WorkExecutionSettings { model?: string; effort?: string; tier?: string }
+
 export interface HostProfile {
   id: string
   name: string
@@ -7,6 +9,7 @@ export interface HostProfile {
   cwd: string
   maxConcurrent?: number
   serializeDirectory?: boolean
+  workExecutionDefaults?: WorkExecutionSettings
 }
 
 export interface SshHost {
@@ -381,6 +384,7 @@ export interface WorkItem {
   hostId?: string
   directory?: string
   assignee?: WorkAssignee
+  executionSettings?: WorkExecutionSettings
   workerRole?: string
   subscribers: string[]
   labels: string[]
@@ -397,6 +401,7 @@ export interface WorkItem {
   sourceDirectory?: string
   planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string;
     title: string; separateWorkers?: boolean; autoAcceptSynthesis?: boolean; receipt?: WorkPlanReference[] }
+  planAssigneeConfirmed?: boolean
   reuseReceipts?: { id: string; title: string; receipt?: WorkPlanReference[] }[]
   reuseSourceSession?: boolean
   parentId?: string
@@ -479,6 +484,10 @@ export interface WorkPlanPreviewItem {
   assignee?: WorkItem['assignee']
   assigneeName?: string
   defaultAssigneeName?: string
+  defaultAgentId?: string
+  hostId?: string
+  directory?: string
+  executionSettings?: WorkExecutionSettings
   assignees: (WorkPlanOwner & { name: string })[]
   prerequisites: (WorkPlanDependency & { status?: WorkStatus })[]
   canQueue: boolean
@@ -598,7 +607,8 @@ export interface PocketAPI {
   planWork(request: WorkPlanRequest): Promise<WorkPlanResult>
   previewWorkPlan(args: { workspaceId: string; requestId: string }): Promise<WorkPlanPreviewData>
   executeWorkPlan(args: { workspaceId: string; requestId: string; revision?: string;
-    assignments?: { id: string; assignee: WorkPlanOwner | null }[] }): Promise<WorkPlanDispatchResult>
+    assignments?: { id: string; assignee: WorkPlanOwner | null }[];
+    executionSettings?: { id: string; settings: WorkExecutionSettings | null }[] }): Promise<WorkPlanDispatchResult>
   getPlanningChat(scope: Omit<WorkPlanRequest, 'prompt' | 'requestId' | 'dispatch'>): Promise<{ sessionId: string; hostId: string; directory: string } | null>
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft | ({ id: string; workspaceId: string } & Partial<WorkDraft>)): Promise<WorkItem>
@@ -716,6 +726,7 @@ export interface PocketAPI {
   listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string; archived?: boolean }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
   listModels(args?: HostArgs): Promise<CodexModel[]>
+  getCodexDefaults(args?: HostArgs & { cwd?: string }): Promise<WorkExecutionSettings>
   startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string }>
   cancelRun(id: string): Promise<boolean>
   respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>

@@ -267,11 +267,11 @@ async function main() {
       await until(() => browser.evaluate(`(${composer}).value === ${JSON.stringify(text)}`), 'Keyboard input did not replace the draft.')
     }
     await replaceDraft('Short draft')
-    const oneLine = await browser.evaluate(`(${composer}).clientHeight`)
+    const minimumHeight = await browser.evaluate(`(${composer}).clientHeight`)
     await replaceDraft(Array(60).fill('Multiline Windows draft').join('\n'))
     await until(() => browser.evaluate(`(() => {
       const input = ${composer}
-      return input.clientHeight > ${oneLine} && input.scrollHeight > input.clientHeight &&
+      return input.clientHeight > ${minimumHeight} && input.scrollHeight > input.clientHeight &&
         input.closest('form').offsetHeight <= input.closest('.session-main').clientHeight / 2 + 1
     })()`), 'A long draft should grow the composer and then scroll inside it.')
     await replaceDraft('Short draft')
@@ -279,13 +279,13 @@ async function main() {
       const restored = await browser.evaluate(`(() => {
         const input = ${composer}
         const style = getComputedStyle(input)
-        const oneTextLine = parseFloat(style.lineHeight) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
-        return { height: input.clientHeight, content: input.scrollHeight, oneTextLine }
+        const threeLines = 3 * parseFloat(style.lineHeight) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+        return { height: input.clientHeight, content: input.scrollHeight, threeLines }
       })()`)
-      assert.ok(Math.abs(restored.height - restored.oneTextLine) <= 1 && restored.content <= restored.height + 1,
-        `Single-line draft must fit exactly one rendered line. ${JSON.stringify(restored)}`)
+      assert.ok(Math.abs(restored.height - restored.threeLines) <= 1 && restored.content <= restored.height + 1,
+        `Short drafts should fit without scrolling at the three-line minimum. ${JSON.stringify(restored)}`)
       return true
-    }, 'Removing lines did not return the composer to one line.')
+    }, 'Removing lines did not return the composer to its three-line minimum.')
 
     const projectId = 'windows-smoke-project'
     await browser.evaluate(`window.pocket.saveTeamRecord({

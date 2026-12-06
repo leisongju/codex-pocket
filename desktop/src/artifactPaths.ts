@@ -7,19 +7,26 @@ const formats: ReadonlyArray<[ArtifactKind, RegExp]> = [
   ['markdown', /\.(md|markdown)$/i],
   ['html', /\.(html|htm)$/i],
   ['pdf', /\.pdf$/i],
-  ['image', /\.(png|jpe?g|gif|webp|bmp)$/i],
-  ['text', /\.(txt|log|csv|tsv|jsonl?|py|jsx?|tsx?|css|xml|svg|ya?ml|toml|ini|sh|swift|mm?|rs|go|java|c|cpp|h|sql)$/i],
+  ['image', /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i],
+  ['audio', /\.(mp3|wav|flac|aac|oga|ogg|m4a)$/i],
+  ['video', /\.(mp4|m4v|webm|ogv|mov)$/i],
+  ['text', /\.(txt|log|csv|tsv|jsonl?|py|jsx?|tsx?|css|xml|svg|ya?ml|toml|ini|sh|swift|mm?|rs|go|java|c|cpp|h|sql|rtf|diff|patch)$/i],
 ]
 
 export function artifactKind(path: string): ArtifactKind | undefined {
   return formats.find(([, extension]) => extension.test(path))?.[0]
 }
 
+export function isFileReference(path: string) {
+  return !/[\\/]$/.test(path) && (/(?:^|[\\/])[^\\/]*\.[\p{L}\p{N}_-]{1,24}$/u.test(path) || /[\\/]/.test(path))
+}
+
 export function isInlineArtifactReference(path: string) {
   if (path.includes('\n')) return false
   const pathLike = path.startsWith('/') || /^\.\.?[\\/]/.test(path) || windowsDrive.test(path) || fileUrl.test(path) ||
     (path.includes('\\') && !path.startsWith('\\\\') && !urlScheme.test(path))
-  return pathLike && !!artifactKind(localReferencePath(path, '') || '')
+  const file = pathLike && localReferencePath(path, '')
+  return !!file && /\.[\p{L}\p{N}_-]{1,24}$/u.test(file)
 }
 
 export function isAbsoluteArtifactPath(path: string, host?: string | null) {

@@ -594,7 +594,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     }
     return execute({
       host, directory: cwd, sessionId,
-      model: agent.model, effort: agent.effort, tier: agent.tier, skills: agent.skills, projectId: project?.id,
+      model: agent.model, effort: agent.effort, tier: agent.tier, projectId: project?.id,
       agent, prompt: instruction, instructions: contextPrompt(agent.workspaceId, selected, ''),
     })
   }
@@ -606,7 +606,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const project = team.load().projects.find(({ id }) => id === agent.projectId)
     const instructions = contextPrompt(agent.workspaceId, selected, [agent.name, agent.role].filter(Boolean).join(' · '))
     return execute({ host, agent, prompt, sessionId, chat: true, directory: cwd || agent.directory || project?.directory || host.cwd,
-      projectId: project?.id, images, skills: skills ?? agent.skills,
+      projectId: project?.id, images, skills,
       model: model ?? (!sessionId ? agent.model : undefined), effort: effort ?? (!sessionId ? agent.effort : undefined),
       tier: tier ?? (!sessionId ? agent.tier : undefined), instructions, workDelegation })
   }
@@ -700,8 +700,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       ].filter(Boolean).join('\n\n')
       const instructions = '当前角色仅为任务规划。请严格遵守只读操作和结构化返回。\n\n' + contextPrompt(workspaceId, { agent }, '')
       const start = (sessionId) => execute({ host, directory, prompt, agent, projectId: project?.id, title: '任务规划', titleText: requested,
-        sessionId, instructions, planning: true, outputSchema: planSchema, model: agent.model, effort: agent.effort, tier: agent.tier,
-        skills: host.id === agent.hostId ? agent.skills : undefined }).completion
+        sessionId, instructions, planning: true, outputSchema: planSchema, model: agent.model, effort: agent.effort, tier: agent.tier }).completion
       let result = await start(previous)
       if (previous && result.status !== 'succeeded' && !result.turnId && !result.connectionLost &&
           (result.code === 'POCKET_THREAD_MISSING' || /(?:thread not loaded: [\w:-]+$|no rollout found|(?:thread|session).{0,100}(?: not found| is archived))/i.test(result.error || ''))) {
@@ -881,10 +880,9 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       const coordination = target.selected?.squad && squadTurnFor(item, target.selected, [])
       const plannedWorker = item.planRequest?.separateWorkers
       const schema = coordination?.schema || (plannedWorker || item.acceptance || item.reviewRequired ? workerResultSchema : undefined)
-      const skills = agent?.skills?.map((skill) => '按需读取 Skill ' + skill.name + '：' + skill.path).join('\n')
       cards.push({
         id, title: item.title, executionId: randomUUID(), directory, isolate: item.isolate, dependencies, prompt: context.prompt,
-        instructions: [context.instructions, coordination?.directive, skills].filter(Boolean).join('\n\n'), acceptance: item.acceptance,
+        instructions: [context.instructions, coordination?.directive].filter(Boolean).join('\n\n'), acceptance: item.acceptance,
         environmentRevision: agent?.environmentRevision,
         schema, requiredCheckKeys: requiredCheckKeys(item.acceptance),
         review: !!(coordination || item.reviewRequired || item.acceptance && !plannedWorker), agentId: agent?.id,
@@ -1004,7 +1002,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     recordConsultation(work, id, entry)
     try {
       const { prompt, instructions } = briefingFor(item, { agent, squad }, project)
-      const run = execute({ host, directory, agent, squadId, model: agent.model, effort: agent.effort, tier: agent.tier, skills: agent.skills, projectId: project?.id, titleText: '会诊 · ' + item.title,
+      const run = execute({ host, directory, agent, squadId, model: agent.model, effort: agent.effort, tier: agent.tier, projectId: project?.id, titleText: '会诊 · ' + item.title,
         prompt: prompt + '\n\n咨询问题\n' + message,
         instructions: instructions + '\n\n你是本卡的咨询方。只给出意见、证据及风险，不交付代码、不改任务归属或状态。', planning: true })
       const result = await run.completion
@@ -1069,7 +1067,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         sessionId, replaceMissingWorkThread: !!sessionId && !retry && !!item.attempts?.length,
         dispatchRequestedAt: item.dispatchRequestedAt, retryAttemptId: item.retryAttemptId, retryNewSession: item.retryNewSession,
         parentTurnId: sourceTurnId, rootTurnId: sourceTurnId && (item.planRequest.sourceRootTurnId || sourceTurnId),
-        model: profile?.model, effort: profile?.effort, tier: profile?.tier, skills: profile?.skills,
+        model: profile?.model, effort: profile?.effort, tier: profile?.tier,
         instructions: retry ? retry.instructions : [workInstructions, coordination?.directive].filter(Boolean).join('\n\n'),
         planning: !!coordination, squadPhase: coordination?.phase,
         acceptanceAtStart,
@@ -1228,7 +1226,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         if (event.type === 'workDelegated') context.report({ workId: event.items[0]?.id })
       } })
       return track(execute({ host, directory, sessionId: action.sessionId, prompt, workDelegation: delegation,
-        agent, squadId: squad.id, model: agent.model, effort: agent.effort, tier: agent.tier, skills: agent.skills,
+        agent, squadId: squad.id, model: agent.model, effort: agent.effort, tier: agent.tier,
         instructions: contextPrompt(workspaceId, { agent, squad }, ''), projectId }))
 
     }

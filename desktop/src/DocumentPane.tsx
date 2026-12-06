@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, FileCode2, FileText, LoaderCircle, RotateCw, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, Download, FileCode2, FileText, LoaderCircle, PanelTop, RotateCw, X } from 'lucide-react'
 import { pocket } from './desktop'
-import type { ArtifactPreview, ArtifactSource } from './desktop'
+import type { ArtifactOpenOptions, ArtifactPreview, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
 import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
 import { Markdown } from './Sessions'
 import { errorText } from './components'
 import { parsePreviewTable } from './previewTable'
+import { useArtifactContextMenu } from './ArtifactContextMenu'
 import './DocumentPane.css'
 
 function htmlPreview(input: string, interactive: boolean, positionKey: string) {
@@ -49,10 +50,11 @@ interface DocProps {
   onClose: () => void
   onBack?: () => void
   onForward?: () => void
-  onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[]) => void
+  standalone?: boolean
+  onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
 }
 
-export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward }: DocProps) {
+export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward, standalone }: DocProps) {
   const [preview, setPreview] = useState<ArtifactPreview>()
   const [loadError, setLoadError] = useState('')
   const [externalError, setExternalError] = useState('')
@@ -73,7 +75,7 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   useEffect(() => () => clearTimeout(copyTimer.current), [])
   async function copyPath() {
     try {
-      await pocket.copyText(source.path)
+      await pocket.copyArtifactPath(source)
       setExternalError('')
       setCopied(true)
       clearTimeout(copyTimer.current)
@@ -180,10 +182,18 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
 
   useEffect(() => { if (related.length) prefetchArtifacts(related) }, [related])
 
+  function resolveReference(path: string) {
+    return createArtifactSource(path, { ...source, cwd: directory })
+  }
+
+  function openDocument(reference: ArtifactSource, options?: ArtifactOpenOptions) {
+    const gallery = related.filter((entry) => (entry.kind === 'image') === (reference.kind === 'image'))
+    onOpenArtifact(reference, gallery, options)
+  }
+
   function openReference(path: string) {
-    if (!preview) return
-    const reference = createArtifactSource(path, { ...source, cwd: directory })
-    if (reference) onOpenArtifact(reference, related.filter((entry) => entry.kind === 'image'))
+    const reference = resolveReference(path)
+    if (reference) openDocument(reference)
   }
 
   async function openExternally() {
@@ -194,23 +204,39 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     finally { setOpening(false) }
   }
 
+  async function saveCopy() {
+    try { await pocket.saveArtifactAs(source) }
+    catch (error) { setExternalError(errorText(error)) }
+  }
+
+  const context = useArtifactContextMenu({
+    resolve: resolveReference, open: openDocument, onError: setExternalError, allowSplit: !standalone,
+    onCopied: () => {
+      setExternalError('')
+      setCopied(true)
+      clearTimeout(copyTimer.current)
+      copyTimer.current = setTimeout(() => setCopied(false), 1500)
+    },
+  })
   const title = preview?.name || artifactName(source)
   const Icon = source.kind === 'html' || source.kind === 'text' ? FileCode2 : FileText
   const externalLabel = source.kind === 'text' ? '用文本编辑器打开' : source.kind === 'html' ? '用浏览器打开' : '用外部应用打开'
   return <section className="artifact-document" aria-label="文档预览">
-    <header className="artifact-header">
+    {!standalone && <header className="artifact-header" onContextMenu={event => context.showSourceMenu(source, event)}>
       {(onBack || onForward) && <div className="artifact-navigation">
         <button className="icon-button" type="button" aria-label="上一份文档" disabled={!onBack} onClick={onBack}><ArrowLeft size={14} /></button>
         <button className="icon-button" type="button" aria-label="下一份文档" disabled={!onForward} onClick={onForward}><ArrowRight size={14} /></button>
       </div>}
       <Icon size={17} />
       <h2 title={source.path}>{title}</h2>
+      <button className="icon-button" type="button" aria-label="独立窗口打开" title="独立窗口打开"
+        onClick={() => openDocument(source, { independent: true })}><PanelTop size={15} /></button>
       <button type="button" className="icon-button" title={copied ? '已复制路径' : '复制文件路径'} aria-label={copied ? '已复制路径' : '复制文件路径'} onClick={() => void copyPath()}>{copied ? <Check size={14} /> : <Copy size={14} />}</button>
       <button className="button secondary compact artifact-external" disabled={opening} onClick={() => void openExternally()}>
         <ArrowUpRight size={14} />{externalLabel}
       </button>
       <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>
-    </header>
+    </header>}
     {(['markdown', 'text', 'html'].includes(source.kind)) && <div className="artifact-tools">
       {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button" onClick={() => setRaw(!raw)}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
       {(raw || (source.kind === 'text' && !isTable)) && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
@@ -227,7 +253,7 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       </div> : !preview ? <div className="center-state artifact-message" role="status">
         <LoaderCircle size={19} className="artifact-spinner" />正在读取附件…
       </div> : source.kind === 'markdown' && !raw ? <article className="artifact-markdown session-message-body">
-        <Markdown text={preview.text || ''} openFile={openReference} />
+        <Markdown text={preview.text || ''} openFile={openReference} onFileContextMenu={context.showMenu} />
       </article> : isTable && !raw && columnCount ? <>
         {(table?.limited || visibleRows.length < tableRows.length || table?.rows.some((row) => row.length > columnCount)) &&
           <div className="artifact-warning">表格仅显示部分内容，可切换到原文。</div>}
@@ -243,7 +269,20 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
         </table>
       </> : (source.kind === 'text' || source.kind === 'markdown') ? <pre className={'artifact-text' + (wrap ? ' artifact-text-wrap' : '')}><code>{preview.text || ''}</code></pre> :
         source.kind === 'html' ? frameUrl && <iframe ref={frame} sandbox="allow-scripts" src={frameUrl} title={title} /> :
+        source.kind === 'audio' ? <div className="artifact-media"><audio controls preload="metadata" src={preview.url} aria-label={title} />
+          <button className="button secondary compact" onClick={() => void openExternally()}>{externalLabel}</button></div> :
+        source.kind === 'video' ? <div className="artifact-media"><video controls playsInline preload="metadata" src={preview.url} aria-label={title} />
+          <button className="button secondary compact" onClick={() => void openExternally()}>{externalLabel}</button></div> :
+        source.kind === 'binary' ? <div className="artifact-file-info">
+          {preview.thumbnail ? <img src={preview.thumbnail} alt={title + ' 缩略预览'} /> : <FileText size={30} />}
+          <h3>{title}</h3>
+          <p>{[preview.size != null && new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 }).format(preview.size) + ' 字节',
+            preview.thumbnail ? '缩略预览' : '可用外部应用查看'].filter(Boolean).join(' · ')}</p>
+          <div><button className="button secondary compact" onClick={() => void openExternally()} disabled={opening}><ArrowUpRight size={14} />{externalLabel}</button>
+            <button className="button secondary compact" onClick={() => void saveCopy()}><Download size={14} />保存副本</button></div>
+        </div> :
         preview.url || preview.dataUrl ? <iframe src={preview.url || preview.dataUrl} title={title} /> : null}
     </div>
+    {context.menu}
   </section>
 }

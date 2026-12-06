@@ -1,0 +1,44 @@
+.artifact-context-menu {
+  position: fixed;
+  z-index: 1400;
+  min-width: 180px;
+  max-width: min(300px, calc(100vw - 10px));
+  max-height: calc(100vh - 10px);
+  overflow: auto;
+  display: grid;
+  gap: 1px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--raised, var(--surface));
+  box-shadow: 0 7px 22px #0004;
+  color: var(--text);
+  font-size: var(--text-caption);
+}
+.artifact-context-name {
+  min-width: 0;
+  padding: 4px 8px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.artifact-context-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 29px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.artifact-context-menu button svg { flex: none; color: var(--muted); }
+.artifact-context-menu button:is(:hover, :focus-visible) { background: var(--hover); outline: none; }
+.artifact-context-menu hr { margin: 3px 4px; border: 0; border-top: 1px solid var(--border); }

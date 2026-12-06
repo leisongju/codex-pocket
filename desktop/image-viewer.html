@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src pocket-artifact: data:; media-src pocket-artifact:; frame-src pocket-artifact: chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai; font-src 'self' data:; base-uri 'none'; form-action 'none'">
+    <title>文件预览</title>
+    <script type="module" src="/electron/image-viewer.js"></script>
+    <script type="module" src="/src/ArtifactWindowDocument.tsx"></script>
+  </head>
+  <body>
+    <main class="viewer-stage" aria-label="图片" aria-busy="true">
+      <img id="viewer-image" class="viewer-image" alt="" decoding="async" draggable="false" hidden>
+      <p id="viewer-status" class="viewer-status" role="status" data-mode="stage">正在加载文件…</p>
+    </main>
+    <div id="viewer-document" class="viewer-document" hidden></div>
+    <div id="viewer-action-status" class="viewer-action-status" role="status" hidden></div>
+    <footer class="viewer-toolbar">
+      <nav id="viewer-gallery" class="viewer-gallery" aria-label="切换文件" hidden>
+        <button id="viewer-previous" class="viewer-arrow" type="button" aria-label="上一个文件" title="上一个文件 ←">‹</button>
+        <output id="viewer-index" class="viewer-index" aria-label="当前文件位置"></output>
+        <button id="viewer-next" class="viewer-arrow" type="button" aria-label="下一个文件" title="下一个文件 →">›</button>
+      </nav>
+      <div id="viewer-size-controls" class="viewer-size-controls">
+        <button id="viewer-zoom-out" class="viewer-pin" type="button" aria-label="缩小" title="缩小 −" disabled>−</button>
+        <output id="viewer-zoom" class="viewer-zoom" aria-label="当前缩放比例">—</output>
+        <button id="viewer-zoom-in" class="viewer-pin" type="button" aria-label="放大" title="放大 +" disabled>+</button>
+        <button id="viewer-size" class="viewer-pin" type="button" aria-pressed="false" disabled>原尺寸</button>
+        <button id="viewer-original" class="viewer-pin" type="button" title="查看原图" aria-pressed="false" hidden>原图</button>
+      </div>
+      <div class="viewer-actions">
+        <div class="viewer-more-wrap">
+          <button id="viewer-more" class="viewer-pin" type="button" aria-label="文件操作" popovertarget="viewer-file-actions" disabled>•••</button>
+          <div id="viewer-file-actions" class="viewer-file-actions" popover>
+            <button id="viewer-rotate" type="button" title="旋转 R" hidden>顺时针旋转 90°</button>
+            <button type="button" data-action="open">用外部应用打开</button>
+            <button type="button" data-action="copyPath">复制文件路径</button>
+            <button type="button" data-action="reveal">在 Finder 中显示</button>
+            <button type="button" data-action="saveAs">存储副本…</button>
+          </div>
+        </div>
+        <button id="viewer-pin" class="viewer-pin" type="button" aria-label="锁定窗口" aria-pressed="false" disabled>锁定</button>
+      </div>
+    </footer>
+  </body>
+</html>

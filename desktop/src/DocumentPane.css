@@ -95,3 +95,20 @@
 .artifact-table th button { color: inherit; font: inherit; font-weight: 650; border: 0; background: none; cursor: pointer; }
 
 .artifact-navigation { display: flex; gap: 2px; }
+
+.artifact-media, .artifact-file-info {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  gap: 12px;
+  padding: 20px;
+  text-align: center;
+}
+.artifact-file-info h3 { margin: 0; overflow-wrap: anywhere; }
+.artifact-file-info p { margin: 0; color: var(--muted); }
+.artifact-file-info > div { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.artifact-file-info img { max-width: 100%; max-height: 58vh; object-fit: contain; }
+.artifact-media video { max-width: 100%; max-height: 68vh; }
+.artifact-media audio { max-width: 100%; }

@@ -14,8 +14,11 @@ import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import type { Processor } from 'unified'
-import { pocket, type ArtifactSource, type ChatWorkContext, type CodexSkill, type CodexGoal as Goal, type CodexMessage, type CodexThread, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
+import { pocket, type ArtifactSource, type ChatWorkContext, type CodexGoal as Goal, type CodexMessage, type CodexThread, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
+import type { ArtifactOpenOptions } from './desktop'
+import { artifactContextTrigger, useArtifactContextMenu, type ArtifactContextEvent } from './ArtifactContextMenu'
 import { Dialog } from './components'
+import { CodexSkillPicker } from './CodexSkillPicker'
 import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSettings } from './desktop'
 import { useFollowUpMode } from './useFollowUpMode'
 import { useResizableSidebar } from './ResizableSidebar'
@@ -66,6 +69,7 @@ const MAX_EVIDENCE_PAGES = 40
 
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
+type FileContextMenu = (path: string, event: ArtifactContextEvent) => void
 type SessionsProps = {
   host: HostProfile
   agent?: TeamAgent
@@ -89,7 +93,7 @@ type SessionsProps = {
   onOpenInWindow?: (id: string, directory: string) => void
   onSelectionChange?: (selection: SessionSelection | undefined) => void
   onDirectoryChange?: (directory: string) => void
-  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[]) => void
+  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
   catalogTarget?: HTMLElement | null
   catalogAgents?: ReadonlyMap<string, TeamAgent>
   onCatalogOpen?: (item: { id: string; directory: string; title: string }) => void
@@ -525,15 +529,20 @@ function remarkMathDelimiters(this: Processor) {
   }
 }
 
-export function Markdown({ text, openFile }: { text: string; openFile?: (path: string) => void }) {
+export function Markdown({ text, openFile, onFileContextMenu }: {
+  text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu
+}) {
   const openReference = useRef(openFile)
   openReference.current = openFile
+  const contextReference = useRef(onFileContextMenu)
+  contextReference.current = onFileContextMenu
   const canOpenFile = !!openFile
   const components = useMemo<Components>(() => ({
     a: ({ children, href }) => resolveKnowledgeHref(href)
       ? <a href="#" onClick={event => { event.preventDefault(); window.dispatchEvent(new CustomEvent(openKnowledgeEvent, { detail: resolveKnowledgeHref(href) })) }}>{children}</a>
       : href && localPath(href) && canOpenFile
-      ? <a href="#" onClick={event => { event.preventDefault(); openReference.current?.(href) }}>{children}</a>
+      ? <a href="#" {...artifactContextTrigger(event => contextReference.current?.(href, event))}
+        onClick={event => { event.preventDefault(); openReference.current?.(href) }}>{children}</a>
       : <a href={href} target="_blank" rel="noreferrer" onClick={href && /^https?:\/\//i.test(href) ? event => {
         event.preventDefault()
         void pocket.openLink(href).catch(() => {})
@@ -541,10 +550,12 @@ export function Markdown({ text, openFile }: { text: string; openFile?: (path: s
     img: ({ alt, src }) => src && /^https:\/\//i.test(src)
       ? <img src={src} alt={alt || ''} loading="lazy" decoding="async" referrerPolicy="no-referrer" />
       : src && localPath(src) && canOpenFile
-        ? <button type="button" className="session-inline-link" onClick={() => openReference.current?.(src)}><ImagePlus size={13} /> {alt || shortPath(src)}</button>
+        ? <button type="button" className="session-inline-link" {...artifactContextTrigger(event => contextReference.current?.(src, event))}
+          onClick={() => openReference.current?.(src)}><ImagePlus size={13} /> {alt || shortPath(src)}</button>
         : null,
     code: ({ className, children }) => !className && typeof children === 'string' && canOpenFile && isInlineArtifactReference(children)
-      ? <button type="button" className="session-inline-link" onClick={() => openReference.current?.(children)}><code>{children}</code></button>
+      ? <button type="button" className="session-inline-link" {...artifactContextTrigger(event => contextReference.current?.(children, event))}
+        onClick={() => openReference.current?.(children)}><code>{children}</code></button>
       : <code className={className}>{children}</code>,
     table: ({ children }) => <div className="session-table-scroll" tabIndex={0} role="region" aria-label="表格">
       <table>{children}</table>
@@ -626,7 +637,9 @@ function CopyButton({ value, title }: { value: string; title: string }) {
   }}>{copied ? <Check size={14} /> : <Copy size={14} />}</button>
 }
 
-function MessageImages({ images, openFile }: { images?: Image[]; openFile: (source: string) => void }) {
+function MessageImages({ images, openFile, onFileContextMenu }: {
+  images?: Image[]; openFile: (source: string) => void; onFileContextMenu?: FileContextMenu
+}) {
   if (!images?.length) return null
   return <div className="session-message-images">{images.map((image, index) => {
     const accessibleName = '打开图片 ' + (index + 1)
@@ -637,16 +650,19 @@ function MessageImages({ images, openFile }: { images?: Image[]; openFile: (sour
     }
     if (image.kind === 'url' && /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(image.source)) {
       return <button type="button" className="session-picture-button" key={index} aria-label={accessibleName}
+        {...artifactContextTrigger(event => onFileContextMenu?.(image.source, event))}
         onClick={() => openFile(image.source)}><img src={image.source} alt="会话图片" loading="lazy" decoding="async" /></button>
     }
-    return <button type="button" className="session-quiet" key={index} onClick={() => openFile(image.source)}>
+    return <button type="button" className="session-quiet" key={index} {...artifactContextTrigger(event => onFileContextMenu?.(image.source, event))}
+      onClick={() => openFile(image.source)}>
       <ImagePlus size={14} /> {shortPath(image.source)}
     </button>
   })}</div>
 }
 
-function ActivityCard({ message, openFile, openRelated, rowId, focused }: {
+function ActivityCard({ message, openFile, onFileContextMenu, openRelated, rowId, focused }: {
   message: Message; openFile: (path: string) => void; openRelated: (id: string) => void; rowId?: string; focused?: boolean
+  onFileContextMenu?: FileContextMenu
 }) {
   const failed = isActivityError(message)
   const title = message.kind === 'error' ? '错误' : activityLabel(message.kind) + (failed ? '失败' : '')
@@ -661,14 +677,16 @@ function ActivityCard({ message, openFile, openRelated, rowId, focused }: {
       {output && <CopyButton value={output} title="复制活动输出" />}
     </header>
     <NativeAgentBadges agents={message.nativeAgents} onOpen={openRelated} />
-    {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={openFile} /></div>
+    {message.kind === 'plan' && message.text ? <div className="session-message-body"><Markdown text={message.text} openFile={openFile}
+      onFileContextMenu={onFileContextMenu} /></div>
       : output && <pre>{output}</pre>}
-    <MessageImages images={message.images} openFile={openFile} />
+    <MessageImages images={message.images} openFile={openFile} onFileContextMenu={onFileContextMenu} />
   </article>
 }
 
-function ActivityGroup({ messages, openFile, openRelated, rowId, focusedMessage }: {
+function ActivityGroup({ messages, openFile, onFileContextMenu, openRelated, rowId, focusedMessage }: {
   messages: Message[]; openFile: (path: string) => void; openRelated: (id: string) => void; rowId: string; focusedMessage?: string
+  onFileContextMenu?: FileContextMenu
 }) {
   const kinds = [...new Set(messages.map(message => activityLabel(message.kind)))]
   const failures = messages.filter(isActivityError).length
@@ -687,7 +705,7 @@ function ActivityGroup({ messages, openFile, openRelated, rowId, focusedMessage 
         failed?.scrollIntoView({ block: 'nearest' })
       }}>定位首个失败</button>}
       {messages.map(message => <ActivityCard key={message.id} message={message} focused={focusedMessage === message.id}
-        openFile={openFile} openRelated={openRelated} />)}
+        openFile={openFile} onFileContextMenu={onFileContextMenu} openRelated={openRelated} />)}
     </div>
   </details>
 }
@@ -788,12 +806,8 @@ function HostSessions({
   const [importingImages, setImportingImages] = useState<Record<string, number>>({})
   const [imageDrag, setImageDrag] = useState(false)
   const [draftSkills, setDraftSkills] = useState<Record<string, SkillReference[]>>(() =>
-    savedDraftInputs(scope).skills || { new: agent?.skills || [] })
-  const [skillOpen, setSkillOpen] = useState(false)
-  const [skillCatalog, setSkillCatalog] = useState<CodexSkill[]>([])
-  const [skillQuery, setSkillQuery] = useState('')
-  const [skillError, setSkillError] = useState('')
-  const [skillLoading, setSkillLoading] = useState(false)
+    savedDraftInputs(scope).skills || {})
+  const [skillQuery, setSkillQuery] = useState<string>()
   const composerToolsId = useId()
   const [history, setHistory] = useState<Message[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
@@ -991,8 +1005,15 @@ function HostSessions({
     return [...new Set(actions)].slice(0, 3)
   }, [latestResponse])
   const transcriptRows = useMemo(() => timelineRows(allMessages), [allMessages])
-  const { sourceFor, gallery } = useSessionArtifacts({
+  const { sourceFor, gallery, documents } = useSessionArtifacts({
     messages: allMessages, cwd, host: alias, cacheHost: host.id, id: selectedId || undefined, olderCursor: artifactCursor,
+  })
+  const fileActions = useArtifactContextMenu({
+    resolve: sourceFor,
+    open: onOpenArtifact && ((source, options) => onOpenArtifact(source, source.kind === 'image' ? gallery : documents, options)),
+    onError: setChatError,
+    onSaved: () => setNotice('文件已保存。'),
+    onCopied: () => setNotice('已复制文件路径。'),
   })
 
   const observeThread = useCallback((id: string, patch: Omit<SessionDetails, 'id'>) => {
@@ -1290,17 +1311,6 @@ function HostSessions({
   }, [externalDraft, draftKey, onExternalDraftApplied, openThreadId])
 
   useEffect(() => {
-    if (!skillOpen) return
-    let current = true
-    setSkillLoading(true)
-    setSkillError('')
-    void pocket.listSkills({ host: alias, cwd }).then((items) => { if (current) setSkillCatalog(items) },
-      (error) => { if (current) { setSkillCatalog([]); setSkillError(errorText(error)) } })
-      .finally(() => { if (current) setSkillLoading(false) })
-    return () => { current = false }
-  }, [alias, cwd, skillOpen])
-
-  useEffect(() => {
     const saved = writePreference(scope, 'draft-inputs', JSON.stringify({ attachments, skills: draftSkills }))
     if (!saved || !draftStored.current || !pendingEdits.current.size) return
     for (const [editId, entry] of pendingEdits.current) {
@@ -1335,9 +1345,9 @@ function HostSessions({
 
   const setDraft = (value: string) => setDrafts(old => ({ ...old, [draftKey]: value }))
   const supportsLocalCommand = (text: string) => {
-    const command = /^\/(task|tasks|agent|workflow)(?:$|\s)/i.exec(text.trim())?.[1].toLowerCase()
+    const command = /^\/(task|tasks|agent|workflow|skills)(?:$|\s)/i.exec(text.trim())?.[1].toLowerCase()
     return command === 'task' && !!onCreateWork || command === 'tasks' && !!onPlanWork ||
-      command === 'agent' && !!onSaveAgent || command === 'workflow' && !!onCreateWorkflow
+      command === 'agent' && !!onSaveAgent || command === 'workflow' && !!onCreateWorkflow || command === 'skills'
   }
   const selectDirectory = (value: string) => {
     setDirectory(value)
@@ -1774,10 +1784,18 @@ function HostSessions({
       await submitGoalCommand(command?.[2]?.trim() || '', suggestedText === undefined)
       return
     }
+    if (name === 'skills') {
+      if (queueOnly) { setChatError('当前连接仅支持文字，可以用 $skill-name 指定 Codex Skill。'); return }
+      if (!canControl) return
+      setChatError('')
+      setSkillQuery(command?.[2]?.trim() || '')
+      if (suggestedText === undefined) setDraft('')
+      return
+    }
     if (!canSubmit || (!hasDraft && !suggestedText)) return
     if (command) {
       if (name === 'help') setDraft('')
-      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task、/tasks、/agent 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容、/goal pause、/goal resume、/goal clear 和 /compact。')
+      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/skills、/task、/tasks、/agent 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容、/goal pause、/goal resume、/goal clear、/compact 和 /skills。')
       return
     }
     if (!cwd && !selectedId) { openDialog('directory', directory); return }
@@ -2452,6 +2470,7 @@ function HostSessions({
     {overlayList && listOpen && <div className="session-list-scrim" aria-hidden="true" onMouseDown={closeList} />}
     {externalCatalog ? catalogTarget && createPortal(catalog, catalogTarget) : catalog}
     {!externalCatalog && listOpen && listDivider}
+    {fileActions.menu}
     {contextMenu && createPortal(<div className="session-menu session-context-menu" role="menu" aria-label="会话操作" ref={contextMenuElement}
       onKeyDown={(event) => {
         if (event.key === 'Tab') {
@@ -2580,10 +2599,12 @@ function HostSessions({
               <span>{row.label}</span><TranscriptClock timestamp={row.time} label={row.label} />
             </div>
             if (row.kind === 'activities') return <ActivityGroup key={row.id} rowId={row.id} messages={row.messages}
-              focusedMessage={focusMessage} openRelated={openRelatedThread} openFile={path => void inspectFile(path)} />
+              focusedMessage={focusMessage} openRelated={openRelatedThread} openFile={path => void inspectFile(path)}
+              onFileContextMenu={fileActions.showMenu} />
             const message = row.message
             if (message.role === 'activity') return <ActivityCard key={row.id} rowId={row.id} message={message}
-              focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={path => void inspectFile(path)} />
+              focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={path => void inspectFile(path)}
+              onFileContextMenu={fileActions.showMenu} />
             const user = message.role === 'user'
             const streaming = streamingIds.has(message.id) && !message.completedAt
             return <article className={`session-message session-message-${message.role}`} key={message.id} tabIndex={-1}
@@ -2592,8 +2613,9 @@ function HostSessions({
                 <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
                 <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}
               </div>}
-              <div className="session-message-body"><Markdown text={message.text || ''} openFile={path => void inspectFile(path)} />
-                <MessageImages images={message.images} openFile={source => void inspectFile(source)} />
+              <div className="session-message-body"><Markdown text={message.text || ''} openFile={path => void inspectFile(path)}
+                onFileContextMenu={fileActions.showMenu} />
+                <MessageImages images={message.images} openFile={source => void inspectFile(source)} onFileContextMenu={fileActions.showMenu} />
               </div>
               {user ? <footer className="session-message-actions">
                 <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
@@ -2757,7 +2779,7 @@ function HostSessions({
               onClick={() => setReferenceIds((previous) => ({ ...previous, [draftKey]: (previous[draftKey] || []).filter((id) => id !== reference.id) }))}><X size={13} /></button>
           </span>)}</div>}
           {!!skills.length && <div className="session-attachments">{skills.map((skill) => <span key={skill.path} title={skill.path}>
-            <FileText size={13} /> {skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
+            <FileText size={13} /> ${skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
               onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => item.path !== skill.path) }))}><X size={13} /></button></span>)}</div>}
           {!!importingImages[draftKey] && <div className="session-attachments" role="status">正在准备图片…</div>}
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
@@ -2792,7 +2814,7 @@ function HostSessions({
               }}>
               <button type="button" disabled={queueOnly} onClick={() => void chooseAttachments()}><ImagePlus size={15} />添加本机图片</button>
               {alias && <button type="button" disabled={queueOnly} onClick={() => openDialog('image', '')}><FolderOpen size={15} />输入远程图片路径</button>}
-              <button type="button" disabled={queueOnly || !canControl} onClick={() => { setSkillQuery(''); setSkillOpen(true) }}><Layers3 size={15} />添加 Skill</button>
+              <button type="button" disabled={!canControl} onClick={() => setSkillQuery('')}><Layers3 size={15} />Codex Skills</button>
               {references.length > 0 && <button type="button" disabled={thread?.canAcceptDirectInput === false}
                 onClick={() => { setReferenceQuery(''); setShowReferences(true) }}><FileText size={15} />附上项目或任务资料</button>}
               {(onCreateWork || onSaveAgent || onCreateWorkflow) && <hr />}
@@ -2871,27 +2893,12 @@ function HostSessions({
             <button className="button primary compact" type="button" onClick={() => setShowReferences(false)}>完成</button>
           </div>
         </Dialog>}
-        {skillOpen && <Dialog title="添加 Codex Skill" onClose={() => setSkillOpen(false)}>
-          <div className="form-stack session-skill-picker">
-            <input type="search" autoFocus placeholder="搜索 Skill" aria-label="搜索 Skill" value={skillQuery}
-              onChange={(event) => setSkillQuery(event.target.value)} />
-            {skillLoading && <p role="status">正在读取 Skills</p>}
-            {skillError && <p role="alert">{skillError}</p>}
-            {skillCatalog.filter((item) => item.enabled !== false && [item.name, item.description].some((value) =>
-              value?.toLocaleLowerCase().includes(skillQuery.trim().toLocaleLowerCase()))).map((item) => {
-              const selected = skills.some((skill) => skill.path === item.path)
-              return <button className="session-skill-choice" key={item.path} type="button" aria-pressed={selected}
-                disabled={!selected && skills.length >= 12}
-                onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: selected
-                  ? (old[draftKey] || []).filter((skill) => skill.path !== item.path)
-                  : [...(old[draftKey] || []), { name: item.name, path: item.path }] }))}>
-                <span><strong>{item.name}</strong><small>{item.description}</small></span>{selected && <Check size={15} />}
-              </button>
-            })}
-            {!skillLoading && !skillError && !skillCatalog.length && <p>该目录没有可用的 Codex Skills。</p>}
-            <div className="form-actions"><button className="button primary" type="button" onClick={() => setSkillOpen(false)}>完成</button></div>
-          </div>
-        </Dialog>}
+        {skillQuery !== undefined && <CodexSkillPicker key={draftKey + ':' + cwd} host={alias} cwd={cwd} query={skillQuery} selected={skills}
+          onClose={() => setSkillQuery(undefined)} onChoose={skill => {
+            setDraftSkills(old => ({ ...old, [draftKey]: [...(old[draftKey] || []), skill] }))
+            setSkillQuery(undefined)
+            requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
+          }} />}
         <div className="session-composer-footer"><span><Terminal size={12} /> {host.id === 'demo' ? '离线演示' : alias ? 'SSH · Codex CLI' : '本机 · Codex CLI'}</span><span><Command size={11} /> Enter {offersQueue ? modeLabel : '发送'}，Shift + Enter 换行{busy && canControl && sendMode === 'queue' && '，Alt + Enter 立即发送'}</span></div>
       </div>
     </main>
@@ -2994,7 +3001,11 @@ function HostSessions({
             {preview.dataUrl && preview.mime.startsWith('image/') ? <img src={preview.dataUrl} alt={preview.name} /> :
               preview.dataUrl && preview.mime === 'application/pdf' ? <iframe src={preview.dataUrl} title={preview.name} /> :
                 preview.text != null ? /\.(md|markdown)$/i.test(preview.name) ? <div className="session-message-body">
-                  <Markdown text={preview.text} openFile={path => void inspectFile(path, artifactDirectory(preview.path, alias) || cwd)} />
+                  <Markdown text={preview.text} openFile={path => void inspectFile(path, artifactDirectory(preview.path, alias) || cwd)}
+                    onFileContextMenu={(path, event) => {
+                      const source = sourceFor(path, artifactDirectory(preview.path, alias) || cwd)
+                      if (source) fileActions.showSourceMenu(source, event)
+                    }} />
                 </div> : <pre>{preview.text}</pre> : <p>{alias ? '此文件无法在应用内预览。' : '在 Finder 中显示文件。'}</p>}
           </div>}
         {download && <DownloadProgress transfer={download} cancel={cancelDownload} />}

@@ -49,6 +49,34 @@ test('assigned avatars survive reopening, renaming and editing a legacy Agent', 
   assert.equal(publicTeamSnapshot({ agents: [record] }).agents[0].icon, 'auto:classic')
 })
 
+test('only message-selected Skills reach Codex when an Agent has legacy Skill preferences', async context => {
+  const { openWork, team, host, workspace, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const author = team.load().agents.find(({ id }) => id === 'author')
+  const legacy = [{ name: 'legacy-fixture', path: '/skills/legacy-fixture/SKILL.md' }]
+  team.save({ kind: 'agent', record: { ...author, skills: legacy } })
+  team.save({ kind: 'agent', record: { ...author, name: '改名' } })
+  assert.deepEqual(team.load().agents.find(({ id }) => id === author.id).skills, legacy)
+
+  const starts = []
+  const codex = { startRun(options) {
+    starts.push(options)
+    const id = 'run-' + starts.length
+    return { id, completion: Promise.resolve({ id, sessionId: 'thread-' + id, status: 'succeeded' }) }
+  } }
+  const execution = createTeamExecution({ codex, team, workspace, work })
+  await execution.launchAgentChat({ agentId: 'author', prompt: '只需普通对话' }).completion
+  await execution.launchAgentChat({ agentId: 'author', prompt: '运行 $chosen' }).completion
+  const explicit = [{ name: 'chosen', path: '/skills/chosen/SKILL.md' }]
+  await execution.launchAgentChat({ agentId: 'author', prompt: '选择原生条目', skills: explicit }).completion
+  assert.equal(starts[0].skills, undefined)
+  assert.equal(starts[1].skills, undefined)
+  assert.equal(starts[1].prompt, '运行 $chosen')
+  assert.deepEqual(starts[2].skills, explicit)
+  assert.ok(starts.every(run => run.host === host.alias && run.cwd === host.cwd))
+})
+
 test('Codex planning saves dependency-ordered Markdown cards without replacing the source or Agent chat', async (context) => {
   const { openWork, team, workspace, host, remove } = fixture()
   const work = openWork()

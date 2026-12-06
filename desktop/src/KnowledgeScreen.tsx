@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { BookOpen, ChevronRight, ClipboardList, FileText, Folder, History, MessageSquare, Pencil, FolderInput, Trash2, Plus, RefreshCw, Save, Search, X } from 'lucide-react'
+import { BookOpen, ChevronRight, ClipboardList, Ellipsis, FileText, Folder, History, MessageSquare, Pencil, FolderInput, Trash2, Plus, RefreshCw, Save, Search, X } from 'lucide-react'
 import { KnowledgeThread } from './KnowledgeThread'
 import { pocket } from './desktop'
-import type { ArtifactSource, KnowledgeCatalog, KnowledgeDoc, KnowledgeNote, KnowledgePath, KnowledgeVersion, LocalProject, TeamAgent, WorkItem } from './desktop'
+import type { ArtifactOpenOptions, ArtifactSource, KnowledgeCatalog, KnowledgeDoc, KnowledgeNote, KnowledgePath, KnowledgeVersion, LocalProject, TeamAgent, WorkItem } from './desktop'
+import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { Markdown } from './Sessions'
 import { Dialog, errorText } from './components'
 import { artifactDirectory } from './artifactPaths'
@@ -19,7 +20,7 @@ interface Props {
   onProject: (id: string) => void
   onUseInChat: (doc: KnowledgeDoc, path: KnowledgePath) => void
   onUseInTask: (doc: KnowledgeDoc, path: KnowledgePath, project: LocalProject) => void
-  onOpenFile: (source: ArtifactSource, gallery: ArtifactSource[]) => void
+  onOpenFile: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
 }
 type Entry = KnowledgeCatalog['files'][number]
 interface Branch { name: string; files: Entry[]; children: Map<string, Branch> }
@@ -166,7 +167,16 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const matchedTasks = projectTasks.filter((item) => ('#' + item.number + ' ' + item.title).toLocaleLowerCase().includes(taskTerm))
   const changed = !!doc && draft !== doc.text
   const sourceScope = useMemo(() => doc && ({ host: doc.host, cwd: artifactDirectory(doc.absolute, doc.host) || doc.directory, cacheHost: doc.hostId }), [doc])
-  const related = useMemo(() => doc && sourceScope ? artifactSources(doc.text, sourceScope) : [], [doc, sourceScope])
+  const previewText = changed ? draft : doc?.text
+  const related = useMemo(() => previewText && sourceScope ? artifactSources(previewText, sourceScope) : [], [previewText, sourceScope])
+  const resolveFile = (reference: string) => sourceScope && createArtifactSource(reference, sourceScope)
+  const openFile = (source: ArtifactSource, options?: ArtifactOpenOptions) =>
+    onOpenFile(source, related.filter((entry) => entry.kind === 'image'), options)
+  const fileActions = useArtifactContextMenu({
+    resolve: resolveFile, open: openFile, onError: setError,
+    onSaved: () => setNotice('文件已保存。'), onCopied: () => setNotice('已复制文件路径。'),
+  })
+  const documentSource: ArtifactSource | undefined = doc && sourceScope && { ...sourceScope, path: doc.absolute, kind: 'markdown' }
 
   useEffect(() => {
     if (!scope.projectId) return
@@ -377,6 +387,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
 
   if (!project) return <div className="center-state"><BookOpen size={24} /><h3>先创建一个项目</h3><p>在「工作」的项目列表中添加项目后即可保存资料。</p></div>
   return <div className="knowledge-screen">
+    {fileActions.menu}
     <header className="knowledge-header">
       <BookOpen size={19} /><h2>项目资料</h2>
       <select aria-label="资料所属项目" value={project.id} disabled={saving} onChange={(event) => changeScope(() => {
@@ -414,6 +425,8 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
         {relative && <header className="knowledge-title"><FileText size={17} /><h3 title={relative}>{relative}</h3>
           {changed && <small>草稿</small>}
           {doc && <div className="knowledge-actions">
+            {documentSource && <button type="button" className="icon-button" title="文件操作" aria-label="文件操作" aria-haspopup="menu"
+              onClick={event => fileActions.showSourceMenu(documentSource, event)}><Ellipsis size={16} /></button>}
             <button className="icon-button" title="移动或重命名" aria-label="移动或重命名" disabled={saving} onClick={() => void organize(relative, relative, 'move')}><FolderInput size={16} /></button>
             <button className="icon-button" title="删除资料" aria-label="删除资料" disabled={saving} onClick={() => void organize(relative, '', 'delete')}><Trash2 size={16} /></button>
             <button className="icon-button" title="引用到会话" aria-label="引用到会话" disabled={saving} onClick={() => requestReference('chat')}><MessageSquare size={16} /></button>
@@ -454,10 +467,10 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
             <article className="knowledge-preview session-message-body" onMouseUp={() => {
               if (!changed) setQuote(window.getSelection()?.toString().slice(0, 1000) || '')
             }}>
-              <Markdown text={changed ? draft : doc.text} openFile={(reference) => {
-                const source = sourceScope && createArtifactSource(reference, sourceScope)
-                if (source) onOpenFile(source, related.filter((entry) => entry.kind === 'image'))
-              }} />
+              <Markdown text={previewText || ''} openFile={(reference) => {
+                const source = resolveFile(reference)
+                if (source) openFile(source)
+              }} onFileContextMenu={fileActions.showMenu} />
             </article>}
         {doc && mode !== 'history' && <details className="knowledge-notes" key={draftKey}>
           <summary>批注 {notes.length || ''}</summary>

@@ -250,7 +250,8 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           const starters = (Array.isArray(record.starters) ? record.starters : []).slice(0, 16).map((entry) => ({
             label: label(entry?.label, 80), prompt: label(entry?.prompt, 16000),
           })).filter((entry) => entry.label && entry.prompt)
-          const skills = skillReferences(record.skills, host)
+          // Keep legacy agent selections in existing records. Only explicit chat selections are sent to Codex.
+          const skills = record.skills === undefined ? prior?.skills : skillReferences(record.skills, host)
           if (Object.hasOwn(record, 'environment') && prior && record.environmentRevision !== prior.environmentRevision)
             throw new Error('环境变量已被其他窗口更新，请重新打开设置。')
           const environment = Object.hasOwn(record, 'environment') ? agentEnvironment(record.environment) : prior?.environment
@@ -259,7 +260,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           const icon = agentIcon(record, prior)
           result = { ...base, description, hostId, directory, icon, role: label(record.role), instructions: label(record.instructions, 30000),
             model: label(record.model) || undefined, effort: label(record.effort, 40) || undefined, tier: label(record.tier, 40) || undefined,
-            starters: starters.length ? starters : undefined, skills: skills.length ? skills : undefined, ownerId, projectId,
+            starters: starters.length ? starters : undefined, skills: skills?.length ? skills : undefined, ownerId, projectId,
             environment, environmentRevision,
             archivedAt: prior?.archivedAt, chat: prior?.chat?.hostId === hostId ? prior.chat : undefined, planningSessions: prior?.planningSessions }
         }

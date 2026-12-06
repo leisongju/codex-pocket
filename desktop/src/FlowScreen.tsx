@@ -8,7 +8,7 @@ import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Circle, CircleCheck
   ListChecks, LoaderCircle, LockKeyhole, Network, Pencil, Play, Plus, Save, Settings2, Square,
   Terminal, Trash2, X } from 'lucide-react'
 import { basename, pocket } from './desktop'
-import type { ArtifactSource, CodexEvent, TeamData, Workspace, WorkspaceWorkflow, WorkflowRun } from './desktop'
+import type { ArtifactOpenOptions, ArtifactSource, CodexEvent, TeamData, Workspace, WorkspaceWorkflow, WorkflowRun } from './desktop'
 import { connectTasks, copyWorkflowFromTemplate, disconnectTasks, getTaskReadiness, resetWorkflowTask, workflowTargets } from './workflow'
 import type { TaskStatus, WorkflowTask } from './workflow'
 import { Dialog, errorText } from './components'
@@ -16,6 +16,7 @@ import { RequestCard } from './Sessions'
 import { RunInspector } from './RunInspector'
 import type { RunInspectorTarget } from './RunInspector'
 import { artifactKey, artifactSources, createArtifactSource } from './sessionArtifacts'
+import { artifactContextTrigger, useArtifactContextMenu } from './ArtifactContextMenu'
 import './FlowScreen.css'
 
 const stateInfo = {
@@ -85,7 +86,7 @@ interface FlowProps {
   theme?: 'light' | 'dark'
   notify: (message: string) => void
   onOpenThread: (id: string, hostId: string, directory: string) => void
-  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[]) => void
+  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
   nativeRequests: CodexEvent[]
   onRemove: () => void
 }
@@ -538,10 +539,24 @@ function Deliverables({ task, hostId, directory, workspace, onOpen }: {
     ? artifactSources(task.resultSummary, scope).map((source) => ({ label: source.path, source })) : []
   const results = [...new Map([...configured, ...discovered].map((entry) => [entry.source ? artifactKey(entry.source) : entry.label, entry])).values()]
   const gallery = results.flatMap(({ source }) => source?.kind === 'image' ? [source] : [])
-  return results.map(({ label, source }) => source && onOpen && target && task.status === 'completed'
+  const [artifactError, setArtifactError] = useState('')
+  const [artifactNotice, setArtifactNotice] = useState('')
+  const context = useArtifactContextMenu({
+    resolve: (label) => results.find(entry => entry.label === label)?.source,
+    open: (source, options) => onOpen?.(source, source.kind === 'image' ? gallery : [], options),
+    onError: setArtifactError,
+    onSaved: () => setArtifactNotice('文件已保存。'),
+    onCopied: () => setArtifactNotice('已复制文件路径。'),
+  })
+  return <>{results.map(({ label, source }) => source && onOpen && target && task.status === 'completed'
     ? <button type="button" key={label} className="button secondary compact flow-artifact-link"
+      {...artifactContextTrigger(event => context.showMenu(label, event))}
       onClick={() => onOpen(source, gallery)}><FileText size={13} /><span title={label}>{label}</span><ArrowUpRight size={13} /></button>
-    : <p key={label} className="task-prompt">{label}</p>)
+    : <p key={label} className="task-prompt">{label}</p>)}
+    {artifactError && <p role="alert">{artifactError}</p>}
+    {artifactNotice && <p role="status">{artifactNotice}</p>}
+    {context.menu}
+  </>
 }
 
 function RunHistory({ runs, selected, directory, workspace, onSelect, onOpenThread, onOpenArtifact }: {

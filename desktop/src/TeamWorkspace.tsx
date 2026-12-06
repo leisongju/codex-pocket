@@ -2,26 +2,25 @@ import { AgentAvatar } from './AgentAvatar'
 import { AgentAvatarPicker } from './AgentAvatarPicker'
 import { CodexConnectionPanel } from './CodexConnectionPanel'
 import {
-  Activity, ArrowUpRight, Bot, ChevronRight, CircleAlert, Copy, FolderOpen,
+  Activity, ArrowUpRight, Bot, ChevronRight, CircleAlert, FolderOpen,
   GitBranch, Layers3, ListTodo, LoaderCircle, MessageSquare, Pencil, Play, Plus, RefreshCw, Search, Server, Settings2,
 } from 'lucide-react'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type {
-  CodexModel, CodexSkill, CodexStatus, HostProfile, LocalProject, LocalWorkspace,
-  CodexRateWindow, SkillReference, TeamAgent, TeamData, TeamRun, TeamSquad, WorkData, WorkItem, Workspace,
+  CodexModel, CodexStatus, HostProfile, LocalProject, LocalWorkspace,
+  CodexRateWindow, TeamAgent, TeamData, TeamRun, TeamSquad, WorkData, WorkItem, Workspace,
 } from './desktop'
 import { SshBoardQueue } from './SshBoardQueue'
 import { TeamOperations } from './TeamOperations'
 import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
 import { RunInspector, type RunInspectorTarget } from './RunInspector'
-import { Markdown } from './Sessions'
 import './TeamWorkspace.css'
 
 type Entity = TeamAgent | TeamSquad | LocalWorkspace
 type RecordKind = 'agent' | 'squad' | 'workspace'
-type TeamTab = 'agents' | 'squads' | 'skills' | 'runtimes' | 'stats' | 'operations' | 'ssh-board'
+type TeamTab = 'agents' | 'squads' | 'runtimes' | 'stats' | 'operations' | 'ssh-board'
 type SessionLink = { hostId: string; sessionId: string; directory?: string; title?: string }
 type RunLink = SessionLink & RunInspectorTarget & { id: string; running: boolean; workId?: string; workNumber?: number }
 type Editor =
@@ -51,13 +50,10 @@ export interface TeamWorkspaceProps {
 }
 
 const teamTabs = [
-  ['agents', '总览'], ['squads', '小队'], ['skills', 'Skills'], ['runtimes', '运行时'], ['stats', '运行记录'], ['operations', '目录与错误'], ['ssh-board', 'SSH 队列'],
+  ['agents', '总览'], ['squads', '小队'], ['runtimes', '运行时'], ['stats', '运行记录'], ['operations', '目录与错误'], ['ssh-board', 'SSH 队列'],
 ] as const
 const names: Record<RecordKind, string> = { agent: '智能体', squad: '小队', workspace: '工作区' }
 const runLabels: Record<TeamRun['status'], string> = { running: '运行中', succeeded: '成功', failed: '失败', canceled: '已取消', interrupted: '已中断' }
-const scopeLabels: Record<string, string> = {
-  user: '用户', repo: '项目', project: '项目', system: '系统', admin: '管理配置', builtin: '内置',
-}
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 const field = (values: FormData, key: string) => String(values.get(key) ?? '').trim()
@@ -344,92 +340,6 @@ function SquadList({ squads, agents, items, onOpenWork, onEdit, onAdd, launch }:
   </section>
 }
 
-function Skills({ hosts, projects, notify }: { hosts: HostProfile[]; projects: LocalProject[]; notify?: (message: string) => void }) {
-  const [hostId, setHostId] = useState(hosts[0]?.id || '')
-  const [projectId, setProjectId] = useState('')
-  const [query, setQuery] = useState('')
-  const [skills, setSkills] = useState<CodexSkill[]>([])
-  const [recheck, setRecheck] = useState(0)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [preview, setPreview] = useState<{ name: string; path: string; text?: string; error?: string }>()
-  const host = hosts.find((item) => item.id === hostId) || hosts[0]
-  const scopeProjects = projects.filter((project) => project.hostId === host?.id)
-  const cwd = scopeProjects.find((project) => project.id === projectId)?.directory || host?.cwd
-  useEffect(() => { setPreview(undefined) }, [host?.id, cwd])
-  useEffect(() => {
-    if (!host) return
-    let current = true
-    setLoading(true)
-    setError('')
-    setSkills([])
-    void pocket.listSkills({ host: host.alias || undefined, cwd }).then((items) => {
-      if (current) setSkills(items)
-    }, (failure) => {
-      if (current) setError(errorText(failure))
-    }).finally(() => { if (current) setLoading(false) })
-    return () => { current = false }
-  }, [host?.id, host?.alias, cwd, recheck])
-
-  const match = query.trim().toLocaleLowerCase()
-  const filtered = skills.filter((skill) => [skill.name, skill.description, skill.path]
-    .some((value) => value?.toLocaleLowerCase().includes(match)))
-  async function copy(path: string) {
-    try { await pocket.copyText(path); notify?.('技能路径已复制。') }
-    catch (failure) { setError(errorText(failure)) }
-  }
-  async function previewSkill(skill: CodexSkill) {
-    const selected = { name: skill.name, path: skill.path }
-    setPreview(selected)
-    try {
-      const result = await pocket.previewFile({ path: skill.path, cwd: cwd || '', host: host?.alias || undefined })
-      setPreview((current) => current === selected ? { ...selected, text: result.text || '' } : current)
-    } catch (failure) {
-      setPreview((current) => current === selected ? { ...selected, error: errorText(failure) } : current)
-    }
-  }
-  return <>
-    <div className="team-toolbar">
-      <div className="team-toolbar-actions team-field-pair">
-        <label>执行环境<select value={host?.id || ''} onChange={(event) => { setHostId(event.target.value); setProjectId('') }}>
-          {hosts.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
-        </select></label>
-        <label>项目<select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
-          <option value="">执行环境默认目录</option>
-          {scopeProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-        </select></label>
-      </div>
-      <div className="team-toolbar-actions">
-        <SearchField name="搜索 Skills" value={query} onChange={setQuery} />
-        <button className="button secondary" type="button" disabled={!host || loading} onClick={() => setRecheck((value) => value + 1)}><RefreshCw size={14} /> 刷新</button>
-      </div>
-    </div>
-    {cwd && <p className="team-directory"><FolderOpen size={14} /> {cwd}</p>}
-    {error && <p className="team-error" role="alert"><CircleAlert size={15} /> {error}</p>}
-    {loading ? <p className="team-state" role="status"><LoaderCircle className="team-spin" size={16} /> 正在读取 Codex Skills</p> :
-      filtered.length ? <div className="team-list">
-        {filtered.map((skill, index) => <details className="team-skill" key={skill.path || skill.name + index}>
-          <summary><ChevronRight size={14} /><span>{skill.name}</span>
-            {skill.scope && <span className="team-badge">{scopeLabels[skill.scope] || skill.scope}</span>}
-            {skill.enabled === false && <span className="team-badge">未启用</span>}
-          </summary>
-          <div>{skill.description && <p>{skill.description}</p>}
-            {skill.path && <div className="team-skill-path"><code>{skill.path}</code>
-              <button className="button secondary compact" type="button" onClick={() => void previewSkill(skill)}>预览</button>
-              <button className="icon-button" aria-label={'复制 ' + skill.name + ' 路径'} title="复制路径" type="button" onClick={() => void copy(skill.path)}><Copy size={14} /></button>
-            </div>}
-          </div>
-        </details>)}
-      </div> : !error && <Empty icon={<Layers3 size={23} />}>{match ? '没有匹配的 Skill' : host ? 'Codex 未返回可用的 Skills' : '请先添加执行环境'}</Empty>}
-    {preview && <Dialog title={preview.name} onClose={() => setPreview(undefined)}>
-      <div className="team-skill-preview"><small>{preview.path}</small>
-        {preview.error ? <p className="team-error" role="alert">{preview.error}</p> : preview.text === undefined
-          ? <p role="status"><LoaderCircle size={15} className="team-spin" /> 正在读取 Skill</p> : <Markdown text={preview.text} />}
-      </div>
-    </Dialog>}
-  </>
-}
-
 function Runtimes({ hosts, agents, onOpenHosts }: { hosts: HostProfile[]; agents: TeamAgent[]; onOpenHosts: () => void }) {
   const [checks, setChecks] = useState<Record<string, CodexStatus | 'running'>>({})
   const [lastOnline, setLastOnline] = useState<Record<string, number>>({})
@@ -595,8 +505,6 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
   const [models, setModels] = useState<CodexModel[]>([])
   const [modelError, setModelError] = useState('')
   const [modelRetry, setModelRetry] = useState(0)
-  const [skills, setSkills] = useState<SkillReference[]>(record?.skills || [])
-  const [skillCatalog, setSkillCatalog] = useState<CodexSkill[]>([])
   const host = hosts.find((profile) => profile.id === hostId)
   const hostProjects = projects.filter((project) => project.hostId === hostId)
   const selectedModel = models.find((item) => (item.model || item.id) === model) || models.find((item) => !model && item.isDefault)
@@ -611,15 +519,6 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
     void pocket.listModels({ host: host.alias || undefined }).then((result) => { if (current) setModels(result) }, (error) => { if (current) setModelError(errorText(error) || '模型列表暂不可用') })
     return () => { current = false }
   }, [host?.id, host?.alias, modelRetry])
-  useEffect(() => {
-    if (!host) return
-    let current = true
-    const timer = window.setTimeout(() => {
-      void pocket.listSkills({ host: host.alias || undefined, cwd: directory || host.cwd })
-        .then((result) => { if (current) setSkillCatalog(result) }, () => { if (current) setSkillCatalog([]) })
-    }, 250)
-    return () => { current = false; window.clearTimeout(timer) }
-  }, [host?.id, host?.alias, directory])
 
   async function pickDirectory() {
     try { const path = await pocket.chooseDirectory(); if (path) setDirectory(path) }
@@ -641,7 +540,7 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
       <label>执行环境<select name="hostId" required value={hostId} onChange={(event) => {
         const id = event.target.value
         setHostId(id); setDirectory(hosts.find((profile) => profile.id === id)?.cwd || ''); setModel('')
-        setProjectId(''); setEffort(''); setTier(''); setSkills([]); setSkillCatalog([])
+        setProjectId(''); setEffort(''); setTier('')
       }}>
         {!host && <option value="">选择执行环境</option>}
         {hosts.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
@@ -673,21 +572,11 @@ function AgentFields({ record, draft, hosts, projects, preferredHostId, preferre
       </select></label>
     </div>
     <AgentEnvironment record={record} fail={fail} />
-    <details className="team-agent-options"><summary>开场提示和常用 Skills</summary>
+    <details className="team-agent-options"><summary>开场提示</summary>
       {[1, 2, 3].map((slot) => <div key={slot} className="team-form-grid">
         <label>快捷名称<input name={'starter-label-' + slot} defaultValue={record?.starters?.[slot - 1]?.label} maxLength={80} /></label>
         <label>提示内容<input name={'starter-prompt-' + slot} defaultValue={record?.starters?.[slot - 1]?.prompt} maxLength={4000} /></label>
       </div>)}
-      <fieldset className="team-checks"><legend>常用 Skills</legend>
-        {[...new Map([...skillCatalog.filter((item) => item.enabled !== false), ...skills].map((item) => [item.path, item])).values()].map((item) => {
-          const selected = skills.some((skill) => skill.path === item.path)
-          return <label key={item.path}><input type="checkbox" checked={selected} disabled={!selected && skills.length >= 12}
-            onChange={() => setSkills((old) => selected ? old.filter((skill) => skill.path !== item.path)
-              : [...old, { name: item.name, path: item.path }])} /> {item.name}</label>
-        })}
-        {!skillCatalog.length && !skills.length && <p>此目录没有可用的 Skills。</p>}
-        {skills.map((item) => <input key={item.path} type="hidden" name="agentSkill" value={JSON.stringify(item)} />)}
-      </fieldset>
     </details>
   </>
 }
@@ -815,8 +704,7 @@ export function TeamWorkspace({
         starters: starters.filter((entry) => entry.label),
         ...(values.has('envRevision') ? { environmentRevision: field(values, 'envRevision') || undefined,
           environment: values.getAll('envName').flatMap((name, index) => String(name).trim()
-            ? [{ name: String(name).trim(), value: String(values.getAll('envValue')[index] || '') }] : []) } : {}),
-        skills: values.getAll('agentSkill').map((entry) => JSON.parse(String(entry)) as SkillReference) }
+            ? [{ name: String(name).trim(), value: String(values.getAll('envValue')[index] || '') }] : []) } : {}) }
     } else {
       const leadId = field(values, 'leadId')
       next = { ...common, workspaceId: id, description, leadId, instructions: field(values, 'instructions'),
@@ -900,7 +788,6 @@ export function TeamWorkspace({
         onInspect={setInspected} onOpenSession={onOpenSession} onOpenWork={onOpenWork} onOpenAgentChat={onOpenAgentChat} onPlanWork={onPlanWork} />}
       {view === 'team' && tab === 'squads' && <SquadList {...lists} onOpenWork={onOpenWork}
         onEdit={(record) => begin({ type: 'edit', kind: 'squad', record })} launch={launch} onAdd={() => begin({ type: 'edit', kind: 'squad' })} />}
-      {view === 'team' && tab === 'skills' && <Skills hosts={workspace.hosts} projects={lists.projects} notify={notify} />}
       {view === 'team' && tab === 'runtimes' && <Runtimes hosts={workspace.hosts} agents={lists.agents} onOpenHosts={onOpenHosts} />}
       {view === 'team' && tab === 'ssh-board' && <SshBoardQueue workspaceId={id} items={lists.items} hosts={workspace.hosts} onWork={onOpenWork} />}
       {view === 'team' && tab === 'operations' && <TeamOperations {...lists} hosts={workspace.hosts} onWork={onOpenWork} onSession={onOpenSession} />}

@@ -3,6 +3,9 @@ import { defineConfig } from 'vite'
 
 export default defineConfig({
   base: './',
-  build: { license: { fileName: 'THIRD_PARTY_LICENSES.md' } },
+  build: {
+    license: { fileName: 'THIRD_PARTY_LICENSES.md' },
+    rolldownOptions: { input: { main: 'index.html', viewer: 'image-viewer.html' } },
+  },
   plugins: [react()],
 })

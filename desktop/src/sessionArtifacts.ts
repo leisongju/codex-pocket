@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
-import { artifactFileName, artifactKind, isAbsoluteArtifactPath, isInlineArtifactReference, localReferencePath } from './artifactPaths'
+import { artifactFileName, artifactKind, isAbsoluteArtifactPath, isFileReference, isInlineArtifactReference, localReferencePath } from './artifactPaths'
 import { pocket } from './desktop'
 import type { ArtifactSource } from './desktop'
 
@@ -44,7 +44,7 @@ export function createArtifactSource(reference: string, scope: ArtifactScope): A
   if (inlineImage.test(trimmed)) return { ...scope, path: trimmed, kind: 'image' }
   const file = localReferencePath(trimmed, scope.cwd, scope.host)
   if (!file || (!isAbsoluteArtifactPath(file, scope.host) && !scope.cwd)) return
-  const kind = artifactKind(file)
+  const kind = artifactKind(file) || (isFileReference(file) ? 'binary' : undefined)
   if (!kind) return
   return { ...scope, path: file, kind }
 }
@@ -74,7 +74,7 @@ export function artifactSources(text: string, scope: ArtifactScope) {
 }
 
 export async function prefetchArtifacts(sources: ArtifactSource[], shouldContinue = () => true) {
-  const unique = new Map(sources.filter((source) => !inlineImage.test(source.path))
+  const unique = new Map(sources.filter((source) => !inlineImage.test(source.path) && !['audio', 'video', 'binary'].includes(source.kind))
     .map((source) => [artifactKey(source), source]))
   const files = [...unique.values()]
   for (let at = 0; at < files.length && shouldContinue(); at += 50) {
@@ -132,7 +132,7 @@ export function useSessionArtifacts({ messages, cwd, host, cacheHost, id, olderC
   const parsed = useRef(new WeakMap<ArtifactMessage, string[]>())
   const sourceFor = useCallback((path: string, directory = cwd) => createArtifactSource(path, { cwd: directory, host, cacheHost, id }), [cwd, host, cacheHost, id])
 
-  const { sources, gallery } = useMemo(() => {
+  const { sources, gallery, documents } = useMemo(() => {
     const unique = new Map<string, ArtifactSource>()
     for (const message of messages) {
       let references = parsed.current.get(message)
@@ -146,7 +146,11 @@ export function useSessionArtifacts({ messages, cwd, host, cacheHost, id, olderC
       }
     }
     const sources = [...unique.values()]
-    return { sources, gallery: sources.filter((source) => source.kind === 'image') }
+    return {
+      sources,
+      gallery: sources.filter((source) => source.kind === 'image'),
+      documents: sources.filter((source) => source.kind !== 'image'),
+    }
   }, [messages, sourceFor])
 
   useEffect(() => {
@@ -161,5 +165,5 @@ export function useSessionArtifacts({ messages, cwd, host, cacheHost, id, olderC
     return scanEarlierArtifacts({ id, cwd, host, cacheHost }, olderCursor)
   }, [id, olderCursor, cwd, host, cacheHost])
 
-  return { sourceFor, gallery }
+  return { sourceFor, gallery, documents }
 }

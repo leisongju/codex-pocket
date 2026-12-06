@@ -162,7 +162,12 @@ export interface ChatWorkContext { workspaceId: string; continueWorkId?: string;
 interface ThreadArgs extends HostArgs { id: string }
 interface FileArgs extends HostArgs { path: string; cwd: string }
 
-export type ArtifactKind = 'markdown' | 'html' | 'pdf' | 'image' | 'text'
+export type ArtifactKind = 'markdown' | 'html' | 'pdf' | 'image' | 'text' | 'audio' | 'video' | 'binary'
+
+export interface ArtifactOpenOptions {
+  independent?: boolean
+  anchor?: { x: number; y: number }
+}
 
 export interface ArtifactSource extends FileArgs {
   kind: ArtifactKind
@@ -180,6 +185,7 @@ export interface ArtifactPreview extends FilePreview {
   size?: number
   truncated?: boolean
   url?: string
+  thumbnail?: string
 }
 
 export interface FilePreview {
@@ -566,7 +572,7 @@ export interface PocketAPI {
   getWindowContext(): Promise<WindowContext>
   newWindow(launch?: WindowLaunch): Promise<WindowContext>
   closeWindow(): Promise<void>
-  openImageWindow(args: { galleryId: string; count: number; index: number; source: ArtifactSource }): Promise<void>
+  openImageWindow(args: ArtifactOpenOptions & { galleryId: string; count: number; index: number; source: ArtifactSource }): Promise<void>
   provideImageWindowSource(args: Omit<ImageWindowRequest, 'index'> & { source?: ArtifactSource }): Promise<void>
   onImageWindowRequest(listener: (request: ImageWindowRequest) => void): () => void
   onImageWindowReleased(listener: (galleryId: string) => void): () => void
@@ -596,6 +602,9 @@ export interface PocketAPI {
   prepareArtifact(args: ArtifactSource): Promise<ArtifactPreview>
   prefetchArtifacts(args: ArtifactSource[]): Promise<{ ready: number; failed: number }>
   openArtifactExternally(args: ArtifactSource): Promise<boolean>
+  revealArtifact(args: ArtifactSource): Promise<boolean>
+  copyArtifactPath(args: ArtifactSource): Promise<void>
+  saveArtifactAs(args: ArtifactSource): Promise<boolean>
   saveFile(args: FileArgs & { transferId?: string }): Promise<boolean>
   cancelDownload(id: string): Promise<boolean>
   onDownload(listener: (value: { id: string; status: 'preparing' | 'downloading' | 'completed' | 'cancelled' | 'failed'; received: number; total: number; error?: string; destination?: string }) => void): () => void

@@ -42,6 +42,7 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
           assert.ok(batch.cards[1].schema.properties.checks)
           assert.deepEqual(batch.cards[0].environment, { POCKET_FIXTURE: 'role-specific' })
           assert.doesNotMatch(batch.cards[0].prompt + batch.cards[0].instructions, /role-specific/)
+          assert.doesNotMatch(batch.cards[0].prompt + batch.cards[0].instructions, /legacy-fixture|按需读取 Skill/)
           assert.doesNotMatch(fs.readFileSync(work.filename('build'), 'utf8'), /role-specific/)
           remoteCards = Object.fromEntries(batch.cards.map((card) => [card.id, {
             status: 'queued', executionId: card.executionId,
@@ -60,6 +61,7 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
     board.shutdown(); work.shutdown(); team.shutdown(); fs.rmSync(root, { recursive: true, force: true })
   })
   team.save({ kind: 'agent', record: { id: 'builder', workspaceId: 'personal', name: 'Builder', hostId: host.id, directory: host.cwd,
+    skills: [{ name: 'legacy-fixture', path: '/srv/skills/legacy-fixture/SKILL.md' }],
     environment: [{ name: 'POCKET_FIXTURE', value: 'role-specific' }] } })
   assert.doesNotMatch(JSON.stringify(publicTeamSnapshot(team.load())), /role-specific/)
   assert.deepEqual(publicTeamSnapshot(team.load()).agents[0].environmentNames, ['POCKET_FIXTURE'])

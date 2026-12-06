@@ -4,6 +4,7 @@ import { pocket, type ArtifactSource, type HostProfile, type LocalProject, type 
 import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
 import { workDate } from './workDates'
 import { artifactFileName, deliveryDisplayPath } from './artifactPaths'
+import { artifactContextTrigger, type ArtifactContextEvent } from './ArtifactContextMenu'
 
 interface TaskOpen {
   onOpenThread: (id: string, hostId: string, directory: string) => void
@@ -94,10 +95,11 @@ export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProje
   return list
 }
 
-export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRemove, notify, onSource, messages = [] }: {
+export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onFileContextMenu, onAdd, onRemove, notify, onSource, messages = [] }: {
   artifacts: readonly WorkArtifact[]
   canOpenImages: boolean
   onOpen: (source: ArtifactSource) => void
+  onFileContextMenu?: (source: ArtifactSource, event: ArtifactContextEvent) => void
   onAdd?: (path: string, label: string, options: { version: string; snapshot: boolean; messageId?: string }) => Promise<boolean>
   onSource?: (reference: Delivery) => void
   messages?: { id: string; text: string }[]
@@ -135,7 +137,8 @@ export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onAdd, onRe
       <button className="button secondary compact" disabled={saving}><Link size={14} />保存引用</button>
     </form>}
     {artifacts.length ? <div className="work-delivery-list">{artifacts.map(({ key, source, label: name, path, reference }) => <div key={key}>
-      {source ? <button type="button" className="work-linked-task" disabled={source.kind === 'image' && !canOpenImages} title={source.path} onClick={() => onOpen(source)}>
+      {source ? <button type="button" className="work-linked-task" disabled={source.kind === 'image' && !canOpenImages} title={source.path}
+        {...artifactContextTrigger(event => onFileContextMenu?.(source, event))} onClick={() => onOpen(source)}>
         {source.kind === 'image' ? <Image size={15} /> : <FileText size={15} />}<span>{name}{reference?.version && ' · ' + reference.version}</span><ArrowUpRight size={14} />
       </button> : <>
         <div className="work-delivery-path"><FileText size={15} /><span>{name}{reference?.version && ' · ' + reference.version}<code>{path}</code></span></div>

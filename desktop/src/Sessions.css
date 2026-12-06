@@ -817,7 +817,7 @@
   border-radius: 6px;
   text-align: left;
 }
-.session-skill-choice[aria-pressed="true"] { color: var(--accent); background: var(--surface); }
+.session-skill-choice:hover:enabled, .session-skill-choice:focus-visible { background: var(--hover); }
 .session-skill-choice > span { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .session-skill-choice small { color: var(--muted); }
 .app-dialog:has(.run-inspector) { width: min(760px, 100%); }

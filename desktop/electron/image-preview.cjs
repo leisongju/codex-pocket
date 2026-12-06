@@ -110,7 +110,7 @@ function createImagePreview({ artifacts, nativeImage, platform = process.platfor
     }
     const variant = target.width + 'x' + target.height;
     const url = await artifacts.imageUrl(record, variant, () => renderThumbnail(nativeImage, record, target));
-    return { name, url };
+    return { name, url, originalUrl: await artifacts.imageUrl(record), ...original };
   }
   return { prepare };
 }

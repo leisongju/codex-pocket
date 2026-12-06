@@ -130,8 +130,8 @@ function createArtifactStore({ root, staging, codex }) {
     if (!downloaders.has(directory)) {
       const engine = createDownloads({
         codex: {
-          fileInfo: (options) => codex.fileInfo({ ...options, referencedArtifact: true }),
-          streamFile: (options) => codex.streamFile({ ...options, referencedArtifact: true }),
+          fileInfo: (options) => codex.fileInfo({ ...options, ...referenceFlags(options.path) }),
+          streamFile: (options) => codex.streamFile({ ...options, ...referenceFlags(options.path) }),
         },
         directory,
         emit: () => {},
@@ -147,8 +147,7 @@ function createArtifactStore({ root, staging, codex }) {
       throw new Error('附件缺少缓存所属的会话环境。');
     }
     const source = resolveReference(input, cwd, sourceHost);
-    const mime = artifactType(source);
-    if (!mime) throw new Error('当前附件格式不支持本地预览。');
+    const mime = artifactType(source) || 'application/octet-stream';
     const name = (sourceHost ? path.posix : path).basename(source);
     const localName = artifactCacheName(name);
     const kind = mime.startsWith('image/') ? 'image' : 'file';
@@ -233,6 +232,14 @@ function createArtifactStore({ root, staging, codex }) {
   }
 
   async function prepare(args) {
+    const reference = entry(args);
+    if (reference.mime === 'application/octet-stream') {
+      const cached = await regularFile(reference.filename);
+      const metadata = cached || (reference.sourceHost
+        ? await codex.fileInfo({ path: reference.source, host: reference.sourceHost, cwd: reference.cwd, referencedFile: true })
+        : await fs.stat(await resolveArtifactSource(reference.source)));
+      return { name: reference.name, path: reference.source, mime: reference.mime, size: metadata.size };
+    }
     const record = await acquire(args);
     const result = { name: record.name, path: record.source, mime: record.mime, size: record.size };
     if (!record.mime.startsWith('text/')) return { ...result, url: cacheUrl(record) };
@@ -266,7 +273,8 @@ function createArtifactStore({ root, staging, codex }) {
         while (offset < requests.length) {
           const job = requests[offset++];
           scheduled.delete(job);
-          if (job.cancelled || closed) {
+          const mime = artifactType(job.args.path);
+          if (job.cancelled || closed || !mime || /^(?:audio|video)\//.test(mime)) {
             failed++;
             continue;
           }
@@ -361,6 +369,10 @@ function createArtifactStore({ root, staging, codex }) {
   }
 
   return { acquire, clear, imageUrl, prefetch, prepare, serve, shutdown, stats };
+}
+
+function referenceFlags(source) {
+  return artifactType(source) ? { referencedArtifact: true } : { referencedFile: true };
 }
 
 module.exports = { artifactCacheName, artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference };

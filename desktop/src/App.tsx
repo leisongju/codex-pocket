@@ -6,7 +6,7 @@ import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes,
   CircleCheck, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
   Settings2, Terminal, Users, X, Zap } from 'lucide-react'
 import { basename, pocket } from './desktop'
-import type { AppearancePatch, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
+import type { AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
 import type { TaskComposerSeed } from './TaskComposer'
 import type { TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
@@ -218,7 +218,7 @@ export default function App() {
   const [connecting, setConnecting] = useState<string>()
   const [nativeRequests, setNativeRequests] = useState<(CodexEvent & { receivedAt: number })[]>([])
   const notify = useCallback((message: string) => setHint(message), [])
-  const openImage = useImageWindows(notify)
+  const openViewer = useImageWindows(notify)
   const closeModal = useCallback(() => { setModal(null); setSearch(''); setSearchSelection('') }, [])
 
   useLayoutEffect(() => {
@@ -951,14 +951,14 @@ export default function App() {
     editor.openTab({ ...newChat(selection, selectionHostId), evidence }, { groupId })
   }
 
-  function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], groupId = editor.activeGroupId) {
-    if (source.kind !== 'image') {
+  function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions, groupId = editor.activeGroupId) {
+    if (source.kind !== 'image' && !options?.independent) {
       const existing = editor.groups.find((group) => group.tabs.some((tab) => tab.kind === 'document'))
       editor.openTab({ id: 'artifact:' + artifactKey(source), title: artifactName(source), kind: 'document', source },
         existing ? { groupId: existing.id } : { groupId, split: 'right' })
       return
     }
-    openImage(source, gallery)
+    openViewer(source, gallery.filter(entry => (entry.kind === 'image') === (source.kind === 'image')), options)
   }
 
   const visibleChats = editor.groups.flatMap((group) => group.tabs
@@ -1055,7 +1055,10 @@ export default function App() {
         <Suspense fallback={<div className="center-state"><span className="quiet">正在打开视图…</span></div>}>
         {view === 'flows' && (flow
           ? <FlowScreen key={flow.id} flow={flow} workspace={scopedWorkspace} team={team} initialTask={selectedTask} initialRunId={selectedFlowRun} notify={notify} onOpenThread={openThread} nativeRequests={nativeRequests}
-              onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }}
+              onOpenArtifact={(source, gallery, options) => {
+                if (source.kind !== 'image' && !options?.independent) setView('sessions')
+                openArtifact(source, gallery, options)
+              }}
               onRemove={() => setFlowId('')} theme={effectiveTheme} />
           : <div className="center-state"><span className="page-icon"><GitBranch size={26} /></span><h2>创建第一个工作流</h2><p>添加 Codex 任务，再用连线指定执行顺序。</p><button className="button primary" onClick={() => setModal('new-flow')}><Plus size={15} />新建工作流</button></div>)}
         {(view === 'tasks' || workVisited) && (scope && team && work
@@ -1064,7 +1067,10 @@ export default function App() {
               workflowOptions={scopedWorkspace.workflows} workflowRuns={scopedWorkspace.runs}
               onOpenWorkflow={(id, runId) => openFlow(id, undefined, runId)}
               onOpenDocuments={openKnowledge} onDraftPrompt={draftTaskPrompt}
-              onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }}
+              onOpenArtifact={(source, gallery, options) => {
+                if (source.kind !== 'image' && !options?.independent) setView('sessions')
+                openArtifact(source, gallery, options)
+              }}
               onOpenAutomation={(_id, runId) => { setWakeWorkId(undefined); setAutomationRun(runId); setView('automations') }}
               onCreateTask={(status, project, parentId, customStageId) => { void openWorkComposer({ status, project, parentId, customStageId }) }}
               onPlanWork={planWorkForBoard}
@@ -1097,7 +1103,10 @@ export default function App() {
                 onSelectionChange={(picked) => {
                   if (picked && quickSelection?.id !== picked.id) setQuickSelection({ id: picked.id, hostId: targetHost.id, directory: picked.directory, scope: quickScope })
                 }}
-                onOpenArtifact={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }} />
+                onOpenArtifact={(source, gallery, options) => {
+                if (source.kind !== 'image' && !options?.independent) setView('sessions')
+                openArtifact(source, gallery, options)
+              }} />
             })()}
           </section>}
           <button className="button secondary" type="button" aria-expanded={quickChat} onClick={() => setQuickChat(!quickChat)}>
@@ -1128,7 +1137,10 @@ export default function App() {
           onUseInTask={(doc, path, project) => { void openWorkComposer({ project, text: knowledgeReference(doc, path, project.hostId), deliverables: [
             { path: doc.absolute, label: doc.relative, hostId: doc.hostId, directory: doc.directory },
           ] }) }}
-          onOpenFile={(source, gallery) => { if (source.kind !== 'image') setView('sessions'); openArtifact(source, gallery) }} />}
+          onOpenFile={(source, gallery, options) => {
+            if (source.kind !== 'image' && !options?.independent) setView('sessions')
+            openArtifact(source, gallery, options)
+          }} />}
         </Suspense>
         {view === 'sessions' && <div className="chat-workspace" style={{ '--sidebar-width': chatSidebar.width + 'px' } as CSSProperties}>
           {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
@@ -1150,8 +1162,8 @@ export default function App() {
                 return <DocumentPane key={artifactKey(tab.source)} source={tab.source} onClose={() => editor.closeTab(tab.id, groupId)}
                   onBack={index > 0 ? () => navigateDocument(index - 1) : undefined}
                   onForward={index < trail.length - 1 ? () => navigateDocument(index + 1) : undefined}
-                  onOpenArtifact={(source, gallery) => {
-                    if (source.kind === 'image' || tab.pinned) { openArtifact(source, gallery, groupId); return }
+                  onOpenArtifact={(source, gallery, options) => {
+                    if (options?.independent || source.kind === 'image' || tab.pinned) { openArtifact(source, gallery, options, groupId); return }
                     if (artifactKey(source) === artifactKey(tab.source)) return
                     const next = [...trail.slice(0, index + 1), source].slice(-40)
                     editor.updateTab(tab.id, { source, title: artifactName(source), trail: next, trailIndex: next.length - 1 }, groupId)
@@ -1187,7 +1199,7 @@ export default function App() {
                   onCreateWorkflow={(request) => createWorkflowDraft({ ...request, paneHost })}
                   onDirectoryChange={(directory) => { chatDirectory.current.set(paneHost.id + ':' + tab.id, directory) }}
                   onToggleSidebar={active && groupActive ? () => setSidebarHidden((value) => !value) : undefined}
-                  onOpenArtifact={(source, gallery) => openArtifact(source, gallery, groupId)}
+                  onOpenArtifact={(source, gallery, options) => openArtifact(source, gallery, options, groupId)}
                   onSelectionChange={(selection) => {
                     if (selection && active && groupActive) rememberProject(selection)
                     const title = (tab.agentId && team?.agents.find((entry) => entry.id === tab.agentId)?.name) ||

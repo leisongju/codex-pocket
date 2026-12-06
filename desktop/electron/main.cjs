@@ -299,7 +299,7 @@ function createWindow(launch, saved) {
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
   window.webContents.on('will-frame-navigate', (event) => {
-    if (!event.isMainFrame && !/^(?:about:srcdoc$|data:|pocket-artifact:)/.test(event.url)) event.preventDefault()
+    if (!event.isMainFrame && !/^(?:about:srcdoc$|data:|pocket-artifact:|chrome-extension:\/\/mhjfbmdgcfjbbpaeojofohoefgiehjai\/)/.test(event.url)) event.preventDefault()
   })
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   window.once('ready-to-show', () => {
@@ -465,8 +465,18 @@ function launchExternalApp(executable, filename) {
   })
 }
 
+async function localArtifact(options) {
+  const args = artifactArgs(options)
+  if (!args.host) {
+    const source = resolveReference(args.path, args.cwd)
+    const filename = await resolveArtifactSource(source).catch(() => undefined)
+    if (filename) return { filename, mime: artifactType(source), name: path.basename(source) }
+  }
+  return artifacts.acquire(args)
+}
+
 async function openArtifactExternally(options) {
-  const record = await artifacts.acquire(artifactArgs(options))
+  const record = await localArtifact(options)
   if (record.mime === 'text/plain') {
     if (onWindows) {
       await launchExternalApp(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'notepad.exe'), record.filename)
@@ -495,6 +505,56 @@ async function openArtifactExternally(options) {
   const error = await shell.openPath(record.filename)
   if (error) throw new Error('系统无法打开附件。请检查文件格式的默认应用，或下载后手动打开。')
   return true
+}
+
+async function revealArtifact(options) {
+  shell.showItemInFolder((await localArtifact(options)).filename)
+  return true
+}
+
+async function prepareArtifact(options) {
+  const args = artifactArgs(options)
+  const result = await artifacts.prepare(args)
+  const quickLookTypes = /\.(?:tiff?|hei[cf]|docx?|xlsx?|pptx?|pages|numbers|key|psd|rtf)$/i
+  if (process.platform !== 'darwin' || result.mime !== 'application/octet-stream' ||
+      !quickLookTypes.test(result.name) || result.size > 32 * 1024 * 1024) return result
+  try {
+    const cached = await artifacts.acquire(args)
+    const thumbnail = await artifacts.imageUrl(cached, 'quick-look-1600', async () => {
+      const image = await nativeImage.createThumbnailFromPath(cached.filename, { width: 1600, height: 1600 })
+      return { data: image.toJPEG(85), mime: 'image/jpeg' }
+    })
+    if (new URL(thumbnail).searchParams.has('preview')) return { ...result, thumbnail }
+  } catch { /* Keep file details available when Quick Look cannot render the format. */ }
+  return result
+}
+
+function copyArtifactPath(options) {
+  const { path: source, cwd, host } = artifactArgs(options)
+  clipboard.writeText(resolveReference(source, cwd, host))
+}
+
+async function saveArtifactAs(options, window) {
+  const { filename, name } = await localArtifact(options)
+  const result = await dialog.showSaveDialog(window, {
+    title: '保存副本',
+    defaultPath: path.join(app.getPath('downloads'), name),
+    properties: ['createDirectory', 'showOverwriteConfirmation'],
+  })
+  if (result.canceled || !result.filePath) return false
+  if (result.filePath === filename) return true
+  return downloads.start({ path: filename, destination: result.filePath, transferId: randomUUID() })
+}
+
+function releaseReportFrame(address) {
+  const prefix = artifactScheme + '://reports/'
+  if (typeof address === 'string' && address.startsWith(prefix)) reportFrames.delete(address.slice(prefix.length))
+}
+
+function openWebLink(input) {
+  const url = new URL(input)
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('只支持 HTTP 网页链接。')
+  return shell.openExternal(url.href)
 }
 
 async function cacheStats(options) {
@@ -696,12 +756,12 @@ function registerHandlers() {
       return cache.clear(scope)
     },
     'artifact:report-frame': stageReportFrame,
-    'artifact:release-frame': (address) => {
-      const prefix = artifactScheme + '://reports/'
-      if (typeof address === 'string' && address.startsWith(prefix)) reportFrames.delete(address.slice(prefix.length))
-    },
-    'artifact:prepare': (args) => artifacts.prepare(artifactArgs(args)),
+    'artifact:release-frame': releaseReportFrame,
+    'artifact:prepare': prepareArtifact,
     'artifact:open-external': openArtifactExternally,
+    'artifact:reveal': revealArtifact,
+    'artifact:copy-path': copyArtifactPath,
+    'artifact:save-as': (options, record) => saveArtifactAs(options, record.window),
     'artifact:prefetch': (args) => {
       if (!Array.isArray(args)) throw new Error('附件列表无效。')
       return artifacts.prefetch(args.map(artifactArgs))
@@ -758,11 +818,7 @@ function registerHandlers() {
       shell.showItemInFolder(target)
       return true
     },
-    'system:open-link': (input) => {
-      const url = new URL(input)
-      if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('只支持 HTTP 网页链接。')
-      return shell.openExternal(url.href)
-    },
+    'system:open-link': openWebLink,
     'codex:start-run': (options, record) => {
       const input = withChatDelegation(options, record)
       const followUp = !input.sessionId && !input.agentId && options.workContext?.continueWorkId
@@ -997,6 +1053,15 @@ if (!app.requestSingleInstanceLock()) {
       getTheme: () => effectiveTheme(windowSettings.read().theme),
       sendOwner: send,
       preview: { prepare: (source, size) => preview.prepare(artifactArgs(source), size) },
+      documents: {
+        prepare: prepareArtifact,
+        prefetch: (sources) => artifacts.prefetch(sources.map(artifactArgs)),
+        stageReportFrame, releaseReportFrame,
+      },
+      actions: { open: openArtifactExternally, reveal: revealArtifact, copyPath: copyArtifactPath, saveAs: saveArtifactAs,
+        copyText: (value) => { if (typeof value === 'string' && value.length < 8 * 1024 * 1024) clipboard.writeText(value) },
+        openLink: openWebLink },
+      viewerSettingsPath: path.join(app.getPath('userData'), 'viewer-settings.json'),
       icon: onWindows ? windowsIcon : undefined,
     })
     protocol.handle(artifactScheme, serveArtifact)

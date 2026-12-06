@@ -5,7 +5,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import type { Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
-import type { ArtifactSource, CodexMessage, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
+import type { ArtifactOpenOptions, ArtifactSource, CodexMessage, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
+import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { WorkActionMenu, type WorkMenuAction, type WorkMenuAnchor } from './WorkActionMenu'
 import { Dialog, errorText } from './components'
 import { DocumentPane } from './DocumentPane'
@@ -177,7 +178,7 @@ interface Props {
   onOpenThread: (id: string, hostId: string, directory: string, focus?: RunFocus) => void
   onOpenWorkflow?: (id: string, runId?: string) => void
   onOpenAutomation?: (id: string, runId: string) => void
-  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[]) => void
+  onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
   onOpenDocuments?: (projectId?: string) => void
   onDraftPrompt?: (item: WorkItem, text: string) => void
   onPlanWork: (project?: LocalProject, parent?: WorkItem) => void
@@ -1012,17 +1013,27 @@ export function WorkHub({
   const nextReviewStage = detail?.stageHandoff?.next || 'done'
   const confirmReviewDispatch = detail && nextReviewStage !== detail.status && stageRule(detail, nextReviewStage)?.autoDispatch
 
-  function openDelivery(source: ArtifactSource, images = deliverables.flatMap((entry) => entry.source?.kind === 'image' ? [entry.source] : [])) {
-    if (source.kind === 'image') onOpenArtifact?.(source, images.some((item) => item.path === source.path && item.cacheHost === source.cacheHost) ? images : [source, ...images])
+  function openDelivery(source: ArtifactSource, images = deliverables.flatMap((entry) => entry.source?.kind === 'image' ? [entry.source] : []), options?: ArtifactOpenOptions) {
+    if (source.kind === 'image' || options?.independent) onOpenArtifact?.(source, images, options)
     else setArtifact(source)
   }
 
-  function openTaskFile(path: string) {
+  function taskFileSource(path: string) {
     if (!viewedItem || !detailHost) return
-    const source = createArtifactSource(path, { host: detailHost.alias || undefined, cacheHost: detailHost.id, id: viewedItem.sessionId,
+    return createArtifactSource(path, { host: detailHost.alias || undefined, cacheHost: detailHost.id, id: viewedItem.sessionId,
       cwd: viewedItem.directory || detailProject?.directory || detailHost.cwd })
+  }
+  function openTaskFile(path: string) {
+    const source = taskFileSource(path)
     if (source) openDelivery(source)
   }
+  const fileActions = useArtifactContextMenu({
+    resolve: taskFileSource,
+    open: onOpenArtifact && ((source, options) => openDelivery(source, undefined, options)),
+    onError: notify,
+    onSaved: () => notify('文件已保存。'),
+    onCopied: () => notify('已复制文件路径。'),
+  })
 
   async function addDelivery(path: string, label: string, options: { version: string; snapshot: boolean; messageId?: string }) {
     if (!detail || !detailHost) { notify('此任务没有可用的执行环境。'); return false }
@@ -1089,6 +1100,7 @@ export function WorkHub({
   }
 
   return <div className="work-page" inert={hidden}>
+    {fileActions.menu}
     {shareBoard && <BoardShare project={shareBoard} hosts={hosts} close={() => setShareBoard(undefined)} />}
     {!sidebarHidden && <aside className="work-sidebar" aria-label="工作侧栏">
       <header><h2>工作</h2><button className="icon-button" aria-label="新建任务" title="新建任务" onClick={() => createTask()}><Plus size={17} /></button></header>
@@ -1364,7 +1376,7 @@ export function WorkHub({
         </div>
         {!!Object.keys(detail.customFields || {}).length && <dl className="work-detail-meta">{Object.entries(detail.customFields || {}).map(([name, value]) =>
           <div key={name}><dt>{name}</dt><dd>{String(value)}</dd></div>)}</dl>}
-        {detail.description && <><div className="session-message-body" ref={descriptionRef}><Markdown text={detail.description} openFile={openTaskFile} /></div>
+        {detail.description && <><div className="session-message-body" ref={descriptionRef}><Markdown text={detail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
           <button type="button" className="button secondary compact" onMouseDown={(event) => event.preventDefault()} onClick={() => {
             const selected = window.getSelection()
             if (!selected?.anchorNode || !selected.focusNode || !descriptionRef.current?.contains(selected.anchorNode) || !descriptionRef.current.contains(selected.focusNode) || !selected.toString().trim()) {
@@ -1374,7 +1386,7 @@ export function WorkHub({
           }}>引用选中的任务说明</button></>}
         {(detail.acceptance || detail.reviewRequired || detail.status === 'review') && <section className="work-detail-section">
           <h3><ClipboardCheck size={15} /> 验收标准</h3>
-          {detail.acceptance ? <div className="session-message-body"><Markdown text={detail.acceptance} openFile={openTaskFile} /></div> : <p>完成后由你验收。</p>}
+          {detail.acceptance ? <div className="session-message-body"><Markdown text={detail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div> : <p>完成后由你验收。</p>}
           {detail.status === 'review' && <>
             {(detail.summary || deliverables.length > 0) && <div className="work-detail-actions">
               {detail.summary && <button type="button" className="button secondary compact"
@@ -1409,7 +1421,7 @@ export function WorkHub({
         }} />
         {!!detail.summary && <section className="work-detail-section" data-work-section="summary" tabIndex={-1}>
           <h3><FileText size={15} /> 交付摘要</h3>
-          <div className="session-message-body"><Markdown text={detail.summary} openFile={openTaskFile} /></div>
+          <div className="session-message-body"><Markdown text={detail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
         </section>}
         {detail.stageHandoff && <section className="work-detail-section">
           <h3><Network size={15} /> 项目阶段 · {statuses[detail.stageHandoff.stage]}</h3>
@@ -1420,7 +1432,7 @@ export function WorkHub({
             {detail.stageHandoff.returnTo && <button type="button" className="button secondary compact" onClick={() => transition(detail, { status: detail.stageHandoff?.returnTo })}>退回{statuses[detail.stageHandoff.returnTo]}</button>}
           </div>}
         </section>}
-        <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onAdd={addDelivery} notify={notify} onSource={openDeliverySource} messages={deliveryMessages}
+        <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onFileContextMenu={fileActions.showSourceMenu} onAdd={addDelivery} notify={notify} onSource={openDeliverySource} messages={deliveryMessages}
           onRemove={(reference) => void pocket.updateWorkDelivery({ id: detail.id, workspaceId: scope.id, reference, remove: true }).catch((error) => notify(errorText(error)))} />
         <section className="work-detail-section" data-work-section="dependencies" tabIndex={-1}>
           <div className="work-section-head">
@@ -1567,10 +1579,10 @@ export function WorkHub({
           <button type="button" className="button danger compact" disabled={bulkRunning} onClick={() => requestAction('purge', [storedDetail.id])}>
             <Trash2 size={14} />永久删除…</button>
         </div>
-        {storedDetail.description && <div className="session-message-body"><Markdown text={storedDetail.description} openFile={openTaskFile} /></div>}
-        {storedDetail.acceptance && <section className="work-detail-section"><h3>验收标准</h3><Markdown text={storedDetail.acceptance} openFile={openTaskFile} /></section>}
-        {storedDetail.summary && <section className="work-detail-section"><h3>结论与交付</h3><Markdown text={storedDetail.summary} openFile={openTaskFile} /></section>}
-        {deliverables.length > 0 && <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} notify={notify} onSource={openDeliverySource} />}
+        {storedDetail.description && <div className="session-message-body"><Markdown text={storedDetail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>}
+        {storedDetail.acceptance && <section className="work-detail-section"><h3>验收标准</h3><Markdown text={storedDetail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></section>}
+        {storedDetail.summary && <section className="work-detail-section"><h3>结论与交付</h3><Markdown text={storedDetail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></section>}
+        {deliverables.length > 0 && <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onFileContextMenu={fileActions.showSourceMenu} notify={notify} onSource={openDeliverySource} />}
         {storedDetail.mergedInto && <section className="work-detail-section"><h3>合并到</h3>{linkedTask(storedDetail.mergedInto)}</section>}
         {storedDetail.parentId && <section className="work-detail-section"><h3>父任务</h3>{linkedTask(storedDetail.parentId)}</section>}
         {!!storedDetail.dependencies?.length && <section className="work-detail-section"><h3>前置任务</h3>{storedDetail.dependencies.map((id) => linkedTask(id))}</section>}

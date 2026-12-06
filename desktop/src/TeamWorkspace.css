@@ -124,7 +124,7 @@
 }
 
 .team-agent-card header, .team-agent-card footer, .team-row, .team-skill summary,
-.team-skill-path, .team-state, .team-error, .team-directory {
+.team-state, .team-error, .team-directory {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -280,8 +280,6 @@
 .team-skill[open] summary > svg { transform: rotate(90deg); }
 .team-skill summary > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .team-skill > div { padding: 4px 13px 13px 32px; color: var(--muted); line-height: 1.48; }
-.team-skill-path { min-width: 0; margin-top: 7px; padding: 4px 6px 4px 8px; border-radius: 5px; background: var(--surface); }
-.team-skill-path code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: calc(11px * var(--font-scale, 1)); }
 .team-runtime-note { margin: 0 13px 10px 53px; color: var(--muted); overflow-wrap: anywhere; font-size: calc(12px * var(--font-scale, 1)); }
 .team-runtime-note.team-error { color: var(--danger); }
 .team-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0 0 19px; }

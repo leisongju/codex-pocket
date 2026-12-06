@@ -147,3 +147,39 @@ test('JSON outside the chat directory is prefetched and opened as plain text fro
   assert.equal(preview.url, undefined);
   assert.equal(transfers, 1);
 });
+
+test('unknown remote attachments open with metadata and share a cached copy for explicit file actions', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-binary-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const bytes = Buffer.from([0, 10, 255]);
+  const args = { cacheHost: 'remote', host: 'fixture', cwd: '/remote/project', path: '../archive.npz' };
+  let online = true;
+  let metadataReads = 0;
+  let transfers = 0;
+  const codex = {
+    async fileInfo(options) {
+      metadataReads++;
+      assert.equal(options.referencedFile, true);
+      assert.ok(online);
+      return { path: options.path, size: bytes.length, modifiedAt: 10, fileIdentity: 'archive' };
+    },
+    async streamFile({ offset }) {
+      transfers++;
+      const stream = Readable.from([bytes.subarray(offset)]);
+      return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+    },
+  };
+  const store = createArtifactStore({ root: path.join(directory, 'cache'), staging: path.join(directory, 'partial'), codex });
+  context.after(() => store.shutdown());
+  await store.prefetch([args]);
+  assert.equal(metadataReads, 0);
+  const info = await store.prepare(args);
+  assert.deepEqual(info, { name: 'archive.npz', path: '/remote/project/../archive.npz', mime: 'application/octet-stream', size: bytes.length });
+  assert.equal(transfers, 0);
+  const cached = await store.acquire(args);
+  assert.deepEqual(await fs.readFile(cached.filename), bytes);
+  online = false;
+  assert.deepEqual(await store.prepare(args), info);
+  assert.equal((await store.acquire(args)).filename, cached.filename);
+  assert.equal(transfers, 1);
+});

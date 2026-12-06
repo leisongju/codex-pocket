@@ -414,10 +414,12 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (detachRun && status === 'running') status = 'queued'
     const stage = baseLane(status)
     const rule = enteringStage && stages.has(stage) && project?.stageHandoffs?.[stage]
+    const dispatchPlan = requestDispatch === 'plan'
     const sameDispatch = internal && before?.stageHandoff && ['queued', 'running'].includes(before.status) &&
       ['queued', 'running'].includes(status) && (before.dispatchRequestedAt || before.runId)
-    const stageHandoff = sameDispatch ? before.stageHandoff : rule ? { ...rule, stage } : enteringStage ? undefined : before?.stageHandoff
-    if (rule?.assignee && !internal) input.assignee = rule.assignee
+    const handoff = sameDispatch ? before.stageHandoff : rule ? { ...rule, stage } : enteringStage ? undefined : before?.stageHandoff
+    const stageHandoff = dispatchPlan && handoff ? { ...handoff, assignee: input.assignee } : handoff
+    if (rule?.assignee && !internal && !dispatchPlan) input.assignee = rule.assignee
     const dispatchStage = !internal && !!rule?.autoDispatch && draft.confirmStageDispatch === true &&
       ['agent', 'squad'].includes(input.assignee?.kind)
     if ((requestDispatch || dispatchStage) && before?.pendingChatTurns?.some(({ queuedAt }) => queuedAt > Date.now() - 7 * 86400_000)) {
@@ -538,6 +540,45 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   function runningDispatch(previous, draft, preview = false) {
     return save({ id: previous.id, status: 'running', customStageId: draft.customStageId,
       hostId: previous.hostId || draft.hostId }, false, 'running', preview)
+  }
+
+  function enqueueBatch(ids) {
+    const items = selectItems(ids)
+    const originals = new Map()
+    const pending = items.map((item) => {
+      if (!['backlog', 'queued', 'claimed'].includes(item.status) || validDispatchTime(item.dispatchRequestedAt)) {
+        throw new Error('任务「' + item.title + '」当前不能加入计划队列。')
+      }
+      const source = diskFiles.get(item.id)
+      if (fs.readFileSync(filename(item.id), 'utf8') !== source) {
+        throw Object.assign(new Error('任务 Markdown 已在外部修改，请重新打开后再执行计划。'), { code: 'POCKET_WORK_CONFLICT' })
+      }
+      originals.set(item.id, source)
+      return save({ id: item.id, status: 'queued' }, false, 'plan', true)
+    })
+    const written = []
+    try {
+      for (const item of pending) {
+        const dispatchRequestedAt = Math.max(item.dispatchRequestedAt, lastDispatchTime + 1)
+        written.push(write({ ...item, dispatchRequestedAt }, false))
+        lastDispatchTime = dispatchRequestedAt
+      }
+    } catch (error) {
+      const conflicts = []
+      for (const { id } of written.reverse()) {
+        try {
+          const target = filename(id)
+          if (fs.readFileSync(target, 'utf8') !== diskFiles.get(id)) conflicts.push(id)
+          else replaceFile(target, originals.get(id))
+        } catch { conflicts.push(id) }
+      }
+      reload(false)
+      events(snapshot())
+      if (conflicts.length) throw new Error('计划入队未完成，请检查这些任务的 Markdown 文件：' + conflicts.join('、'), { cause: error })
+      throw error
+    }
+    events(snapshot())
+    return written
   }
 
   function createPlannedItems(drafts, { dispatch = false } = {}) {
@@ -1035,6 +1076,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     manage,
     save,
     enqueue,
+    enqueueBatch,
     previewRunning(id, hostId) {
       const item = getActiveItem(id)
       if (!item) throw new Error('任务已移除。')

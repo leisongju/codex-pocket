@@ -65,6 +65,8 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   const [pendingAction, setPendingAction] = useState<'draft' | 'dispatch'>()
   const [error, setError] = useState('')
   const [result, setResult] = useState<WorkPlanResult>()
+  const [dispatchingPlan, setDispatchingPlan] = useState(false)
+  const [dispatchSummary, setDispatchSummary] = useState('')
   const request = useRef<{ key: string; id: string } | undefined>(undefined)
   const pending = useRef(false)
   const closed = useRef(false)
@@ -89,6 +91,8 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   const promptTooLong = prompt.trim().length > 24000
   const planning = pendingAction !== undefined
   const canSubmit = !planning && !!agent && !!prompt.trim() && !promptTooLong
+  const canExecutePlan = result?.items.some((item) => !item.dispatchRequestedAt && !item.remoteBoard
+    && ['backlog', 'queued', 'claimed'].includes(item.status))
 
   useEffect(() => {
     if (!scope.agentId) return
@@ -138,10 +142,37 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
     }
   }
 
+  async function executePlan() {
+    if (!result || pending.current || !canExecutePlan) return
+    pending.current = true
+    setDispatchingPlan(true)
+    setDispatchSummary('')
+    setError('')
+    try {
+      const { queued } = await pocket.executeWorkPlan({ workspaceId, requestId: result.requestId })
+      const message = queued.length ? '已将 ' + queued.length + ' 张卡加入执行队列。' : '这组计划没有待入队的任务。'
+      if (closed.current) {
+        if (queued.length) onReport(message)
+        return
+      }
+      const updated = new Map(queued.map((item) => [item.id, item]))
+      setResult({ ...result, items: result.items.map((item) => updated.has(item.id)
+        ? { ...item, ...updated.get(item.id), dispatchError: undefined } : item) })
+      setDispatchSummary(message)
+    } catch (failure) {
+      const message = errorText(failure)
+      if (closed.current) onReport(message)
+      else setError(message)
+    } finally {
+      pending.current = false
+      if (!closed.current) setDispatchingPlan(false)
+    }
+  }
+
   return <Dialog title={seed.parentId ? '让 Agent 规划子任务' : '让 Agent 规划任务'} onClose={close}>
     {result ? <section className="form-stack task-composer">
       <strong>{result.title}</strong>
-      <p className="quiet" role="status">{planProgress(result.items)}</p>
+      <p className="quiet" role="status">{dispatchSummary || planProgress(result.items)}</p>
       {result.sessionId && result.reusedSession !== undefined && <p className="quiet">
         {result.reusedSession ? '已继续原会话' : '已绑定规划会话'}
       </p>}
@@ -166,9 +197,14 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
           </div>
         })}
       </div>
+      {canExecutePlan && !dispatchSummary && <p className="quiet">可以先打开任务卡调整负责人和依赖，再到任务详情执行整组计划。</p>}
+      {error && <div className="task-composer-error" role="alert">{error}</div>}
       <div className="form-actions">
         {completedChat && agent && <button className="button secondary" onClick={() => openChat(completedChat)}>打开规划会话</button>}
-        <button className="button primary" onClick={close}>完成</button>
+        <button className={'button ' + (canExecutePlan ? 'secondary' : 'primary')} onClick={close}>完成</button>
+        {canExecutePlan && <button className="button primary" type="button" disabled={dispatchingPlan} onClick={() => void executePlan()}>
+          {dispatchingPlan && <LoaderCircle size={15} className="task-composer-spinner" />}执行整组计划
+        </button>}
       </div>
     </section> : <form className="form-stack task-composer" onSubmit={(event) => void submit(event)}>
       <label><span className="task-planner-agent-label">{agent && <AgentAvatar identity={agent.id} icon={agent.icon} size={20} />}规划 Agent</span><select value={agentId} disabled={planning || agents.length === 0} onChange={(event) => setAgentId(event.target.value)}>
@@ -194,7 +230,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
       </div>}
       {seed.source && <p className="quiet">{seed.source.hostId === host?.id
         ? '规划会参考来源会话最近的讨论。' : '来源会话在另一个执行环境。'}</p>}
-      {agent && <p className="quiet">一个完整目标优先交给一个会话。需要接力时，选「建卡并执行」会一次排好后续任务，前置通过验收后自动接手。</p>}
+      {agent && <p className="quiet">选「只建卡」可以先调整分工。执行整组计划后，依赖卡会等前置通过验收再启动。</p>}
       {promptTooLong && <div className="task-composer-error" role="alert">目标含验收标准最多可输入 24,000 字符，请缩短后规划。</div>}
       {error && <div className="task-composer-error" role="alert">{error}</div>}
       <div className="form-actions">

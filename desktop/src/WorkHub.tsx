@@ -301,6 +301,7 @@ export function WorkHub({
   const [workflowTarget, setWorkflowTarget] = useState<string>()
   const dragFeedback = useRef<{ source?: HTMLElement; lane?: HTMLElement; insert?: HTMLElement }>({})
   const [launching, setLaunching] = useState<string>()
+  const [planDispatchSummary, setPlanDispatchSummary] = useState<{ workspaceId: string; requestId: string; message: string; error?: boolean }>()
   const pendingBoardMoves = useRef(new Set<string>())
   const [pendingPlacements, setPendingPlacements] = useState<BoardMove[]>([])
   const draftBase = useRef<WorkDraft | undefined>(undefined)
@@ -453,6 +454,14 @@ export function WorkHub({
   const dependents = detail ? items.filter((item) => item.dependencies?.includes(detail.id)) : []
   const detailIndex = rows.findIndex(({ id }) => id === detailId)
   const inspected = detail?.attempts?.find(({ id }) => id === inspectionId)
+  const detailPlan = detail?.planRequest?.squadId ? undefined : detail?.planRequest || detail?.reuseReceipts?.at(-1)
+  const detailPlanReady = useMemo(() => {
+    if (!detailPlan) return false
+    const receipt = detailPlan.receipt ?? [...itemsById.values()]
+      .find((item) => item.planRequest?.id === detailPlan.id && item.planRequest.receipt)?.planRequest?.receipt
+    return items.some((item) => (item.planRequest?.id === detailPlan.id || receipt?.some(({ id }) => id === item.id))
+      && !item.dispatchRequestedAt && !item.remoteBoard && ['backlog', 'queued', 'claimed'].includes(item.status))
+  }, [detailPlan, items, itemsById])
 
   useLayoutEffect(() => {
     if (!detailLanding || detailLanding.id !== detailId || !detailScroll.current) return
@@ -655,6 +664,21 @@ export function WorkHub({
       return true
     } catch (error) { notify(errorText(error)); return false }
     finally { setLaunching(undefined) }
+  }
+
+  async function executePlan(item: WorkItem, requestId: string) {
+    if (launching || editing) return
+    const { workspaceId } = item
+    setPlanDispatchSummary(undefined)
+    await perform(item, async () => {
+      try {
+        const { queued } = await pocket.executeWorkPlan({ workspaceId, requestId })
+        setPlanDispatchSummary({ workspaceId, requestId, message: queued.length
+          ? '已将 ' + queued.length + ' 张卡加入执行队列。' : '这组计划没有待入队的任务。' })
+      } catch (error) {
+        setPlanDispatchSummary({ workspaceId, requestId, message: errorText(error), error: true })
+      }
+    })
   }
 
   async function change(item: WorkItem, patch: Partial<WorkDraft>) {
@@ -1481,6 +1505,9 @@ export function WorkHub({
             : !detailRunning && !detailPending && !detail.remoteBoard && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
               <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined}
                 onClick={() => void dispatch(detail)}><Terminal size={14} />交给 Codex</button>}
+          {detailPlan && <button className="button secondary compact" type="button" disabled={!!launching || !!editing || !detailPlanReady}
+            title={detailPlanReady ? '安排「' + detailPlan.title + '」的待执行卡片' : '这组计划没有待入队的任务'}
+            onClick={() => void executePlan(detail, detailPlan.id)}><ListChecks size={14} />执行整组计划</button>}
           <button className="button secondary compact" onClick={() => { draftBase.current = detail; setMoveWhileRunning(false); setEditing(detail) }}>编辑</button>
           {!detailRunning && !detailPending && !detail.remoteBoard && (!detailExecution || detail.status === 'blocked') &&
             <button className="button secondary compact" onClick={() => setBindChat(true)}>绑定已有会话</button>}
@@ -1489,6 +1516,9 @@ export function WorkHub({
           {onDraftPrompt && <WorkPromptActions notify={notify} workspaceId={scope.id} canRun={!!detailExecution} onRun={(prompt) => onDraftPrompt(detail, prompt)} />}
           {(detail.serviceUrl || detailProject?.serviceUrl) && <button className="button secondary compact" onClick={() => openService((detail.serviceUrl || detailProject?.serviceUrl)!)}><ArrowUpRight size={14} />打开服务</button>}
         </div>
+        {planDispatchSummary && planDispatchSummary.workspaceId === detail.workspaceId && planDispatchSummary.requestId === detailPlan?.id &&
+          <p className={planDispatchSummary.error ? 'check-error' : 'work-detail-note'}
+            role={planDispatchSummary.error ? 'alert' : 'status'}>{planDispatchSummary.message}</p>}
         <WorkExecutionPrompt key={detail.id + '-execution-prompt'} item={detail} hidden={hidden} hostId={needsActiveHost(detail) ? activeHost?.id : undefined} notify={notify} />
         {!!Object.keys(detail.customFields || {}).length && <dl className="work-detail-meta">{Object.entries(detail.customFields || {}).map(([name, value]) =>
           <div key={name}><dt>{name}</dt><dd>{String(value)}</dd></div>)}</dl>}

@@ -1,0 +1,206 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const path = require('node:path')
+const test = require('node:test')
+const { acceptanceCriteria } = require('./work-acceptance.cjs')
+const { createTeamExecution } = require('./team-execution.cjs')
+const { createWorkDispatcher } = require('./work-dispatcher.cjs')
+const { createWorkItems } = require('./work-items.cjs')
+
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+
+async function fixture(context, { project = false } = {}) {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-execute-work-plan-'))
+  const host = { id: 'local', cwd: directory }
+  const hosts = [host, { id: 'other-host', alias: 'fixture-remote', cwd: '/fixture' }]
+  const projects = project ? [{ id: 'rendering', name: '渲染', workspaceId: 'personal', hostId: host.id, directory }] : []
+  const data = {
+    workspaces: [{ id: 'personal', taskPrefix: 'CP' }, { id: 'other-workspace', taskPrefix: 'QA' }],
+    projects, squads: [], members: [], runs: [],
+    agents: [
+      { id: 'auditor', hostId: host.id },
+      { id: 'original-worker', hostId: host.id },
+      { id: 'updated-worker', hostId: host.id },
+      { id: 'remote-worker', hostId: 'other-host' },
+    ].map((agent) => ({ ...agent, workspaceId: 'personal', name: agent.id, instructions: 'Role instructions: ' + agent.id })),
+  }
+  const team = { load: () => data, recordRun() {} }
+  const workspace = { load: () => ({ hosts }) }
+  const scope = { workspaceId: 'personal', hostId: host.id, directory, projectId: projects[0]?.id }
+  const calls = []
+  const codex = {
+    startRun(options, emit) {
+      const id = 'run-' + (calls.length + 1)
+      const sessionId = 'session-' + id
+      const turnId = 'turn-' + id
+      let resolve
+      const completion = new Promise((done) => { resolve = done })
+      calls.push({
+        options,
+        async complete(output, acceptance) {
+          const checks = acceptanceCriteria(acceptance).map(({ id: criterionId, criterion }) => ({
+            criterionId, criterion, passed: true, evidence: 'Confirmed in the test delivery.', evidenceRef: 'report.md:1',
+          }))
+          await options.workDelegation.handle({ action: 'submit_report',
+            report: { outcome: 'completed', summary: output, checks, deliverables: [{ path: 'report.md' }] },
+          }, { sessionId, turnId })
+          resolve({ id, sessionId, turnId, status: 'succeeded', output })
+        },
+      })
+      queueMicrotask(() => emit({ type: 'thread', runId: id, sessionId, turnId }))
+      return { id, completion }
+    },
+  }
+  let work
+  let dispatcher
+  const open = () => {
+    dispatcher?.shutdown()
+    work?.shutdown()
+    work = createWorkItems({ directory: path.join(directory, 'work'), getTeam: team.load,
+      getHosts: () => hosts, events: () => dispatcher?.schedule() })
+    const execution = createTeamExecution({ codex, team, work, workspace, onAvailable: () => dispatcher?.schedule() })
+    dispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock })
+    dispatcher.schedule()
+    return { work, execution }
+  }
+  context.after(async () => {
+    dispatcher?.shutdown()
+    work?.shutdown()
+    await fs.rm(directory, { recursive: true, force: true })
+  })
+  const savePlan = (execution, requestId, tasks) => execution.delegateFromChat({
+    ...scope, sourceSessionId: 'planning-chat', requestId, dispatch: false,
+    plan: { title: '渲染审计和修复', tasks },
+  })
+  return { ...open(), open, scope, calls, savePlan }
+}
+
+function auditAndFix(reviewRequired = false) {
+  return [
+    { id: 'audit', title: '审计渲染瓶颈', description: '查证瓶颈。', agentId: 'auditor',
+      acceptance: '记录瓶颈与证据。', dependencies: [], readOnly: true, reviewRequired },
+    { id: 'fix', title: '修复已确认的问题', description: '按审计结果修复。', agentId: 'original-worker',
+      acceptance: '复测并记录结果。', dependencies: ['audit'] },
+  ]
+}
+
+test('a saved draft plan uses edited agents and dispatches the successor after acceptance', async (context) => {
+  for (const reviewRequired of [false, true]) {
+    await context.test(reviewRequired ? 'manual acceptance' : 'automatic acceptance', async (caseContext) => {
+      const initial = await fixture(caseContext)
+      const requestId = 'draft-render-plan'
+      const { items: [audit, fix] } = initial.savePlan(initial.execution, requestId, auditAndFix(reviewRequired))
+      assert.equal(audit.planRequest.id, requestId)
+      const { executionScope, ...oldPlanRequest } = audit.planRequest
+      initial.work.save({ id: audit.id, planRequest: oldPlanRequest }, true)
+      initial.work.save({ id: fix.id, assignee: { kind: 'agent', id: 'updated-worker' } })
+      const unrelated = initial.work.save({ ...initial.scope, title: '与本组无关的草稿', status: 'backlog' })
+
+      const { work, execution } = initial.open()
+      await tick()
+      assert.equal(initial.calls.length, 0)
+      assert.equal(work.get(audit.id).dispatchRequestedAt, undefined)
+      assert.equal(work.get(fix.id).dispatchRequestedAt, undefined)
+
+      const input = { workspaceId: initial.scope.workspaceId, requestId }
+      const result = await execution.executeWorkPlan(input)
+      assert.equal(result.title, '渲染审计和修复')
+      assert.deepEqual(result.queued.map(({ id }) => id).sort(), [audit.id, fix.id].sort())
+      const queuedFix = work.get(fix.id)
+      assert.deepEqual(queuedFix.dependencies, [audit.id])
+      assert.deepEqual(queuedFix.assignee, { kind: 'agent', id: 'updated-worker' })
+      assert.ok(queuedFix.dispatchRequestedAt)
+      assert.equal((await execution.executeWorkPlan(input)).queued.length, 0)
+      assert.equal(work.get(fix.id).dispatchRequestedAt, queuedFix.dispatchRequestedAt)
+
+      await tick()
+      assert.equal(initial.calls.length, 1)
+      assert.equal(work.get(audit.id).status, 'running')
+      assert.equal(work.get(fix.id).status, 'queued')
+      assert.match(work.get(fix.id).queueReason, /等待前置任务完成/)
+      assert.equal((await execution.executeWorkPlan(input)).queued.length, 0)
+
+      await initial.calls[0].complete('已核实的渲染瓶颈。', audit.acceptance)
+      await tick()
+      if (reviewRequired) {
+        assert.equal(work.get(audit.id).status, 'review')
+        assert.equal(initial.calls.length, 1)
+        assert.equal(work.get(fix.id).status, 'queued')
+        assert.equal((await execution.executeWorkPlan(input)).queued.length, 0)
+        work.save({ id: audit.id, status: 'done' })
+        await tick()
+      }
+      assert.equal(work.get(audit.id).status, 'done')
+      assert.equal(work.get(fix.id).status, 'running')
+      assert.equal(initial.calls.length, 2)
+      assert.match(initial.calls[1].options.instructions, /Role instructions: updated-worker/)
+      assert.doesNotMatch(initial.calls[1].options.instructions, /original-worker/)
+      assert.match(initial.calls[1].options.prompt, /前置任务交付[\s\S]*已核实的渲染瓶颈/)
+      await initial.calls[1].complete('修复完成并复测。', fix.acceptance)
+      await tick()
+      assert.equal(work.get(fix.id).status, 'done')
+      assert.equal((await execution.executeWorkPlan(input)).queued.length, 0)
+      assert.equal(initial.calls.length, 2)
+      assert.equal(work.get(unrelated.id).dispatchRequestedAt, undefined)
+    })
+  }
+})
+
+test('an invalid edited assignment leaves the whole draft plan unqueued', async (context) => {
+  const { work, execution, scope, calls, savePlan } = await fixture(context)
+  const requestId = 'invalid-assignment'
+  const { items } = savePlan(execution, requestId, auditAndFix())
+  work.save({ id: items[1].id, assignee: { kind: 'agent', id: 'remote-worker' } })
+  await assert.rejects(async () => execution.executeWorkPlan({ workspaceId: scope.workspaceId, requestId }), /主机|环境/)
+  await tick()
+  for (const item of items) {
+    assert.equal(work.get(item.id).status, 'backlog')
+    assert.equal(work.get(item.id).dispatchRequestedAt, undefined)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('the persisted plan receipt includes reused cards but excludes external prerequisites', async (context) => {
+  const initial = await fixture(context)
+  const outside = initial.work.save({ ...initial.scope, title: '独立输入', status: 'backlog' })
+  const audit = initial.work.save({ ...initial.scope, title: '已有审计卡', status: 'backlog',
+    dependencies: [outside.id], assignee: { kind: 'agent', id: 'auditor' } })
+  const requestId = 'saved-reuse-receipt'
+  const [, fixDraft] = auditAndFix()
+  const { items: [, fix] } = initial.savePlan(initial.execution, requestId, [
+    { id: 'audit', existingCardId: audit.id, dependencies: [] },
+    fixDraft,
+  ])
+  const { execution, work } = initial.open()
+  const input = { workspaceId: initial.scope.workspaceId, requestId }
+  await assert.rejects(async () => execution.executeWorkPlan({ ...input, workspaceId: 'other-workspace' }), /计划|工作区/)
+  const result = await execution.executeWorkPlan(input)
+  assert.deepEqual(result.queued.map(({ id }) => id).sort(), [audit.id, fix.id].sort())
+  await tick()
+  assert.deepEqual(work.get(audit.id).dependencies, [outside.id])
+  assert.deepEqual(work.get(fix.id).dependencies, [audit.id])
+  assert.equal(work.get(outside.id).dispatchRequestedAt, undefined)
+  assert.equal(initial.calls.length, 0)
+})
+
+test('a legacy receipt containing only reused cards runs within its project after reopening', async (context) => {
+  const initial = await fixture(context, { project: true })
+  const first = initial.work.save({ ...initial.scope, title: '既有审计', status: 'backlog' })
+  const second = initial.work.save({ ...initial.scope, title: '既有修复', status: 'backlog', dependencies: [first.id] })
+  const requestId = 'legacy-reused-only'
+  const plan = initial.savePlan(initial.execution, requestId, [
+    { id: 'audit', existingCardId: first.id, dependencies: [] },
+    { id: 'fix', existingCardId: second.id, dependencies: [] },
+  ])
+  assert.deepEqual(plan.items.map(({ planRequest }) => planRequest), [undefined, undefined])
+  const [{ executionScope, ...legacyReceipt }] = initial.work.get(first.id).reuseReceipts
+  initial.work.save({ id: first.id, reuseReceipts: [legacyReceipt] }, true)
+
+  const { work, execution } = initial.open()
+  const result = await execution.executeWorkPlan({ workspaceId: initial.scope.workspaceId, requestId })
+  assert.deepEqual(result.queued.map(({ id }) => id).sort(), [first.id, second.id].sort())
+  assert.deepEqual(work.get(second.id).dependencies, [first.id])
+})

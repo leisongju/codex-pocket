@@ -26,6 +26,67 @@ function fixture(t, options = {}) {
   return { work, open, events, draft, manage, exec }
 }
 
+test('plan queue keeps the current assignees and dependencies with a single board update', (t) => {
+  const workspaceId = 'personal'
+  const assignee = { kind: 'agent', id: 'edited-agent' }
+  const stageAssignee = { kind: 'agent', id: 'stage-agent' }
+  const { work, events, draft } = fixture(t, { getTeam: () => ({
+    workspaces: [{ id: workspaceId }],
+    projects: [{ id: 'project', workspaceId, stageHandoffs: { queued: { assignee: stageAssignee, instructions: 'Verify the artifacts.' } } }],
+    agents: [assignee.id, stageAssignee.id].map(id => ({ id, name: id, workspaceId })),
+    squads: [], members: [],
+  }) })
+  const planDraft = (title, overrides) => draft(title, { status: 'backlog', projectId: 'project', ...overrides })
+  const first = work.save(planDraft('Audit'))
+  const second = work.save(planDraft('Implement', {
+    dependencies: [first.id],
+    attempts: [{ id: 'previous', status: 'failed' }],
+    retryAttemptId: 'previous',
+    automationRunId: 'obsolete-wake',
+  }), true)
+  work.save({ id: second.id, assignee })
+  const base = events.length
+  const queued = work.enqueueBatch([first.id, second.id])
+  assert.equal(events.length, base + 1)
+  assert.deepEqual(queued.map((item) => item.status), ['queued', 'queued'])
+  assert.ok(queued[0].dispatchRequestedAt < queued[1].dispatchRequestedAt)
+  assert.equal(queued[0].assignee, undefined)
+  assert.deepEqual(queued[1].assignee, assignee)
+  assert.deepEqual(queued[1].stageHandoff.assignee, assignee)
+  assert.equal(queued[1].stageHandoff.instructions, 'Verify the artifacts.')
+  assert.deepEqual(queued[1].dependencies, [first.id])
+  assert.deepEqual(queued[1].attempts, second.attempts)
+  assert.equal(queued[1].retryAttemptId, undefined)
+  assert.equal(queued[1].automationRunId, undefined)
+  assert.throws(() => work.enqueueBatch([first.id, second.id]), /当前不能加入/)
+  const single = work.save(planDraft('Single task', { assignee }))
+  assert.deepEqual(work.enqueue({ id: single.id }).assignee, stageAssignee)
+})
+
+test('plan queue rejects externally edited cards and rolls back writes if a later write fails', (t) => {
+  const { work, events, draft } = fixture(t)
+  const first = work.save(draft('Audit', { status: 'backlog' }))
+  const second = work.save(draft('Implement', { status: 'backlog', dependencies: [first.id] }))
+  const original = fs.readFileSync(work.filename(second.id), 'utf8')
+  fs.writeFileSync(work.filename(second.id), original.replace('# Implement', '# External edit'))
+  const base = events.length
+  assert.throws(() => work.enqueueBatch([first.id, second.id]), { code: 'POCKET_WORK_CONFLICT' })
+  assert.equal(events.length, base)
+  assert.equal(work.get(first.id).dispatchRequestedAt, undefined)
+  fs.writeFileSync(work.filename(second.id), original)
+
+  const rename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (source, target) => {
+    if (target === work.filename(second.id)) throw new Error('Test disk write failure')
+    return rename(source, target)
+  })
+  assert.throws(() => work.enqueueBatch([first.id, second.id]), /Test disk write failure/)
+  for (const id of [first.id, second.id]) {
+    assert.equal(work.get(id).status, 'backlog')
+    assert.equal(work.get(id).dispatchRequestedAt, undefined)
+  }
+})
+
 test('the file watcher reconciles only named Markdown cards and rescans on an unnamed change', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let notify

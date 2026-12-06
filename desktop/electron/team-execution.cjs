@@ -125,7 +125,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         ...(prerequisites.length && { prerequisites: prerequisites.map(({ id, number, title }) => ({ id, number, title })) }),
         ...(dispatchError && { dispatchError }) }
     })
-    return { title: metadata.title, summary: metadata.summary, hostId: metadata.hostId || items[0]?.hostId,
+    return { requestId: metadata.id, title: metadata.title, summary: metadata.summary, hostId: metadata.hostId || items[0]?.hostId,
       directory: metadata.directory || items[0]?.directory, sessionId: metadata.sessionId, sourceContext: metadata.sourceContext,
       reusedSession: metadata.reusedSession, items, ...details }
   }
@@ -241,10 +241,11 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     if (metadata.sessionId && metadata.sessionId !== scope.sourceSessionId) reuseSources.push({
       sessionId: metadata.sessionId, hostId: metadata.hostId, directory: metadata.directory, planner: true,
     })
-    const request = { ...metadata, title: plan.title, summary: plan.summary, count: pending.length, receipt, reuseSources }
+    const executionScope = { projectId: scope.projectId, hostId: scope.hostId, directory: scope.directory }
+    const request = { ...metadata, title: plan.title, summary: plan.summary, count: pending.length, receipt, reuseSources, executionScope }
     if (pending.length) {
       work.createPlannedItems(pending.map((item, index) => ({
-        ...item, planRequest: { ...item.planRequest, index, count: pending.length, ...(index === 0 && { receipt, reuseSources }) },
+        ...item, planRequest: { ...item.planRequest, index, count: pending.length, ...(index === 0 && { receipt, reuseSources, executionScope }) },
       })), { dispatch })
     }
     recordReuse(request, receipt, !pending.length && receipt[0]?.id)
@@ -1043,6 +1044,70 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     return work.enqueue(draft)
   }
 
+  function executeWorkPlan({ workspaceId, requestId } = {}) {
+    validatePlanKey(requestId)
+    const state = team.load()
+    const workspace = state.workspaces.find(({ id }) => id === workspaceId)
+    if (!workspace) throw new Error('工作区不存在。')
+    const cards = work.allItems().filter((card) => card.workspaceId === workspaceId)
+    const members = cards.filter((card) => card.planRequest?.id === requestId)
+      .sort((left, right) => left.planRequest.index - right.planRequest.index)
+    const memberWithReceipt = members.find((card) => Array.isArray(card.planRequest.receipt))
+    const reuseReceiptOwner = memberWithReceipt ? undefined
+      : cards.find((card) => Array.isArray(card.reuseReceipts) && card.reuseReceipts.some((entry) => entry?.id === requestId))
+    const request = memberWithReceipt?.planRequest || reuseReceiptOwner?.reuseReceipts.find((entry) => entry?.id === requestId) ||
+      members[0]?.planRequest
+    if (!request) throw new Error('找不到这组任务计划。')
+    if (request.squadId) throw new Error('小队分工由父任务派发，请从父任务查看执行安排。')
+
+    const references = new Map(members.map(({ id }) => [id, false]))
+    for (const reference of Array.isArray(request.receipt) ? request.receipt : []) {
+      if (reference?.reused && !references.has(reference.id)) references.set(reference.id, true)
+    }
+    const anchor = memberWithReceipt || members[0] || reuseReceiptOwner
+    const originalScope = request.executionScope || {
+      projectId: anchor?.projectId, hostId: request.hostId || anchor?.hostId, directory: anchor?.directory || request.directory,
+    }
+    const reserved = new Set(chatWork.reservations().map(({ workId }) => workId))
+    const eligible = []
+    for (const [id, reused] of references) {
+      const card = work.get(id)
+      if (card?.workspaceId !== workspaceId || !['backlog', 'queued', 'claimed'].includes(card.status) ||
+          card.dispatchRequestedAt || workRunning.has(id) || card.remoteBoard || remoteOwnsCard(id)) continue
+      const label = (workspace.taskPrefix || 'TASK') + '-' + card.number + ' ' + card.title
+      if (card.workflowId || card.assignee?.kind === 'member' || reserved.has(id)) {
+        throw new Error(label + '已有工作流、人员或会话负责，请先处理该卡的执行安排。')
+      }
+      try {
+        const target = targetFor({ ...card, retryAttemptId: undefined })
+        if (target.host.alias === 'pocket-demo' || target.selected && target.selected.agent.workspaceId !== workspaceId) {
+          throw new Error('请选择本工作区的 Agent 和真实执行环境。')
+        }
+        const directory = validateDirectory(target.host, target.directory)
+        if (reused && (card.projectId !== originalScope.projectId || target.host.id !== originalScope.hostId ||
+            directory !== validateDirectory(target.host, originalScope.directory))) {
+          throw new Error('执行范围与原计划不同，请核对复用卡片。')
+        }
+        for (const dependencyId of card.dependencies || []) {
+          const dependency = work.getDependency(dependencyId)
+          if (!dependency || dependency.workspaceId !== workspaceId) {
+            throw new Error('有前置任务不可用，请恢复该卡或更新依赖。')
+          }
+        }
+      } catch (error) {
+        throw new Error(label + '，' + error.message)
+      }
+      eligible.push({ id, reused })
+    }
+    if (!eligible.length) return { title: request.title, queued: [], skipped: references.size }
+    work.enqueueBatch(eligible.map(({ id }) => id))
+    return {
+      title: request.title,
+      queued: planResult(request, eligible).items,
+      skipped: references.size - eligible.length,
+    }
+  }
+
   async function bindWorkChat({ id, hostId, sessionId } = {}) {
     const item = work.get(id)
     if (!item || typeof sessionId !== 'string' || !/^[\w:-]{1,128}$/.test(sessionId)) throw new Error('请选择要绑定的 Codex 会话。')
@@ -1682,7 +1747,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       prompt: contextPrompt(workspaceId, null, prompt) }))
   }
 
-  return { launchAgent, launchAgentChat, planWork, getPlanningChat, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,
+  return { launchAgent, launchAgentChat, planWork, executeWorkPlan, getPlanningChat, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,
     enqueueWork, handoffWork, bindWorkChat, workBindingOptions,
     launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt, replanSquad, previewWork, consultWork, steerWork, handoffDirect, manageWorktree, planRemoteBoard, applyRemoteBoard, chatWork }
 }

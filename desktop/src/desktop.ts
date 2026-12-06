@@ -396,7 +396,8 @@ export interface WorkItem {
   sourceHostId?: string
   sourceDirectory?: string
   planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string;
-    title: string; separateWorkers?: boolean; autoAcceptSynthesis?: boolean }
+    title: string; separateWorkers?: boolean; autoAcceptSynthesis?: boolean; receipt?: WorkPlanReference[] }
+  reuseReceipts?: { id: string; title: string; receipt?: WorkPlanReference[] }[]
   reuseSourceSession?: boolean
   parentId?: string
   dependencies?: string[]
@@ -454,8 +455,10 @@ export interface WorkPlanRequest {
   dispatch?: boolean
 }
 export interface WorkPlanDependency { id: string; number?: number; title?: string }
+export interface WorkPlanReference { id: string; reused?: boolean }
 export type WorkPlanItem = WorkItem & { reused?: boolean; prerequisites?: WorkPlanDependency[]; waitingFor?: WorkPlanDependency[]; dispatchError?: string }
 export interface WorkPlanResult {
+  requestId: string
   title: string
   summary: string
   hostId: string
@@ -465,6 +468,7 @@ export interface WorkPlanResult {
   items: WorkPlanItem[]
   sourceContext?: 'included' | 'different-host' | 'different-project' | 'empty' | 'unavailable'
 }
+export interface WorkPlanDispatchResult { title: string; queued: WorkPlanItem[]; skipped: number }
 export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'dueAt' | 'labels' | 'status' | 'assignee' | 'customStageId'>>
 
 export interface KnowledgeScope { projectId: string; location: string }
@@ -570,6 +574,7 @@ export interface PocketAPI {
   listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>
   launchAgent(args: { agentId: string; prompt: string; squadId?: string }): Promise<{ hostId: string; sessionId?: string; directory: string }>
   planWork(request: WorkPlanRequest): Promise<WorkPlanResult>
+  executeWorkPlan(args: { workspaceId: string; requestId: string }): Promise<WorkPlanDispatchResult>
   getPlanningChat(scope: Omit<WorkPlanRequest, 'prompt' | 'requestId' | 'dispatch'>): Promise<{ sessionId: string; hostId: string; directory: string } | null>
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft | ({ id: string; workspaceId: string } & Partial<WorkDraft>)): Promise<WorkItem>

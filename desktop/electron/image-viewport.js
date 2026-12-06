@@ -1,6 +1,13 @@
 const clamp = (value, low, high) => Math.max(low, Math.min(value, high))
 export const defaultImageView = Object.freeze({ mode: 'fit', scale: 1, x: .5, y: .5, rotation: 0 })
 
+function panCenter(position, imageSize, viewportSize) {
+  const edge = Math.abs(imageSize - viewportSize) / 2
+  // Tightly fitted images still need room to move along both axes.
+  const travel = Math.max(edge, Math.min(imageSize, viewportSize) / 4) / imageSize
+  return clamp(position, .5 - travel, .5 + travel)
+}
+
 // View centres are fractions of the oriented image, independent of viewport size and image resolution.
 export function imageGeometry(width, height, viewportWidth, viewportHeight, state) {
   if (!width || !height || !viewportWidth || !viewportHeight) return
@@ -17,15 +24,12 @@ export function imageGeometry(width, height, viewportWidth, viewportHeight, stat
 
   const displayWidth = orientedWidth * scale
   const displayHeight = orientedHeight * scale
-  const edgeX = Math.min(.5, viewportWidth / (2 * displayWidth))
-  const edgeY = Math.min(.5, viewportHeight / (2 * displayHeight))
-  const x = clamp(state.x, edgeX, 1 - edgeX)
-  const y = clamp(state.y, edgeY, 1 - edgeY)
+  const x = panCenter(state.x, displayWidth, viewportWidth)
+  const y = panCenter(state.y, displayHeight, viewportHeight)
   return {
     width, height, displayWidth, displayHeight, scale, x, y,
     left: viewportWidth / 2 - x * displayWidth,
     top: viewportHeight / 2 - y * displayHeight,
-    canPan: edgeX < .5 || edgeY < .5,
   }
 }
 
@@ -78,8 +82,14 @@ export function makeImageViewport(element, picture, { onChange, onFocus, onSelec
     picture.style.left = box.left + box.displayWidth / 2 + 'px'
     picture.style.top = box.top + box.displayHeight / 2 + 'px'
     picture.style.transform = 'translate(-50%, -50%) rotate(' + state.rotation + 'deg)'
-    element.classList.toggle('can-pan', box.canPan)
-    minimap.hidden = !box.canPan || !!selection
+    element.classList.add('can-pan')
+    const left = Math.max(0, -box.left / box.displayWidth)
+    const top = Math.max(0, -box.top / box.displayHeight)
+    const right = Math.min(1, (element.clientWidth - box.left) / box.displayWidth)
+    const bottom = Math.min(1, (element.clientHeight - box.top) / box.displayHeight)
+    const cropped = box.displayWidth * (1 - right + left) > .5 ||
+      box.displayHeight * (1 - bottom + top) > .5
+    minimap.hidden = !!selection || !cropped
     if (!minimap.hidden) {
       const mapScale = Math.min(136 / box.displayWidth, 98 / box.displayHeight)
       const w = Math.max(1, Math.round(box.displayWidth * mapScale))
@@ -89,10 +99,10 @@ export function makeImageViewport(element, picture, { onChange, onFocus, onSelec
       mapImage.style.width = box.width * scale * mapScale + 'px'
       mapImage.style.height = box.height * scale * mapScale + 'px'
       mapImage.style.transform = picture.style.transform
-      mapArea.style.left = Math.max(0, -box.left / box.displayWidth) * 100 + '%'
-      mapArea.style.top = Math.max(0, -box.top / box.displayHeight) * 100 + '%'
-      mapArea.style.width = Math.min(1, element.clientWidth / box.displayWidth) * 100 + '%'
-      mapArea.style.height = Math.min(1, element.clientHeight / box.displayHeight) * 100 + '%'
+      mapArea.style.left = left * 100 + '%'
+      mapArea.style.top = top * 100 + '%'
+      mapArea.style.width = (right - left) * 100 + '%'
+      mapArea.style.height = (bottom - top) * 100 + '%'
     }
   }
 
@@ -218,8 +228,7 @@ export function makeImageViewport(element, picture, { onChange, onFocus, onSelec
     const box = geometry()
     if (!asset || !box || event.button !== 0) return
     onFocus?.()
-    if (!box.canPan && !selection) return
-    interaction = { id: event.pointerId, start: point(event), x: box.x, y: box.y, selection }
+    interaction = { id: event.pointerId, start: point(event), selection }
     element.setPointerCapture(event.pointerId)
     if (selection) {
       selector.hidden = false
@@ -231,8 +240,12 @@ export function makeImageViewport(element, picture, { onChange, onFocus, onSelec
     if (!box || interaction?.id !== event.pointerId) return
     const target = point(event)
     if (interaction.selection) updateSelection(interaction, target)
-    else update({ x: interaction.x - (target.x - interaction.start.x) / box.displayWidth,
-      y: interaction.y - (target.y - interaction.start.y) / box.displayHeight })
+    else {
+      const { start } = interaction
+      interaction.start = target
+      update({ x: box.x - (target.x - start.x) / box.displayWidth,
+        y: box.y - (target.y - start.y) / box.displayHeight })
+    }
   })
   element.addEventListener('pointerup', event => {
     const box = geometry()

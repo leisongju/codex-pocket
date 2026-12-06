@@ -83,7 +83,8 @@ export function createImageComparison({ bridge, getCurrent, onMode, onCandidate,
   async function load(detail) {
     const current = getCurrent()
     if (current?.kind !== 'image' || !Number.isSafeInteger(detail?.index) || detail.index < 0) return
-    if ((!detail.mode || detail.mode === 'chat') && detail.index === current.index) return
+    if (detail.mode ? detail.mode === current.mode && detail.index === (current.sourceIndex ?? current.index)
+      : detail.index === current.index) return
     const opening = ++awaiting
     try {
       const result = bridge.libraryOpen && detail.mode

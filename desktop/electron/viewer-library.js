@@ -124,7 +124,7 @@ function contextLabel(context) {
 
 function currentEntry(entry, page, sourceMode) {
   return Boolean(entry.current || (page.currentKey && entry.key === page.currentKey) ||
-    entry.index === (page.currentIndex ?? (sourceMode === (viewerState?.mode || 'chat') ? viewerState?.index : undefined)))
+    entry.index === (page.currentIndex ?? (sourceMode === (viewerState?.mode || 'chat') ? viewerState?.sourceIndex : undefined)))
 }
 
 function compareEntry(entry, sourceMode) {
@@ -226,22 +226,22 @@ async function loadPage({ reselect = false, refresh = false } = {}) {
 
 async function loadStrip() {
   if (strip.hidden || !bridge.libraryPage || !viewerState) return
-  const sourceMode = viewerState.mode || 'chat'
   const index = viewerState.index || 0
+  const sourceIndex = viewerState.sourceIndex
   const offset = Math.max(0, Math.min(index - Math.floor(stripSize / 2), viewerState.count - stripSize))
-  const key = `${viewerState.galleryId || viewerState.collectionId || ''}:${viewerState.count}:${offset}:${sort.value}`
+  const key = `${viewerState.navigationId}:${offset}`
   if (stripPage?.key === key) {
-    if (sourceMode !== 'recent') setStripSelection(index)
+    setStripSelection(sourceIndex)
     return
   }
   const request = ++stripId
   try {
-    const page = await bridge.libraryPage({ mode: sourceMode, offset, limit: stripSize, sort: sort.value })
+    const page = await bridge.libraryPage({ mode: 'navigation', offset, limit: stripSize })
     if (strip.hidden || request !== stripId) return
     stripPage = { key }
     removeTiles(stripItems)
-    stripItems.append(...page.entries.map((entry) => makeTile(entry, page, sourceMode, true)))
-    setStripSelection(page.currentIndex ?? viewerState.index)
+    stripItems.append(...page.entries.map((entry) => makeTile(entry, page, 'navigation', true)))
+    setStripSelection(viewerState.sourceIndex)
   } catch (error) {
     if (request === stripId && !strip.hidden) showError(error)
   }
@@ -284,11 +284,27 @@ function openLibrary({ sourceMode = 'chat', forComparison = false, trigger } = {
 }
 
 function onState(value) {
-  const changed = viewerState?.galleryId !== value?.galleryId || viewerState?.collectionId !== value?.collectionId
+  const changed = viewerState?.navigationId !== value?.navigationId
   viewerState = value
   if (changed) stripPage = undefined
   if (strip.hidden) return
+  if (value?.count < 2) {
+    setStripOpen(false)
+    return
+  }
   void loadStrip()
+}
+
+function setStripOpen(open) {
+  strip.hidden = !open
+  toggle.setAttribute('aria-expanded', String(open))
+  toggle.setAttribute('aria-label', open ? '隐藏附件缩略图' : '显示附件缩略图')
+  if (open) void loadStrip()
+  else {
+    stripId++
+    stripPage = undefined
+    removeTiles(stripItems)
+  }
 }
 
 function chooseFiles() {
@@ -306,16 +322,7 @@ if (bridge?.libraryPage) {
   element('grid').addEventListener('click', () => openLibrary({ sourceMode: viewerState?.mode, trigger: element('grid') }))
   element('close').addEventListener('click', closeLibrary)
   element('choose').addEventListener('click', chooseFiles)
-  toggle.addEventListener('click', () => {
-    strip.hidden = !strip.hidden
-    toggle.setAttribute('aria-expanded', String(!strip.hidden))
-    toggle.setAttribute('aria-label', strip.hidden ? '显示附件缩略图' : '隐藏附件缩略图')
-    if (strip.hidden) {
-      stripId++
-      stripPage = undefined
-      removeTiles(stripItems)
-    } else void loadStrip()
-  })
+  toggle.addEventListener('click', () => setStripOpen(strip.hidden))
   window.addEventListener('viewer-pick-comparison', () => openLibrary({ forComparison: true }))
   previous.addEventListener('click', () => { offset = Math.max(0, offset - pageSize); void loadPage() })
   next.addEventListener('click', () => { offset += pageSize; void loadPage() })

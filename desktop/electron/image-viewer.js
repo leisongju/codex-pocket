@@ -331,6 +331,14 @@ function render(state) {
   document.title = state.title || '文件预览'
   gallery.hidden = state.count < 2
   previous.disabled = next.disabled = state.count < 2
+  const imageGallery = state.kind === 'image'
+  const previousLabel = imageGallery ? '上一张图片' : '上一个文件'
+  const nextLabel = imageGallery ? '下一张图片' : '下一个文件'
+  previous.setAttribute('aria-label', previousLabel)
+  previous.title = previousLabel + ' ←'
+  next.setAttribute('aria-label', nextLabel)
+  next.title = nextLabel + ' →'
+  index.setAttribute('aria-label', imageGallery ? '当前图片位置' : '当前文件位置')
   index.value = state.count ? (state.index + 1) + ' / ' + state.count : ''
   pin.hidden = state.kind !== 'image'
   pin.disabled = !state.count

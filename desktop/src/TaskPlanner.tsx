@@ -1,9 +1,9 @@
 import { AgentAvatar } from './AgentAvatar'
-import { useRef, useState, type FormEvent } from 'react'
-import { ArrowUpRight, Bot, Folder, LoaderCircle, Server } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { ArrowUpRight, Bot, Folder, LoaderCircle, MessageSquare, Server } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
-import type { HostProfile, TeamData, WorkPlanRequest, WorkPlanResult, WorkPlanItem } from './desktop'
+import type { HostProfile, TeamAgent, TeamData, WorkPlanRequest, WorkPlanResult, WorkPlanItem } from './desktop'
 import { workStatusLabels } from './WorkViews'
 import './TaskComposer.css'
 
@@ -34,6 +34,8 @@ export type TaskPlannerSeed = Omit<WorkPlanRequest, 'agentId' | 'prompt' | 'requ
   preferredHostId?: string
 }
 
+export type PlanningChat = NonNullable<Awaited<ReturnType<typeof pocket.getPlanningChat>>>
+
 interface Props {
   seed: TaskPlannerSeed
   hosts: HostProfile[]
@@ -41,11 +43,11 @@ interface Props {
   onClose: () => void
   onCreateAgent: (seed: TaskPlannerSeed) => void
   onOpenTask: (id: string) => void
-  onOpenThread: (id: string, hostId: string, directory: string) => void
+  onOpenPlanningChat: (agent: TeamAgent, chat: PlanningChat) => void
   onReport: (message: string) => void
 }
 
-export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenTask, onOpenThread, onReport }: Props) {
+export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenTask, onOpenPlanningChat, onReport }: Props) {
   const preferredAgent = team.agents.find(({ id }) => id === seed.agentId)
   const projectId = seed.projectId || preferredAgent?.projectId
   const project = team.projects.find(({ id }) => id === projectId)
@@ -73,28 +75,53 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   const projectDirectory = executionProject?.hostId === host?.id ? executionProject?.directory
     : executionProject?.environments?.find(({ hostId }) => hostId === host?.id)?.directory
   const directory = seed.directory || projectDirectory || agent?.directory || host?.cwd || ''
-  const planningSession = result?.sessionId
+  const selectedAgentId = agent?.id
+  const executionProjectId = executionProject?.id
+  const executionHostId = host?.id
+  const { workspaceId, parentId, source } = seed
+  const scope = useMemo(() => ({
+    workspaceId, agentId: selectedAgentId || '', projectId: executionProjectId,
+    hostId: executionHostId, directory, parentId, source,
+  }), [workspaceId, selectedAgentId, executionProjectId, executionHostId, directory, parentId, source])
+  const [lookup, setLookup] = useState<{ scope: typeof scope; chat: PlanningChat | null }>()
+  const currentLookup = lookup?.scope === scope ? lookup : undefined
+  const existingChat = currentLookup?.chat
+  const completedChat = result?.sessionId ? { sessionId: result.sessionId, hostId: result.hostId, directory: result.directory } : undefined
   const promptTooLong = prompt.trim().length > 24000
+
+  useEffect(() => {
+    if (!scope.agentId) return
+    let active = true
+    void pocket.getPlanningChat(scope).then((chat) => {
+      if (active) setLookup({ scope, chat })
+    }).catch(() => {
+      if (active) setLookup(undefined)
+    })
+    return () => { active = false }
+  }, [scope])
 
   function close() {
     closed.current = true
     onClose()
   }
 
+  function openChat(chat: PlanningChat) {
+    if (!agent) return
+    close()
+    onOpenPlanningChat(agent, chat)
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending.current || !agent || !prompt.trim() || promptTooLong) return
-    const key = JSON.stringify([agent.id, seed.workspaceId, executionProject?.id, host?.id, directory, seed.parentId,
-      seed.source?.hostId, seed.source?.sessionId, seed.source?.directory, prompt.trim(), dispatch])
+    const key = JSON.stringify([scope, prompt.trim(), dispatch])
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
     pending.current = true
     setPlanning(true)
     setError('')
     try {
       const next = await pocket.planWork({
-        workspaceId: seed.workspaceId, agentId: agent.id, prompt: prompt.trim(), requestId: request.current.id,
-        projectId: executionProject?.id, hostId: host?.id, directory, parentId: seed.parentId,
-        source: seed.source, dispatch,
+        ...scope, prompt: prompt.trim(), requestId: request.current.id, dispatch,
       })
       if (closed.current) onReport(planProgress(next.items))
       else setResult(next)
@@ -112,6 +139,9 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
     {result ? <section className="form-stack task-composer">
       <strong>{result.title}</strong>
       <p className="quiet" role="status">{planProgress(result.items)}</p>
+      {result.sessionId && result.reusedSession !== undefined && <p className="quiet">
+        {result.reusedSession ? '已继续原会话' : '已绑定规划会话'}
+      </p>}
       {result.summary && <p>{result.summary}</p>}
       {result.sourceContext && result.sourceContext !== 'included' && <p className="quiet">{sourceMessages[result.sourceContext]}</p>}
       <div className="task-planner-items" aria-label="计划中的任务">
@@ -132,10 +162,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
         })}
       </div>
       <div className="form-actions">
-        {planningSession && <button className="button secondary" onClick={() => {
-          close()
-          onOpenThread(planningSession, result.hostId, result.directory)
-        }}>打开规划会话</button>}
+        {completedChat && agent && <button className="button secondary" onClick={() => openChat(completedChat)}>打开规划会话</button>}
         <button className="button primary" onClick={close}>完成</button>
       </div>
     </section> : <form className="form-stack task-composer" onSubmit={(event) => void submit(event)}>
@@ -153,6 +180,12 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
       {(host || executionProject || directory) && <div className="task-composer-context">
         {host && <span><Server size={13} /><span>{host.name}</span></span>}
         {(executionProject || directory) && <span title={directory}><Folder size={13} /><span>{executionProject?.name || directory}</span></span>}
+      </div>}
+      {agent && currentLookup && <div className="task-planner-chat">
+        <small className="quiet" role="status">{existingChat ? '将继续已有规划会话' : '首次规划将绑定会话'}</small>
+        {existingChat && <button className="button secondary compact" type="button" onClick={() => openChat(existingChat)}>
+          <MessageSquare size={13} />打开规划会话
+        </button>}
       </div>}
       {seed.source && <p className="quiet">{seed.source.hostId === host?.id
         ? '规划会参考来源会话最近的讨论。' : '来源会话在另一个执行环境。'}</p>}

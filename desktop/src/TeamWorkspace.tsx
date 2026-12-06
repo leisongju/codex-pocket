@@ -167,7 +167,8 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, o
                 <button type="button" className="button secondary compact" onClick={() => onCopy(agent)}>以此创建</button>
                 <button type="button" className="button secondary compact" onClick={() => onArchive(agent)}>{agent.archivedAt ? '恢复' : '归档'}</button>
                 {link && <button className="button secondary compact" type="button" onClick={() => onInspect(link)}><Activity size={13} /> 最近运行</button>}
-                <button className="button secondary compact" type="button" disabled={!host || !!agent.archivedAt} onClick={() => onOpenAgentChat(agent)}><MessageSquare size={13} /> 会话</button>
+                <button className="button secondary compact" type="button" title="打开 Agent 会话，优先继续已有规划"
+                  disabled={!host || !!agent.archivedAt} onClick={() => onOpenAgentChat(agent)}><MessageSquare size={13} /> 会话</button>
                 <button className="button secondary compact" type="button" disabled={!host || !!agent.archivedAt} onClick={() => onPlanWork(agent)}><ListTodo size={13} /> 规划</button>
                 <button className="button secondary compact" type="button" disabled={!host || !!agent.archivedAt} onClick={() => launch(agent)}><Play size={13} /> 启动</button>
               </footer>

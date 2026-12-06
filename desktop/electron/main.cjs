@@ -755,6 +755,7 @@ function registerHandlers() {
       return projectMemory.append(project, { body, source: '任务 #' + item.number + ' · ' + item.title + ' (' + item.id + ')' })
     },
     'work:plan': execution.planWork,
+    'work:planning-chat': execution.getPlanningChat,
     'work-mcp:status': workMcp.status,
     'work-mcp:configure': workMcp.configure,
     'work-mcp:commands': workMcp.commands,

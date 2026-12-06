@@ -171,5 +171,15 @@ test('only board continuity replaces an archived or missing worker thread before
       assert.equal(calls[1].method, 'thread/resume');
       assert.equal(calls.filter(({ method }) => method === 'turn/start').length, 1);
     }
+    for (mode of ['cold', 'cold-deleted', 'lost-ack']) {
+      calls.length = 0;
+      const result = await runtime.startRun({ ...options, planning: true }).completion;
+      assert.equal(result.status, mode === 'cold' ? 'succeeded' : 'failed');
+      assert.equal(result.sessionId, 'prior');
+      assert.equal(result.code, mode === 'cold-deleted' ? 'POCKET_THREAD_MISSING' : undefined);
+      assert.deepEqual(calls.map(({ method }) => method), [
+        'thread/read', 'thread/resume', ...(mode === 'cold-deleted' ? [] : ['turn/start']),
+      ]);
+    }
   } finally { runtime.shutdown(); }
 });

@@ -69,6 +69,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  const planningScopeKey = (workspaceId, agentId, projectId, host, directory) =>
+    digest([workspaceId, agentId, projectId, host.id, host.alias, directory])
 
   function completedPlan(workspaceId, requestId, fingerprint, legacyFingerprint) {
     const items = work.planItems(workspaceId, requestId)
@@ -125,7 +127,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     })
     return { title: metadata.title, summary: metadata.summary, hostId: metadata.hostId || items[0]?.hostId,
       directory: metadata.directory || items[0]?.directory, sessionId: metadata.sessionId, sourceContext: metadata.sourceContext,
-      items, ...details }
+      reusedSession: metadata.reusedSession, items, ...details }
   }
 
   function validateDirectory(host, directory) {
@@ -567,24 +569,31 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel,
-    workId, projectId, directoryKey, chat, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat }) {
+    workId, projectId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
+    let openedSessionId
     const record = (id, update) => {
       if (agent) team.recordRun({ id, workspaceId: agent.workspaceId, agentId: agent.id, environmentRevision: agent.environmentRevision, squadId, workId, hostId: host.id,
-        directory, projectId, title: title || work.get(workId)?.title, startedAt, ...(chat ? { chat: true } : {}), ...update })
+        directory, projectId, title: title || work.get(workId)?.title, startedAt, ...(chat ? { chat: true, chatScope } : {}),
+        ...(planningScope ? { planningScope } : {}), ...update })
     }
     const priorEnvironment = agent && sessionId && team.load().runs.find((entry) => entry.agentId === agent.id && entry.hostId === host.id &&
-      entry.sessionId === sessionId)?.environmentRevision
+      entry.sessionId === sessionId && (entry.sessionOpened || entry.status === 'succeeded' || entry.turnId))?.environmentRevision
     const forkEnvironment = !!(!linkedChat && agent && sessionId && priorEnvironment !== agent.environmentRevision)
     const run = codex.startRun({
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, planning,
-      workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, environment: agent?.environment, forkEnvironment,
+      workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, resumeColdThread: !!chat,
+      environment: agent?.environment, forkEnvironment,
       trackWorkTurn: !!linkedChat || !!workId,
     }, (event) => {
       linkedChat?.onRun(event)
       if (!event.sessionId || (event.type !== 'thread' && (event.type !== 'status' || event.status !== 'running' || !event.turnId))) return
+      if (openedSessionId !== event.sessionId) {
+        openedSessionId = event.sessionId
+        onSessionOpened?.(openedSessionId)
+      }
       if (workId) {
         const item = work.get(workId)
         const update = (current) => {
@@ -600,7 +609,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
           update(work.refreshItem(workId))
         }
       }
-      record(event.runId, { status: 'running', sessionId: event.sessionId, ...(event.turnId ? { turnId: event.turnId } : {}) })
+      record(event.runId, { status: 'running', sessionId: event.sessionId, sessionOpened: true,
+        ...(event.turnId ? { turnId: event.turnId } : {}) })
       ready({ id: event.runId, sessionId: event.sessionId, hostId: host.id, directory })
     })
     try {
@@ -651,7 +661,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       const error = result.status === 'succeeded' ? undefined : result.error || 'Codex 执行未完成。'
       if (!dispatchRequestedAt || !['POCKET_OFFLINE_BEFORE_SUBMISSION', 'POCKET_SESSION_BUSY'].includes(result.code)) {
         record(run.id, { finishedAt: now, status: result.connectionLost ? 'interrupted' : result.status,
-          error, sessionId: result.sessionId || sessionId, ...(result.turnId ? { turnId: result.turnId } : {}),
+          error, sessionId: openedSessionId || ((result.status === 'succeeded' || result.turnId) ? result.sessionId || sessionId : undefined),
+          ...(result.turnId ? { turnId: result.turnId } : {}),
           ...(result.usage ? { usage: result.usage } : {}) })
       }
       ready({ id: run.id, sessionId: result.sessionId, hostId: host.id, directory, error })
@@ -691,20 +702,38 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const selected = lookupAgent(agentId)
     const { agent } = selected
     const host = hostById(agent.hostId)
-    const project = team.load().projects.find(({ id }) => id === agent.projectId)
+    const { projects } = team.load()
+    const configuredProject = projects.find(({ id }) => id === agent.projectId)
+    const directory = cwd || agent.directory || configuredProject?.directory || host.cwd
+    let onSessionOpened
+    let chatScope
+    if (directory && (host.alias ? path.posix : path).isAbsolute(directory)) {
+      const normalized = validateDirectory(host, directory)
+      chatScope = planningScopeKey(agent.workspaceId, agent.id, configuredProject?.id, host, normalized)
+      if (sessionId) {
+        const inferredProject = configuredProject || projectAt(projects, agent.workspaceId, host, normalized)
+        const projectsToCheck = [...new Set([configuredProject, inferredProject])]
+        const target = projectsToCheck.map((project) => ({
+          workspaceId: agent.workspaceId, agent, host, directory: normalized, project,
+          scope: planningScopeKey(agent.workspaceId, agent.id, project?.id, host, normalized),
+        })).find((target) => planningSessions(target)[0] === sessionId)
+        if (target) {
+          onSessionOpened = (opened) => {
+            const bound = team.readPlanningSession(agentId, target.scope)
+            if (bound === sessionId || !bound) bindPlanningSession(target, opened)
+          }
+        }
+      }
+    }
     const instructions = contextPrompt(agent.workspaceId, selected, [agent.name, agent.role].filter(Boolean).join(' · '))
     linkedChat?.setInstructions(instructions)
-    return execute({ host, agent, prompt, sessionId, chat: true, directory: cwd || agent.directory || project?.directory || host.cwd,
-      projectId: project?.id, images, skills,
+    return execute({ host, agent, prompt, sessionId, chat: true, directory,
+      projectId: configuredProject?.id, chatScope, images, skills, onSessionOpened,
       model: model ?? (!sessionId ? agent.model : undefined), effort: effort ?? (!sessionId ? agent.effort : undefined),
       tier: tier ?? (!sessionId ? agent.tier : undefined), instructions, workDelegation, linkedChat })
   }
 
-  async function planWork(options = {}) {
-    const { workspaceId, agentId, projectId, hostId, parentId, source, dispatch = false, requestId = randomUUID() } = options
-    const requested = typeof options.prompt === 'string' && options.prompt.trim()
-    if (!requested || requested.length > 24000) throw new Error('请输入 24,000 字符以内的任务目标。')
-    validatePlanKey(requestId)
+  function planningTarget({ workspaceId, agentId, projectId, hostId, parentId, directory: requestedDirectory } = {}) {
     const { agent } = lookupAgent(agentId)
     if (agent.workspaceId !== workspaceId) throw new Error('请选择本工作区的规划 Agent。')
     const state = team.load()
@@ -718,9 +747,48 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     if (host.alias === 'pocket-demo') throw new Error('请选择真实 Codex 执行环境。')
     const projectDirectory = project?.hostId === host.id ? project.directory
       : project?.environments?.find((entry) => entry.hostId === host.id)?.directory
-    const directory = validateDirectory(host, options.directory || (parent?.hostId === host.id && parent.directory) || projectDirectory ||
+    const directory = validateDirectory(host, requestedDirectory || (parent?.hostId === host.id && parent.directory) || projectDirectory ||
       (agent.hostId === host.id && agent.directory) || host.cwd)
-    const scope = digest([workspaceId, agentId, project?.id, host.id, host.alias, directory])
+    const scope = planningScopeKey(workspaceId, agentId, project?.id, host, directory)
+    return { workspaceId, agent, parent, project, host, directory, scope }
+  }
+
+  function planningSessions({ workspaceId, agent, project, host, directory, scope }) {
+    const paths = host.alias ? path.posix : path
+    const sameDirectory = (value) => typeof value === 'string' && paths.isAbsolute(value)
+      && paths.resolve(value) === paths.resolve(directory)
+    const compatible = team.load().runs.filter((run) => run.workspaceId === workspaceId && run.agentId === agent.id
+      && run.projectId === project?.id && run.hostId === host.id && sameDirectory(run.directory)
+      && run.sessionId && !run.workId && !run.squadId)
+      .sort((left, right) => right.startedAt - left.startedAt)
+    const planners = compatible.filter((run) => run.planningScope
+      ? run.planningScope === scope && (run.status === 'succeeded' || run.turnId)
+      : !run.chat && run.status === 'succeeded' && (run.title === '任务规划' || run.title?.startsWith('规划 · ')))
+    const chats = compatible.filter((run) => run.chat && (!run.chatScope || run.chatScope === scope)
+      && (run.status === 'succeeded' || run.turnId))
+    const named = agent.chat?.scope === scope ? agent.chat.sessionId : undefined
+    return [...new Set([team.readPlanningSession(agent.id, scope), ...planners.map((run) => run.sessionId),
+      named, ...chats.map((run) => run.sessionId)].filter(Boolean))]
+  }
+
+  function getPlanningChat(options) {
+    const target = planningTarget(options)
+    const [sessionId] = planningSessions(target)
+    return sessionId ? { sessionId, hostId: target.host.id, directory: target.directory } : null
+  }
+
+  function bindPlanningSession({ agent, host, scope }, sessionId) {
+    const currentHost = workspace.load().hosts.find(({ id }) => id === host.id)
+    if (sessionId && currentHost && currentHost.alias === host.alias) team.savePlanningSession(agent.id, scope, sessionId)
+  }
+
+  async function planWork(options = {}) {
+    const { workspaceId, agentId, parentId, source, dispatch = false, requestId = randomUUID() } = options
+    const requested = typeof options.prompt === 'string' && options.prompt.trim()
+    if (!requested || requested.length > 24000) throw new Error('请输入 24,000 字符以内的任务目标。')
+    validatePlanKey(requestId)
+    const target = planningTarget(options)
+    const { agent, parent, project, host, directory, scope } = target
     const fingerprint = digest([
       workspaceId, agentId, project?.id, host.id, host.alias, directory, parentId, requested, !!dispatch, source?.hostId, source?.sessionId,
     ])
@@ -737,11 +805,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const task = (async () => {
       await preceding?.catch(() => {})
       const available = delegationRoster({ workspaceId, agentId, projectId: project?.id, hostId: host.id })
-      const sameDirectory = (value) => typeof value === 'string' && (host.alias ? path.posix : path).normalize(value).replace(/[\\/]+$/, '') === directory.replace(/[\\/]+$/, '')
-      const legacyRun = team.load().runs.find((run) => run.workspaceId === workspaceId && run.agentId === agentId && run.projectId === project?.id
-        && run.hostId === host.id && run.status === 'succeeded' && run.sessionId && !run.chat && !run.workId
-        && run.title?.startsWith('规划 · ') && sameDirectory(run.directory))
-      const previous = team.readPlanningSession(agentId, scope) || legacyRun?.sessionId
+      const sessions = planningSessions(target)
       let sourceContext
       let excerpt
       let sourceFields = {}
@@ -768,7 +832,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       }
       const scopeFields = { workspaceId, projectId: project?.id, hostId: host.id, directory }
       const related = scopedCards(scopeFields)
-      const prefix = state.workspaces.find((entry) => entry.id === workspaceId)?.taskPrefix || 'TASK'
+      const prefix = team.load().workspaces.find((entry) => entry.id === workspaceId)?.taskPrefix || 'TASK'
       const relevance = (item) => item.id === parentId && parentId ? 3 : parentId && item.parentId === parentId ? 2 :
         ['done', 'canceled'].includes(item.status) ? 0 : 1
       const priorWork = [...related].sort((left, right) => relevance(right) - relevance(left) || right.updatedAt - left.updatedAt)
@@ -803,23 +867,25 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
           },
         }
         const result = await execute({ host, directory, prompt, agent, projectId: project?.id, title: '任务规划', titleText: requested,
-          sessionId, instructions, planning: true, workDelegation, model: agent.model, effort: agent.effort, tier: agent.tier }).completion
+          sessionId, instructions, planning: true, planningScope: scope, onSessionOpened: (opened) => bindPlanningSession(target, opened),
+          workDelegation, model: agent.model, effort: agent.effort, tier: agent.tier }).completion
         return { ...result, submittedPlan }
       }
-      let result = await start(previous)
-      if (previous && result.status !== 'succeeded' && !result.turnId && !result.connectionLost &&
-          (result.code === 'POCKET_THREAD_MISSING' || /(?:thread not loaded: [\w:-]+$|no rollout found|(?:thread|session).{0,100}(?: not found| is archived))/i.test(result.error || ''))) {
-        result = await start(undefined)
+      for (const sessionId of [...sessions, undefined]) {
+        const result = await start(sessionId)
+        if (sessionId && result.status === 'failed' && result.code === 'POCKET_THREAD_MISSING' &&
+            !result.turnId && !result.turnAccepted && !result.connectionLost) continue
+        if (result.status !== 'succeeded') throw new Error(result.error || 'Codex 未完成任务规划。')
+        if (hostById(host.id).alias !== host.alias) throw new Error('规划期间 SSH 执行环境已更改，请重新规划。')
+        bindPlanningSession(target, result.sessionId)
+        const latestRoster = delegationRoster({ ...scopeFields, agentId })
+        const latestCards = scopedCards(scopeFields)
+        const plan = parseWorkPlan(result.submittedPlan || readPlanningReply(result.output, latestCards, prefix), latestRoster, agentId, latestCards)
+        const planningDirectory = result.cwd || directory
+        return savePlan(plan, { ...scopeFields, parentId, ...sourceFields },
+          { id: requestId, fingerprint, agentId, hostId: host.id, directory: planningDirectory, sessionId: result.sessionId,
+            reusedSession: !!sessionId, sourceContext }, dispatch === true, true)
       }
-      if (result.status !== 'succeeded') throw new Error(result.error || 'Codex 未完成任务规划。')
-      if (hostById(host.id).alias !== host.alias) throw new Error('规划期间 SSH 执行环境已更改，请重新规划。')
-      if (result.sessionId) team.savePlanningSession(agentId, scope, result.sessionId)
-      const latestRoster = delegationRoster({ ...scopeFields, agentId })
-      const latestCards = scopedCards(scopeFields)
-      const plan = parseWorkPlan(result.submittedPlan || readPlanningReply(result.output, latestCards, prefix), latestRoster, agentId, latestCards)
-      const planningDirectory = result.cwd || directory
-      return savePlan(plan, { ...scopeFields, parentId, ...sourceFields },
-        { id: requestId, fingerprint, agentId, hostId: host.id, directory: planningDirectory, sessionId: result.sessionId, sourceContext }, dispatch === true, true)
     })().finally(() => {
       plansRunning.delete(key)
       if (plannerTurns.get(scope) === task) plannerTurns.delete(scope)
@@ -1611,7 +1677,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       prompt: contextPrompt(workspaceId, null, prompt) }))
   }
 
-  return { launchAgent, launchAgentChat, planWork, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,
+  return { launchAgent, launchAgentChat, planWork, getPlanningChat, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,
     enqueueWork, handoffWork, bindWorkChat, workBindingOptions,
     launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt, replanSquad, previewWork, consultWork, steerWork, handoffDirect, manageWorktree, planRemoteBoard, applyRemoteBoard, chatWork }
 }

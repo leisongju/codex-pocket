@@ -19,6 +19,7 @@ const requests = {
   manageWorktree: 'work:worktree',
   projectMemory: 'work:project-memory',
   planWork: 'work:plan',
+  getPlanningChat: 'work:planning-chat',
   loadWork: 'work:load',
   workMcpStatus: 'work-mcp:status',
   configureWorkMcp: 'work-mcp:configure',

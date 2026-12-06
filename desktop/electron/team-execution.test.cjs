@@ -192,14 +192,21 @@ test('a named squad in chat becomes the parent card assignee and cannot be fabri
   assert.throws(() => execution.delegateFromChat({ ...args, requestId: 'unknown', plan: { ...args.plan, tasks: [{ ...task, agentId: 'squad:unknown' }] } }), /不可用/)
 })
 
-test('the scoped planner resumes native history after restart and replaces only a missing planner thread', async (context) => {
+test('the scoped planner recovers legacy history across restarts and skips only confirmed missing chats', async (context) => {
   const { openTeam, openWork, team, workspace, host, remove } = fixture()
   const work = openWork()
   context.after(() => { work.shutdown(); remove() })
   team.recordRun({ id: 'old-plan', workspaceId: 'personal', agentId: 'author', hostId: host.id,
     sessionId: 'previous-planner', directory: host.cwd, title: '规划 · 之前的目标', startedAt: Date.now(), status: 'succeeded' })
+  team.recordRun({ id: 'recent-plan', workspaceId: 'personal', agentId: 'author', hostId: host.id,
+    sessionId: 'missing-planner', directory: host.cwd + '/sub/../', title: '任务规划', startedAt: Date.now() + 1, status: 'succeeded' })
+  team.recordRun({ id: 'worker', workspaceId: 'personal', agentId: 'author', hostId: host.id, workId: 'card',
+    sessionId: 'worker-chat', directory: host.cwd, title: '任务规划', startedAt: Date.now() + 2, status: 'succeeded' })
+  team.recordRun({ id: 'other-project', workspaceId: 'personal', agentId: 'author', hostId: host.id, projectId: 'other',
+    sessionId: 'other-planner', directory: host.cwd, title: '任务规划', startedAt: Date.now() + 3, status: 'succeeded' })
   const calls = []
-  let fail
+  let fail = ({ sessionId }) => sessionId === 'missing-planner'
+    ? { status: 'failed', code: 'POCKET_THREAD_MISSING', error: '已删除。' } : undefined
   const output = JSON.stringify({ title: '制作基线', summary: '', tasks: [
     { id: 'baseline', title: '记录指标', description: '生成版本记录。', dependencies: [] },
   ] })
@@ -212,24 +219,86 @@ test('the scoped planner resumes native history after restart and replaces only 
     },
   }
   const args = { workspaceId: 'personal', agentId: 'author', prompt: '建立可复用的验证流程。' }
-  await createTeamExecution({ codex, team, work, workspace }).planWork({ ...args, requestId: 'migrated' })
-  assert.equal(calls[0].sessionId, 'previous-planner')
+  const initial = createTeamExecution({ codex, team, work, workspace })
+  assert.equal(initial.getPlanningChat(args).sessionId, 'missing-planner')
+  const migrated = await initial.planWork({ ...args, requestId: 'migrated' })
+  assert.deepEqual(calls.map(({ sessionId }) => sessionId), ['missing-planner', 'previous-planner'])
+  assert.equal(migrated.reusedSession, true)
   const reopened = openTeam()
   context.after(() => reopened.shutdown())
   const execution = createTeamExecution({ codex, team: reopened, work, workspace })
+  assert.equal(execution.getPlanningChat(args).sessionId, 'previous-planner')
+  assert.equal(execution.getPlanningChat({ ...args, directory: '/remote/other-project' }), null)
   fail = () => ({ status: 'failed', code: 'POCKET_SESSION_BUSY', error: 'Codex 尚在执行。' })
   await assert.rejects(execution.planWork({ ...args, requestId: 'busy' }), /尚在执行/)
-  assert.equal(calls.length, 2)
-  assert.equal(calls[1].sessionId, 'previous-planner')
+  assert.equal(calls.length, 3)
+  assert.equal(calls.at(-1).sessionId, 'previous-planner')
+  fail = () => ({ status: 'failed', connectionLost: true, error: 'Connection closed' })
+  await assert.rejects(execution.planWork({ ...args, requestId: 'uncertain' }), /Connection closed/)
+  assert.equal(calls.length, 4)
+  assert.equal(calls.at(-1).sessionId, 'previous-planner')
   fail = ({ sessionId }) => sessionId ? { status: 'failed', code: 'POCKET_THREAD_MISSING', error: '已删除。' } : undefined
   const next = await execution.planWork({ ...args, requestId: 'missing' })
-  assert.equal(calls[2].sessionId, 'previous-planner')
-  assert.equal(calls[3].sessionId, undefined)
+  assert.deepEqual(calls.slice(4).map(({ sessionId }) => sessionId), ['previous-planner', 'missing-planner', undefined])
+  assert.equal(next.reusedSession, false)
   fail = undefined
   await execution.planWork({ ...args, requestId: 'latest' })
-  assert.equal(calls[4].sessionId, next.sessionId)
+  assert.equal(calls.at(-1).sessionId, next.sessionId)
   await execution.planWork({ ...args, directory: '/remote/other-project', requestId: 'different-scope' })
-  assert.equal(calls[5].sessionId, undefined)
+  assert.equal(calls.at(-1).sessionId, undefined)
+})
+
+test('a first planning turn shares the named Agent chat and retains its binding after interruption', async (context) => {
+  const { openTeam, openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const calls = []
+  let busy = false
+  const codex = {
+    startRun(params, emit) {
+      calls.push(params)
+      const id = 'plan-' + calls.length
+      const sessionId = params.forkEnvironment ? 'named-agent-chat-fork' : params.sessionId || 'named-agent-chat'
+      return { id, completion: Promise.resolve().then(() => {
+        if (busy) return { status: 'failed', error: '会话忙碌', sessionId: params.sessionId }
+        emit({ runId: id, type: 'thread', sessionId })
+        return params.planning
+          ? { status: 'canceled', error: '用户已停止', sessionId }
+          : { status: 'succeeded', sessionId, output: '记下了。' }
+      }) }
+    },
+  }
+  const execution = createTeamExecution({ codex, team, work, workspace })
+  const args = { workspaceId: 'personal', agentId: 'author', prompt: '请根据刚才的约定拆分任务。' }
+  assert.equal(execution.getPlanningChat(args), null)
+  await execution.launchAgentChat({ agentId: 'author', prompt: '记住这个项目的约定。' }).completion
+  assert.equal(execution.getPlanningChat(args).sessionId, 'named-agent-chat')
+  await assert.rejects(execution.planWork(args), /用户已停止/)
+  assert.equal(calls[1].sessionId, 'named-agent-chat')
+  assert.match(calls[1].instructions, /编写角色指令/)
+  const reopened = openTeam()
+  context.after(() => reopened.shutdown())
+  const persisted = reopened.load().agents.find(({ id }) => id === 'author').planningSessions
+  assert.deepEqual(Object.values(persisted), ['named-agent-chat'])
+  const recovered = createTeamExecution({ codex, team: reopened, work, workspace })
+  await recovered.launchAgentChat({ agentId: 'author', sessionId: recovered.getPlanningChat(args).sessionId, prompt: '补充项目约定。' }).completion
+  assert.equal(calls[2].sessionId, 'named-agent-chat')
+  assert.match(calls[2].instructions, /编写角色指令/)
+
+  const agent = reopened.load().agents.find(({ id }) => id === 'author')
+  reopened.save({ kind: 'agent', record: { ...agent, environment: [{ name: 'POCKET_TEST_SETTING', value: 'updated' }] } })
+  const followUp = { agentId: 'author', sessionId: recovered.getPlanningChat(args).sessionId, prompt: '继续追问。' }
+  busy = true
+  const unavailable = await recovered.launchAgentChat(followUp).completion
+  assert.equal(unavailable.status, 'failed')
+  assert.equal(calls[3].forkEnvironment, true)
+  busy = false
+  await recovered.launchAgentChat(followUp).completion
+  assert.equal(calls[4].forkEnvironment, true)
+  assert.equal(recovered.getPlanningChat(args).sessionId, 'named-agent-chat-fork')
+  await assert.rejects(recovered.planWork(args), /用户已停止/)
+  assert.equal(calls[5].sessionId, 'named-agent-chat-fork')
+  assert.equal(calls[5].forkEnvironment, false)
 })
 
 test('delegated work uses scoped worker identities and releases dependencies only after verification', async (context) => {

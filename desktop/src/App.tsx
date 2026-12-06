@@ -8,7 +8,7 @@ import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes,
 import { basename, pocket } from './desktop'
 import type { AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
 import type { TaskComposerSeed } from './TaskComposer'
-import type { TaskPlannerSeed } from './TaskPlanner'
+import type { PlanningChat, TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
 import Sessions from './Sessions'
 import { ChatWorkLinks } from './ChatWorkLinks'
@@ -129,6 +129,9 @@ export default function App() {
   const [systemLight, setSystemLight] = useState(() => matchMedia('(prefers-color-scheme: light)').matches)
   const [sidebarHidden, setSidebarHidden] = useState<boolean>()
   const editor = useEditorWorkspace<WorkspaceTab>(starterChat)
+  const agentChatEditor = useRef(editor)
+  const agentChatRequest = useRef(0)
+  useLayoutEffect(() => { agentChatEditor.current = editor }, [editor])
   const [catalogTarget, setCatalogTarget] = useState<HTMLElement | null>(null)
   const workflowSidebar = useResizableSidebar({ initial: 218, label: '调整工作流侧栏宽度', storageKey: 'pocket.workflow.sidebarWidth' })
   const chatSidebar = useResizableSidebar({ initial: 228, label: '调整会话侧栏宽度', storageKey: 'pocket.chat.sidebarWidth' })
@@ -665,6 +668,7 @@ export default function App() {
   })() : []
 
   function navigate(next: View) {
+    agentChatRequest.current++
     if (next === 'automations') { setWakeWorkId(undefined); setAutomationRun(undefined) }
     if (next === 'tasks' && view === 'tasks') setWorkLocation((current) => ({ view: 'all', format: current.format }))
     if (next === 'knowledge') { openKnowledge(); return }
@@ -723,10 +727,12 @@ export default function App() {
       || (!options.parentId && (!options.agentId || options.source) && matchDirectory
         && chatProject(team.projects, workspaceId, matchHost, matchDirectory)) || undefined
     const scopedHost = options.hostId || project?.hostId
+    const planningDirectory = project?.hostId === scopedHost ? project?.directory
+      : project?.environments?.find((entry) => entry.hostId === scopedHost)?.directory
     setTaskPlanner({
       ...options, workspaceId, projectId: project?.id, preferredHostId: current,
       hostId: scopedHost === demoHost.id ? undefined : scopedHost,
-      directory: options.directory || project?.directory,
+      directory: options.directory || planningDirectory,
     })
   }
 
@@ -758,6 +764,7 @@ export default function App() {
   }
 
   function selectWorkspace(id: string) {
+    agentChatRequest.current++
     setScopeId(id)
     setSelectedTask(undefined)
     setWorkLocation(defaultWorkLocation)
@@ -875,20 +882,52 @@ export default function App() {
     closeModal()
   }
 
-  function openAgentChat(agent: TeamAgent) {
-    const group = editor.groups.find((entry) => entry.tabs.some((tab) => tab.kind === 'chat' && tab.agentId === agent.id))
-    const existing = group?.tabs.find((tab) => tab.kind === 'chat' && tab.agentId === agent.id)
-    if (existing && group) editor.activateTab(group.id, existing.id)
-    else {
-      const prior = agent.chat || team?.runs.find((run) => run.chat && run.agentId === agent.id && !run.workId &&
-        !run.squadId && run.hostId === agent.hostId && run.sessionId)
-      const project = team?.projects.find((entry) => entry.id === agent.projectId)
-      const directory = agent.directory || project?.directory || workspace?.hosts.find((entry) => entry.id === agent.hostId)?.cwd || ''
-      const tab = newChat(prior?.sessionId ? { id: prior.sessionId, title: agent.name, directory: prior.directory || directory } : undefined, agent.hostId)
-      editor.openTab({ ...tab, id: 'agent:' + agent.id, title: agent.name, directory: tab.directory || directory, agentId: agent.id })
+  function openAgentSession(agent: TeamAgent, { sessionId, hostId: profileId, directory }: Omit<PlanningChat, 'sessionId'> & { sessionId?: string }) {
+    if (sessionId && profileId !== agent.hostId) {
+      openThread(sessionId, profileId, directory)
+      return
     }
-    setHostId(agent.hostId)
+    if (!workspace?.hosts.some((profile) => profile.id === profileId)) {
+      notify('此会话的执行环境已移除。')
+      return
+    }
+    const { activeGroup, groups, activateTab, updateTab, openTab } = agentChatEditor.current
+    const matches = (tab: WorkspaceTab): tab is ChatTab => tab.kind === 'chat' &&
+      (sessionId ? tab.threadId === sessionId && (tab.hostId || hostId) === profileId
+        : !tab.threadId && tab.agentId === agent.id && tab.hostId === profileId)
+    const group = activeGroup?.tabs.some(matches) ? activeGroup : groups.find((entry) => entry.tabs.some(matches))
+    const existing = group?.tabs.find(matches)
+    if (existing && group) {
+      updateTab(existing.id, { hostId: profileId, agentId: agent.id, directory: directory || existing.directory }, group.id)
+      activateTab(group.id, existing.id)
+    } else {
+      const tab = newChat(sessionId ? { id: sessionId, title: agent.name, directory } : undefined, profileId)
+      openTab({ ...tab, title: agent.name, directory, agentId: agent.id })
+    }
+    setHostId(profileId)
     setView('sessions')
+  }
+
+  function agentPlanningScope(agent: TeamAgent) {
+    const project = team?.projects.find((entry) => entry.id === agent.projectId)
+    return { agentId: agent.id, projectId: project?.id, hostId: project?.hostId === agent.hostId ? undefined : agent.hostId }
+  }
+
+  async function openAgentChat(agent: TeamAgent) {
+    const request = ++agentChatRequest.current
+    const planning = await pocket.getPlanningChat({
+      workspaceId: agent.workspaceId, ...agentPlanningScope(agent),
+    }).catch(() => null)
+    if (request !== agentChatRequest.current) return
+    if (planning) {
+      openAgentSession(agent, planning)
+      return
+    }
+    const prior = agent.chat?.hostId === agent.hostId ? agent.chat : team?.runs.find((run) => run.chat &&
+      run.agentId === agent.id && !run.workId && !run.squadId && run.hostId === agent.hostId && run.sessionId)
+    const project = team?.projects.find((entry) => entry.id === agent.projectId)
+    const directory = prior?.directory || agent.directory || project?.directory || workspace?.hosts.find((entry) => entry.id === agent.hostId)?.cwd || ''
+    openAgentSession(agent, { sessionId: prior?.sessionId, hostId: agent.hostId, directory })
   }
 
   function draftInChat(text: string, target?: { id?: string; hostId?: string; directory?: string; executionWorkId?: string }, image?: string) {
@@ -1183,7 +1222,7 @@ export default function App() {
                   ...seed, agentId: agent.id, hostId: agent.hostId, directory: seed.hostId === agent.hostId ? seed.directory : undefined,
                 })
               }}
-              onPlanWork={(agent) => openTaskPlanner({ agentId: agent.id, projectId: agent.projectId, hostId: agent.hostId, directory: agent.directory })}
+              onPlanWork={(agent) => openTaskPlanner(agentPlanningScope(agent))}
               onLaunchAgent={launchAgent} onOpenAgentChat={openAgentChat} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
           : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
         {view === 'knowledge' && <KnowledgeScreen target={knowledgeTarget} key={workspaceId} agents={team?.agents || []} onWork={openWork} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork} onProject={setKnowledgeProject}
@@ -1298,7 +1337,11 @@ export default function App() {
     </Suspense>}
     {taskPlanner && team && <Suspense fallback={null}>
       <TaskPlanner seed={taskPlanner} hosts={workspace.hosts} team={team} onReport={notify}
-        onClose={() => setTaskPlanner(undefined)} onOpenTask={openWork} onOpenThread={openThread}
+        onClose={() => setTaskPlanner(undefined)} onOpenTask={openWork}
+        onOpenPlanningChat={(agent, chat) => {
+          agentChatRequest.current++
+          openAgentSession(agent, chat)
+        }}
         onCreateAgent={(seed) => {
           plannerAfterSetup.current = seed
           setAgentSetup({ hostId: seed.hostId || seed.preferredHostId, projectId: seed.projectId })

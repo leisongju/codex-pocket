@@ -163,6 +163,7 @@
 }
 
 .task-planner-agent-label { display: inline-flex; align-items: center; gap: 6px; }
+.task-planner-chat { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
 
 .task-composer button > kbd { opacity: .75; font: inherit; font-size: var(--text-micro, .79rem); }
 .task-planner-result > .button small { margin-inline-start: auto; white-space: nowrap; }

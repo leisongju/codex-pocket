@@ -458,6 +458,7 @@ export interface WorkPlanResult {
   hostId: string
   directory: string
   sessionId?: string
+  reusedSession?: boolean
   items: WorkPlanItem[]
   sourceContext?: 'included' | 'different-host' | 'different-project' | 'empty' | 'unavailable'
 }
@@ -566,6 +567,7 @@ export interface PocketAPI {
   listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>
   launchAgent(args: { agentId: string; prompt: string; squadId?: string }): Promise<{ hostId: string; sessionId?: string; directory: string }>
   planWork(request: WorkPlanRequest): Promise<WorkPlanResult>
+  getPlanningChat(scope: Omit<WorkPlanRequest, 'prompt' | 'requestId' | 'dispatch'>): Promise<{ sessionId: string; hostId: string; directory: string } | null>
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft | ({ id: string; workspaceId: string } & Partial<WorkDraft>)): Promise<WorkItem>
   listSshBoard(args: { workspaceId: string }): Promise<SshBoardDispatch[]>

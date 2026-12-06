@@ -337,7 +337,8 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     if (current.chat && current.sessionId && current.agentId && !current.workId && !current.squadId) {
       const agent = data.agents.find((entry) => entry.id === current.agentId && entry.hostId === current.hostId)
       if (agent && current.environmentRevision === agent.environmentRevision && current.startedAt >= (agent.chat?.startedAt || 0)) {
-        agent.chat = { sessionId: current.sessionId, hostId: current.hostId, directory: current.directory, startedAt: current.startedAt }
+        agent.chat = { sessionId: current.sessionId, hostId: current.hostId, directory: current.directory,
+          startedAt: current.startedAt, scope: current.chatScope }
       }
     }
     data.runs = data.runs.filter((item, i) => i < 250 || item.status === 'running')

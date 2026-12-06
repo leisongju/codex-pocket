@@ -879,7 +879,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
         const known = await connection.request('thread/read', { threadId: run.sessionId, includeTurns: false }).catch((error) => {
           // A cold thread can still have a persisted rollout. Let resume read
           // that rollout before classifying the work session as missing.
-          if (options.replaceMissingWorkThread && /^thread not loaded: [\w:-]+$/i.test(error.message || '')) return;
+          if ((options.planning || options.resumeColdThread || options.replaceMissingWorkThread) &&
+              /^thread not loaded: [\w:-]+$/i.test(error.message || '')) return;
           throw error;
         });
         const archived = (value) => value?.archived === true || value?.path?.split(/[\\/]/).includes('archived_sessions');
@@ -912,7 +913,11 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
         // must never start a second turn, even for an ordinary board rerun.
         const missing = error.code === 'POCKET_THREAD_MISSING' ||
           /^(?:no rollout found\b|(?:thread|session)\b.{0,140}\bnot found\b)/i.test(error.message || '');
-        if (!options.replaceMissingWorkThread || !missing) throw error;
+        if (!missing) throw error;
+        if (!options.replaceMissingWorkThread) {
+          if (options.planning) error.code = 'POCKET_THREAD_MISSING';
+          throw error;
+        }
         const missingSession = run.sessionId;
         run.previousSessionId = missingSession;
         run.sessionId = null;
@@ -966,7 +971,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
-  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, workDelegation, replaceMissingWorkThread,
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, workDelegation, replaceMissingWorkThread, resumeColdThread,
     parentTurnId, rootTurnId, environment, forkEnvironment, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
@@ -989,7 +994,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     runs.set(id, run);
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
-      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, environment, forkEnvironment, replaceMissingWorkThread, parentTurnId: parent, rootTurnId: root }).catch((error) =>
+      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, environment, forkEnvironment,
+        replaceMissingWorkThread, resumeColdThread, parentTurnId: parent, rootTurnId: root }).catch((error) =>
         finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
           host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
     });

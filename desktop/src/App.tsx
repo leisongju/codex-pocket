@@ -1168,7 +1168,7 @@ export default function App() {
                   const source = trail[next]
                   if (source) editor.updateTab(tab.id, { source, title: artifactName(source), trailIndex: next }, groupId)
                 }
-                return <DocumentPane key={artifactKey(tab.source)} source={tab.source} gallery={tab.gallery} active={active && groupActive}
+                return <DocumentPane key={artifactKey(tab.source)} source={tab.source} gallery={tab.gallery} active={active && groupActive} visible={active}
                   onClose={() => editor.closeTab(tab.id, groupId)}
                   onCite={(source, citation) => pocket.citeArtifact({ source, citation })}
                   onBack={index > 0 ? () => navigateDocument(index - 1) : undefined}

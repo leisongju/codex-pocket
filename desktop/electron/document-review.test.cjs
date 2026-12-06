@@ -27,7 +27,7 @@ test('Markdown disclosure preserves tables and links in a collapsed section', as
     '',
     '</details>',
   ].join('\n'))
-  assert.match(html, /^<details><summary>调度器回填字段<\/summary>[\s\S]*<table>/)
+  assert.match(html, /^<details data-markdown-fold-open="false"><summary>调度器回填字段<\/summary>[\s\S]*<table>/)
   assert.match(html, /<tr><td>EPE<\/td><td>合成<\/td><\/tr>/)
   assert.match(html, /<a href="report.md">原报告<\/a>[\s\S]*<\/details>$/)
 })
@@ -48,7 +48,7 @@ test('nested Markdown disclosures honor the open attribute and preserve markup s
     '</details>',
     '</details>',
   ].join('\n'))
-  assert.match(html, /<details open=""><summary>外层<\/summary>\s*<details>\s*<summary>内层<\/summary>/)
+  assert.match(html, /<details open="" data-markdown-fold-open="true"><summary>外层<\/summary>\s*<details data-markdown-fold-open="false">\s*<summary>内层<\/summary>/)
   assert.match(html, /<code class="language-html">&lt;details&gt;示例&lt;\/details&gt;\s*<\/code>/)
   assert.match(html, /<\/details><\/details>$/)
 })

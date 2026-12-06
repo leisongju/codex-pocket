@@ -69,7 +69,7 @@ function groupDetails(children: RootContent[]): ElementContent[] {
             currentChildren().push({
               type: 'element',
               tagName: 'details',
-              properties: completed.open ? { open: true } : {},
+              properties: { ...(completed.open && { open: true }), 'data-markdown-fold-open': String(completed.open) },
               children: completed.children as ElementContent[],
               position: completed.opening.position && child.position
                 ? { start: completed.opening.position.start, end: child.position.end }

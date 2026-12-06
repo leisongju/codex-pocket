@@ -11,6 +11,8 @@ import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { comparableDocument, DocumentCompare } from './DocumentCompare'
 import { createDocumentFinder, htmlSearchBridge } from './documentFind'
 import { markdownAppearances, setMarkdownAppearance, useMarkdownAppearance } from './markdownAppearance'
+import { readMarkdownFolds, restoreMarkdownFolds, type MarkdownFoldState } from './markdownFoldState'
+import { captureMarkdownTablePositions, captureReadingPosition, restoreReadingPosition, type ReadingPosition } from './markdownReadingPosition'
 import './DocumentPane.css'
 
 function htmlPreview(input: string, interactive: boolean, positionKey: string) {
@@ -44,61 +46,20 @@ interface DocProps {
   onForward?: () => void
   standalone?: boolean
   active?: boolean
+  visible?: boolean
   gallery?: readonly ArtifactSource[]
   comparisonFiles?: () => Promise<ArtifactSource[]>
   onCite?: (source: ArtifactSource, citation: ArtifactCitation) => void | Promise<void>
   onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
 }
 
-type ReadingPosition = {
-  x: number
-  y: number
-  block?: { text: string; occurrence: number; offset: number }
-}
+type DocumentPosition = ReadingPosition & { folds?: MarkdownFoldState }
 
-function readingBlocks(view: HTMLElement) {
-  return Array.from(view.querySelector('.artifact-markdown')?.children || [])
-}
-
-function readingBlockText(block: Element) {
-  return block.textContent?.trim().slice(0, 220)
-}
-
-function captureReadingPosition(view: HTMLElement): ReadingPosition {
-  const position: ReadingPosition = { x: view.scrollLeft, y: view.scrollTop }
-  if (!position.y) return position
-  const top = view.getBoundingClientRect().top
-  const blocks = readingBlocks(view)
-  let low = 0
-  let high = blocks.length
-  while (low < high) {
-    const middle = (low + high) >>> 1
-    if (blocks[middle].getBoundingClientRect().bottom < top + 4) low = middle + 1
-    else high = middle
-  }
-  const anchor = blocks[low]
-  const text = anchor && readingBlockText(anchor)
-  if (text) position.block = {
-    text,
-    occurrence: blocks.slice(0, low).filter(element => readingBlockText(element) === text).length,
-    offset: anchor.getBoundingClientRect().top - top,
-  }
-  return position
-}
-
-function restoreReadingPosition(view: HTMLElement, position: ReadingPosition) {
-  const anchor = position.block
-  const block = anchor ? readingBlocks(view).filter(element => readingBlockText(element) === anchor.text)[anchor.occurrence] : undefined
-  const top = block && anchor
-    ? view.scrollTop + block.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.offset
-    : position.y
-  view.scrollTo({ left: position.x, top })
-}
-
-export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward, standalone, active, gallery, comparisonFiles, onCite }: DocProps) {
+export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward, standalone, active, visible = true, gallery, comparisonFiles, onCite }: DocProps) {
   const [preview, setPreview] = useState<ArtifactPreview>()
   const previewRef = useRef<ArtifactPreview | undefined>(undefined)
-  const pendingPosition = useRef<ReadingPosition | undefined>(undefined)
+  const pendingPosition = useRef<DocumentPosition | undefined>(undefined)
+  const markdownView = useRef<Pick<DocumentPosition, 'folds' | 'tables'>>({})
   const refreshEpoch = useRef(0)
   const manualRefresh = useRef(false)
   const appearance = useMarkdownAppearance()
@@ -158,25 +119,31 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     } catch (error) { setExternalError(errorText(error)) }
   }
 
-  function readPosition() {
-    try { return JSON.parse(localStorage.getItem(positionKey) || '{"x":0,"y":0}') as { x: number; y: number } }
-    catch { return { x: 0, y: 0 } }
-  }
-
   const positionWriter = useMemo(() => {
-    let pending: { x: number; y: number } | undefined
+    let position: DocumentPosition | undefined
+    let measure: (() => DocumentPosition | undefined) | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
+    function read(): DocumentPosition {
+      position = measure?.() ?? position
+      measure = undefined
+      if (position) return position
+      try {
+        const saved = JSON.parse(localStorage.getItem(positionKey) || 'null') as DocumentPosition | null
+        if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) return saved
+      } catch { /* An invalid saved position falls back to the start of the document. */ }
+      return { x: 0, y: 0 }
+    }
     function flush() {
+      if (timer === undefined) return
       clearTimeout(timer)
       timer = undefined
-      if (!pending) return
-      try { localStorage.setItem(positionKey, JSON.stringify(pending)) }
+      try { localStorage.setItem(positionKey, JSON.stringify(read())) }
       catch { /* A full store must not prevent reading. */ }
-      pending = undefined
     }
-    return { flush, record(x: number, y: number) {
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return
-      pending = { x, y }
+    return { read, flush, record(next: DocumentPosition, capture?: () => DocumentPosition | undefined) {
+      if (!Number.isFinite(next.x) || !Number.isFinite(next.y)) return
+      position = next
+      measure = capture
       if (timer === undefined) timer = setTimeout(flush, 160)
     } }
   }, [positionKey])
@@ -191,22 +158,63 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     }
   }, [positionWriter])
 
+  function markdownSnapshot(view: HTMLElement): DocumentPosition {
+    const position = captureReadingPosition(view)
+    const folds = readMarkdownFolds(view)
+    markdownView.current = { folds, tables: position.tables }
+    return { ...position, folds }
+  }
+
+  function rememberMarkdownViewport(view: HTMLElement) {
+    // Preserve the coordinates immediately, and measure the content anchor once scrolling settles.
+    positionWriter.record({ x: view.scrollLeft, y: view.scrollTop, ...markdownView.current }, () =>
+      view.clientHeight && view.querySelector(':scope > .artifact-markdown') ? markdownSnapshot(view) : undefined)
+  }
+
+  const noteFoldToggle = useEffectEvent((event: Event) => {
+    const view = body.current
+    const fold = event.target
+    if (!view || !(fold instanceof HTMLDetailsElement) || !fold.closest('.artifact-markdown')) return
+    const folds = readMarkdownFolds(view)
+    markdownView.current.folds = folds
+    if (view.clientHeight) rememberMarkdownViewport(view)
+    else positionWriter.record({ ...positionWriter.read(), folds })
+  })
+
+  useLayoutEffect(() => {
+    if (source.kind !== 'markdown') return
+    const view = body.current
+    const listener = (event: Event) => noteFoldToggle(event)
+    view?.addEventListener('toggle', listener, true)
+    return () => view?.removeEventListener('toggle', listener, true)
+  }, [source.kind])
+
+  function saveMarkdownViewport() {
+    if (source.kind === 'markdown' && !raw && !comparing && body.current?.clientHeight) {
+      positionWriter.record(markdownSnapshot(body.current))
+    }
+  }
+
   function updatePreview(file: ArtifactPreview) {
     const previous = previewRef.current
     previewRef.current = file
     // Leave the rendered DOM and text selection intact when the file contents are unchanged.
     if (source.kind === 'markdown' && previous && previous.text === file.text && previous.truncated === file.truncated) return
-    if (source.kind === 'markdown' && previous && body.current && !comparing) {
-      pendingPosition.current = captureReadingPosition(body.current)
+    if (source.kind === 'markdown' && previous && body.current?.clientHeight && !raw && !comparing) {
+      pendingPosition.current = markdownSnapshot(body.current)
     }
     setPreview(file)
   }
 
   useLayoutEffect(() => {
-    if (!preview || !body.current || source.kind === 'html' || comparing) return
-    restoreReadingPosition(body.current, pendingPosition.current ?? readPosition())
+    const view = body.current
+    if (!preview || !visible || !view?.clientHeight || source.kind === 'html' || comparing || source.kind === 'markdown' && raw) return
+    const position = pendingPosition.current ?? positionWriter.read()
+    if (source.kind === 'markdown') restoreMarkdownFolds(view, position.folds)
+    restoreReadingPosition(view, position)
     pendingPosition.current = undefined
-  }, [preview, source.kind, positionKey, comparing, appearance])
+    if (source.kind === 'markdown') positionWriter.record(markdownSnapshot(view))
+  }, [preview, source.kind, positionWriter, comparing, appearance, raw, visible])
 
   useEffect(() => {
     let alive = true
@@ -371,10 +379,10 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       if (event.data.ready === true) {
         frameReady.current = true
         positionWriter.flush()
-        current.postMessage({ report: positionKey, restore: readPosition() }, '*')
+        current.postMessage({ report: positionKey, restore: positionWriter.read() }, '*')
         postToReport()
       }
-      if (event.data.position) positionWriter.record(event.data.position.x, event.data.position.y)
+      if (event.data.position) positionWriter.record({ x: event.data.position.x, y: event.data.position.y })
       if (event.data.showSearch === true) openFind()
       const found = event.data.match
       if (found?.serial === findSerial.current && Number.isSafeInteger(found.count) &&
@@ -625,18 +633,19 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
           title="复制位置引用" onMouseDown={event => event.preventDefault()} onClick={() => void quoteLocation(true)}><Copy size={15} /></button>
       </>}
       {comparableDocument(source) && preview?.text != null && <button type="button" className="button secondary compact"
-        aria-pressed={comparing} onClick={() => { positionWriter.flush(); setComparing(!comparing) }}><Columns2 size={14} />版本对比</button>}
+        aria-pressed={comparing} onClick={() => { saveMarkdownViewport(); positionWriter.flush(); setComparing(!comparing) }}><Columns2 size={14} />版本对比</button>}
       {source.kind === 'markdown' && <label className="artifact-appearance" title="Markdown 阅读样式">
         <Palette size={14} aria-hidden="true" />
         <select value={appearance} aria-label="Markdown 阅读样式" onChange={event => {
-          if (!comparing && body.current) pendingPosition.current = captureReadingPosition(body.current)
+          if (!comparing && !raw && body.current?.clientHeight) pendingPosition.current = markdownSnapshot(body.current)
           setMarkdownAppearance(event.target.value)
         }}>
           {Object.entries(markdownAppearances).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>}
       {!comparing && <>
-      {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button" onClick={() => setRaw(!raw)}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
+      {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button"
+        onClick={() => { saveMarkdownViewport(); setRaw(!raw) }}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
       {(raw || (source.kind === 'text' && !isTable)) && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
       {source.kind === 'html' && <button className="button secondary compact" type="button" aria-pressed={interactive} onClick={() => setInteractive(!interactive)}>{interactive ? '返回静态预览' : '启用交互预览'}</button>}
       </>}
@@ -680,9 +689,19 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
             setActiveHeading(index)
           }}>{title}</button>)}
       </nav>}
-    <div className="artifact-body" ref={body} onScroll={(event) => {
-      if (event.currentTarget.hasAttribute('data-reading-resize')) return
-      if (source.kind !== 'html' && !comparing) positionWriter.record(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)
+    <div className="artifact-body" ref={body} onScrollCapture={(event) => {
+      const view = event.currentTarget
+      const scroller = event.target
+      if (source.kind === 'markdown' && !raw && !comparing && view.clientHeight &&
+        scroller instanceof HTMLElement && scroller.classList.contains('session-table-scroll')) {
+        markdownView.current.tables = captureMarkdownTablePositions(view)
+        rememberMarkdownViewport(view)
+      }
+    }} onScroll={(event) => {
+      const view = event.currentTarget
+      if (!view.clientHeight || view.hasAttribute('data-reading-resize')) return
+      if (!comparing && source.kind === 'markdown' && !raw && view.querySelector(':scope > .artifact-markdown')) rememberMarkdownViewport(view)
+      else if (!comparing && source.kind !== 'markdown' && source.kind !== 'html') positionWriter.record({ x: view.scrollLeft, y: view.scrollTop })
       if (outlineOpen && outline.length > 0) {
         const heading = findHeading()
         const index = heading ? outline.indexOf(heading) : -1

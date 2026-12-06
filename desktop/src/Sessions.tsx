@@ -11,6 +11,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import { markDocumentChanges } from './documentDiff'
+import { rehypeMarkdownDetails } from './markdownDetails'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
@@ -612,7 +613,7 @@ export function Markdown({ text, openFile, onFileContextMenu, imageSource, image
 
   const review = useMemo(() => changedLines?.length ? () => markDocumentChanges(changedLines) : undefined, [changedLines])
   return useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
-    rehypePlugins={[...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
+    rehypePlugins={[rehypeMarkdownDetails, ...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
     urlTransform={(url, key) => key === 'href' && resolveKnowledgeHref(url) ? url
       : key === 'src' && isInlineImageData(url) ? url
       : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}

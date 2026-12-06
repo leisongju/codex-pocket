@@ -88,6 +88,20 @@
   color: var(--session-muted);
   font-style: italic;
 }
+.session-message-body details {
+  margin-block: .8em;
+  border: 1px solid var(--session-border);
+  border-radius: 8px;
+}
+.session-message-body details > summary {
+  padding: .35em .7em;
+  color: var(--session-text);
+  font-weight: 580;
+  cursor: pointer;
+}
+.session-message-body details > summary::marker { color: var(--session-muted); }
+.session-message-body details[open] > summary { border-block-end: 1px solid var(--session-border); }
+.session-message-body details > :not(summary) { margin-inline: .7em; }
 .session-message-body .katex-display { overflow: auto hidden; padding: .15em 0; }
 
 .session-table-scroll { max-width: 100%; margin: .8em 0; overflow-x: auto; }

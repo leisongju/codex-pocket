@@ -405,7 +405,7 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       clearTimeout(timer)
       timer = setTimeout(() => update(false), 120)
     })
-    if (query) watcher.observe(body.current, { childList: true, subtree: true, characterData: true })
+    if (query) watcher.observe(body.current, { childList: true, subtree: true, characterData: true, attributeFilter: ['open'] })
     return () => {
       clearTimeout(timer)
       watcher.disconnect()
@@ -443,12 +443,13 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       ? Array.from(body.current?.querySelectorAll<HTMLElement>('.artifact-markdown :is(h1,h2,h3,h4,h5,h6)') || [])
       : []
     setOutline(headings.map(element => ({
-      element, title: element.innerText.trim(), level: Number(element.tagName.slice(1)),
+      element, title: element.textContent.trim(), level: Number(element.tagName.slice(1)),
     })).filter(item => item.title))
     const top = body.current?.getBoundingClientRect().top ?? 0
-    let index = 0
-    for (let next = 1; next < headings.length; next += 1) {
-      if (headings[next].getBoundingClientRect().top > top + 30) break
+    let index = -1
+    for (let next = 0; next < headings.length; next += 1) {
+      if (headings[next].closest('details:not([open])')) continue
+      if (index >= 0 && headings[next].getBoundingClientRect().top > top + 30) break
       index = next
     }
     setActiveHeading(index)
@@ -483,10 +484,11 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   }
 
   function findHeading(anchor?: Node | null) {
-    let match = outline[0]
+    let match: (typeof outline)[number] | undefined
     if (anchor && body.current?.contains(anchor)) {
       let previous: (typeof outline)[number] | undefined
       for (const item of outline) {
+        if (item.element.closest('details:not([open])')) continue
         if (item.element.contains(anchor)) return item
         if (!(item.element.compareDocumentPosition(anchor) & Node.DOCUMENT_POSITION_FOLLOWING)) break
         previous = item
@@ -495,7 +497,8 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     }
     const top = body.current?.getBoundingClientRect().top ?? 0
     for (const item of outline) {
-      if (item.element.getBoundingClientRect().top > top + 30) break
+      if (item.element.closest('details:not([open])')) continue
+      if (match && item.element.getBoundingClientRect().top > top + 30) break
       match = item
     }
     return match
@@ -670,6 +673,9 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
           style={{ paddingInlineStart: (level - 1) * 9 + 8 }} onClick={() => {
             const view = body.current
             if (!view) return
+            for (const fold of view.querySelectorAll<HTMLDetailsElement>('details:not([open])')) {
+              if (fold.contains(element)) fold.open = true
+            }
             view.scrollBy({ top: element.getBoundingClientRect().top - view.getBoundingClientRect().top - 12 })
             setActiveHeading(index)
           }}>{title}</button>)}

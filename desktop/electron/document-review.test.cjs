@@ -2,6 +2,79 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { readArtifactPdfLocation } = require('./artifact-pdf.cjs')
 const { compareDocumentLines, linesWithContext } = require('../src/documentDiff.ts')
+const { rehypeMarkdownDetails } = require('../src/markdownDetails.ts')
+
+async function renderMarkdown(text) {
+  const [{ createElement }, { renderToStaticMarkup }, { default: Markdown }, { default: remarkGfm }] = await Promise.all([
+    import('react'), import('react-dom/server'), import('react-markdown'), import('remark-gfm'),
+  ])
+  return renderToStaticMarkup(createElement(Markdown, {
+    remarkPlugins: [remarkGfm],
+    rehypePlugins: [rehypeMarkdownDetails],
+  }, text))
+}
+
+test('Markdown disclosure preserves tables and links in a collapsed section', async () => {
+  const html = await renderMarkdown([
+    '<details>',
+    '<summary>调度器回填字段</summary>',
+    '',
+    '| 指标 | 数据域 |',
+    '| --- | --- |',
+    '| EPE | 合成 |',
+    '',
+    '[原报告](report.md)',
+    '',
+    '</details>',
+  ].join('\n'))
+  assert.match(html, /^<details><summary>调度器回填字段<\/summary>[\s\S]*<table>/)
+  assert.match(html, /<tr><td>EPE<\/td><td>合成<\/td><\/tr>/)
+  assert.match(html, /<a href="report.md">原报告<\/a>[\s\S]*<\/details>$/)
+})
+
+test('nested Markdown disclosures honor the open attribute and preserve markup samples', async () => {
+  const html = await renderMarkdown([
+    '<details open>',
+    '<summary>外层</summary>',
+    '',
+    '<details>',
+    '',
+    '<summary>内层</summary>',
+    '',
+    '```html',
+    '<details>示例</details>',
+    '```',
+    '',
+    '</details>',
+    '</details>',
+  ].join('\n'))
+  assert.match(html, /<details open=""><summary>外层<\/summary>\s*<details>\s*<summary>内层<\/summary>/)
+  assert.match(html, /<code class="language-html">&lt;details&gt;示例&lt;\/details&gt;\s*<\/code>/)
+  assert.match(html, /<\/details><\/details>$/)
+})
+
+test('Markdown disclosures keep arbitrary HTML and malformed wrappers escaped', async () => {
+  const html = await renderMarkdown([
+    '<details>',
+    '<summary>标题 <script>文本</script></summary>',
+    '',
+    '<img src="remote.png" onerror="alert(1)">',
+    '',
+    '</details>',
+    '',
+    '<details ontoggle="alert(1)">',
+    '',
+    '</details>',
+    '',
+    '<details>',
+    '<summary>尚未闭合</summary>',
+  ].join('\n'))
+  assert.match(html, /<summary>标题 &lt;script&gt;文本&lt;\/script&gt;<\/summary>/)
+  assert.match(html, /&lt;img src=&quot;remote\.png&quot;/)
+  assert.match(html, /&lt;details ontoggle=/)
+  assert.match(html, /&lt;summary&gt;尚未闭合&lt;\/summary&gt;/)
+  assert.doesNotMatch(html, /<script|<img|<details\s+ontoggle/)
+})
 
 test('line comparisons align insertions, replacements and following lines', () => {
   const diff = compareDocumentLines('head\r\nold\r\ncontext', 'head\nnew\nadded\ncontext')

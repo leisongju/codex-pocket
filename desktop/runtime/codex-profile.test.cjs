@@ -40,6 +40,85 @@ test('unavailable SSH history falls back to a read-only native read and identifi
   assert.deepEqual(fallback.messages, []);
 });
 
+test('timed history items retain their clocks and use native whole-turn elapsed time', async (context) => {
+  const id = 'timed-history';
+  const events = [];
+  let notify;
+  const connection = {
+    mode: 'shared',
+    async request(method, params) {
+      if (method === 'thread/read') return { thread: { id, status: { type: 'active' } } };
+      if (method === 'thread/items/list') return { data: [
+        { turnId: 'active-turn', startedAtMs: 1300_000,
+          item: { type: 'plan', id: 'next-plan', text: 'Next plan' } },
+        { turnId: 'finished-turn', startedAtMs: 1200_000, completedAtMs: 1202_000,
+          item: { type: 'agentMessage', id: 'reply', text: 'Finished', phase: 'final_answer' } },
+        { turnId: 'finished-turn', startedAtMs: 1000_000, item: { type: 'userMessage', id: 'prompt', content: [] } },
+      ] };
+      assert.equal(method, 'thread/turns/list');
+      assert.equal(params.itemsView, 'notLoaded');
+      return { data: [
+        { id: 'active-turn', status: 'inProgress', startedAt: 1300 },
+        { id: 'finished-turn', status: 'completed', startedAt: 1000, completedAt: 1203, durationMs: 202_917 },
+      ] };
+    },
+    close() {},
+  };
+  const runtime = createCodexRuntime({ onEvent: (event) => events.push(event),
+    connect: async (_host, listener) => { notify = listener; return connection; } });
+  context.after(() => runtime.shutdown());
+  const snapshot = await runtime.readThread({ id });
+  const [, reply, plan] = snapshot.messages;
+  assert.equal(reply.completedAt, 1202_000);
+  assert.equal(reply.turnStartedAt, 1000_000);
+  assert.equal(reply.turnCompletedAt, 1203_000);
+  assert.equal(reply.turnDurationMs, 202_917);
+  assert.equal(snapshot.thread.activeTurnId, 'active-turn');
+  assert.equal(plan.turnStartedAt, 1300_000);
+  assert.equal(plan.turnCompletedAt, null);
+
+  notify({ method: 'turn/completed', params: { threadId: id,
+    turn: { id: 'active-turn', status: 'completed', completedAt: 1305, durationMs: 4985 } } }, connection);
+  assert.deepEqual(events.at(-1), { type: 'sessionChanged', method: 'turn/completed', sessionId: id, host: null,
+    turnId: 'active-turn', turnStartedAt: null, turnCompletedAt: 1305_000, turnDurationMs: 4985,
+    params: { status: 'completed' } });
+});
+
+test('native completion preserves the observed start and exposes duration even without a final item', async (context) => {
+  const id = 'timed-run';
+  let notify;
+  let acknowledge;
+  const acknowledged = new Promise((resolve) => { acknowledge = resolve; });
+  const turn = { id: 'timed-turn', status: 'inProgress', startedAt: 1000 };
+  const connection = {
+    mode: 'shared',
+    async request(method) {
+      if (method === 'thread/read' || method === 'thread/resume') return { thread: { id, status: { type: 'idle' } } };
+      assert.equal(method, 'turn/start');
+      return { turn };
+    },
+    close() {},
+  };
+  const runtime = createCodexRuntime({
+    connect: async (_host, listener) => { notify = listener; return connection; },
+    onEvent: (event) => { if (event.type === 'status' && event.status === 'running' && event.turnId) acknowledge(event); },
+  });
+  context.after(() => runtime.shutdown());
+  const run = runtime.startRun({ sessionId: id, prompt: 'Run fixture' });
+  assert.equal((await acknowledged).turnStartedAt, 1000_000);
+  assert.equal(runtime.activeRuns()[0].turnId, turn.id);
+  notify({ method: 'turn/completed', params: { threadId: id,
+    turn: { id: turn.id, status: 'interrupted', completedAt: 1003, durationMs: 2950,
+      items: [{ id: 'progress', type: 'agentMessage', phase: 'commentary', text: 'Running fixture' }] } } }, connection);
+  const result = await run.completion;
+  assert.equal(result.status, 'canceled');
+  assert.equal(result.itemId, 'progress');
+  assert.equal(result.phase, 'commentary');
+  assert.equal(result.turnStartedAt, 1000_000);
+  assert.equal(result.turnCompletedAt, 1003_000);
+  assert.equal(result.turnDurationMs, 2950);
+});
+
 test('native planning requests a read-only structured response and only named resumption updates instructions', async (context) => {
   const reads = [];
   let notify;
@@ -170,7 +249,7 @@ test('native profile uses rollout history on opening, then live units and settin
     row('event_msg', { type: 'task_started', turn_id: 'earlier', started_at: 1000 }),
     row('turn_context', { turn_id: 'earlier', model: 'stored-model', effort: 'medium' }),
     row('event_msg', { type: 'token_count', info: { last_token_usage: { total_tokens: 20 }, model_context_window: 250 } }),
-    row('event_msg', { type: 'task_complete', turn_id: 'earlier', started_at: 1000, completed_at: 1010 }),
+    row('event_msg', { type: 'task_complete', turn_id: 'earlier', started_at: 1000, completed_at: 1010, duration_ms: 9955 }),
   ].join('\n') + '\n');
 
   const id = 'session-test';
@@ -215,6 +294,7 @@ test('native profile uses rollout history on opening, then live units and settin
   assert.equal(opened.thread.tier, null);
   assert.equal(opened.messages[0].turnStartedAt, 1_000_000);
   assert.equal(opened.messages[0].turnCompletedAt, 1_010_000);
+  assert.equal(opened.messages[0].turnDurationMs, 9955);
   assert.equal(profileReads, 1);
   assert.deepEqual((await runtime.readThread({ id })).thread.contextUsage, opened.thread.contextUsage);
   assert.equal(profileReads, 1);

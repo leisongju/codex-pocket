@@ -104,9 +104,10 @@ function readRolloutProfile(data) {
         } else if (['task_complete', 'turn_completed', 'turn_aborted'].includes(payload.type)) {
           times.turnStartedAt ??= timestamp(payload.started_at);
           times.turnCompletedAt ??= timestamp(payload.completed_at) ?? timestamp(event.timestamp);
+          times.turnDurationMs ??= count(payload.duration_ms);
         }
       }
-      if (times.turnStartedAt != null || times.turnCompletedAt != null) result.turnTimes.set(payload.turn_id, times);
+      if (times.turnStartedAt != null || times.turnCompletedAt != null || times.turnDurationMs != null) result.turnTimes.set(payload.turn_id, times);
     }
   }
   return result;

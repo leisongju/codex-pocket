@@ -357,8 +357,6 @@
 }
 .session-earlier:hover { color: var(--session-accent); }
 .session-message-time { color: var(--session-muted); font-family: inherit; font-size: var(--text-micro, 11px); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.session-turn-separator { display: flex; align-items: center; gap: 7px; color: var(--session-subtle); font-size: var(--text-micro, 11px); }
-.session-turn-separator::before, .session-turn-separator::after { height: 1px; background: var(--session-divider); flex: 1; content: ''; }
 .session-inline-link { border: 0; padding: 0; background: transparent; text-align: left; color: var(--session-accent); }
 .session-inline-link:hover { text-decoration: underline; }
 .session-activity-item pre, .session-request pre, .session-file-body pre {
@@ -370,15 +368,36 @@
   overflow: auto;
 }
 .session-message-images { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 7px; }
-.session-activity { margin: -4px 0; color: var(--session-muted); font-size: var(--text-caption, 12px); }
-.session-activity summary { display: flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; min-height: 25px; padding: 0 5px; border-radius: var(--radius-control, 6px); cursor: pointer; list-style: none; }
-.session-activity summary:hover { color: var(--session-text); background: var(--session-hover); }
-.session-activity summary::-webkit-details-marker { display: none; }
-.session-activity[open] > summary svg:first-child { transform: rotate(90deg); }
-.session-activity summary strong { flex-shrink: 0; font-weight: 540; }
-.session-activity summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--session-subtle); }
-.session-activity summary .session-activity-failure-count { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; color: var(--session-red); }
-.session-activity-items { margin: 6px 0 0 10px; padding: 2px 0 2px 10px; border-left: 1px solid var(--session-border); display: grid; gap: 10px; }
+.session-turn-process { min-width: 0; margin: -4px 0; }
+.session-turn-process > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 26px;
+  margin-inline-start: -5px;
+  padding: 2px 5px;
+  border-radius: var(--radius-control, 6px);
+  color: var(--session-muted);
+  font-size: var(--text-caption, 12px);
+  font-variant-numeric: tabular-nums;
+  list-style: none;
+  cursor: pointer;
+}
+.session-turn-process > summary::-webkit-details-marker { display: none; }
+.session-turn-process > summary:hover { color: var(--session-text); background: var(--session-hover); }
+.session-turn-process[open] > summary .session-turn-chevron { transform: rotate(90deg); }
+.session-turn-failures { display: inline-flex; align-items: center; gap: 4px; color: var(--session-red); }
+.session-turn-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin: 6px 0 0 5px;
+  padding: 3px 0 3px 12px;
+  border-left: 1px solid var(--session-border);
+}
 .session-activity-item { min-width: 0; color: var(--session-muted); font-size: calc(12px * var(--font-scale, 1)); }
 .session-activity-item header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 24px; margin-bottom: 4px; }
 .session-activity-item header time { margin-left: auto; }

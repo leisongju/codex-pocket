@@ -91,7 +91,14 @@ export interface CodexThread extends CodexThreadSettings {
   archived?: boolean
 }
 
-export interface CodexMessage {
+interface CodexTurnTiming {
+  turnId?: string | null
+  turnStartedAt?: number | null
+  turnCompletedAt?: number | null
+  turnDurationMs?: number | null
+}
+
+export interface CodexMessage extends CodexTurnTiming {
   id: string
   role: 'user' | 'assistant' | 'activity'
   text: string
@@ -121,7 +128,7 @@ export interface CodexGoal {
   timeUsedSeconds?: number
 }
 
-export interface CodexEvent {
+export interface CodexEvent extends CodexTurnTiming {
   runId?: string | null
   type: 'thread' | 'activity' | 'message' | 'userMessage' | 'status' | 'request' | 'requestResolved' | 'sessionChanged' | 'workDelegated' | 'resourceProposed'
   host?: string | null
@@ -149,12 +156,13 @@ export interface CodexEvent {
   dispatch?: boolean
 }
 
-export interface ActiveCodexRun {
+export interface ActiveCodexRun extends CodexTurnTiming {
   id: string
   runId: string
   sessionId?: string | null
   host?: string | null
   cwd?: string
+  startedAt?: string
   status: 'running'
 }
 

@@ -129,7 +129,7 @@ function deferDistantTranscriptRows(views: readonly HTMLElement[]) {
     if (!view.classList.contains('session-transcript')) continue
     const viewport = view.getBoundingClientRect()
     if (!viewport.height || view.scrollHeight < viewport.height * 4) continue
-    const rows = view.querySelectorAll<HTMLElement>(':scope > .session-transcript-inner > :is(.session-message, .session-activity)')
+    const rows = view.querySelectorAll<HTMLElement>(':scope > .session-transcript-inner > [data-session-row]')
     for (const row of rows) {
       const rect = row.getBoundingClientRect()
       if (rect.height && (rect.bottom < viewport.top - viewport.height || rect.top > viewport.bottom + viewport.height)) {

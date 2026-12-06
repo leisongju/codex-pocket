@@ -8,7 +8,7 @@ const {
   CodexConnection, commandFor, normalizeHost, versionFor, runCodexCommand,
   readRemoteFile, remoteFileInfo, streamRemoteFile,
 } = require('./codex-transport.cjs');
-const { describeThread, describeItem, describeTurnTimes, normalizeInputs } = require('./codex-presentation.cjs');
+const { describeThread, describeItem, describeTurnTimes, mergeTurnTimes, normalizeInputs } = require('./codex-presentation.cjs');
 const { lookupRolloutProfile, normalizeContextUsage, normalizeThreadSettings, settingsPatch } =
   require('./codex-thread-profile.cjs');
 const { queueRecovery } = require('./codex-queue-recovery.cjs');
@@ -191,6 +191,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       pendingRequests.delete(id);
       emit(run, { type: 'requestResolved', id });
     }
+    const itemId = run.finalItemId || run.lastItemId || null;
+    const phase = run.messagePhases.get(itemId);
     const result = {
       id: run.id,
       runId: run.id,
@@ -203,7 +205,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       ...(typeof error?.code === 'string' && error.code.startsWith('POCKET_') ? { code: error.code } : {}),
       ...(run.usage ? { usage: run.usage } : {}),
       output: run.finalOutput || run.lastOutput || '',
-      itemId: run.finalItemId || run.lastItemId || null,
+      itemId,
+      ...(phase ? { phase } : {}),
       turnId: run.turnId,
       ...run.turnTimes,
       startedAt: run.startedAt,
@@ -395,6 +398,11 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       publish({ type: 'sessionChanged', method, runId: run?.id ?? null, sessionId: threadId, host, params }, run);
       return;
     }
+    if (!run && threadId && params.turn?.id && (method === 'turn/started' || method === 'turn/completed')) {
+      publish({ type: 'sessionChanged', method, sessionId: threadId, host, turnId: params.turn.id,
+        params: { status: params.turn.status }, ...describeTurnTimes(params.turn) });
+      return;
+    }
     if (!run && threadId && (method === 'item/started' || method === 'item/completed') &&
         ['subAgentActivity', 'collabAgentToolCall'].includes(params.item?.type)) {
       const item = describeItem(params.item, params);
@@ -410,7 +418,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       case 'turn/started':
         run.turnId ||= turnId;
         run.rootTurnId = params.turn?.rootTurnId || turnId;
-        run.turnTimes = describeTurnTimes(params.turn);
+        run.turnTimes = mergeTurnTimes(describeTurnTimes(params.turn), run.turnTimes);
         break;
       case 'item/agentMessage/delta': {
         const old = run.messages.get(params.itemId) || '';
@@ -422,7 +430,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         if (text === before) break;
         run.lastOutput = text;
         run.lastItemId = params.itemId;
-        emit(run, { type: 'message', itemId: params.itemId, text, delta: text.slice(before.length), final: false, turnId, ...run.turnTimes });
+        emit(run, { type: 'message', itemId: params.itemId, text, delta: text.slice(before.length), final: false,
+          phase: run.messagePhases.get(params.itemId), turnId, ...run.turnTimes });
         break;
       }
       case 'item/started':
@@ -431,6 +440,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         if (!item) break;
         const final = method === 'item/completed';
         if (item.role === 'assistant') {
+          if (item.phase) run.messagePhases.set(item.id, item.phase);
           const raw = params.item.text || run.messages.get(item.id) || '';
           const text = visibleDelegationText(raw, run.delegation?.nonce);
           if (final && (!item.phase || item.phase === 'final_answer' || item.phase === 'finalAnswer')) run.delegationOutput = raw;
@@ -442,7 +452,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
               run.finalItemId = item.id;
             }
           }
-          if (text || raw === '') emit(run, { type: 'message', itemId: item.id, text, delta: '', final, phase: item.phase, turnId: item.turnId,
+          if (text || raw === '') emit(run, { type: 'message', itemId: item.id, text, delta: '', final,
+            phase: run.messagePhases.get(item.id), turnId: item.turnId,
             startedAt: item.startedAt, completedAt: item.completedAt, ...run.turnTimes });
         } else if (item.role === 'user') {
           emit(run, { type: 'userMessage', item, turnId });
@@ -452,9 +463,10 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         break;
       }
       case 'turn/completed': {
-        run.turnTimes = describeTurnTimes(params.turn);
+        run.turnTimes = mergeTurnTimes(describeTurnTimes(params.turn), run.turnTimes);
         for (const raw of params.turn?.items ?? []) {
           if (raw.type !== 'agentMessage' || !raw.text) continue;
+          if (raw.phase) run.messagePhases.set(raw.id, raw.phase);
           const final = raw.phase === 'final_answer' || raw.phase === 'finalAnswer';
           if (!raw.phase || final) run.delegationOutput = raw.text;
           const text = visibleDelegationText(raw.text, run.delegation?.nonce);
@@ -596,18 +608,24 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     };
   }
 
-  async function addTurnTimes(connection, threadId, messages) {
-    const needsTurnTime = messages.some((item) => item.turnId && (
-      item.role === 'user' && !item.startedAt && !item.completedAt ||
-      item.role === 'assistant' && !item.completedAt && !item.startedAt
-    ));
-    if (!needsTurnTime) return messages;
+  async function addTurnTimes(connection, thread, messages) {
+    const profile = threadProfile(connection, thread.id);
+    const findActiveTurn = (thread.status?.type || thread.status) === 'active' && !profile.activeTurnId;
+    const needsTurnTime = messages.some((item) => item.turnId && item.turnDurationMs == null &&
+      (item.turnStartedAt == null || item.turnCompletedAt == null));
+    if (!needsTurnTime && !findActiveTurn) return messages;
     try {
       const { data } = await connection.request('thread/turns/list', {
-        threadId, limit: 100, sortDirection: 'desc', itemsView: 'notLoaded',
+        threadId: thread.id, limit: needsTurnTime ? 100 : 1, sortDirection: 'desc', itemsView: 'notLoaded',
       });
+      if (findActiveTurn && !profile.activeTurnId) {
+        profile.activeTurnId = data.find((turn) => turn.status === 'inProgress')?.id ?? null;
+      }
       const timing = new Map(data.map((turn) => [turn.id, describeTurnTimes(turn)]));
-      return messages.map((item) => ({ ...item, ...timing.get(item.turnId) }));
+      return messages.map((item) => {
+        const times = timing.get(item.turnId);
+        return times ? { ...item, ...mergeTurnTimes(times, item) } : item;
+      });
     } catch {
       return messages;
     }
@@ -619,8 +637,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return messages.map((item) => {
       const times = timing.get(item.turnId);
       if (!times) return item;
-      return { ...item, turnStartedAt: item.turnStartedAt ?? times.turnStartedAt,
-        turnCompletedAt: item.turnCompletedAt ?? times.turnCompletedAt };
+      return { ...item, ...mergeTurnTimes(item, times) };
     });
   }
 
@@ -641,12 +658,12 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         ]);
         const { data, nextCursor } = verifyPage(result, 'thread/items/list');
         const messages = [...data].reverse().map((entry) => describeItem(entry.item, entry)).filter(Boolean);
-        const [threadSnapshot, timed] = await Promise.all([
-          describeLoadedHistory(thread, host, connection, cursor),
-          addTurnTimes(connection, threadId, messages),
+        const [timed] = await Promise.all([
+          addTurnTimes(connection, thread, fillRolloutTimes(connection, threadId, messages)),
+          loadHistoryProfile(thread, host, connection, cursor),
         ]);
         return {
-          thread: threadSnapshot,
+          thread: describeConnectionThread(thread, host, connection),
           messages: fillRolloutTimes(connection, threadId, timed),
           nextCursor: nextCursor ?? null,
         };
@@ -664,7 +681,11 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       // A new live thread can exist before Codex writes its first history item.
       if (thread.preview || thread.createdAt !== thread.updatedAt || thread.status?.type !== 'idle') throw error;
     }
-    const messages = (thread.turns ?? []).flatMap((turn) => {
+    const turns = thread.turns ?? [];
+    if ((thread.status?.type || thread.status) === 'active') {
+      threadProfile(connection, threadId).activeTurnId ??= turns.find((turn) => turn.status === 'inProgress')?.id ?? null;
+    }
+    const messages = turns.flatMap((turn) => {
       const timing = { turnId: turn.id, ...describeTurnTimes(turn) };
       const items = (turn.items ?? []).map((item) => describeItem(item, timing)).filter(Boolean);
       if (turn.status === 'failed' && typeof turn.error?.message === 'string') {
@@ -675,15 +696,15 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const offset = Number(String(cursor ?? '').replace(/^legacy:/, '')) || 0;
     const end = Math.max(0, messages.length - offset);
     const start = Math.max(0, end - size);
-    const threadSnapshot = await describeLoadedHistory(thread, host, connection, cursor);
+    await loadHistoryProfile(thread, host, connection, cursor);
     return {
-      thread: threadSnapshot,
+      thread: describeConnectionThread(thread, host, connection),
       messages: fillRolloutTimes(connection, threadId, messages.slice(start, end)),
       nextCursor: start > 0 ? 'legacy:' + (offset + size) : null,
     };
   }
 
-  async function describeLoadedHistory(thread, host, connection, cursor) {
+  async function loadHistoryProfile(thread, host, connection, cursor) {
     if (!cursor && thread.path) {
       const profile = threadProfile(connection, thread.id);
       const signature = thread.path + ':' + thread.updatedAt + ':' + (thread.status?.type || thread.status);
@@ -704,7 +725,6 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       }
       if (profile.historyRead) await profile.historyRead;
     }
-    return describeConnectionThread(thread, host, connection);
   }
 
   async function listModels({ host: rawHost } = {}) {
@@ -826,7 +846,10 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     run.starting = false;
     run.turnId = turn.id;
     run.rootTurnId = turn.rootTurnId || run.rootTurnId || turn.id;
-    if (runs.has(run.id)) emit(run, { type: 'status', status: 'running', turnId: turn.id, cwd: run.cwd });
+    if (runs.has(run.id)) {
+      run.turnTimes = mergeTurnTimes(run.turnTimes, describeTurnTimes(turn));
+      emit(run, { type: 'status', status: 'running', turnId: turn.id, cwd: run.cwd, ...run.turnTimes });
+    }
     if (runs.has(run.id) && run.cancelRequested) await interrupt(run);
     else if (newThread && !thread.name) {
       void titles.generate({ connection, host: run.host, sessionId: thread.id, cwd: run.cwd,
@@ -854,7 +877,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const run = {
       id, host, cwd: directory, sessionId: existingId, onEvent: handler, resolve, completion,
       delegation: createDelegation(workDelegation, prompt),
-      startedAt: new Date().toISOString(), turnId: null, starting: false, cancelRequested: false, messages: new Map(),
+      startedAt: new Date().toISOString(), turnId: null, starting: false, cancelRequested: false,
+      messages: new Map(), messagePhases: new Map(),
     };
     runs.set(id, run);
     queueMicrotask(() => {
@@ -890,7 +914,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
   function activeRuns() {
     return [...runs.values()].map((run) => ({
       id: run.id, runId: run.id, sessionId: run.sessionId, host: run.host,
-      cwd: run.cwd, startedAt: run.startedAt, status: 'running',
+      cwd: run.cwd, startedAt: run.startedAt, status: 'running', turnId: run.turnId, ...run.turnTimes,
     }));
   }
 

@@ -27,6 +27,7 @@ import { useResizableSidebar } from './ResizableSidebar'
 import { artifactDirectory, artifactKind, isInlineArtifactReference, isInlineImageData, localReferencePath } from './artifactPaths'
 import { useSessionArtifacts } from './sessionArtifacts'
 import { InlineArtifactImage, LinkedImageContext } from './InlineArtifactImage'
+import { buildTurnTimeline, type TurnTiming } from './turnTimeline'
 import 'katex/dist/katex.min.css'
 import './Sessions.css'
 import './InboxRows.css'
@@ -40,16 +41,18 @@ type Thread = {
   archived?: boolean
 } & ModelSettings & Pick<CodexThread, 'titleState' | 'preview' | 'agentNickname' | 'agentRole' | 'parentThreadId'>
 type Image = { source: string; kind: string }
-type MessageTime = { turnId?: string | null; startedAt?: number | null; completedAt?: number | null; turnStartedAt?: number | null; turnCompletedAt?: number | null }
+type MessageTime = { turnId?: string | null; startedAt?: number | null; completedAt?: number | null; turnStartedAt?: number | null; turnCompletedAt?: number | null; turnDurationMs?: number | null }
 type Message = MessageTime & {
   id: string; role: string; text: string; kind?: string; images?: Image[]; phase?: string; detail?: string; clientId?: string
   status?: string; exitCode?: number; failed?: boolean; streaming?: boolean
 } & Pick<CodexMessage, 'cwd' | 'nativeAgents'>
 export type Request = { id: string; method: string; params: Record<string, unknown> }
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
+type RunTiming = { startedAt?: number; completedAt?: number; durationMs?: number }
 type Run = {
   id: string; threadId?: string; status: RunStatus; messages: Message[]; requests: Request[]
   prompt?: Message; previousSessionId?: string; continuity?: string; turnId?: string | null; confirmedIds?: Set<string>; pendingNew?: boolean; error?: string
+  timing?: RunTiming
 }
 type Event = {
   runId?: string | null; sessionId?: string | null; host?: string | null; type: string; thread?: Thread
@@ -382,65 +385,9 @@ function mergeRunMessages(stored: Message[], run: Run) {
 
 const itemTime = (value?: number | string | null) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
 
-type TranscriptRow =
-  | { kind: 'message'; id: string; message: Message }
-  | { kind: 'activities'; id: string; messages: Message[] }
-  | { kind: 'turn'; id: string; time: number; label: string }
-
 function isActivityError(message: Message) {
   return message.kind === 'error' || message.failed === true || message.status === 'failed' || message.status === 'declined' ||
     (typeof message.exitCode === 'number' && message.exitCode !== 0)
-}
-
-function timelineRows(messages: readonly Message[]): TranscriptRow[] {
-  const rows: TranscriptRow[] = []
-  const turns = new Map<string, { started?: number; completed?: number }>()
-  for (const message of messages) {
-    if (!message.turnId) continue
-    const existing = turns.get(message.turnId)
-    turns.set(message.turnId, {
-      started: existing?.started ?? itemTime(message.turnStartedAt),
-      completed: existing?.completed ?? itemTime(message.turnCompletedAt),
-    })
-  }
-  let group: Extract<TranscriptRow, { kind: 'activities' }> | undefined
-  let turnId: string | null | undefined
-  const seen = new Set<string>()
-  const ended = new Set<string>()
-
-  function finishTurn() {
-    if (!turnId || ended.has(turnId)) return
-    const timing = turns.get(turnId)
-    if (timing?.completed && !timing.started) {
-      rows.push({ kind: 'turn', id: 'end-' + turnId, time: timing.completed, label: '轮次结束' })
-      ended.add(turnId)
-    }
-  }
-
-  for (const message of messages) {
-    if (message.turnId && turnId !== message.turnId) {
-      finishTurn()
-      group = undefined
-      turnId = message.turnId
-      const started = turns.get(turnId)?.started
-      if (started && !seen.has(turnId)) rows.push({ kind: 'turn', id: 'start-' + turnId, time: started, label: '轮次开始' })
-      seen.add(turnId)
-    }
-    const collapsible = message.role === 'activity' && message.kind !== 'error' &&
-      (isActivityError(message) || (message.kind !== 'plan' && !message.images?.length))
-    if (collapsible) {
-      if (!group) {
-        group = { kind: 'activities', id: 'activity-' + message.id, messages: [] }
-        rows.push(group)
-      }
-      group.messages.push(message)
-    } else {
-      group = undefined
-      rows.push({ kind: 'message', id: message.id, message })
-    }
-  }
-  finishTurn()
-  return rows
 }
 
 function TranscriptClock({ timestamp, label }: { timestamp?: number | null; label: string }) {
@@ -458,20 +405,23 @@ function TranscriptClock({ timestamp, label }: { timestamp?: number | null; labe
   </time>
 }
 
-function ReplyFooter({ message, streaming, finalInTurn }: { message: Message; streaming: boolean; finalInTurn: boolean }) {
+function formatElapsed(seconds: number) {
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const remainder = seconds % 60
+  return [hours && `${hours} 小时`, minutes && `${minutes} 分钟`, (remainder || !seconds) && `${remainder} 秒`].filter(Boolean).join(' ')
+}
+
+function ReplyFooter({ message, streaming, turn }: { message: Message; streaming: boolean; turn?: TurnTiming }) {
   const itemStart = itemTime(message.startedAt)
   const itemEnd = itemTime(message.completedAt)
-  const turnEnd = finalInTurn && !streaming ? itemTime(message.turnCompletedAt) : undefined
-  const useTurnDuration = !(itemStart && itemEnd) && !!turnEnd
-  const started = useTurnDuration ? itemTime(message.turnStartedAt) : itemStart
-  const completed = useTurnDuration ? turnEnd : itemEnd
-  const seconds = started && completed && completed >= started ? Math.round((completed - started) / 1000) : 0
-  const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`
+  const turnEnd = !streaming && !turn?.active ? turn?.completedAt : undefined
+  const duration = !streaming && turn && !turn.active && !turn.hasProcess ? turn.durationSeconds : undefined
   const time = itemEnd ?? turnEnd ?? itemStart
   if (!time && (streaming || !message.text.trim())) return null
   return <footer className="session-message-actions">
-    {!streaming && seconds > 0 && <span>{useTurnDuration ? '本轮用时' : '用时'} {duration}</span>}
-    {!streaming && seconds > 0 && time && <span aria-hidden="true">·</span>}
+    {duration !== undefined && <span>用时 {formatElapsed(duration)}</span>}
+    {duration !== undefined && time && <span aria-hidden="true">·</span>}
     <TranscriptClock timestamp={time} label={itemEnd ? '回复完成' : turnEnd ? '轮次结束' : '回复开始'} />
     {!streaming && message.text.trim() && <CopyButton value={message.text} title="复制回复" />}
   </footer>
@@ -482,7 +432,14 @@ function updateRun(previous: Run, event: Event): Run {
     previousSessionId: event.previousSessionId || previous.previousSessionId, continuity: event.continuity || previous.continuity }
   const time: MessageTime = {
     turnId: run.turnId, startedAt: itemTime(event.startedAt), completedAt: itemTime(event.completedAt),
-    turnStartedAt: event.turnStartedAt, turnCompletedAt: event.turnCompletedAt,
+    turnStartedAt: event.turnStartedAt, turnCompletedAt: event.turnCompletedAt, turnDurationMs: event.turnDurationMs,
+  }
+  if (time.turnStartedAt != null || time.turnCompletedAt != null || time.turnDurationMs != null) {
+    run.timing = {
+      startedAt: time.turnStartedAt ?? run.timing?.startedAt,
+      completedAt: time.turnCompletedAt ?? run.timing?.completedAt,
+      durationMs: time.turnDurationMs ?? run.timing?.durationMs,
+    }
   }
   const requestId = event.id === undefined ? undefined : String(event.id)
   if (event.type === 'request' && requestId && event.method && !run.requests.some(request => request.id === requestId)) {
@@ -501,7 +458,16 @@ function updateRun(previous: Run, event: Event): Run {
     run.error = event.error
     if (event.status !== 'running') run.requests = []
     if (event.output && event.itemId) {
-      run.messages = upsertMessage(run.messages, { id: event.itemId, role: 'assistant', text: event.output, streaming: false, ...time })
+      run.messages = upsertMessage(run.messages, { id: event.itemId, role: 'assistant', text: event.output, phase: event.phase, streaming: false, ...time })
+    }
+    if (event.status !== 'running' && run.timing) {
+      const { startedAt, completedAt, durationMs } = run.timing
+      run.messages = run.messages.map(message => message.turnId === run.turnId ? {
+        ...message,
+        turnStartedAt: startedAt ?? message.turnStartedAt,
+        turnCompletedAt: completedAt ?? message.turnCompletedAt,
+        turnDurationMs: durationMs ?? message.turnDurationMs,
+      } : message)
     }
   }
   return run
@@ -720,29 +686,34 @@ function ActivityCard({ message, openFile, onFileContextMenu, imageSource, openR
   </article>
 }
 
-function ActivityGroup({ messages, openFile, onFileContextMenu, imageSource, openRelated, rowId, focusedMessage }: {
-  messages: Message[]; openFile: (path: string, cwd?: string) => void; openRelated: (id: string) => void; rowId: string; focusedMessage?: string
-  onFileContextMenu?: (path: string, event: ArtifactContextEvent, cwd?: string) => void
-  imageSource?: (path: string, cwd?: string) => ArtifactSource | undefined
+function RunningTime({ startedAt }: { startedAt: number }) {
+  const elapsed = () => Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+  const [seconds, setSeconds] = useState(elapsed)
+  useEffect(() => {
+    const timer = window.setInterval(() => setSeconds(elapsed()), 1000)
+    return () => window.clearInterval(timer)
+  }, [startedAt])
+  return <span>已用时 {formatElapsed(seconds)}</span>
+}
+
+function TurnProcess({ rowId, active, startedAt, durationSeconds, count, failures, children }: {
+  rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; failures: number; children: ReactNode
 }) {
-  const kinds = [...new Set(messages.map(message => activityLabel(message.kind)))]
-  const failures = messages.filter(isActivityError).length
-  return <details className="session-activity" data-session-row={rowId}>
+  return <details className="session-turn-process" data-session-row={rowId} open={active}>
     <summary>
-      <ChevronRight size={13} />
-      <Terminal size={13} />
-      <strong>{messages.length} 项活动</strong>
-      {failures > 0 && <span className="session-activity-failure-count"><CircleAlert size={12} />{failures} 项失败</span>}
-      <span>{kinds.join(' · ')}</span>
+      {active ? <><LoaderCircle size={13} aria-hidden="true" className="session-spin" /><span>正在处理</span>
+        {startedAt !== undefined && <RunningTime key={startedAt} startedAt={startedAt} />}</>
+        : <span>{durationSeconds === undefined ? `${count} 项活动` : `用时 ${formatElapsed(durationSeconds)}`}</span>}
+      {failures > 0 && <span className="session-turn-failures"><CircleAlert size={12} aria-hidden="true" />{failures} 项失败</span>}
+      <ChevronRight className="session-turn-chevron" size={14} aria-hidden="true" />
     </summary>
-    <div className="session-activity-items">
-      {failures > 0 && <button type="button" className="session-inline-link" onClick={(event) => {
+    <div className="session-turn-steps">
+      {failures > 0 && <button type="button" className="session-inline-link" onClick={event => {
         const failed = event.currentTarget.parentElement?.querySelector<HTMLElement>('.session-activity-error')
         failed?.focus({ preventScroll: true })
         failed?.scrollIntoView({ block: 'nearest' })
       }}>定位首个失败</button>}
-      {messages.map(message => <ActivityCard key={message.id} message={message} focused={focusedMessage === message.id}
-        openFile={openFile} imageSource={imageSource} onFileContextMenu={onFileContextMenu} openRelated={openRelated} />)}
+      {children}
     </div>
   </details>
 }
@@ -1044,13 +1015,21 @@ function HostSessions({
 
   const latestRunError = openRuns.at(-1)?.error
   const allMessages = useMemo(() => openRuns.reduce(mergeRunMessages, history), [history, openRuns])
-  const finalRepliesByTurn = useMemo(() => {
-    const replies = new Map<string, string>()
-    for (const message of allMessages) {
-      if (message.role === 'assistant' && message.turnId && message.phase !== 'commentary') replies.set(message.turnId, message.id)
+  const transcriptRows = useMemo(() => {
+    const terminalTurnIds = new Set<string>()
+    const turnTimes = new Map<string, RunTiming>()
+    for (const run of openRuns) {
+      if (!run.turnId) continue
+      if (run.timing) turnTimes.set(run.turnId, run.timing)
+      if (run.status !== 'running') terminalTurnIds.add(run.turnId)
     }
-    return replies
-  }, [allMessages])
+    return buildTurnTimeline(allMessages, {
+      activeTurnId: running?.turnId || (externalActive ? thread?.activeTurnId : undefined),
+      running: !!running || externalActive,
+      terminalTurnIds,
+      turnTimes,
+    })
+  }, [allMessages, openRuns, running, externalActive, thread?.activeTurnId])
   const replyActor = chatActor(thread, agent || (selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined))
   const latestResponse = !busy && allMessages.at(-1)?.role === 'assistant' && allMessages.at(-1)?.phase !== 'commentary' ? allMessages.at(-1) : undefined
   const suggestions = useMemo(() => {
@@ -1063,7 +1042,6 @@ function HostSessions({
     }) || []
     return [...new Set(actions)].slice(0, 3)
   }, [latestResponse])
-  const transcriptRows = useMemo(() => timelineRows(allMessages), [allMessages])
   const { sourceFor, gallery, documents, collection, attachedImages } = useSessionArtifacts({
     messages: allMessages, cwd, host: alias, cacheHost: host.id, id: selectedId || undefined, olderCursor: artifactCursor,
   })
@@ -1478,7 +1456,10 @@ function HostSessions({
       if (disposed) return
       for (const run of active) {
         if ((run.host || undefined) !== alias || !run.sessionId || runBook.current[run.id]) continue
-        saveRun({ id: run.id, threadId: run.sessionId, status: 'running', messages: [], requests: [] })
+        saveRun({
+          id: run.id, threadId: run.sessionId, turnId: run.turnId, status: 'running', messages: [], requests: [],
+          timing: { startedAt: run.turnStartedAt ?? undefined },
+        })
       }
     }, () => {})
     return () => { disposed = true }
@@ -1513,7 +1494,9 @@ function HostSessions({
         observeThread(incoming.sessionId, { settings: incoming.settings })
       }
       if (incoming.method === 'thread/queue/changed' || incoming.method === 'thread/status/changed') void refreshQueue(incoming.sessionId)
-      if (incoming.method === 'thread/status/changed' || incoming.method === 'thread/name/updated') void refreshHistory(incoming.sessionId)
+      if (['thread/status/changed', 'thread/name/updated', 'turn/started', 'turn/completed'].includes(incoming.method || '')) {
+        void refreshHistory(incoming.sessionId)
+      }
       if (incoming.method === 'thread/goal/updated' || incoming.method === 'thread/goal/cleared') {
         const version = ++goalVersion.current
         if (incoming.method === 'thread/goal/cleared') setGoal(null)
@@ -1612,8 +1595,9 @@ function HostSessions({
       .find(row => row.dataset.sessionMessage === messageId)
     search.done = true
     if (target && messageId) {
-      const group = target.closest('details')
-      if (group) group.open = true
+      for (let group = target.closest('details'); group && view.contains(group); group = group.parentElement?.closest('details') ?? null) {
+        group.open = true
+      }
       pendingPosition.current = undefined
       evidencePinned.current = true
       followsLiveEnd.current = false
@@ -2533,6 +2517,33 @@ function HostSessions({
       </div>
     </aside>
 
+  function renderMessage(message: Message, rowId?: string, turn?: TurnTiming) {
+    if (message.role === 'activity') return <ActivityCard key={message.id} rowId={rowId} message={message}
+      focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={(path, directory) => void inspectFile(path, directory)}
+      imageSource={sourceFor} onFileContextMenu={showFileActions} />
+    const user = message.role === 'user'
+    const streaming = streamingIds.has(message.id) && !message.completedAt
+    const open = (path: string) => void inspectFile(path, message.cwd)
+    const imageSource = (path: string) => sourceFor(path, message.cwd)
+    const context = (path: string, event: ArtifactContextEvent) => showFileActions(path, event, message.cwd)
+    return <article className={`session-message session-message-${message.role}`} key={message.id} tabIndex={-1}
+      data-session-row={rowId} data-session-message={message.id} data-evidence-focused={focusMessage === message.id || undefined}>
+      {!user && <div className="session-message-author">
+        <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
+        <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}
+      </div>}
+      <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
+        imageSource={sourceFor} imageDirectory={message.cwd} onFileContextMenu={context} />
+        <MessageImages images={attachedImages(message)} openFile={open} imageSource={imageSource} onFileContextMenu={context} />
+      </div>
+      {user ? <footer className="session-message-actions">
+        <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
+          label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} />
+        {!!message.text.trim() && <CopyButton value={message.text} title="复制提示" />}
+      </footer> : <ReplyFooter message={message} streaming={streaming} turn={turn} />}
+    </article>
+  }
+
   return <section className={[
     'sessions', isCompact && 'sessions-compact', overlayList && 'sessions-overlay-list', (externalCatalog || !listOpen) && 'sessions-hide-list',
   ].filter(Boolean).join(' ')} aria-label="Codex 会话" style={{ '--sidebar-width': `${listWidth}px` } as CSSProperties}>
@@ -2663,40 +2674,12 @@ function HostSessions({
               <p>{historyError?.missing ? '当前 Codex 服务找不到这段会话。' : historyError || connectionError ? '草稿会保留，可重试读取。' : selectedId ? '输入消息，继续在当前工作目录中处理任务。' : '从一个问题或任务开始。'}</p>
               {!selectedId && !cwd && <button type="button" className="session-quiet" onClick={() => openDialog('directory', directory)}><FolderOpen size={15} /> 选择工作目录</button>}
             </div>)}
-          {transcriptRows.map(row => {
-            if (row.kind === 'turn') return <div className="session-turn-separator" key={row.id} data-session-row={row.id}>
-              <span>{row.label}</span><TranscriptClock timestamp={row.time} label={row.label} />
-            </div>
-            if (row.kind === 'activities') return <ActivityGroup key={row.id} rowId={row.id} messages={row.messages}
-              focusedMessage={focusMessage} openRelated={openRelatedThread} openFile={(path, directory) => void inspectFile(path, directory)}
-              imageSource={sourceFor} onFileContextMenu={showFileActions} />
-            const message = row.message
-            if (message.role === 'activity') return <ActivityCard key={row.id} rowId={row.id} message={message}
-              focused={focusMessage === message.id} openRelated={openRelatedThread} openFile={(path, directory) => void inspectFile(path, directory)}
-              imageSource={sourceFor} onFileContextMenu={showFileActions} />
-            const user = message.role === 'user'
-            const streaming = streamingIds.has(message.id) && !message.completedAt
-            const open = (path: string) => void inspectFile(path, message.cwd)
-            const imageSource = (path: string) => sourceFor(path, message.cwd)
-            const context = (path: string, event: ArtifactContextEvent) => showFileActions(path, event, message.cwd)
-            return <article className={`session-message session-message-${message.role}`} key={message.id} tabIndex={-1}
-              data-session-row={row.id} data-session-message={message.id} data-evidence-focused={focusMessage === message.id || undefined}>
-              {!user && <div className="session-message-author">
-                <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={21} />
-                <strong>{replyActor.name}</strong>{message.phase === 'commentary' && <small>进度</small>}
-              </div>}
-              <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
-                imageSource={sourceFor} imageDirectory={message.cwd} onFileContextMenu={context} />
-                <MessageImages images={attachedImages(message)} openFile={open} imageSource={imageSource} onFileContextMenu={context} />
-              </div>
-              {user ? <footer className="session-message-actions">
-                <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
-                  label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} />
-                {!!message.text.trim() && <CopyButton value={message.text} title="复制提示" />}
-              </footer> :
-                <ReplyFooter message={message} streaming={streaming} finalInTurn={!!message.turnId && finalRepliesByTurn.get(message.turnId) === message.id} />}
-            </article>
-          })}
+          {transcriptRows.map(row => row.kind === 'process'
+            ? <TurnProcess key={row.id} rowId={row.id} active={row.active} startedAt={row.startedAt}
+              durationSeconds={row.durationSeconds} count={row.messages.length} failures={row.messages.filter(isActivityError).length}>
+              {row.messages.map(message => renderMessage(message))}
+            </TurnProcess>
+            : renderMessage(row.message, row.id, row.turn))}
           {requests.map(request => <RequestCard key={request.id} request={request} reply={async response => {
             await pocket.respondToRequest({ host: alias, id: request.id, response })
             const run = Object.values(runBook.current).find(item => item.requests.some(entry => entry.id === request.id))
@@ -2711,7 +2694,8 @@ function HostSessions({
                   composer.current?.focus()
                 } else void submit(undefined, sendMode, text)
               }}>{action}</button>)}</div>}
-          {busy && <div className="session-working"><LoaderCircle size={15} className="session-spin" /> {requests.length ? 'Codex 等待你的输入' : 'Codex 正在处理'}</div>}
+          {busy && (requests.length > 0 || !transcriptRows.some(row => row.kind === 'process' && row.active)) &&
+            <div className="session-working"><LoaderCircle size={15} className="session-spin" /> {requests.length ? 'Codex 等待你的输入' : 'Codex 正在处理'}</div>}
           {latestRunError && <button className="session-inline-link" type="button" onClick={() => { if (errorRow.current) { errorRow.current.open = true; errorRow.current.scrollIntoView({ block: 'nearest' }) } }}>查看执行错误</button>}
         </div>
       </div>

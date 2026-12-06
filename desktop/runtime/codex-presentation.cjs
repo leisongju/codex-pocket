@@ -61,6 +61,19 @@ function describeTurnTimes(turn) {
   return {
     turnStartedAt: nativeTime(turn?.startedAt, 1000),
     turnCompletedAt: nativeTime(turn?.completedAt, 1000),
+    turnDurationMs: turnDuration(turn?.durationMs),
+  };
+}
+
+function turnDuration(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function mergeTurnTimes(preferred, fallback) {
+  return {
+    turnStartedAt: preferred?.turnStartedAt ?? fallback?.turnStartedAt ?? null,
+    turnCompletedAt: preferred?.turnCompletedAt ?? fallback?.turnCompletedAt ?? null,
+    turnDurationMs: preferred?.turnDurationMs ?? fallback?.turnDurationMs ?? null,
   };
 }
 
@@ -130,6 +143,7 @@ function describeItem(item, envelope = {}) {
     completedAt: nativeTime(envelope.completedAtMs) ?? nativeTime(item.completedAtMs),
     turnStartedAt: envelope.turnStartedAt ?? null,
     turnCompletedAt: envelope.turnCompletedAt ?? null,
+    turnDurationMs: turnDuration(envelope.turnDurationMs),
     images: [],
   };
   if (item.type === 'userMessage') {
@@ -185,4 +199,4 @@ function normalizeInputs(prompt, images, skills = []) {
   return input;
 }
 
-module.exports = { describeThread, describeItem, describeTurnTimes, normalizeInputs };
+module.exports = { describeThread, describeItem, describeTurnTimes, mergeTurnTimes, normalizeInputs };

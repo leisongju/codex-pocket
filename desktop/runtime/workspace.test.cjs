@@ -132,7 +132,7 @@ test('SSH sends no mutation to an already active shared thread or an isolated fo
           called.push(method);
           if (method === 'thread/list') return { data: [thread] };
           if (method === 'thread/read') return { thread };
-          if (method === 'thread/items/list') return { data: [] };
+          if (method === 'thread/items/list' || method === 'thread/turns/list') return { data: [] };
           throw new Error('Unexpected mutation: ' + method);
         },
         close() {},
@@ -150,7 +150,7 @@ test('SSH sends no mutation to an already active shared thread or an isolated fo
         await assert.rejects(runtime.archiveThread({ host, id }), /共享 Codex 服务未连接/);
         await assert.rejects(runtime.enqueueTurn({ host, id, prompt: 'Steer', mode: 'steer' }), /仅支持排队/);
       }
-      assert.ok(called.every((method) => ['thread/read', 'thread/items/list'].includes(method)));
+      assert.ok(called.every((method) => ['thread/read', 'thread/items/list', 'thread/turns/list'].includes(method)));
     } finally {
       runtime.shutdown();
     }

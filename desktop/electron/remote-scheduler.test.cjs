@@ -7,6 +7,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { createRemoteScheduler } = require('./remote-scheduler.cjs');
+const { createAutomationScheduler } = require('./automation.cjs');
 
 const available = process.platform !== 'win32' && spawnSync('python3', ['--version']).status === 0;
 
@@ -76,4 +77,96 @@ test('SSH scheduler installs a timed DAG and reports exact isolated node outcome
   assert.equal(run.workflow.tasks[2].usage.totalTokens, 7);
   assert.equal(await scheduler.remove(rule).then(({ installed }) => installed), false);
   await assert.rejects(fs.access(timer), { code: 'ENOENT' });
+});
+
+test('Python rules from the desktop and CLI share the SSH scheduler and history without Codex', { skip: !available, timeout: 16000 }, async (scope) => {
+  const home = await fs.mkdtemp(path.join(tmpdir(), 'pocket-python-timer-'));
+  scope.after(() => fs.rm(home, { recursive: true, force: true }));
+  const bin = path.join(home, 'bin');
+  await fs.mkdir(bin);
+  await fs.writeFile(path.join(bin, 'loginctl'), '#!/bin/sh\nprintf "yes\\n"\n', { mode: 0o700 });
+  await fs.writeFile(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const script = path.join(home, 'monitor.py');
+  await fs.writeFile(script, [
+    'import os, sys', 'print("monitor:", sys.argv[1], os.environ.get("CODEX_THREAD_ID"))',
+    'raise SystemExit(int(sys.argv[2]))',
+  ].join('\n'));
+  const env = { ...process.env, HOME: home, PATH: bin + ':/usr/bin:/bin' };
+  const host = { id: 'fixture', alias: 'fixture' };
+  function run(program, args) {
+    const result = spawnSync(program, args, { env, encoding: 'utf8' });
+    if (result.status !== 0) throw Object.assign(new Error(result.stderr), { stderr: result.stderr });
+    return result.stdout;
+  }
+  const remote = createRemoteScheduler({
+    resolveHost: () => host,
+    async runSsh(alias, command, args) {
+      assert.equal(alias, host.alias);
+      return run('/bin/sh', ['-c', command, 'fixture-ssh', ...args]);
+    },
+  });
+  const desktop = createAutomationScheduler({ filename: path.join(home, 'desktop.json'), remoteScheduler: remote,
+    launch() { assert.fail('remote Python must not use the desktop Codex launcher'); } });
+  scope.after(() => desktop.shutdown());
+  const wakeSessionId = 'fixture-chat';
+  const cwd = home;
+  const id = 'desktop-monitor';
+  await desktop.save({ id, name: 'Desktop monitor', workspaceId: 'personal', runner: 'ssh', schedule: { type: 'interval', minutes: 3 },
+    action: { type: 'script', hostId: host.id, cwd, entry: 'monitor.py', args: ['literal $; value', '0'], wakeSessionId } });
+  const { filename } = await remote.installScriptCLI(host.id);
+  const definition = path.join(home, 'cli-rule.json');
+  await fs.writeFile(definition, JSON.stringify({ id: 'agent-monitor', name: 'Agent monitor', cwd, entry: 'monitor.py',
+    args: ['Agent registered', '4'], schedule: { type: 'manual' } }));
+  run('python3', [filename, 'register', definition]);
+  const settings = await desktop.syncScripts({ workspaceId: 'personal', hosts: [host] });
+  assert.deepEqual(settings.automations.map(rule => rule.id).sort(), ['agent-monitor', id]);
+  assert.equal(settings.automations[0].action.wakeSessionId, wakeSessionId);
+  assert.deepEqual((await remote.listScripts(host.id)).map(rule => rule.id).sort(), ['agent-monitor', id]);
+
+  for (const rule of settings.automations) {
+    const { runId } = await desktop.runNow(rule.id);
+    const { createHash } = require('node:crypto');
+    const key = createHash('sha256').update(rule.id).digest('hex').slice(0, 32);
+    const timer = path.join(home, '.config/systemd/user', 'codex-pocket-' + key + '.timer');
+    if (rule.id === id) assert.match(await fs.readFile(timer, 'utf8'), /OnUnitInactiveSec=3min/);
+    else await assert.rejects(fs.access(timer), { code: 'ENOENT' });
+    run('python3', [path.join(home, '.local/state/codex-pocket/scheduler', key, 'runner.py'), 'run', key]);
+    await desktop.refreshRemote();
+    const attempt = desktop.load().runs.find(({ id }) => id === runId);
+    assert.equal(attempt.status, rule.id === id ? 'succeeded' : 'failed');
+    assert.equal(attempt.exitCode, rule.id === id ? 0 : 4);
+    if (rule.id === id) {
+      assert.equal(attempt.sessionId, wakeSessionId);
+      assert.equal(attempt.resultSummary, 'monitor: literal $; value fixture-chat');
+    }
+  }
+
+  const statusFile = path.join(home, 'external-status.json');
+  await fs.writeFile(statusFile, JSON.stringify({ runs: [{ id: 'latest', startedAt: 150, status: 'running',
+    resultSummary: 'training step 12', workflow: { workspaceId: 'personal' }, sessionId: 'fixture-chat' }] }));
+  await fs.writeFile(definition, JSON.stringify({ id: 'existing-process', name: 'External runs', cwd, entry: statusFile, observer: 'json' }));
+  run('python3', [filename, 'register', definition]);
+  await desktop.syncScripts({ workspaceId: 'personal', hosts: [host] });
+  assert.throws(() => desktop.runNow('existing-process'), /已有后台进程/);
+  assert.equal(desktop.load().runs.find(({ id }) => id === 'existing-process:latest').resultSummary, 'training step 12');
+  await desktop.remove('existing-process');
+  await fs.access(statusFile);
+
+  const experiment = path.join(home, 'agent/runs/series/E05');
+  const plan = path.join(home, 'agent/plans/series.md');
+  await Promise.all([fs.mkdir(experiment, { recursive: true }), fs.mkdir(path.dirname(plan), { recursive: true })]);
+  await Promise.all([
+    fs.writeFile(path.join(home, 'agent/manage.py'), '# fixture'),
+    fs.writeFile(path.join(experiment, '../batch.log'), 'evaluation complete'),
+    fs.writeFile(path.join(experiment, '../notification.json'), JSON.stringify({ thread_id: 'a1111111-1111-4111-8111-111111111111', state: 'queued' })),
+    fs.writeFile(path.join(experiment, 'progress.json'), JSON.stringify({ step: 20000, total: 20000 })),
+    fs.writeFile(plan, '系列状态：待人审阅 · [系列分析](../analysis/series.md)\n'),
+  ]);
+  run('python3', [filename, 'watch-nnpd', cwd]);
+  await desktop.syncScripts({ workspaceId: 'personal', hosts: [host] });
+  const observed = desktop.load().runs.find(run => run.triggerDetail === 'series');
+  assert.equal(observed.status, 'succeeded');
+  assert.equal(observed.reportPath, await fs.realpath(plan));
+  assert.equal(observed.resultSummary, '待人审阅 · E05 20000/20000 步 · 已提交会话唤醒');
+  assert.equal(observed.sessionId, 'a1111111-1111-4111-8111-111111111111');
 });

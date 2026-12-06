@@ -30,8 +30,21 @@ function calendarFor(schedule) {
 }
 
 function createRemoteScheduler({ resolveHost, resolveWorkflow, runSsh = runSshScript }) {
+  function sshHost(id) {
+    const host = resolveHost(id);
+    if (!host?.alias) throw new Error('请选择可连接的 Linux SSH 执行环境。');
+    return host;
+  }
+
   function target(rule, usePinned = false) {
     if (usePinned && rule.remoteHostAlias) return { host: rule.remoteHostAlias, hostId: rule.remoteHostId };
+    if (rule.action.type === 'script') {
+      if (!(timedTypes.has(rule.schedule.type) || ['manual', 'interval'].includes(rule.schedule.type))) {
+        throw new Error('SSH 脚本支持手动、间隔、每小时、每天、每周和单次。');
+      }
+      const host = sshHost(rule.action.hostId);
+      return { host: host.alias, hostId: host.id || rule.action.hostId };
+    }
     if (!timedTypes.has(rule.schedule.type) || rule.execution === 'task' || rule.agentId || rule.projectId) {
       throw new Error('SSH 常驻调度需要直接运行 Codex 或单主机工作流的定时规则。');
     }
@@ -41,17 +54,15 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, runSsh = runSshSc
       return { host: plan.hostAlias, hostId: plan.hostId, cwd: plan.directory, plan };
     }
     if (rule.action.type !== 'codex') throw new Error('SSH 常驻调度不支持待派发的工作台任务。');
-    const host = resolveHost(rule.action.hostId);
-    if (!host?.alias) throw new Error('请选择可连接的 Linux SSH 执行环境。');
+    const host = sshHost(rule.action.hostId);
     const cwd = rule.action.cwd || host.cwd;
     if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new Error('请填写远端绝对执行目录。');
     if (Buffer.byteLength(rule.action.prompt, 'utf8') > 24_000) throw new Error('SSH 调度的 Codex 指令最多 24 KB。');
     return { host: host.alias, hostId: host.id || rule.action.hostId, cwd };
   }
 
-  async function request(rule, operation, data = {}) {
-    const { host } = target(rule, true);
-    const key = createHash('sha256').update(rule.id).digest('hex').slice(0, 32);
+  async function requestHost(host, operation, id, data = {}) {
+    const key = createHash('sha256').update(id).digest('hex').slice(0, 32);
     const body = gzipSync(JSON.stringify(data)).toString('base64');
     if (body.length + runnerSource.length > 26_000) throw new Error('SSH 调度配置体积过大，请减少工作流节点或上下文。');
     try {
@@ -63,9 +74,18 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, runSsh = runSshSc
     }
   }
 
+  function request(rule, operation, data) {
+    return requestHost(target(rule, true).host, operation, rule.id, data);
+  }
+
   return {
     target,
     save(rule) {
+      if (rule.action.type === 'script') {
+        const { cwd, entry, args, python, wakeSessionId } = rule.action;
+        return request(rule, 'script-put', { id: rule.id, name: rule.name, enabled: rule.enabled, schedule: rule.schedule,
+          cwd, entry, args, python, wakeSessionId, revision: rule.updatedAt });
+      }
       const { cwd, plan } = target(rule);
       return request(rule, 'put', {
         enabled: rule.enabled, calendar: calendarFor(rule.schedule), once: rule.schedule.type === 'once',
@@ -77,6 +97,8 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, runSsh = runSshSc
     async status(rule) { return request(rule, 'status'); },
     async run(rule, runId) { return request(rule, 'manual', { runId }); },
     async remove(rule) { return request(rule, 'remove'); },
+    async listScripts(hostId) { return requestHost(sshHost(hostId).alias, 'list-scripts', 'catalog'); },
+    async installScriptCLI(hostId) { return requestHost(sshHost(hostId).alias, 'install-cli', 'catalog'); },
   };
 }
 

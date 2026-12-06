@@ -1224,7 +1224,11 @@ export default function App() {
         {view === 'automations' && (team && work
           ? <Automations key={workspaceId} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} notify={notify}
               tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} initialRunId={automationRun} onOpenThread={openThread}
-              onOpenWorkflow={openFlow} onOpenWork={openWork} />
+              onOpenWorkflow={openFlow} onOpenWork={openWork} onOpenReport={(path, hostId, cwd) => {
+                const ssh = scopedWorkspace.hosts.find(host => host.id === hostId)
+                if (ssh) openArtifact({ path, cwd, host: ssh.alias || undefined, cacheHost: ssh.id,
+                  kind: /\.(?:md|markdown)$/i.test(path) ? 'markdown' : 'text' }, [], { independent: true })
+              }} />
           : <div className="center-state">{managementError || '正在读取自动化…'}</div>)}
         {(view === 'team' || view === 'workspace') && (team && work
           ? <TeamWorkspace view={view} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} onSelectWorkspace={selectWorkspace}

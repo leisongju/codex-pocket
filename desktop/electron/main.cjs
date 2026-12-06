@@ -95,6 +95,7 @@ let remoteBoard
 let workTrackingTimer
 let execution
 let automations
+let remoteScheduler
 let webhook
 let tray
 let quitting = false
@@ -802,6 +803,13 @@ function registerHandlers() {
     'stage-catalog:save': stageCatalog.save,
     'automation:cron-preview': ({ expression, timezone }) => cronTimes(expression, timezone, Date.now()),
     'automation:list': () => webhook.snapshot(automations.load()),
+    'automation:sync-scripts': async ({ workspaceId, hostId } = {}) => {
+      if (!team.load().workspaces.some(scope => scope.id === workspaceId)) throw new Error('工作区已移除。')
+      const hosts = workspace.load().hosts.filter(host => host.alias && (!hostId || host.id === hostId))
+      if (hostId && !hosts.length) throw new Error('找不到这个 SSH 环境。')
+      return webhook.snapshot(await automations.syncScripts({ workspaceId, hosts }))
+    },
+    'automation:install-script-cli': ({ hostId } = {}) => remoteScheduler.installScriptCLI(hostId),
     'automation:save': async (draft) => webhook.snapshot(await automations.save(draft)),
     'automation:remove': async (id) => webhook.snapshot(await automations.remove(id)),
     'automation:run': automations.runNow,
@@ -1123,13 +1131,14 @@ if (!app.requestSingleInstanceLock()) {
       trigger: (id, token, delivery) => automations.triggerWebhook(id, token, delivery),
       changed: () => broadcast('automation:changed', webhook.snapshot(automations.load())),
     })
+    remoteScheduler = createRemoteScheduler({
+      resolveHost: (id) => workspace.load().hosts.find((host) => host.id === id),
+      resolveWorkflow: (rule) => workspace.remotePlan(rule.action.workflowId, rule.action.taskId, rule.workspaceId),
+    })
     automations = createAutomationScheduler({
       filename: path.join(userData, 'automations.json'),
       launch: execution.launchAutomation,
-      remoteScheduler: createRemoteScheduler({
-        resolveHost: (id) => workspace.load().hosts.find((host) => host.id === id),
-        resolveWorkflow: (rule) => workspace.remotePlan(rule.action.workflowId, rule.action.taskId, rule.workspaceId),
-      }),
+      remoteScheduler,
       importRemoteWorkflow: (record) => workspace.importRemoteRun(record),
       currentWorkspace: workspace.load,
       emit: (state) => broadcast('automation:changed', webhook.snapshot(state)),

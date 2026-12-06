@@ -62,6 +62,8 @@ const requests = {
   loadWorkStageCatalog: 'stage-catalog:load',
   saveWorkStageCatalog: 'stage-catalog:save',
   previewCron: 'automation:cron-preview',
+  syncScriptAutomations: 'automation:sync-scripts',
+  installScriptAutomationCLI: 'automation:install-script-cli',
   listAutomations: 'automation:list',
   saveAutomation: 'automation:save',
   removeAutomation: 'automation:remove',

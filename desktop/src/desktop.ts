@@ -512,6 +512,7 @@ export interface KnowledgeCatalog { files: { relative: string; snippet?: string 
 
 export type AutomationSchedule =
   | { type: 'manual' | 'webhook' }
+  | { type: 'interval'; minutes: number }
   | { type: 'cron'; expression: string; timezone: string }
   | { type: 'hourly'; minute: number; timezone?: string }
   | { type: 'daily'; time: string; timezone: string }
@@ -525,6 +526,7 @@ export type AutomationSchedule =
   | { type: 'work-due'; workId: string; offsetMinutes?: number }
 export type AutomationAction =
   | { type: 'codex'; hostId: string; sessionId?: string; cwd?: string; prompt: string }
+  | { type: 'script'; hostId: string; cwd: string; entry: string; args: string[]; python?: string; wakeSessionId?: string }
   | { type: 'workflow'; workflowId: string; taskId?: string }
   | { type: 'work'; workId: string; prompt?: string }
 export interface AutomationDefinition {
@@ -536,6 +538,7 @@ export interface AutomationDefinition {
   execution?: 'run' | 'task'
   runner?: 'desktop' | 'ssh'
   remoteError?: string
+  observer?: 'json' | 'nnpd'
   projectId?: string
   agentId?: string
   schedule: AutomationSchedule
@@ -582,13 +585,20 @@ export interface AutomationRun {
   triggerStatus?: string
   deliveryId?: string
   error?: string
+  exitCode?: number
+  resultSummary?: string
+  reportPath?: string
+  python?: boolean
 }
 export interface AutomationDelivery {
   id: string; automationId: string; workspaceId: string; receivedAt: number; status: 'accepted' | 'ignored' | 'duplicate'
   event?: string; action?: string; idempotencyKey?: string; runId?: string; replayOf?: string; payload?: unknown
   reason?: string; originalDeliveryId?: string
 }
-export interface AutomationState { automations: AutomationDefinition[]; runs: AutomationRun[]; deliveries?: AutomationDelivery[] }
+export interface AutomationState {
+  automations: AutomationDefinition[]; runs: AutomationRun[]; deliveries?: AutomationDelivery[]
+  scriptSyncErrors?: { hostId: string; error: string }[]
+}
 
 export interface WorkMcpStatus { enabled: boolean; occupied: boolean; port?: number; error?: string }
 
@@ -659,6 +669,8 @@ export interface PocketAPI {
   listStageTemplates(workspaceId: string): Promise<ProjectStageTemplate[]>
   saveStageTemplate(draft: { workspaceId: string; name: string; rules: ProjectStageTemplate['rules'] }): Promise<ProjectStageTemplate>
   previewCron(options: { expression: string; timezone: string }): Promise<number[]>
+  syncScriptAutomations(options: { workspaceId: string; hostId?: string }): Promise<AutomationState>
+  installScriptAutomationCLI(options: { hostId: string }): Promise<{ filename: string }>
   listAutomations(): Promise<AutomationState>
   saveAutomation(draft: AutomationDraft): Promise<AutomationState>
   removeAutomation(id: string): Promise<AutomationState>

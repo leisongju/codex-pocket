@@ -56,6 +56,7 @@ function fromWallTime(target, timeZone) {
 }
 
 function nextOccurrence(schedule, after) {
+  if (schedule.type === 'interval') return after + schedule.minutes * minuteMs;
   if (schedule.type === 'cron') return cronTimes(schedule.expression, schedule.timezone, after, 1)[0] ?? null;
   if (schedule.type === 'once') return schedule.at > after ? schedule.at : null;
   if (schedule.type === 'hourly') {
@@ -96,6 +97,12 @@ function normalizeSchedule(schedule) {
   if (!schedule || typeof schedule !== 'object') throw new Error('请选择触发方式。');
   const { type } = schedule;
   if (type === 'manual' || type === 'webhook') return { type };
+  if (type === 'interval') {
+    if (!Number.isInteger(schedule.minutes) || schedule.minutes < 1 || schedule.minutes > 1440) {
+      throw new Error('运行间隔应为 1 至 1440 分钟。');
+    }
+    return { type, minutes: schedule.minutes };
+  }
   if (type === 'cron') {
     const expression = requiredString(schedule.expression, 'Cron', 160);
     const timezone = requiredString(schedule.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone, '时区');
@@ -165,6 +172,22 @@ function optional(input, fields) {
 function normalizeAction(action, kind) {
   if (!action || typeof action !== 'object') throw new Error('请选择执行方式。');
   switch (action.type) {
+    case 'script': {
+      const cwd = requiredString(action.cwd, '远端工作目录', 4096);
+      const entry = requiredString(action.entry, 'Python 入口', 4096);
+      const python = action.python ? requiredString(action.python, 'Python 解释器', 4096) : undefined;
+      const wakeSessionId = action.wakeSessionId ? requiredString(action.wakeSessionId, '唤醒会话', 128) : undefined;
+      const args = action.args ?? [];
+      if (!path.posix.isAbsolute(cwd) || python && !path.posix.isAbsolute(python) ||
+          [cwd, entry, python].some(value => value && /[\r\n]/.test(value)) ||
+          entry.startsWith('-') && !/^-m [A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(entry) ||
+          !Array.isArray(args) || args.length > 80 || args.some(arg => typeof arg !== 'string' || arg.length > 2000 || arg.includes('\0')) ||
+          wakeSessionId && !/^[\w:-]{1,128}$/.test(wakeSessionId)) {
+        throw new Error('请检查 Python 入口、参数、会话 ID 和绝对路径。');
+      }
+      return { type: 'script', hostId: requiredString(action.hostId, '执行环境'), cwd, entry, args,
+        ...(python && { python }), ...(wakeSessionId && { wakeSessionId }) };
+    }
     case 'workflow':
       return { type: 'workflow', workflowId: requiredString(action.workflowId, '工作流'), ...optional(action, ['taskId']) };
     case 'work':
@@ -258,6 +281,33 @@ function publicRun({ pendingWork, workDispatch, ...run }) {
   return run;
 }
 
+function registeredScript(record, hostId) {
+  if (!record || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/.test(record.id) ||
+      !Number.isSafeInteger(record.revision) || record.revision < 0) throw new Error('远端脚本登记无效。');
+  const observer = ['json', 'nnpd'].includes(record.observer) ? record.observer : undefined;
+  return {
+    id: record.id, name: requiredString(record.name, '脚本名称'), schedule: normalizeSchedule(record.schedule),
+    enabled: record.enabled !== false, updatedAt: record.revision, observer,
+    action: normalizeAction({ ...record, type: 'script', hostId }),
+  };
+}
+
+function scriptRun(raw, rule) {
+  if (typeof raw?.id !== 'string' || !/^[\w:-]{1,128}$/.test(raw.id) || !Number.isFinite(raw.startedAt) ||
+      !(activeStatuses.has(raw.status) || runStatuses.has(raw.status))) return;
+  const { status, startedAt, finishedAt, exitCode, scheduledAt, sessionId, triggerDetail, resultSummary, reportPath, error } = raw;
+  const id = rule.observer ? rule.id + ':' + raw.id : raw.id;
+  return { id, status, startedAt, python: true, directory: rule.action.cwd,
+    trigger: rule.observer ? 'external' : raw.trigger === 'manual' ? 'manual' : 'schedule',
+    ...(Number.isFinite(finishedAt) && { finishedAt }), ...(Number.isFinite(scheduledAt) && { scheduledAt }),
+    ...(Number.isInteger(exitCode) && { exitCode }),
+    ...(typeof sessionId === 'string' && /^[\w:-]{1,128}$/.test(sessionId) && { sessionId }),
+    ...(typeof resultSummary === 'string' && { resultSummary: resultSummary.slice(0, 4000) }),
+    ...(typeof reportPath === 'string' && path.posix.isAbsolute(reportPath) && reportPath.length <= 4096 && !/[\0\r\n]/.test(reportPath) && { reportPath }),
+    ...(typeof triggerDetail === 'string' && { triggerDetail: triggerDetail.slice(0, 200) }),
+    ...(typeof error === 'string' && { error: error.slice(0, 1500) }) };
+}
+
 function webhookFilter(input) {
   if (!input || typeof input !== 'object') return undefined;
   const fields = Object.fromEntries(['event', 'action', 'jsonPath', 'equals'].flatMap((name) =>
@@ -292,6 +342,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   const observedWork = new Map(state.workStatuses || []);
   const observedSubtasks = new Map(state.subtaskStatuses || []);
   const remoteBusy = new Set();
+  const discovering = new Set();
   let timer;
   let remoteTimer;
   let closed = false;
@@ -425,8 +476,15 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
 
   function remoteSnapshot(rule, snapshot) {
     let changed = false;
+    if (rule.action.type === 'script' && snapshot.registration && snapshot.revision > rule.updatedAt) {
+      const incoming = registeredScript(snapshot.registration, rule.action.hostId);
+      if (rule.id === incoming.id && rule.observer === incoming.observer) {
+        Object.assign(rule, incoming, { nextRunAt: incoming.enabled ? nextOccurrence(incoming.schedule, now()) : null });
+        changed = true;
+      }
+    }
     if (snapshot.revision !== rule.updatedAt) {
-      const error = 'SSH 上的规则与桌面配置不同，请重新保存规则。';
+      const error = snapshot.installed === false ? 'SSH 主机上找不到此规则。' : 'SSH 上的规则与桌面配置不同，请重新保存规则。';
       if (rule.remoteError !== error) { rule.remoteError = error; changed = true; }
     } else {
       if (rule.remoteError) { delete rule.remoteError; changed = true; }
@@ -434,12 +492,18 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
         deactivate(rule);
         changed = true;
       }
-      if (rule.enabled && snapshot.runs?.some((run) => run.trigger === 'schedule' && run.startedAt >= rule.nextRunAt)) {
+      if (rule.enabled && rule.schedule.type !== 'interval' && snapshot.runs?.some((run) => run.trigger === 'schedule' && run.startedAt >= rule.nextRunAt)) {
         const nextRunAt = nextOccurrence(rule.schedule, now());
         if (nextRunAt !== rule.nextRunAt) { rule.nextRunAt = nextRunAt; changed = true; }
       }
+      if (rule.enabled && rule.schedule.type === 'interval') {
+        const latest = snapshot.runs?.[0];
+        const next = latest ? Number.isFinite(latest.finishedAt) ? nextOccurrence(rule.schedule, Math.max(rule.updatedAt, latest.finishedAt)) : null : rule.nextRunAt;
+        if (next !== rule.nextRunAt) { rule.nextRunAt = next; changed = true; }
+      }
     }
-    for (const remote of snapshot.runs || []) {
+    for (const raw of snapshot.runs || []) {
+      const remote = rule.action.type === 'script' ? scriptRun(raw, rule) : raw;
       if (!remote?.id || !Number.isFinite(remote.startedAt)) continue;
       const index = state.runs.findIndex(({ id }) => id === remote.id);
       const next = {
@@ -486,7 +550,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   function armRemote() {
     clearTimeout(remoteTimer);
     if (closed || !remoteScheduler || !state.automations.some((rule) => rule.runner === 'ssh')) return;
-    const pending = state.runs.some((run) => run.runner === 'ssh' && activeStatuses.has(run.status));
+    const pending = state.runs.some((run) => run.runner === 'ssh' && !run.python && activeStatuses.has(run.status));
     remoteTimer = setTimeout(refreshRemote, pending ? 3_000 : minuteMs);
     remoteTimer.unref();
   }
@@ -498,9 +562,10 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     finally { remoteBusy.delete(rule.id); armRemote(); }
   }
 
-  async function refreshRemote() {
+  async function refreshRemote(hostIds) {
     if (closed || !remoteScheduler) return;
-    const rules = state.automations.filter((rule) => rule.runner === 'ssh' && !remoteBusy.has(rule.id));
+    const rules = state.automations.filter((rule) => rule.runner === 'ssh' && !remoteBusy.has(rule.id) &&
+      (!hostIds || hostIds.has(rule.remoteHostId)));
     await Promise.all(rules.map((rule) => withRemote(rule, async () => {
       try {
         const snapshot = await remoteScheduler.status(rule);
@@ -510,6 +575,32 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       }
     })));
     armRemote();
+  }
+
+  async function syncScripts({ workspaceId, hosts }) {
+    if (closed || !remoteScheduler?.listScripts) return load();
+    let changed = false;
+    const failures = await Promise.all(hosts.filter(host => !discovering.has(host.id)).map(async host => {
+      discovering.add(host.id);
+      try {
+        const records = await remoteScheduler.listScripts(host.id);
+        if (closed) return;
+        for (const record of records || []) {
+          let script;
+          try { script = registeredScript(record, host.id); } catch { continue; }
+          if (state.automations.some(rule => rule.id === script.id)) continue;
+          state.automations.push({ ...script, kind: 'automation', runner: 'ssh', execution: 'run', workspaceId,
+            remoteHostAlias: host.alias, remoteHostId: host.id, createdAt: script.updatedAt,
+            nextRunAt: script.enabled ? nextOccurrence(script.schedule, now()) : null });
+          changed = true;
+        }
+      } catch (error) {
+        return { hostId: host.id, error: error.message };
+      } finally { discovering.delete(host.id); }
+    }));
+    if (changed && !closed) publish();
+    if (changed) await refreshRemote(new Set(hosts.map(host => host.id)));
+    return { ...load(), scriptSyncErrors: failures.filter(Boolean) };
   }
 
   function armTimer() {
@@ -759,9 +850,13 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     if (!input || typeof input !== 'object') throw new Error('请填写自动化配置。');
     const id = input.id ? requiredString(input.id, '自动化 ID') : randomUUID();
     const existing = state.automations.find((value) => value.id === id);
+    if (existing?.observer) throw new Error('这条规则由现有后台程序运行。');
     const kind = input.kind === 'wake' ? 'wake' : 'automation';
     const schedule = normalizeSchedule(input.schedule);
     const action = normalizeAction(input.action, kind);
+    if (action.type === 'script' && (input.runner !== 'ssh' || input.execution === 'task' || kind === 'wake')) {
+      throw new Error('Python 脚本由 SSH 主机直接执行。');
+    }
     if (input.triggers !== undefined && (!Array.isArray(input.triggers) || !input.triggers.length || input.triggers.length > 30)) throw new Error('每条规则支持 1 至 30 个触发器。');
     const triggers = input.triggers?.map(entry => ({ schedule: normalizeSchedule(entry.schedule), enabled: entry.enabled !== false }));
     if (triggers && new Set(triggers.map(t => JSON.stringify(t.schedule))).size !== triggers.length) throw new Error('请移除重复触发条件。');
@@ -876,13 +971,14 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   function runNow(id) {
     if (closed) throw new Error('自动化已关闭。');
     const automation = get(id);
+    if (automation.observer) throw new Error('此规则只读取已有后台进程的状态。');
     if (automation.runner === 'ssh') return withRemote(automation, async () => {
       if (automation.remoteError) throw new Error('请先确认 SSH 规则已保存且主机可连接。');
       const runId = randomUUID();
       const run = {
         id: runId, automationId: id, workspaceId: automation.workspaceId, kind: automation.kind, name: automation.name,
         trigger: 'manual', scheduledAt: now(), status: 'queued', runner: 'ssh', hostId: automation.remoteHostId || automation.action.hostId,
-        directory: automation.action.cwd,
+        directory: automation.action.cwd, ...(automation.action.type === 'script' && { python: true }),
       };
       state.runs.unshift(run);
       publish();
@@ -1000,7 +1096,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   interrupt('应用重启时发现未完成的运行。');
   armTimer();
   armRemote();
-  return { load, observeWork, observeWorkspace, refresh, refreshRemote, remove, runNow, save, shutdown, triggerWebhook, replayWebhook };
+  return { load, observeWork, observeWorkspace, refresh, refreshRemote, syncScripts, remove, runNow, save, shutdown, triggerWebhook, replayWebhook };
 }
 
 module.exports = { cronTimes, createAutomationScheduler, nextOccurrence, normalizeSchedule };

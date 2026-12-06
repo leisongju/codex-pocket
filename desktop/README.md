@@ -49,3 +49,29 @@ npm run package:mac
 打开会话时，应用自动缓存历史中引用的 Markdown、HTML、PDF、JSON 等常用文本文件和图片，包括工作区外的普通文件。文档和文本从右侧标签组打开。HTML 可以交给默认浏览器，JSON、日志和代码可以交给系统文本编辑器。应用内 HTML 预览在沙箱中显示静态内容。图片使用独立的系统窗口，可拖到聊天窗口之外。锁定图片窗可保留当前画面，用左右方向键可在当前图片列表中切换。macOS 上启用优化预览的大图可用「原图」查看完整画质。会话菜单可查看和清理本地缓存。手动下载中断后，选择同一文件和保存位置可继续。
 
 关闭窗口后，应用与运行中的任务仍可留在后台。Windows 可从系统托盘重开或退出应用。重新打开时，任务依据已记录的原生轮次查询远端状态。桌面完全退出时，由桌面调度的工作流及自动化暂停调度。SSH 常驻定时规则使用远端的 systemd 用户服务，需要 Linux、Python 3、已启用的用户常驻，以及能以该用户运行的 Codex CLI。常驻支持直接运行 Codex，以及部署到同一 SSH 主机且无需人工验收的工作流。远端使用保存规则时的工作流快照，更新工作流后重新保存规则即可部署新版。桌面使用原 SSH 环境取回执行记录。
+
+## Python 自动化
+
+在「自动化 → 新建自动化」选择「Python 脚本」，填写 SSH 主机、绝对工作目录、脚本路径或 `-m package.module`、参数和触发时间。也可在「接入脚本」安装命令行工具后，让 Agent 在同一 SSH 主机保存以下规则并注册。两种方式共用主机上的 systemd 调度、规则配置和历史记录。脚本规则只需要 Python 3 和已启用 linger 的 systemd 用户服务。
+
+```json
+{
+  "id": "training-watch",
+  "name": "训练巡检",
+  "cwd": "/path/to/project",
+  "entry": "monitor.py",
+  "args": [],
+  "schedule": {"type": "interval", "minutes": 3}
+}
+```
+
+```bash
+python3 ~/.local/state/codex-pocket/automation.py register rule.json
+python3 ~/.local/state/codex-pocket/automation.py list
+```
+
+注册时使用稳定的 `id`。同 ID 会更新该规则。支持手动、固定间隔、按小时、按日、按周和单次触发。默认使用主机的 Python 3，也可用 `python` 字段指定解释器绝对路径。提供有效的 `wakeSessionId` 时，规则把它作为 `CODEX_THREAD_ID` 交给脚本。脚本可在真正需要处理时调用自己的唤醒逻辑。
+
+已有脚本可以保留自己的调度。将它写出的状态 JSON 文件的绝对路径设为规则的 `entry`，并设 `"observer": "json"`、`"schedule": {"type": "manual"}`。状态文件格式为 `{"runs": [...]}`。每条至少提供稳定的 `id`、毫秒时间戳 `startedAt` 和 `status`（如 `running`、`succeeded`、`failed`、`interrupted`）。可提供 `finishedAt`、`resultSummary`、`exitCode`、`sessionId` 或报告绝对路径 `reportPath`。建议在同目录写临时文件后原子替换，并保留仍在运行的条目。
+
+NNPD 仓库可直接使用 `python3 ~/.local/state/codex-pocket/automation.py watch-nnpd PROJECT_DIR` 登记。它读取现有实验的批次锁、计划、进度和唤醒记录。通过「接入脚本 → 同步规则」立即刷新。

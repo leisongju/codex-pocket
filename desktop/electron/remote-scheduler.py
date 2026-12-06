@@ -2,6 +2,8 @@
 
 import fcntl
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -102,13 +104,197 @@ TIMER = """[Unit]
 Description=Codex Pocket schedule
 
 [Timer]
-OnCalendar={calendar}
-Persistent=true
+{timing}
 AccuracySec=1s
 
 [Install]
 WantedBy=timers.target
 """
+
+ROOT = Path.home() / ".local/state/codex-pocket"
+
+
+def script_key(rule_id):
+    return hashlib.sha256(rule_id.encode()).hexdigest()[:32]
+
+
+def absolute(value):
+    return isinstance(value, str) and len(value) <= 4096 and not any(c in value for c in "\0\r\n") and Path(value).is_absolute()
+
+
+def script_timing(schedule):
+    kind = schedule["type"]
+    if kind == "manual":
+        return None, None
+    if kind == "interval":
+        minutes = schedule.get("minutes")
+        if type(minutes) is not int or not 1 <= minutes <= 1440:
+            raise ValueError("运行间隔应为 1 至 1440 分钟。")
+        return None, f"OnActiveSec={minutes}min\nOnUnitInactiveSec={minutes}min"
+    if kind == "once":
+        if type(schedule.get("at")) is not int:
+            raise ValueError("单次时间应为毫秒时间戳。")
+        value = datetime.fromtimestamp(schedule["at"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    else:
+        zone = schedule.get("timezone", "")
+        if not re.fullmatch(r"[A-Za-z0-9_+/-]+", zone):
+            raise ValueError("SSH 定时要求有效的 IANA 时区。")
+        if kind == "hourly":
+            minute = schedule.get("minute")
+            if type(minute) is not int or not 0 <= minute <= 59:
+                raise ValueError("分钟无效。")
+            value = f"*-*-* *:{minute:02}:00 {zone}"
+        elif kind in ("daily", "weekly") and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", schedule.get("time", "")):
+            prefix = ""
+            if kind == "weekly":
+                days = schedule.get("days", [])
+                if not days or not all(type(day) is int and 0 <= day <= 6 for day in days):
+                    raise ValueError("请选择有效的星期。")
+                prefix = ",".join(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][day] for day in sorted(set(days))) + " "
+            value = f"{prefix}*-*-* {schedule['time']}:00 {zone}"
+        else:
+            raise ValueError("SSH 脚本支持手动、间隔、每小时、每天、每周和单次。")
+    return value, "OnCalendar=" + value + "\nPersistent=true"
+
+
+def register_script(data, source, expected_key=None):
+    rule_id, name, cwd, entry = (data.get(key) for key in ("id", "name", "cwd", "entry"))
+    if not isinstance(rule_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}", rule_id):
+        raise ValueError("请为脚本设置稳定的 ID，只使用字母、数字、下划线和连字符。")
+    key = script_key(rule_id)
+    if expected_key and expected_key != key:
+        raise ValueError("脚本规则 ID 与保存位置不一致。")
+    if not isinstance(name, str) or not name.strip() or len(name) > 200 or not absolute(cwd):
+        raise ValueError("请填写名称和绝对工作目录。")
+    if not isinstance(entry, str) or not entry.strip() or len(entry) > 4096 or any(c in entry for c in "\0\r\n"):
+        raise ValueError("请填写 Python 脚本路径或 -m 模块名。")
+    if entry.startswith("-") and not re.fullmatch(r"-m [A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*", entry, re.ASCII):
+        raise ValueError("Python 模块入口格式为 -m package.module。")
+    args, python = data.get("args", []), data.get("python")
+    if not isinstance(args, list) or len(args) > 80 or any(not isinstance(arg, str) or "\0" in arg or len(arg) > 2000 for arg in args):
+        raise ValueError("Python 参数无效。")
+    if python and (not absolute(python) or not os.access(python, os.X_OK)):
+        raise ValueError("Python 解释器必须是远端可执行文件的绝对路径。")
+    wake_session = data.get("wakeSessionId")
+    if wake_session and (not isinstance(wake_session, str) or not re.fullmatch(r"[\w:-]{1,128}", wake_session, re.ASCII)):
+        raise ValueError("唤醒会话 ID 无效。")
+    observer = data.get("observer")
+    schedule = data.get("schedule") or {"type": "manual"}
+    calendar, timing = script_timing(schedule)
+    enabled = data.get("enabled") is not False
+    revision = data.get("revision")
+    if type(revision) is not int:
+        revision = timestamp()
+    registration = dict(id=rule_id, name=name.strip(), schedule=schedule, cwd=cwd, entry=entry, args=args,
+                        python=python, wakeSessionId=wake_session, enabled=enabled, revision=revision)
+    runner = Schedule(key)
+    previous = read_json(runner.config, {})
+    if previous and (not previous.get("registration") or previous.get("observer") != observer):
+        raise ValueError("此 ID 已由其他自动化使用，请另选 ID。")
+    if observer:
+        if observer not in ("nnpd", "json") or schedule["type"] != "manual":
+            raise ValueError("现有后台任务只能注册为只读观察。")
+        if observer == "json" and not absolute(entry):
+            raise ValueError("状态 JSON 必须使用远端绝对路径。")
+        if observer == "nnpd" and not (Path(cwd) / "agent/manage.py").is_file():
+            raise ValueError("未找到 NNPD 实验调度入口 agent/manage.py。")
+        registration["observer"] = observer
+        runner.folder.mkdir(parents=True, exist_ok=True)
+        write_json(runner.config, dict(cwd=cwd, observer=observer, registration=registration, revision=revision))
+        return runner.status()
+    if not entry.startswith("-m ") and not (Path(cwd) / entry).is_file():
+        raise ValueError("远端目录中找不到 Python 脚本。")
+    return runner.put(dict(enabled=enabled, calendar=calendar, timing=timing, once=schedule["type"] == "once",
+                           cwd=cwd, revision=revision, script=dict(entry=entry, args=args, python=python or sys.executable,
+                                                                  wakeSessionId=wake_session),
+                           registration=registration), source)
+
+
+def list_scripts():
+    output = []
+    for filename in sorted((ROOT / "scheduler").glob("*/config.json")):
+        try:
+            record = read_json(filename, {}).get("registration")
+            if record and script_key(record["id"]) == filename.parent.name:
+                output.append(record)
+        except (ValueError, OSError, TypeError, KeyError):
+            continue
+    return output[:200]
+
+
+def read_small_json(path, default):
+    try:
+        with path.open("rb") as file:
+            data = file.read(256 * 1024 + 1)
+        return json.loads(data) if len(data) <= 256 * 1024 else default
+    except (OSError, ValueError):
+        return default
+
+
+def observes_lock(filename):
+    try:
+        with filename.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def observe_nnpd(config):
+    directory = Path(config["cwd"])
+    root = directory / "agent"
+    batches = []
+    for folder in (root / "runs").iterdir() if (root / "runs").is_dir() else []:
+        if not folder.is_dir():
+            continue
+        batch_lock = folder / ".batch.lock"
+        active = observes_lock(batch_lock) or any(observes_lock(lock) for lock in folder.glob("*/.lock"))
+        log = folder / "batch.log"
+        reference = log if log.is_file() else batch_lock if batch_lock.is_file() else folder
+        if active or reference != folder:
+            batches.append((reference.stat().st_mtime, folder, active))
+    rows = []
+    for modified, folder, active in sorted(batches, key=lambda batch: (batch[2], batch[0]), reverse=True)[:30]:
+        series = folder.name
+        plan = root / "plans" / (series + ".md")
+        try:
+            with plan.open(encoding="utf-8") as handle:
+                state = next((line.split("：", 1)[1].strip() for line in handle if line.startswith("系列状态：")), "")
+        except FileNotFoundError:
+            continue
+        state = state.split(" · ", 1)[0]
+        status = "running" if active else "succeeded" if any(label in state for label in ("待人审阅", "已完成", "已归档")) else (
+            "failed" if "失败" in state else "interrupted")
+        progress = []
+        for filename in sorted(folder.glob("*/progress.json"))[:24]:
+            values = read_small_json(filename, {})
+            if isinstance(values, dict) and type(values.get("step")) is int:
+                progress.append(f"{filename.parent.name} {values['step']}/{values.get('total', '?')} 步")
+        wake = read_small_json(folder / "notification.json", {})
+        session_id = wake.get("thread_id") if isinstance(wake, dict) else None
+        wake_state = wake.get("state") if isinstance(wake, dict) else None
+        wake_detail = "已提交会话唤醒" if wake_state == "queued" else "会话唤醒待确认" if wake_state == "pending" else ""
+        summary = " · ".join(filter(None, [state, "；".join(progress), wake_detail]))
+        row = dict(id=str(uuid.uuid5(uuid.NAMESPACE_URL, str(folder / "batch.log"))), status=status, trigger="external", reportPath=str(plan),
+                   startedAt=int(modified * 1000), directory=str(directory),
+                   triggerDetail=series, resultSummary=summary[:1500])
+        if isinstance(session_id, str) and re.fullmatch("[a-fA-F0-9-]{36}", session_id):
+            row["sessionId"] = session_id
+        rows.append(row)
+    return rows
+
+
+def observe_script(config):
+    if config["observer"] == "nnpd":
+        return observe_nnpd(config)
+    report = read_small_json(Path(config["registration"]["entry"]), None)
+    if report is None and not Path(config["registration"]["entry"]).exists():
+        return []
+    if not isinstance(report, dict) or not isinstance(report.get("runs"), list):
+        raise RuntimeError("未读到有效的后台任务状态 JSON。")
+    return report["runs"][:30]
 
 
 class Schedule:
@@ -116,7 +302,7 @@ class Schedule:
         if not re.fullmatch("[a-f0-9]{32}", key):
             raise ValueError("SSH 自动化 ID 无效。")
         self.key = key
-        self.folder = Path.home() / ".local/state/codex-pocket/scheduler" / key
+        self.folder = ROOT / "scheduler" / key
         self.units = Path.home() / ".config/systemd/user"
         self.service_unit = "codex-pocket-" + key + ".service"
         self.timer_unit = "codex-pocket-" + key + ".timer"
@@ -132,8 +318,11 @@ class Schedule:
 
     def status(self, running=None):
         config = read_json(self.config, {})
+        registration = config.get("registration")
+        if config.get("observer"):
+            return {"installed": True, "revision": config.get("revision"), "registration": registration, "runs": observe_script(config)}
         runs = read_json(self.history, [])
-        active = self.active() if running is None and config else running
+        active = self.active() if running is None and config and any(run["status"] == "running" for run in runs) else running
         for run in runs:
             if run["status"] == "running" and not active:
                 run.update(status="interrupted", finishedAt=timestamp(), error="远端服务在运行结束前停止。")
@@ -143,11 +332,11 @@ class Schedule:
         consumed = config.get("once") and read_json(self.consumed, None) == config.get("calendar")
         pending = read_json(self.manual, {})
         return {"installed": bool(config), "consumed": bool(consumed), "runs": runs[:20],
-                "pendingId": pending.get("id"), "revision": config.get("revision")}
+                "pendingId": pending.get("id"), "revision": config.get("revision"), "registration": registration}
 
     def put(self, data, source):
         verify_background()
-        executable, search_path = locate_codex()
+        executable, search_path = (None, os.environ.get("PATH", "")) if data.get("script") else locate_codex()
         if not Path(data["cwd"]).is_dir():
             raise RuntimeError("远端执行目录不存在。")
         plan = data.get("workflow")
@@ -155,12 +344,14 @@ class Schedule:
             for task in plan["tasks"]:
                 if not Path(task["cwd"]).is_dir():
                     raise RuntimeError("工作流节点的执行目录不存在：" + task["title"])
-        if not re.fullmatch(r"[-+*,:/ A-Za-z0-9_]+", data["calendar"]):
-            raise ValueError("SSH 定时格式无效。")
-        verified = subprocess.run(["systemd-analyze", "calendar", data["calendar"]],
-                                  capture_output=True, encoding="utf-8", timeout=10, check=False)
-        if verified.returncode:
-            raise RuntimeError("远端 systemd 不支持此时间或时区。")
+        calendar = data["calendar"]
+        timing = data.get("timing") if data.get("script") else "OnCalendar=" + calendar + "\nPersistent=true"
+        if calendar:
+            if not re.fullmatch(r"[-+*,:/ A-Za-z0-9_]+", calendar):
+                raise ValueError("SSH 定时格式无效。")
+            verified = subprocess.run(["systemd-analyze", "calendar", calendar], capture_output=True, encoding="utf-8", timeout=10, check=False)
+            if verified.returncode:
+                raise RuntimeError("远端 systemd 不支持此时间或时区。")
         self.folder.mkdir(parents=True, exist_ok=True)
         self.units.mkdir(parents=True, exist_ok=True)
         systemctl("stop", self.timer_unit, check=False)
@@ -168,13 +359,17 @@ class Schedule:
         service_file = self.units / self.service_unit
         timer_file = self.units / self.timer_unit
         write_text(service_file, SERVICE.format(key=self.key))
-        write_text(timer_file, TIMER.format(calendar=data["calendar"]))
+        if timing:
+            write_text(timer_file, TIMER.format(timing=timing))
+        else:
+            systemctl("disable", self.timer_unit, check=False)
+            timer_file.unlink(missing_ok=True)
         config = {**data, "codex": executable, "path": search_path, "codexHome": os.environ.get("CODEX_HOME")}
         write_json(self.config, {**config, "revision": None})
         systemctl("daemon-reload")
-        if data["enabled"]:
+        if timing and data["enabled"]:
             systemctl("enable", "--now", self.timer_unit)
-        else:
+        elif timing:
             systemctl("disable", self.timer_unit)
         write_json(self.config, config)
         return self.status()
@@ -183,14 +378,24 @@ class Schedule:
         config = read_json(self.config, {})
         if not config:
             raise RuntimeError("远端规则还未安装。")
-        systemctl("disable", "--now", self.timer_unit)
+        if config.get("observer"):
+            raise RuntimeError("此规则只观察现有进程。")
+        if (self.units / self.timer_unit).is_file():
+            systemctl("disable", "--now", self.timer_unit)
+        registration = config.get("registration")
+        if registration:
+            registration.update(enabled=False, revision=revision)
         write_json(self.config, {**config, "enabled": False, "revision": revision})
         return self.status()
 
     def remove(self):
         if not self.config.exists():
             return {"installed": False, "runs": []}
-        systemctl("disable", "--now", self.timer_unit)
+        if read_json(self.config, {}).get("observer"):
+            self.config.unlink()
+            return {"installed": False, "runs": []}
+        if (self.units / self.timer_unit).is_file():
+            systemctl("disable", "--now", self.timer_unit)
         if self.active():
             raise RuntimeError("远端仍有运行正在结束，请稍后移除。")
         previous = self.status()
@@ -206,6 +411,8 @@ class Schedule:
             raise ValueError("运行 ID 无效。")
         if not self.config.exists():
             raise RuntimeError("远端规则还未安装。")
+        if read_json(self.config, {}).get("observer"):
+            raise RuntimeError("此规则只观察现有进程。")
         with (self.folder / "request.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if self.active() or self.manual.exists():
@@ -243,7 +450,9 @@ class Schedule:
         signal.signal(signal.SIGTERM, interrupted)
         try:
             plan = config.get("workflow")
-            if plan:
+            if config.get("script"):
+                run.update(run_python(config))
+            elif plan:
                 self.run_workflow(config, plan, run, runs)
             else:
                 def session_found(session):
@@ -397,8 +606,51 @@ def run_codex(config, task, session_found):
     return {**result, "status": "failed", "error": str(error or f"Codex 未完成，退出码 {exit_code}。")[:1500]}
 
 
+def run_python(config):
+    spec = config["script"]
+    entry = spec["entry"]
+    command = [spec["python"], "-u"]
+    command.extend(["-m", entry[3:]] if entry.startswith("-m ") else ["--", str(Path(config["cwd"]) / entry)])
+    command.extend(spec["args"])
+    env = dict(os.environ)
+    env["PATH"] = config["path"]
+    if spec.get("wakeSessionId"):
+        env["CODEX_THREAD_ID"] = spec["wakeSessionId"]
+    output = b""
+    with subprocess.Popen(command, cwd=config["cwd"], env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        for chunk in iter(lambda: process.stdout.read(8192), b""):
+            output = (output + chunk)[-8192:]
+        exit_code = process.wait()
+    tail = output.decode("utf-8", errors="replace").strip()[-4000:]
+    result = dict(status="failed" if exit_code else "succeeded", exitCode=exit_code)
+    if tail:
+        result["resultSummary"] = tail
+    if spec.get("wakeSessionId"):
+        result["sessionId"] = spec["wakeSessionId"]
+    if exit_code:
+        result["error"] = f"Python 退出码 {exit_code}。"
+    return result
+
+
+def cli(operation, args):
+    if operation == "list":
+        return list_scripts()
+    if operation == "register" and len(args) == 1:
+        source = Path(__file__).read_text(encoding="utf-8")
+        with Path(args[0]).open(encoding="utf-8") as handle:
+            return register_script(json.load(handle), source)
+    if operation == "watch-nnpd" and len(args) == 1:
+        cwd = str(Path(args[0]).resolve())
+        return register_script(dict(id="nnpd-" + script_key(cwd), name="NNPD 实验调度", cwd=cwd, entry="-m agent.manage", observer="nnpd"), "")
+    raise ValueError("用法：automation.py list | register RULE.json | watch-nnpd PROJECT_DIR")
+
+
 def main():
     os.umask(0o077)
+    if len(sys.argv) > 1 and sys.argv[1] in ("list", "register", "watch-nnpd"):
+        print(json.dumps(cli(sys.argv[1], sys.argv[2:]), ensure_ascii=False))
+        return
     operation, key = sys.argv[1:3]
     schedule = Schedule(key)
     if operation == "run":
@@ -406,7 +658,17 @@ def main():
         return
     data = json.loads(sys.argv[3])
     if operation == "put":
+        if data.get("script") or data.get("registration") or data.get("observer"):
+            raise ValueError("请用 script-put 注册 Python 自动化。")
         result = schedule.put(data, sys.argv[4])
+    elif operation == "script-put":
+        result = register_script(data, sys.argv[4], key)
+    elif operation == "install-cli":
+        ROOT.mkdir(parents=True, exist_ok=True)
+        write_text(ROOT / "automation.py", sys.argv[4])
+        result = {"filename": str(ROOT / "automation.py")}
+    elif operation == "list-scripts":
+        result = list_scripts()
     elif operation == "remove":
         result = schedule.remove()
     elif operation == "manual":

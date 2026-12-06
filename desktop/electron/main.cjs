@@ -20,6 +20,7 @@ const { createTeamExecution } = require('./team-execution.cjs')
 const { createProjectMemory } = require('./work-collaboration.cjs')
 const { createChatDelegation } = require('./chat-delegation.cjs')
 const { createWorkItems, workStatusLabels, finishLinkedWorkflow } = require('./work-items.cjs')
+const { taskCode } = require('./task-code.cjs')
 const { createWorkMcp } = require('./work-mcp.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
 const { shareMobileBoard } = require('./mobile-board.cjs')
@@ -100,7 +101,9 @@ let webhook
 let tray
 let quitting = false
 const publishCodex = (event) => {
-  const windowKey = event.type === 'message' && event.final ? activeWindow()?.key : undefined
+  const completion = (event.type === 'status' && event.status !== 'running') ||
+    (event.type === 'sessionChanged' && event.method === 'turn/completed')
+  const windowKey = completion ? activeWindow()?.key : undefined
   broadcast('codex:event', windowKey ? { ...event, unreadWindowKey: windowKey } : event)
 }
 const codex = createCodexRuntime({
@@ -677,7 +680,7 @@ async function exportProject(id, window) {
   const items = work.load().items.filter((item) => item.projectId === id)
   const prefix = team.load().workspaces.find((scope) => scope.id === project.workspaceId)?.taskPrefix || 'CP'
   const text = [team.projectMarkdown(project), '## 项目任务', ...items.map((item) =>
-    [`### ${prefix}-${item.number} ${item.title}`, `状态 ${workStatusLabels[item.status]} · 任务 ID ${item.id}`,
+    [`### ${taskCode(item, prefix)} ${item.title}`, `状态 ${workStatusLabels[item.status]} · 任务 ID ${item.id}`,
       item.description, item.acceptance && '#### 验收要求\n\n' + item.acceptance, item.summary && '#### 结论与交付\n\n' + item.summary,
       ...(item.handoffs || []).map((handoff) => `- 交给 ${handoff.agentName || handoff.agentId}${handoff.note ? ' · ' + handoff.note : ''}`),
     ].filter(Boolean).join('\n\n'))].join('\n\n')

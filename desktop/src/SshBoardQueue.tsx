@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { useEffect, useState } from 'react'
 import { errorText } from './components'
 import { pocket, type HostProfile, type SshBoardDispatch, type WorkItem } from './desktop'
@@ -48,7 +49,7 @@ export function SshBoardQueue({ workspaceId, items, hosts, onWork }: {
       {candidates.length ? candidates.map((item) => <label key={item.id}>
         <input type="checkbox" disabled={busy || selected.length >= 30 && !selected.includes(item.id)}
           checked={selected.includes(item.id)} onChange={(event) => setIds((old) => event.target.checked ? [...old, item.id] : old.filter((id) => id !== item.id))} />
-        #{item.number} · {item.title}
+        {taskCode(item)} · {item.title}
       </label>) : <p className="quiet">暂无可选择的 SSH 待办。</p>}
     </fieldset>
     <button type="button" className="button primary compact" disabled={busy || !selected.length}

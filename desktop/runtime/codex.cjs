@@ -276,11 +276,15 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     const delegation = run.delegation;
     const previous = delegation.calls.get(callId);
     if (previous) return previous;
-    // A report is captured on the exact attempt and committed with its terminal
-    // outcome. It can accompany a board action such as a handoff.
-    const readOnly = ['list', 'read', 'consult', 'preview', 'submit_report'].includes(plan.action);
-    if (!readOnly && delegation.accepted) return delegation.accepted;
-    if (delegation.calls.size >= 5) throw new Error('本轮任务规划请求次数过多。');
+    const createsPlan = plan.action == null || plan.action === 'create';
+    const submitsReport = plan.action === 'submit_report';
+    if (createsPlan && delegation.accepted) return delegation.accepted;
+    // Report retries have their own budget so investigation and delivery cannot exhaust it.
+    const budget = submitsReport ? 'reportCalls' : 'boardCalls';
+    if ((delegation[budget] || 0) >= (submitsReport ? 8 : 32)) {
+      throw new Error(submitsReport ? '本轮验收报告提交次数已达上限。' : '本轮看板操作次数已达上限。');
+    }
+    delegation[budget] = (delegation[budget] || 0) + 1;
     const request = Promise.resolve().then(() => {
       const active = run.queueKey ? queuedDelegationTurns.get(run.queueKey) === run : runs.has(run.id);
       if (shuttingDown || run.cancelRequested || !active) throw new Error('发起任务分派的会话已结束。');
@@ -292,7 +296,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
       throw error;
     });
     delegation.calls.set(callId, request);
-    if (!readOnly) delegation.accepted = request;
+    if (createsPlan) delegation.accepted = request;
     return request;
   }
 
@@ -885,12 +889,13 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     }
     if (run.cancelRequested) return finish(run, 'canceled');
 
-    let newThread = !run.sessionId;
+    const sourceThreadId = run.sessionId || options.forkAgentChat;
+    let newThread = !sourceThreadId;
     let thread;
-    if (run.sessionId) {
-      requireControl(run.host, connection, run.sessionId);
+    if (sourceThreadId) {
+      requireControl(run.host, connection, sourceThreadId);
       try {
-        const known = await connection.request('thread/read', { threadId: run.sessionId, includeTurns: false }).catch((error) => {
+        const known = await connection.request('thread/read', { threadId: sourceThreadId, includeTurns: false }).catch((error) => {
           // A cold thread can still have a persisted rollout. Let resume read
           // that rollout before classifying the work session as missing.
           if ((options.planning || options.resumeColdThread || options.replaceMissingWorkThread) &&
@@ -905,8 +910,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
         if (metadata?.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
         if (metadata?.status === 'active') throw busySession();
         if (run.cancelRequested) return finish(run, 'canceled');
-        if (options.forkEnvironment) {
-          const parentSessionId = run.sessionId;
+        if (options.forkEnvironment || options.forkAgentChat) {
+          const parentSessionId = sourceThreadId;
           const response = await connection.request('thread/fork', {
             threadId: parentSessionId, excludeTurns: true,
             ...runConfig({ ...options, environment: options.environment || [] }),
@@ -918,7 +923,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
           (connection.ownedThreads ??= new Set()).add(thread.id);
           rememberSettings(connection, thread.id, response);
           run.previousSessionId = parentSessionId;
-          run.continuity = '智能体环境变量有变更，已从会话 ' + parentSessionId + ' 分支并继承历史。';
+          run.continuity = (options.forkAgentChat ? '已从负责人的会话 ' : '智能体环境变量有变更，已从会话 ') + parentSessionId + ' 分支并继承历史。';
         } else thread = await resumeThread(connection, run.sessionId, options);
         if (!known && archived(thread)) throw Object.assign(new Error('Codex thread is archived.'), { code: 'POCKET_THREAD_MISSING' });
         if (describeThread(thread, run.host).status === 'active') throw busySession();
@@ -932,7 +937,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
           if (options.planning) error.code = 'POCKET_THREAD_MISSING';
           throw error;
         }
-        const missingSession = run.sessionId;
+        const missingSession = sourceThreadId;
         run.previousSessionId = missingSession;
         run.sessionId = null;
         run.continuity = '原会话 ' + missingSession + ' 无法恢复，已新建 Codex 会话。请依据本卡简报重述目标和最近结果。';
@@ -986,13 +991,14 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
   }
 
   function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, workDelegation, replaceMissingWorkThread, resumeColdThread,
-    parentTurnId, rootTurnId, environment, forkEnvironment, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
+    parentTurnId, rootTurnId, environment, forkEnvironment, forkAgentChat, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
     const input = normalizeInputs(prompt, images, skills);
     const parent = parentTurnId ? requireThreadId(parentTurnId) : undefined;
     const root = rootTurnId && parent ? requireThreadId(rootTurnId) : undefined;
     const existingId = sessionId ? requireThreadId(sessionId) : null;
+    const forkSource = !existingId && forkAgentChat ? requireThreadId(forkAgentChat) : undefined;
     if (findRun(host, existingId)) throw busySession();
     const directory = existingId && !cwd ? undefined : directoryPath(cwd, host);
     const id = randomUUID();
@@ -1009,7 +1015,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
       beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, environment, forkEnvironment,
-        replaceMissingWorkThread, resumeColdThread, parentTurnId: parent, rootTurnId: root }).catch((error) =>
+        replaceMissingWorkThread, resumeColdThread, forkAgentChat: forkSource, parentTurnId: parent, rootTurnId: root }).catch((error) =>
         finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
           host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
     });

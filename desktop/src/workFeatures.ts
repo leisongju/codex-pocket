@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes.ts'
 import type { BoardDisplay } from './WorkViews'
 import type { LocalProject, WorkItem, WorkPriority, WorkStatus } from './desktop'
 
@@ -76,10 +77,10 @@ export function searchWorkItems(items: readonly WorkItem[], prefix: string, quer
   const hasQuery = Boolean(query.trim())
   const search = prepareWorkSearch(query)
   return items.flatMap((item) => {
-    const label = `${prefix}-${item.number}`
+    const label = taskCode(item, prefix)
     const project = projects.get(item.projectId || '') || ''
     const assignee = options.names?.get(item.assignee?.id || '') || ''
-    const score = hasQuery ? search([label, item.title, project, item.labels.join(' '), assignee, item.description, item.summary || '']) : 0
+    const score = hasQuery ? Math.max(search([label, item.title, project, item.labels.join(' '), assignee, item.description, item.summary || '']), item.legacyTaskCode ? search([item.legacyTaskCode]) : -1) : 0
     return score >= 0 ? [{ item, label, score, project }] : []
   }).sort((a, b) => (rank.get(a.item.id) ?? 99) - (rank.get(b.item.id) ?? 99) ||
       b.score - a.score || b.item.updatedAt - a.item.updatedAt || b.item.number - a.item.number)

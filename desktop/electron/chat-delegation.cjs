@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto')
 const path = require('node:path')
 const { planSchema, workerResultSchema, workPlanRules, rosterText } = require('./work-planning.cjs')
 const { readablePlanFormat } = require('./work-plan-markdown.cjs')
+const { taskCode } = require('./task-code.cjs')
 const boardPlanHeading = '## 看板任务计划'
 
 function directBoardIntent(prompt) {
@@ -19,6 +20,12 @@ function directBoardIntent(prompt) {
 }
 
 const boardActions = ['create', 'list', 'read', 'people', 'comment', 'deliver', 'remember', 'propose']
+function findDelegationPeople(entries, value) {
+  const query = String(value || '').normalize('NFKC').toLowerCase().trim()
+  const matches = entries.filter(entry => !query || [entry.id, entry.name, entry.role, entry.description, ...(entry.skills || [])]
+    .some(text => text?.normalize('NFKC').toLowerCase().includes(query)))
+  return { people: matches.slice(0, 20), total: matches.length }
+}
 const schema = {
   type: 'object',
   properties: {
@@ -125,11 +132,7 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
         return submitReport(request.report, event)
       }
       if (action === 'people') {
-        const query = String(request.query || '').normalize('NFKC').toLowerCase().trim()
-        const matches = execution.delegationRoster({ ...scoped, delegationSquadId: squad?.id })
-          .filter((entry) => !query || [entry.id, entry.name, entry.role, entry.description, ...(entry.skills || [])]
-            .some((text) => text?.normalize('NFKC').toLowerCase().includes(query)))
-        return { people: matches.slice(0, 20), total: matches.length }
+        return findDelegationPeople(execution.delegationRoster({ ...scoped, delegationSquadId: squad?.id }), request.query)
       }
       if (action === 'propose') {
         const value = request.proposal
@@ -150,8 +153,8 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
         requestId, plan, dispatch, automationId: automation?.id, automationChain: automation?.chain, delegationSquadId: squad?.id,
       })
       const prefix = team.load().workspaces.find((item) => item.id === workspaceId)?.taskPrefix || 'TASK'
-      const items = result.items.map(({ id, number, title, status, assignee, workerRole, reused, dependencies, dispatchRequestedAt, waitingFor, dispatchError }) =>
-        ({ id, number, label: prefix + '-' + number, title, status, reused: !!reused, dependencies, dispatchRequestedAt, waitingFor, dispatchError,
+      const items = result.items.map(({ id, number, title, status, assignee, workerRole, reused, dependencies, dispatchRequestedAt, waitingFor, dispatchError, taskCode: code }) =>
+        ({ id, number, label: taskCode({ number, taskCode: code }, prefix), title, status, reused: !!reused, dependencies, dispatchRequestedAt, waitingFor, dispatchError,
           agentId: assignee?.kind === 'squad' ? undefined : assignee?.id,
           squadId: assignee?.kind === 'squad' ? assignee.id : undefined, workerRole }))
       if (!result.replayed) publish({ type: 'workDelegated', sessionId, host: alias, workspaceId, items, dispatch })
@@ -161,4 +164,4 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
   }
 }
 
-module.exports = { createChatDelegation, projectAt }
+module.exports = { createChatDelegation, projectAt, findDelegationPeople }

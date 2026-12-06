@@ -74,13 +74,11 @@
   display: inline-flex;
   flex-shrink: 0;
 }
-.session-inbox-avatar > .chat-activity-spinner {
-  position: absolute;
-  inset-inline-end: -3px;
-  bottom: -3px;
-  padding: 1px;
+.session-result-unread {
+  flex: 0 0 8px;
+  height: 8px;
   border-radius: 50%;
-  background: var(--sidebar-fill, var(--panel));
+  background: #3685ff;
 }
 .session-inbox-row .agent-avatar svg { color: inherit; }
 .session-inbox-row > time {

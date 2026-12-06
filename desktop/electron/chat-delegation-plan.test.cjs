@@ -42,6 +42,32 @@ function fixture(context, codex = {}) {
   return { ...open(), team, workspace, scope, request, open, data }
 }
 
+test('a planner can assign an existing Agent and explicitly inherit relevant context for just one card', async (context) => {
+  const calls = []
+  const codex = {
+    startRun(options) {
+      calls.push(options)
+      return { id: 'test-run-' + calls.length, completion: new Promise(() => {}) }
+    },
+  }
+  const { execution, request, data, scope } = fixture(context, codex)
+  const agent = data.agents.find(({ id }) => id === 'owner')
+  agent.chat = { hostId: scope.hostId, directory: scope.directory, sessionId: 'prior-qa-chat' }
+  const roster = execution.delegationRoster({ ...scope, agentId: 'planner' })
+  assert.equal(roster.find(({ id }) => id === 'owner').hasContext, true)
+  const { items } = execution.delegateFromChat({ ...request, requestId: 'independent-context',
+    plan: plan(task('continued', { agentId: 'owner', continueAgentChat: true }), task('new', { agentId: 'desktop' })) })
+  assert.equal(items[0].assignee.id, 'owner')
+  assert.equal(items[1].assignee.id, 'desktop')
+  execution.launchWork(items[0].id)
+  execution.launchWork(items[1].id)
+  assert.deepEqual(calls.map(({ sessionId, forkAgentChat }) => ({ sessionId, forkAgentChat })), [
+    { sessionId: undefined, forkAgentChat: 'prior-qa-chat' }, { sessionId: undefined, forkAgentChat: undefined },
+  ])
+  assert.throws(() => execution.delegateFromChat({ ...request, requestId: 'no-context',
+    plan: plan(task('missing', { agentId: 'desktop', continueAgentChat: true })) }), /没有可继承/)
+})
+
 test('an explicitly delegated legacy conversation creates cards from its readable reply without publishing a protocol envelope', async (context) => {
   const reply = '## 看板任务计划\n\n### 1. 核对版本\n\n核对交付文档里记录的版本。\n\n- 负责人：QA\n- 验收：记录版本和证据。'
   let notify
@@ -96,7 +122,7 @@ test('chat tool documents natural-language modes and finds an Agent by its skill
   const input = { plan: plan(task('check', { agentId: 'ＱＡ', description: '只读核对 docs/install.md', acceptance: '列出实际章节和所缺依赖' })), dispatch: false }
   const result = await delegation.handle(input, turn)
   assert.deepEqual(result.items.map(({ label, agentId, status }) => ({ label, agentId, status })),
-    [{ label: 'PRJ-1', agentId: 'owner', status: 'backlog' }])
+    [{ label: 'WK-1', agentId: 'owner', status: 'backlog' }])
   await delegation.handle(input, { ...turn, callId: 'retry' })
   assert.equal(events.length, 1)
   assert.equal(work.load().items.length, 1)
@@ -135,7 +161,7 @@ test('chat dispatch reuses a precise existing card, queues it and persists a ful
   assert.equal(result.items[0].reused, true)
   assert.ok(result.items[0].dispatchRequestedAt)
   assert.deepEqual(result.items[1].assignee, { kind: 'squad', id: 'team' })
-  assert.deepEqual(result.items[1].waitingFor, [{ id: prior.id, number: prior.number, title: prior.title }])
+  assert.deepEqual(result.items[1].waitingFor, [{ id: prior.id, number: prior.number, title: prior.title, taskCode: prior.taskCode }])
   assert.deepEqual(result.items[1].dependencies, [prior.id])
   const reordered = Object.fromEntries(Object.entries(followUp).reverse())
   const reopened = open()
@@ -145,7 +171,7 @@ test('chat dispatch reuses a precise existing card, queues it and persists a ful
   assert.equal(replay.items[0].dispatchRequestedAt, result.items[0].dispatchRequestedAt)
   assert.equal(reopened.work.load().items.length, 3)
   assert.throws(() => reopened.execution.delegateFromChat({ ...input, plan: plan({ ...followUp, title: '另一项' }, priorDraft) }), /另一份计划/)
-  assert.equal(execution.boardAction(scope, { action: 'list', query: '#PRJ-' + prior.number }, {}).items[0].id, prior.id)
+  assert.equal(execution.boardAction(scope, { action: 'list', query: '#' + prior.taskCode }, {}).items[0].id, prior.id)
 })
 
 test('same-title requests only reuse matching assignments, acceptance and dependencies', (context) => {

@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { taskCode } = require('./task-code.cjs');
 
 const relative = 'codex-pocket-board.md';
 const marker = '<!-- codex-pocket-board:v1 ';
@@ -19,7 +20,7 @@ function boardMarkdown({ project, items, hostId, prefix, statusLabels, now = new
       const customLabel = project.customStages?.find(({ id }) => id === item.customStageId)?.label;
       const session = sessionHost === hostId && /^[\w-]{1,128}$/.test(item.sessionId || '') && path.posix.isAbsolute(directory)
         ? { id: item.sessionId, directory } : undefined;
-      return { id: item.id, number: prefix + '-' + item.number, title: item.title, status: customLabel || statusLabels[item.status] || item.status,
+      return { id: item.id, number: taskCode(item, prefix), title: item.title, status: customLabel || statusLabels[item.status] || item.status,
         description: item.description?.slice(0, 2800) || '', session };
     });
   const snapshot = { projectId: project.id, project: project.name, updatedAt: now.toISOString(), tasks };

@@ -14,6 +14,7 @@ const workPlanScopeRules = [
 const workPlanRules = [
   ...workPlanScopeRules,
   '按用户指定的 Agent、小队或可查证的职责分工。缺少合适人选时填 workerRole。',
+  '默认新建执行会话。明确需要历史上下文时，可为已有上下文的负责人设置 continueAgentChat，从原会话分支。',
 ];
 const priorityNames = ['none', 'low', 'normal', 'high', 'urgent'];
 const string = { type: 'string' };
@@ -22,6 +23,7 @@ const taskFields = {
   existingCardId: { type: ['string', 'null'], description: 'Existing card ID from the current board scope to reuse. Null for a new card.' },
   dependencies: { type: 'array', items: string, description: 'Task IDs in this plan or card:<existing ID>.' },
   agentId: { type: ['string', 'null'] },
+  continueAgentChat: { type: ['boolean', 'null'], description: 'Only for a named Agent with relevant prior context. Forks their chat into a new task session.' },
   workerRole: { type: ['string', 'null'] },
   reviewRequired: { type: 'boolean' },
   readOnly: { type: 'boolean', description: 'True for observation, audit or advice without project changes.' },
@@ -36,6 +38,7 @@ function rosterText(entries, limit = 13000) {
       id: entry.id, name: entry.name?.slice(0, 120), kind: entry.kind || 'agent',
       role: entry.role?.slice(0, 120), description: entry.description?.slice(0, 160),
       skills: entry.skills?.slice(0, 6).map((name) => name.slice(0, 65)),
+      ...(entry.hasContext && { hasContext: true }),
     });
     if (used + row.length + 1 > limit) break;
     rows.push(row);
@@ -148,6 +151,8 @@ function parseWorkPlan(output, assignees, plannerId, existingCards = []) {
     const target = resolveAssignee(item.agentId, allowed, plannerId, item.workerRole);
     const squadId = target?.kind === 'squad' ? target.squadId : undefined;
     const agentId = squadId ? undefined : target?.id;
+    if (item.continueAgentChat != null && typeof item.continueAgentChat !== 'boolean') throw new Error('会话继承设置无效。');
+    if (item.continueAgentChat && !target?.hasContext) throw new Error('该负责人没有可继承的同项目会话。');
     const role = !target && planText(item.workerRole, 120, '执行角色名称', false);
     if (role && /[\r\n]/.test(role)) throw new Error('执行角色名称必须是一行。');
     if (item.reviewRequired !== undefined && typeof item.reviewRequired !== 'boolean') throw new Error('人工审核标志无效。');
@@ -157,6 +162,7 @@ function parseWorkPlan(output, assignees, plannerId, existingCards = []) {
       acceptance: planText(item.acceptance, 6000, '验收要求', false),
       priority: priorityNames.includes(item.priority) ? item.priority : 'normal',
       agentId, squadId, workerRole: target ? undefined : role || '执行 Agent',
+      ...(item.continueAgentChat && { continueAgentChat: true }),
       reviewRequired: item.reviewRequired === true, readOnly: item.readOnly === true, dependencies: [...new Set(item.dependencies)],
     });
   }
@@ -186,10 +192,10 @@ function parseWorkPlan(output, assignees, plannerId, existingCards = []) {
 
 function plannedDrafts(plan, fields, metadata) {
   const ids = new Map(plan.tasks.map(({ id, existingCardId }) => [id, existingCardId || randomUUID()]));
-  return plan.tasks.map(({ id, existingCardId, agentId, squadId, workerRole, reviewRequired, readOnly, dependencies, title, description, acceptance, priority }, index) => ({
+  return plan.tasks.map(({ id, existingCardId, agentId, squadId, workerRole, reviewRequired, readOnly, dependencies, title, description, acceptance, priority, continueAgentChat }, index) => ({
     ...fields, id: ids.get(id), existingCardId, title, description, acceptance, priority,
     assignee: squadId ? { kind: 'squad', id: squadId } : agentId ? { kind: 'agent', id: agentId } : undefined,
-    workerRole, reviewRequired, ...(readOnly && { readOnly: true }),
+    workerRole, reviewRequired, ...(readOnly && { readOnly: true }), ...(continueAgentChat && { continueAgentChat }),
     dependencies: [...new Set(dependencies.map((key) => cardReference.exec(key)?.[1] || ids.get(key)))],
     planRequest: { ...metadata, separateWorkers: true, ...(squadId && acceptance && { autoAcceptSynthesis: true }),
       title: plan.title, summary: plan.summary, index, count: plan.tasks.length },

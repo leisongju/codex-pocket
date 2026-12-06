@@ -54,7 +54,7 @@ export function useChatActivity() {
 
   const onEvent = useCallback((event: CodexEvent) => {
     if (!event.sessionId) return
-    if (event.type === 'status' && event.status && (event.turnId || event.host === 'pocket-demo')) {
+    if (event.type === 'status' && event.status && !event.connectionLost && (event.turnId || event.host === 'pocket-demo')) {
       record(event.host, [{ id: event.sessionId, active: event.status === 'running', turnId: event.turnId }], performance.now(), true)
     } else if (event.type === 'sessionChanged') {
       if (event.method === 'turn/started' || event.method === 'turn/completed') {

@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { AgentAvatar } from './AgentAvatar'
 import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { BoardShare } from './BoardShare'
@@ -405,7 +406,7 @@ export function WorkHub({
     const score = prepareWorkSearch(query)
     const customStage = statusFilter.startsWith('custom:') ? statusFilter.slice(7) : undefined
     return sortWorkItems((shelf ? shelfItems : items).filter((item) => {
-      if (shelf) return !hasQuery || score([`${scope.taskPrefix}-${item.number}`, item.title,
+      if (shelf) return !hasQuery || score([taskCode(item, scope.taskPrefix), item.legacyTaskCode || '', item.title,
         projectMap.get(item.projectId || '')?.name || '', item.description]) >= 0
       if (selectedView === 'mine') {
         const assignee = item.assignee
@@ -423,7 +424,7 @@ export function WorkHub({
       if (statusFilter && customStage === undefined && (statusFilter === 'failed' ? item.status : boardLane(item, dependenciesFor(item).length > 0)) !== statusFilter) return false
       if (labelFilter && !item.labels.includes(labelFilter)) return false
       if (!dueFilterMatches(item, dueFilter, filterNow)) return false
-      return !hasQuery || score([`${scope.taskPrefix}-${item.number}`, item.title, projectMap.get(item.projectId || '')?.name || '', item.labels.join(' '),
+      return !hasQuery || score([taskCode(item, scope.taskPrefix), item.legacyTaskCode || '', item.title, projectMap.get(item.projectId || '')?.name || '', item.labels.join(' '),
         ownerMap.get(item.assignee?.id || '') || '', item.description, item.summary || '']) >= 0
     }), shelf ? 'recent' : sort)
   }, [query, statusFilter, shelf, shelfItems, items, scope.taskPrefix, projectMap, ownerMap, selectedView, myId, myAgents,
@@ -493,7 +494,7 @@ export function WorkHub({
     return () => window.removeEventListener('keydown', onKey)
   }, [hidden, detailId, artifact, editing, projectEditor, handoff, workflowTarget, stageConfirm, saveViewName, inspectionId, rows, detailIndex, setDetailId])
 
-  function taskNumber(item: WorkItem) { return scope.taskPrefix + '-' + item.number }
+  function taskNumber(item: WorkItem) { return taskCode(item, scope.taskPrefix) }
   function blocked(item: WorkItem) {
     return dependenciesFor(item).length > 0
   }
@@ -1482,6 +1483,7 @@ export function WorkHub({
       <div className="work-inspector-scroll" key={detail.id} ref={detailScroll}><div className="work-detail">
         <div className="work-detail-title"><h2 ref={detailHeading} tabIndex={-1}>{detail.title}</h2><WorkState item={detail} waitingInput={waitingInput(detail)} blocked={blocked(detail)} /></div>
         <div className="work-detail-meta">
+          {detail.legacyTaskCode && <span>原编号 {detail.legacyTaskCode}</span>}
           {detailProject && <button type="button" className="button secondary compact" title="打开项目看板"
             onClick={() => { drillProject(detailProject.id, ''); setFormat('board') }}><Folder size={14} />{detailProject.name}</button>}
           {(detail.assignee || detail.workerRole) && <span>{assigneeIcon(detail, 17)}
@@ -1490,6 +1492,7 @@ export function WorkHub({
           <span><WorkPriorityIcon priority={detail.priority} />{priorities[detail.priority]}</span>
           {detail.dueAt && <span><CalendarDays size={14} />{workDate(detail.dueAt)} 截止</span>}
           {detail.isolate && <span><GitBranch size={14} />独立 Git 工作树</span>}
+          {detail.continueAgentChat && <span><GitBranch size={14} />从 Agent 会话分支</span>}
           {detail.labels.map((label) => <span key={label}>{label}</span>)}
         </div>
         {detail.error && <p role="alert" className="check-error">{detail.error}</p>}
@@ -1904,7 +1907,7 @@ export function WorkHub({
           </select></label>
           <label>执行者<select value={editing.assignee ? editing.assignee.kind + ':' + editing.assignee.id : ''} onChange={(event) => {
             const item = assigneeOptions.find((row) => row.kind + ':' + row.id === event.target.value)
-            setEditing({ ...editing, assignee: item ? { kind: item.kind, id: item.id } : undefined })
+            setEditing({ ...editing, assignee: item ? { kind: item.kind, id: item.id } : undefined, continueAgentChat: false })
           }}>
             <option value="">默认 Codex</option>
             {editing.assignee?.kind === 'member' && <option value={'member:' + editing.assignee.id}>{ownerMap.get(editing.assignee.id) || '当前成员'}</option>}
@@ -1934,6 +1937,10 @@ export function WorkHub({
             </select>
           </label>}
         </div>
+        {!editing.workflowId && !detail?.attempts?.length && editing.assignee?.kind === 'agent' && <label className="work-toggle">
+          <input type="checkbox" checked={!!editing.continueAgentChat} disabled={detailRunning || !!detailPending}
+            onChange={event => setEditing({ ...editing, continueAgentChat: event.target.checked })} />从该 Agent 的同项目会话分支
+        </label>}
         {!editing.workflowId && editing.assignee?.kind !== 'squad' && editing.assignee?.kind !== 'member' &&
           <WorkExecutionSettingsFields {...executionScope(editing)} value={editing.executionSettings} disabled={!!launching || !!detailPending}
             onChange={(executionSettings) => setEditing({ ...editing, executionSettings: executionSettings || {} })} />}

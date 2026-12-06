@@ -6,6 +6,7 @@ const test = require('node:test')
 const { createWorkItems } = require('./work-items.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
+const { taskMatchesCode } = require('./task-code.cjs')
 
 function fixture(t, options = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-lifecycle-'))
@@ -25,6 +26,25 @@ function fixture(t, options = {}) {
   const exec = createTeamExecution({ work, workspace: { load: () => ({ hosts: [host] }) }, team: { load: () => team }, codex: {} })
   return { work, open, events, draft, manage, exec }
 }
+
+test('existing card numbers remain searchable after project-scoped numbering and later cards keep the series', (t) => {
+  const { work, open, draft } = fixture(t)
+  const make = (title, directory) => work.save(draft(title, { directory, status: 'backlog' }))
+  const folders = process.platform === 'win32' ? ['C:\\repo\\Blender', 'C:\\repo\\stereo-dual-pixel'] : ['/repo/Blender', '/repo/stereo-dual-pixel']
+  const original = [make('Audit', folders[0]), make('Train', folders[1]), make('Evaluate', folders[1])]
+  for (const item of original) {
+    const file = work.filename(item.id)
+    const source = fs.readFileSync(file, 'utf8').replace(/^  "(?:taskCode|numberSeries)": .*?,?\n/gm, '')
+    fs.writeFileSync(file, source)
+  }
+  const migrated = open()
+  const cards = original.map(item => migrated.get(item.id))
+  assert.deepEqual(cards.map(card => card.taskCode), ['CP-1', 'SDP-1', 'SDP-2'])
+  assert.ok(taskMatchesCode(cards[1], 'CP-2', 'CP'))
+  assert.ok(taskMatchesCode(cards[1], 'SDP-1', 'CP'))
+  assert.equal(migrated.save(draft('Next', { directory: folders[1] })).taskCode, 'SDP-3')
+  assert.equal(open().get(cards[1].id).taskCode, 'SDP-1')
+})
 
 test('plan queue keeps the current assignees and dependencies with a single board update', (t) => {
   const workspaceId = 'personal'

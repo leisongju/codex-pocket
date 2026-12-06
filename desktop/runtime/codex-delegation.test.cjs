@@ -35,6 +35,7 @@ function fixture(context, handle) {
     async request(method, params) {
       requests.push({ method, params });
       if (method === 'thread/start') return { thread: thread('fresh') };
+      if (method === 'thread/fork') return { thread: thread('task-branch') };
       if (method === 'thread/read' || method === 'thread/resume') return { thread: thread(params.threadId) };
       if (method === 'turn/start') {
         const turn = { id: 'first-turn', status: 'inProgress', items: [] };
@@ -60,8 +61,8 @@ function fixture(context, handle) {
     host, cwd, sessionId, prompt, workDelegation: { schema, instructions: 'Run in the rendering project.', handle },
     ...ancestry,
   });
-  const userToolCall = (id, threadId, turnId, callId = 'call-id') => publish('item/tool/call', {
-    threadId, turnId, callId, namespace: null, tool: 'pocket_delegate_work', arguments: args,
+  const userToolCall = (id, threadId, turnId, callId = 'call-id', input = args) => publish('item/tool/call', {
+    threadId, turnId, callId, namespace: null, tool: 'pocket_delegate_work', arguments: input,
   }, id);
   return { runtime, start, started, requests, messages, events, publish, userToolCall };
 }
@@ -91,6 +92,39 @@ test('fresh native chat exposes its board tool, correlates the turn and only wri
   assert.equal((await run.completion).status, 'succeeded');
   f.userToolCall('foreign', 'fresh', turn.id);
   assert.equal(f.messages.at(-1).result.success, false);
+});
+
+test('reading and posting several board entries cannot consume the report submission budget', async context => {
+  const actions = [];
+  const f = fixture(context, async (request) => { actions.push(request.action); return { action: request.action }; });
+  const run = f.start();
+  const { turn } = await f.started;
+  const submit = (id, action, callId = id) => f.userToolCall(id, 'fresh', turn.id, callId, { action });
+  submit('comment-one', 'comment');
+  submit('comment-two', 'comment');
+  for (let n = 0; n < 31; n++) submit('read-' + n, 'read');
+  submit('report', 'submit_report');
+  submit('retry-report', 'submit_report', 'report');
+  await new Promise(setImmediate);
+  assert.equal(actions.filter(action => action === 'comment').length, 2);
+  assert.equal(actions.filter(action => action === 'submit_report').length, 1);
+  assert.equal(f.messages.find(message => message.id === 'read-30').result.success, false);
+  assert.equal(f.messages.find(message => message.id === 'report').result.success, true);
+  assert.equal(f.messages.find(message => message.id === 'retry-report').result.success, true);
+  f.publish('turn/completed', { threadId: 'fresh', turn: { ...turn, status: 'completed' } });
+  await run.completion;
+});
+
+test('a delegated worker can inherit a saved Agent chat without sending a turn to the original thread', async context => {
+  const f = fixture(context, () => output);
+  const run = f.start(undefined, { forkAgentChat: 'saved-agent-chat' });
+  const { turn, params } = await f.started;
+  assert.equal(f.requests.find(({ method }) => method === 'thread/fork').params.threadId, 'saved-agent-chat');
+  assert.equal(params.threadId, 'task-branch');
+  assert.equal(f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/resume'), false);
+  assert.equal(f.events.find(event => event.type === 'thread').sessionId, 'task-branch');
+  f.publish('turn/completed', { threadId: 'task-branch', turn: { ...turn, status: 'completed' } });
+  assert.equal((await run.completion).sessionId, 'task-branch');
 });
 
 test('legacy sessions keep their current thread and accept a private final plan without revealing it in chat', async (context) => {

@@ -181,7 +181,7 @@ test('the plan preview shows persisted owners and dependencies and commits reass
   assert.equal(fixRow.assigneeName, 'original-worker')
   assert.ok(auditRow.canQueue && fixRow.canQueue)
   assert.deepEqual(auditRow.prerequisites, [])
-  assert.deepEqual(fixRow.prerequisites, [{ id: audit.id, number: audit.number, title: audit.title, status: 'backlog' }])
+  assert.deepEqual(fixRow.prerequisites, [{ id: audit.id, number: audit.number, title: audit.title, status: 'backlog', taskCode: audit.taskCode }])
   assert.ok(fixRow.assignees.some(({ kind, id, name }) => kind === 'agent' && id === 'updated-worker' && name === 'updated-worker'))
   assert.ok(!fixRow.assignees.some(({ id }) => id === 'remote-worker'))
   assert.deepEqual(await readFiles(), before, 'opening a preview must leave both task files untouched')

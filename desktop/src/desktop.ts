@@ -146,6 +146,7 @@ export interface CodexEvent extends CodexTurnTiming {
   delta?: string
   phase?: string
   unreadWindowKey?: string
+  connectionLost?: boolean
   final?: boolean
   status?: 'running' | 'succeeded' | 'failed' | 'canceled'
   output?: string
@@ -366,6 +367,9 @@ export type SshBoardDispatch = { key: string; hostId: string; status: 'sending' 
   id: string; title: string; executionId: string; status?: WorkStatus; waitingFor?: string[]; waitingReason?: 'review' | 'dependency' | 'approved'
 }[]; createdAt: number }
 export interface WorkItem {
+  taskCode?: string
+  legacyTaskCode?: string
+  continueAgentChat?: boolean
   remoteBoard?: { key: string; executionId: string }
   squadOriginId?: string
   squadCoordination?: { squadId: string; generation?: number; memberIds?: string[]; removedIds?: string[]; reusedIds?: string[]; replan?: { generation: number; note: string } }
@@ -460,7 +464,7 @@ export interface WorkPlanRequest {
   source?: { hostId: string; sessionId: string; directory?: string }
   dispatch?: boolean
 }
-export interface WorkPlanDependency { id: string; number?: number; title?: string }
+export interface WorkPlanDependency { id: string; number?: number; taskCode?: string; title?: string }
 export interface WorkPlanReference { id: string; reused?: boolean }
 export type WorkPlanItem = WorkItem & { reused?: boolean; prerequisites?: WorkPlanDependency[]; waitingFor?: WorkPlanDependency[]; dispatchError?: string }
 export interface WorkPlanResult {
@@ -477,6 +481,8 @@ export interface WorkPlanResult {
 export interface WorkPlanDispatchResult { title: string; queued: WorkPlanItem[]; skipped: number }
 export type WorkPlanOwner = { kind: 'agent' | 'squad'; id: string }
 export interface WorkPlanPreviewItem {
+  taskCode?: string
+  continueAgentChat?: boolean
   id: string
   number?: number
   title: string

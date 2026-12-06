@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { AgentAvatar } from './AgentAvatar'
 import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { useState } from 'react'
@@ -40,7 +41,7 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
 
   function taskRow(item: WorkItem, date?: number, overdue = false) {
     return <button type="button" className="work-overview-row" onClick={() => onTask(item.id)} key={item.id}>
-      <span><strong>{item.title}</strong><small>{prefix}-{item.number}{item.projectId && ' · ' + (projectNames.get(item.projectId) || '项目')}</small></span>
+      <span><strong>{item.title}</strong><small>{taskCode(item, prefix)}{item.projectId && ' · ' + (projectNames.get(item.projectId) || '项目')}</small></span>
       {date && <time className={overdue ? 'work-overdue' : undefined} dateTime={new Date(date).toISOString()}>{overdue ? '已逾期 · ' : ''}{workDate(date)}</time>}
       <ChevronRight size={15} />
     </button>
@@ -120,7 +121,7 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
       <section className="work-overview-panel" aria-labelledby="work-overview-exceptions-heading">
         <header className="work-overview-heading"><h2 id="work-overview-exceptions-heading"><ClipboardCheck size={15} />审核与阻塞</h2></header>
         {exceptions.length ? exceptions.map((item) => <button type="button" className="work-overview-row" key={item.id} onClick={() => onTask(item.id)}>
-          <span><strong>{item.title}</strong><small>{prefix}-{item.number}{item.projectId && ' · ' + (projectNames.get(item.projectId) || '项目')}</small></span>
+          <span><strong>{item.title}</strong><small>{taskCode(item, prefix)}{item.projectId && ' · ' + (projectNames.get(item.projectId) || '项目')}</small></span>
           <small className={'work-health-status state-' + (item.status === 'review' ? 'review' : 'blocked')}>{item.status === 'review' ? <ClipboardCheck size={13} /> : <CircleAlert size={13} />}{item.status === 'review' ? '待审核' : '已阻塞'}</small><ChevronRight size={15} />
         </button>) : <p className="work-overview-empty">暂无待审核或已阻塞任务。</p>}
       </section>

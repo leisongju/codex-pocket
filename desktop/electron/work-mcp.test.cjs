@@ -63,7 +63,7 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     assert.match((await call('read_task', { task: 'private-task' })).error, /无此任务/);
     assert.match((await call('create_task', { title: 'bad', workspaceId: 'private' })).error, /参数无效/);
     const created = await call('create_task', { title: 'Fixture', description: 'Local work', projectId: 'home', requestKey: 'key-1' });
-    assert.equal(created.task.number, 'CP-1');
+    assert.equal(created.task.number, 'TP-1');
     assert.equal(created.task.status, 'backlog');
     assert.equal((await call('create_task', { title: 'Fixture', description: 'Local work', projectId: 'home', requestKey: 'key-1' })).reused, true);
     const comment = { task: created.task.number, body: 'Fixture comment', requestKey: 'comment-1' };
@@ -72,7 +72,7 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     assert.match((await call('add_delivery', { task: created.task.id, path: '../other' })).error, /相对路径/);
     assert.equal((await call('add_delivery', { task: created.task.id, path: 'report.md' })).reused, false);
     assert.equal((await call('add_delivery', { task: created.task.id, path: 'report.md' })).reused, true);
-    const record = (await call('read_task', { task: 'cp-1' })).task;
+    const record = (await call('read_task', { task: created.task.number.toLowerCase() })).task;
     assert.equal(record.commentCount, 1);
     assert.equal(record.deliverables[0].path, 'report.md');
     await configure('rotate');

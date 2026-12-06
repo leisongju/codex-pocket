@@ -211,7 +211,7 @@ test('Agent queue runs independent roles concurrently and holds work for occupie
   assert.equal(work.get(independent.id).status, 'running');
   assert.equal(work.get(serial.id).queueReason, '等待所选 Agent 空闲');
   assert.equal(work.get(next.id).queueReason, '等待执行环境的并发名额');
-  assert.match(work.get(dependent.id).queueReason, /等待前置任务完成 · #\d+ Implement first change（进行中）/);
+  assert.match(work.get(dependent.id).queueReason, /等待前置任务完成 · [A-Z]+-\d+ Implement first change（进行中）/);
   assert.equal(active.size, 2);
   dispatcher.schedule();
   dispatcher.schedule();

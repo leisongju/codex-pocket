@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { useEffect, useMemo, useState } from 'react'
 import { BookOpen, ChevronRight, ClipboardList, Ellipsis, FileText, Folder, History, MessageSquare, Pencil, FolderInput, Trash2, Plus, RefreshCw, Save, Search, X } from 'lucide-react'
 import { KnowledgeThread } from './KnowledgeThread'
@@ -164,7 +165,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const tree = useMemo(() => makeTree(catalog.files), [catalog])
   const projectTasks = workItems.filter((item) => item.projectId === project?.id)
   const taskTerm = taskQuery.trim().toLocaleLowerCase()
-  const matchedTasks = projectTasks.filter((item) => ('#' + item.number + ' ' + item.title).toLocaleLowerCase().includes(taskTerm))
+  const matchedTasks = projectTasks.filter((item) => (taskCode(item) + ' ' + (item.legacyTaskCode || '') + ' ' + item.title).toLocaleLowerCase().includes(taskTerm))
   const changed = !!doc && draft !== doc.text
   const sourceScope = useMemo(() => doc && ({ host: doc.host, cwd: artifactDirectory(doc.absolute, doc.host) || doc.directory, cacheHost: doc.hostId }), [doc])
   const previewText = changed ? draft : doc?.text
@@ -519,7 +520,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
           placeholder="任务编号或标题" onChange={(event) => { setTaskQuery(event.target.value); setTaskTarget('') }} /></label>
         <label>已有任务<select value={taskTarget} onChange={(event) => setTaskTarget(event.target.value)} disabled={saving || !matchedTasks.length}>
           <option value="">{matchedTasks.length ? '选择任务…' : projectTasks.length ? '没有匹配任务' : '此项目暂无任务'}</option>
-          {matchedTasks.map((item) => <option key={item.id} value={item.id}>#{item.number} · {item.title}</option>)}
+          {matchedTasks.map((item) => <option key={item.id} value={item.id}>{taskCode(item)} · {item.title}</option>)}
         </select></label>
       </>}
       {taskError && <p className="knowledge-error" role="alert">{taskError}</p>}

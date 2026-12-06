@@ -1,6 +1,7 @@
 // Only public fields from the card belong in a worker's briefing. Attempts also
 // contain private instructions and the exact old prompt for the explicit retry action.
 const { workStatusLabels, deliveryAttempt } = require('./work-items.cjs')
+const { taskCode } = require('./task-code.cjs')
 
 function excerpt(value, limit) {
   if (typeof value !== 'string' || limit < 4) return ''
@@ -40,7 +41,7 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
     return sessionLink(attempt?.sessionId || task.sessionId, attempt?.hostId || task.sessionHostId || task.hostId,
       attempt?.directory || task.directory, attempt?.turnId)
   }
-  const identity = (task) => [task.number && '#' + task.number, task.id && '卡片 ID ' + task.id].filter(Boolean).join(' · ')
+  const identity = (task) => [task.number && (task.taskCode ? taskCode(task) : '#' + task.number), task.id && '卡片 ID ' + task.id].filter(Boolean).join(' · ')
   const files = (task) => (task.deliverables || []).map((entry) => {
     const origin = entry.hostId || task.sessionHostId || task.hostId
     const directory = entry.directory || task.directory

@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { useState } from 'react'
 import { errorText } from './components'
 import { pocket, type HostProfile, type TeamRun, type WorkItem } from './desktop'
@@ -55,7 +56,7 @@ export function TeamOperations({ items, runs, hosts, onWork, onSession }: {
       {items.filter((item) => item.isolate).map((item) => {
         const check = inspections[item.id]
         return <div className="team-runtime" key={item.id}>
-          <button type="button" className="button text-button" onClick={() => onWork(item.id)}>#{item.number} · {item.title}</button>
+          <button type="button" className="button text-button" onClick={() => onWork(item.id)}>{taskCode(item)} · {item.title}</button>
           <p>{check?.busy ? '正在检查…' : check?.exists ? [check.branch, check.directory, check.dirty ? '有未提交改动' : '工作区干净'].join(' · ') :
             check?.exists === false ? '当前没有已登记的工作目录。' : [item.hostId, 'pocket/task-' + item.id].filter(Boolean).join(' · ')}</p>
           {check?.failure && <p role="alert">{check.failure}</p>}
@@ -79,7 +80,7 @@ export function TeamOperations({ items, runs, hosts, onWork, onSession }: {
     <div className="team-list">
       {[...errors.values()].filter((entry) => (!hostId || hostId === entry.hostId) && (!group || group === errorGroup(entry.message))).map((entry) =>
         <div className="team-runtime" key={entry.id}>
-          <strong>{entry.task ? '#' + entry.task.number + ' · ' : ''}{entry.title}</strong>
+          <strong>{entry.task ? taskCode(entry.task) + ' · ' : ''}{entry.title}</strong>
           <p>{errorGroup(entry.message)} · {hosts.find((host) => host.id === entry.hostId)?.name || entry.hostId || '环境未知'}</p>
           <p>{entry.message}</p>
           {entry.task && <button type="button" className="button secondary compact" onClick={() => onWork(entry.task!.id)}>打开任务</button>}

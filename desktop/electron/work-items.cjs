@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
 const { settingsPatch } = require('../runtime/codex-thread-profile.cjs')
+const { taskCode, taskSeries, createTaskCodeAllocator } = require('./task-code.cjs')
 
 const workStatusLabels = {
   backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中',
@@ -14,7 +15,7 @@ const validId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
 const persistedFields = ['workspaceId', 'status', 'priority', 'projectId', 'hostId', 'directory', 'assignee', 'subscribers', 'labels',
   'sourceSessionId', 'sourceHostId', 'sourceDirectory', 'reuseSourceSession', 'parentId', 'dependencies', 'acceptance', 'summary',
-  'reviewRequired', 'readOnly', 'isolate', 'plannedStartAt', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies', 'customFields', 'customStageId', 'serviceUrl', 'executionSettings']
+  'reviewRequired', 'readOnly', 'isolate', 'plannedStartAt', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies', 'customFields', 'customStageId', 'serviceUrl', 'executionSettings', 'continueAgentChat']
 const editableFields = ['title', 'description', 'workerRole', ...persistedFields]
 const bulkFields = ['projectId', 'priority', 'dueAt', 'labels', 'status', 'assignee', 'customStageId']
 const windowDate = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 ? value : undefined
@@ -91,7 +92,7 @@ function safeId(id) {
 
 function serialize(item, prefix) {
   const { title, description, ...state } = item
-  const taskNumber = prefix + '-' + item.number
+  const taskNumber = taskCode(item, prefix)
   const notes = [item.mergedSources?.length && '## 合并来源\n\n' + item.mergedSources.map((source) => `- [#${source.number} · ${source.title}](./${source.id}.md)`).join('\n'), item.acceptance && '## 验收要求\n\n' + item.acceptance, item.summary && '## 结论与交付\n\n' + item.summary]
   if (item.trashedAt || item.archivedAt) notes.unshift(item.trashedAt ? '此任务在回收站中。' : '此任务已归档。')
   if (item.workerRole && !item.assignee) notes.push('执行角色 · ' + item.workerRole)
@@ -123,6 +124,7 @@ function parse(source, id) {
   const { format, ...state } = JSON.parse(normalized.slice(4, end))
   if (format !== 'codex-pocket-task/v1' || state.id !== id || typeof state.workspaceId !== 'string' || !validId.test(state.workspaceId) ||
       !Object.hasOwn(workStatusLabels, state.status) || !Number.isSafeInteger(state.number) || state.number < 1 ||
+      [state.taskCode, state.legacyTaskCode].some(code => code !== undefined && (typeof code !== 'string' || !/^[A-Z][A-Z0-9]{0,7}-[1-9]\d*$/.test(code))) ||
       !Number.isFinite(state.createdAt) || !Number.isFinite(state.updatedAt) ||
       (state.comments !== undefined && (!Array.isArray(state.comments) || state.comments.some((entry) =>
         !entry || !validId.test(entry.id) || !Number.isSafeInteger(entry.at) || entry.at < 0 || entry.at > 8.64e15 ||
@@ -200,7 +202,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     const summary = card.summary || card.attempts?.findLast(attempt => attempt.summary)?.summary
     const instructions = [
       '以下内容来自原会话不可用时保留的任务记录，仅供回答当前追问。请勿据此重新执行任务。',
-      '#' + card.number + ' ' + card.title + '（' + workStatusLabels[card.status] + '）',
+      (card.taskCode || '#' + card.number) + ' ' + card.title + '（' + workStatusLabels[card.status] + '）',
       card.description, card.acceptance && '验收要求：' + card.acceptance, summary && '已保存的执行结论：' + summary,
     ].filter(Boolean).join('\n\n')
     let linked = false
@@ -220,6 +222,10 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   function latestNumber(workspaceId) {
     return Math.max(0, ...data.items.filter((item) => item.workspaceId === workspaceId).map((item) => item.number),
       ...[...retired.values()].filter((item) => item.workspaceId === workspaceId).map((item) => item.number))
+  }
+
+  function taskNumbering() {
+    return createTaskCodeAllocator([...data.items, ...retired.values()], getTeam(), projectForDirectory, getHosts())
   }
 
   function filename(id) { return path.join(directory, safeId(id) + '.md') }
@@ -549,6 +555,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       parentId, dependencies: dependencies.length ? dependencies : undefined, acceptance: text(input.acceptance, 24000) || undefined,
       summary: text(input.summary, 32000) || undefined, reviewRequired: input.reviewRequired === true || undefined,
       readOnly: input.readOnly === true || undefined,
+      continueAgentChat: (input.assignee?.kind === 'agent' && input.continueAgentChat === true &&
+        (!executionChanged || Object.hasOwn(edited, 'continueAgentChat'))) || undefined,
       isolate: input.isolate === true || undefined, dueAt: Number.isSafeInteger(input.dueAt) && input.dueAt > 0 ? input.dueAt : undefined,
       workflowId: input.workflowId ? safeId(input.workflowId) : undefined,
       position: before && baseLane(before.status) === baseLane(status) ? before.position : undefined,
@@ -564,7 +572,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (internal && result.status === 'running' && result.runId && result.runId !== before?.runId && result.attempts) {
       result.attempts = result.attempts.map((attempt) => attempt.id === result.runId ? { ...attempt, stageScope: workRunScope(result) } : attempt)
     }
-    return validateOnly ? result : write(result)
+    return validateOnly ? result : write(before ? result : taskNumbering()(result))
   }
 
   function enqueue(draft) {
@@ -660,12 +668,13 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       return save({ ...draft, status: dispatch ? 'queued' : 'backlog' }, true, false, true)
     })
     let number = latestNumber(workspaceId)
+    const assignTaskCode = taskNumbering()
     const written = []
     try {
       for (const item of pending) {
         const dispatchRequestedAt = dispatch ? Math.max(Date.now(), lastDispatchTime + 1) : undefined
         if (dispatchRequestedAt) lastDispatchTime = dispatchRequestedAt
-        written.push(write({ ...item, number: ++number, dispatchRequestedAt }, false))
+        written.push(write(assignTaskCode({ ...item, number: ++number, dispatchRequestedAt }), false))
       }
     } catch (error) {
       for (const item of written.reverse()) {
@@ -741,7 +750,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       const next = new Map(retired)
       for (const item of selected) {
         if (diskFiles.get(item.id) !== beforeFiles.get(item.id)) throw new Error('任务 Markdown 已在外部修改，请重新打开后再操作。')
-        next.set(item.id, { workspaceId, number: item.number, planRequestId: item.planRequest?.id, checksum: checksum(beforeFiles.get(item.id)) })
+        next.set(item.id, { workspaceId, number: item.number, taskCode: item.taskCode, numberSeries: item.numberSeries,
+          globalTaskNumber: item.globalTaskNumber, planRequestId: item.planRequest?.id, checksum: checksum(beforeFiles.get(item.id)) })
       }
       replaceFile(retirementFile, JSON.stringify([...next]))
       if (direct) for (const id of ids) pendingRemovals.add(id)
@@ -1102,6 +1112,20 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   reload(false)
+  const legacyCards = data.items.filter(item => !item.taskCode).sort((a, b) => a.number - b.number)
+  if (legacyCards.length) {
+    const assignTaskCode = taskNumbering()
+    const primaryScopes = new Map()
+    const numberedPrimary = new Set(data.items.filter(item => item.globalTaskNumber).map(item => item.workspaceId))
+    const team = getTeam()
+    const hosts = getHosts()
+    for (const item of legacyCards) {
+      if (primaryScopes.has(item.workspaceId) || numberedPrimary.has(item.workspaceId)) continue
+      const scope = taskSeries(item, team, projectForDirectory, hosts)
+      if (scope && !item.projectId) primaryScopes.set(item.workspaceId, scope.key)
+    }
+    for (const item of legacyCards) write(assignTaskCode(item, true, primaryScopes.get(item.workspaceId)), false)
+  }
   for (const item of snapshot().items) {
     if (!item.remoteBoard && item.status === 'running' && item.runId) {
       const now = Date.now()

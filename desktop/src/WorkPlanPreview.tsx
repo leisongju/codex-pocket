@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { LoaderCircle, SlidersHorizontal } from 'lucide-react'
 import { Dialog, errorText } from './components'
@@ -70,7 +71,7 @@ export function WorkPlanPreview({ workspaceId, requestId, hosts, agents, squads,
 
   const current = preview?.workspaceId === workspaceId && preview.data.requestId === requestId ? preview.data : undefined
   const queueable = current?.items.filter((item) => item.canQueue).length || 0
-  const taskNumber = (number?: number) => number === undefined ? '' : (current?.taskPrefix || 'CP') + '-' + number
+  const taskNumber = (item: { number?: number; taskCode?: string }) => taskCode(item, current?.taskPrefix || 'CP')
 
   function changeAssignee(item: WorkPlanPreviewItem, assignee: WorkPlanOwner | null) {
     setAssignments((previous) => {
@@ -123,7 +124,7 @@ export function WorkPlanPreview({ workspaceId, requestId, hosts, agents, squads,
               <th scope="col">状态</th>
             </tr></thead>
             <tbody>{current.items.map((item) => {
-              const number = taskNumber(item.number)
+              const number = taskNumber(item)
               const selected = Object.hasOwn(assignments, item.id) ? assignments[item.id] : item.assignee
               const selectedAgent = selected?.kind === 'agent' ? selected.id : selected?.kind === 'squad'
                 ? squads.find(({ id }) => id === selected.id)?.leadId : item.defaultAgentId
@@ -137,6 +138,7 @@ export function WorkPlanPreview({ workspaceId, requestId, hosts, agents, squads,
                 <th scope="row"><small>{number}</small><span>{item.title}</span></th>
                 <td><PlanOwner item={item} number={number || item.title} value={selected} disabled={executing}
                   onChange={(assignee) => changeAssignee(item, assignee)} />
+                  {item.continueAgentChat && !Object.hasOwn(assignments, item.id) && <small>从 Agent 会话分支</small>}
                   {item.canQueue && <button type="button" className="work-plan-execution-toggle" aria-expanded={expanded}
                     aria-label={(number || item.title) + ' 执行设置'} disabled={executing}
                     onClick={() => setEditingSettings(expanded ? undefined : item.id)}>
@@ -144,7 +146,7 @@ export function WorkPlanPreview({ workspaceId, requestId, hosts, agents, squads,
                   </button>}
                 </td>
                 <td>{item.prerequisites.length ? <ul>{item.prerequisites.map((dependency) => {
-                  const name = [taskNumber(dependency.number), dependency.title].filter(Boolean).join(' ')
+                  const name = [taskNumber(dependency), dependency.title].filter(Boolean).join(' ')
                   return <li key={dependency.id}>
                     <span title={name ? undefined : dependency.id}>{name || '前置卡不可用'}</span>
                     {dependency.status && <small> · {workStatusLabels[dependency.status]}</small>}

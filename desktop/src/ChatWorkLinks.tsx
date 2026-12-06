@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { useMemo, useState } from 'react'
 import { ArrowLeft, ChevronRight, ListChecks, MessageSquare } from 'lucide-react'
 import { collaborationStatus, linkedWork, type ChatLocation } from './collaborationLinks'
@@ -22,7 +23,7 @@ export function ChatWorkLinks({ work, team, workspaceId, hostId, threadId, execu
   return <>{primary && <div className="chat-task-context">
     <button type="button" aria-label={'返回任务 ' + primary.item.title} title={primary.item.title} onClick={() => openCard(primary.item.id)}>
       <ArrowLeft size={13} aria-hidden="true" /><small>返回任务</small>
-      <span>{taskPrefix ? taskPrefix + '-' : '#'}{primary.item.number} {primary.item.title}</span>
+      <span>{taskCode(primary.item, taskPrefix)} {primary.item.title}</span>
     </button>
     <small>{collaborationStatus[primary.item.status]}</small>
   </div>}
@@ -33,7 +34,7 @@ export function ChatWorkLinks({ work, team, workspaceId, hostId, threadId, execu
         (chat.sessionId !== source?.id || chat.hostId !== source?.hostId))
       const latestFollowUp = continueWork && [...others].reverse().find(chat => chat.followUp)
       return <div className="chat-work-row" key={item.id}>
-        <button type="button" className="chat-work-title" onClick={() => openCard(item.id)}>#{item.number} {item.title}</button>
+        <button type="button" className="chat-work-title" onClick={() => openCard(item.id)}>{taskCode(item, taskPrefix)} {item.title}</button>
         <span>{collaborationStatus[item.status]} · {owner} · {roles.join('、')}{item.archivedAt ? ' · 已归档' : ''}</span>
         {continueWork && <div>
           <button type="button" className="button secondary compact" onClick={() => continueWork(item)}>带任务上下文继续</button>

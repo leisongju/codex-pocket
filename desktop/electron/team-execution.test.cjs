@@ -239,7 +239,7 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.equal(deferred.sourceContext, 'different-host')
   assert.deepEqual(deferred.items.map(({ id }) => id), first.items.map(({ id }) => id))
   assert.ok(deferred.items.every((item) => item.status === 'queued' && item.dispatchRequestedAt && item.sourceSessionId === 'source-chat'))
-  assert.match(execution.dispatchBlock(deferred.items[1]), /等待前置任务完成 · #\d+/)
+  assert.match(execution.dispatchBlock(deferred.items[1]), /等待前置任务完成 · [A-Z]+-\d+/)
 
   answer += '\n- 依赖：1'
   const previous = work.load().items.length
@@ -412,7 +412,7 @@ test('delegated work uses scoped worker identities and releases dependencies onl
   assert.deepEqual(audit.assignee, { kind: 'agent', id: 'reviewer' })
   assert.equal(audit.sourceSessionId, 'planner-chat')
   assert.deepEqual(execution.delegateFromChat(args).items.map(({ id }) => id), [baseline.id, audit.id])
-  assert.match(execution.dispatchBlock(audit), /等待前置任务完成 · #\d+ 建立基线/)
+  assert.match(execution.dispatchBlock(audit), /等待前置任务完成 · [A-Z]+-\d+ 建立基线/)
   const first = execution.launchWork(baseline.id)
   assert.equal((await first.opened).sessionId, 'thread-worker-1')
   await first.completion

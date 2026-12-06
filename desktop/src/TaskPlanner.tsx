@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { AgentAvatar } from './AgentAvatar'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ArrowUpRight, Bot, Folder, LoaderCircle, MessageSquare, Play, Server } from 'lucide-react'
@@ -171,11 +172,11 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
           const collection = item.assignee?.kind === 'agent' ? team.agents : item.assignee?.kind === 'squad' ? team.squads : team.members
           const assignee = collection.find(({ id }) => id === item.assignee?.id)?.name || item.workerRole
           const prerequisites = item.prerequisites?.map((card) => card.number
-            ? (workspace?.taskPrefix || 'TASK') + '-' + card.number : card.id)
+            ? taskCode(card, workspace?.taskPrefix || 'TASK') : card.id)
           const status = item.waitingFor?.length ? '等待前置' : item.dispatchRequestedAt ? '已入队' : workStatusLabels[item.status]
           return <div className="task-planner-result" key={item.id}>
             <button className="button secondary" onClick={() => { close(); onOpenTask(item.id) }}>
-              <span>{workspace?.taskPrefix || 'TASK'}-{item.number} · {item.title}</span>
+              <span>{taskCode(item, workspace?.taskPrefix || 'TASK')} · {item.title}</span>
               <small className="quiet">{item.reused ? '已复用 · ' : ''}{status}</small><ArrowUpRight size={14} />
             </button>
             {(assignee || prerequisites?.length || item.reviewRequired) && <small className="quiet">{[

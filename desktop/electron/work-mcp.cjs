@@ -4,6 +4,7 @@ const { createHash, randomBytes, randomUUID, timingSafeEqual } = require('node:c
 const { createServer } = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { taskCode, taskMatchesCode } = require('./task-code.cjs');
 
 const loopback = '127.0.0.1';
 const supportedVersions = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
@@ -23,7 +24,7 @@ const tools = [
   { name: 'add_delivery', description: 'Link a file from the task working directory as a delivery.', inputSchema: schema({ task: itemId, path: string('Path relative to the task working directory.'), label: string('Optional display label.') }, ['task', 'path']) },
 ];
 
-const summarize = (task, prefix) => ({ id: task.id, number: prefix + '-' + task.number, title: task.title, status: task.status,
+const summarize = (task, prefix) => ({ id: task.id, number: taskCode(task, prefix), title: task.title, status: task.status,
   ...(task.projectId ? { projectId: task.projectId } : {}), ...(task.parentId ? { parentId: task.parentId } : {}), updatedAt: task.updatedAt });
 
 function bounded(value, length, name) {
@@ -47,7 +48,7 @@ function callTool({ workspace, work, getTeam }, name, args = {}) {
   const items = work.load().items.filter((item) => item.workspaceId === workspaceId && !item.archivedAt && !item.trashedAt);
   const lookup = (value) => {
     const key = bounded(value, 128, '任务编号').toLowerCase();
-    const item = items.find((item) => item.id.toLowerCase() === key || (prefix + '-' + item.number).toLowerCase() === key);
+    const item = items.find((item) => item.id.toLowerCase() === key || taskMatchesCode(item, key, prefix));
     if (!item) throw new Error('当前授权工作区中无此任务。');
     return item;
   };
@@ -61,7 +62,8 @@ function callTool({ workspace, work, getTeam }, name, args = {}) {
     const offset = args.offset ?? 0;
     const limit = args.limit ?? 25;
     const matches = items.filter((item) => (!projectId || item.projectId === projectId) &&
-      (!query || [item.title, item.description, prefix + '-' + item.number].some((text) => text?.toLowerCase().includes(query))))
+      (!query || taskMatchesCode(item, query, prefix) || [item.title, item.description, taskCode(item, prefix), item.legacyTaskCode]
+        .some((text) => text?.toLowerCase().includes(query))))
       .sort((a, b) => b.updatedAt - a.updatedAt);
     return { workspace: workspace.name, tasks: matches.slice(offset, offset + limit).map((item) => summarize(item, prefix)),
       nextOffset: matches.length > offset + limit ? offset + limit : null,

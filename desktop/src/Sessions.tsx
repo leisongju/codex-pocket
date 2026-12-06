@@ -95,6 +95,7 @@ type SessionsProps = {
   openRequestId?: string | number
   focusTaskComposer?: boolean
   chatActivity?: ChatActivity
+  unreadChats?: ReadonlySet<string>
   onActivityObserved?: (host: string | undefined, threads: readonly ActivitySnapshot[], startedAt: number) => void
   reportTurnsBySession?: ReadonlyMap<string, ReadonlySet<string>>
   requestedEvidence?: ChatEvidence
@@ -967,7 +968,7 @@ function ProjectSessionChats({ path, regionId, term, version, recent, load, rend
 
 function HostSessions({
   host, visible = true, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, taskChatChoices, focusTaskComposer, chatActivity, onActivityObserved, reportTurnsBySession,
+  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, taskChatChoices, focusTaskComposer, chatActivity, unreadChats, onActivityObserved, reportTurnsBySession,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, catalogNavigation, onCatalogNavigation, catalogPages, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
@@ -2760,9 +2761,13 @@ function HostSessions({
     const actor = chatActor(item, catalogAgent)
     const snippet = [actor.identity !== 'Codex' ? actor.name : '', item.preview?.trim()].filter(Boolean).join(' · ')
     const hasActions = item.access !== 'queueOnly'
+    const key = chatActivityKey(alias, item.id)
+    const running = chatActivity?.get(key) ?? isActive(item.status)
+    const unread = !running && unreadChats?.has(key)
     return <div className="session-catalog-row" key={item.id}>
       <button type="button" className={`session-thread session-inbox-row ${item.id === selectedId ? 'selected' : ''}`} title={item.title + ' · ' + actor.name}
-        aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => pickThread(item)}
+        aria-current={item.id === selectedId ? 'true' : undefined} aria-label={item.title + (running ? ' · 执行中' : unread ? ' · 未读结果' : '')}
+        onClick={() => pickThread(item)}
         onContextMenu={event => {
           if (!hasActions) return
           event.preventDefault()
@@ -2780,9 +2785,9 @@ function HostSessions({
         }}>
         <span className="session-inbox-avatar" aria-label={actor.name}>
           <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
-          {(chatActivity?.get(chatActivityKey(alias, item.id)) ?? isActive(item.status)) && <ChatActivitySpinner size={12} />}
         </span>
         <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
+        {running ? <ChatActivitySpinner size={16} /> : unread ? <span className="session-result-unread" title="有未读结果" aria-hidden="true" /> : null}
         <time>{threadTime(item.updatedAt)}</time>
       </button>
       {hasActions && <button type="button" className="session-icon-button session-catalog-actions"

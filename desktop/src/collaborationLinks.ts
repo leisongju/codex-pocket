@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes.ts'
 import type { TeamData, WorkData, WorkItem, WorkStatus } from './desktop'
 import { currentExecutionChat } from '../runtime/work-chat-binding.cjs'
 
@@ -64,7 +65,7 @@ export function taskChatChoices(work: WorkData, team: TeamData, workspaceId: str
   return linkedWork(work, team, workspaceId, hostId, threadId).flatMap(({ item, roles }) => {
     if (item.archivedAt || !roles.includes('执行')) return []
     const attempt = item.attempts?.find(attempt => attempt.id === item.runId)
-    return [{ id: item.id, label: prefix ? prefix + '-' + item.number : '#' + item.number, title: item.title,
+    return [{ id: item.id, label: taskCode(item, prefix), title: item.title,
       status: item.status, running: item.status === 'running' && !!item.runId, turnId: attempt?.turnId }]
   })
 }
@@ -90,7 +91,7 @@ export function followUpContext(work: WorkData, team: TeamData, workspaceId: str
     const feedback = [...(item.comments || [])].reverse().find(c => c.kind === 'changes_requested')
     const files = (item.deliverables || []).slice(-4).map(f => [f.hostId, f.directory, f.path].filter(Boolean).join(' · '))
     const section = [
-      '#' + item.number + ' ' + clip(item.title,120) + '（' + roles.join('、') + ' · ' + collaborationStatus[item.status] + (item.archivedAt ? ' · 已归档' : '') + ' · ' + clip(owner,100) + '）',
+      taskCode(item) + ' ' + clip(item.title,120) + '（' + roles.join('、') + ' · ' + collaborationStatus[item.status] + (item.archivedAt ? ' · 已归档' : '') + ' · ' + clip(owner,100) + '）',
       dependencies.length && '前置任务：' + clip(dependencies.join('、'),180),
       !includesAcceptance && item.acceptance && '验收要求：' + clip(item.acceptance,280), item.summary && '交付摘要：' + clip(item.summary,520),
       feedback && '最近退回：' + clip(feedback.body,240), files.length && '交付文件：' + clip(files.join('\n'),400),

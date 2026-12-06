@@ -1,3 +1,4 @@
+import { taskCode } from './taskCodes'
 import { knowledgeHref, openKnowledgeEvent } from './knowledgeReference'
 import type { KnowledgePath } from './desktop'
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -44,6 +45,7 @@ const KnowledgeScreen = lazy(() => import('./KnowledgeScreen').then(({ Knowledge
 
 type UnreadChat = { id: string; host: string; title: string; directory?: string }
 const unreadKey = 'pocket.chat.unread'
+const runningWorkKey = 'pocket.chat.running-work'
 
 type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'knowledge' | 'workspace' | 'hosts' | 'settings'
 type SessionSelection = { id: string; directory: string; title?: string }
@@ -202,6 +204,11 @@ export default function App() {
     ? [JSON.stringify([workspace?.hosts.find(p => p.id === quickSelection.hostId)?.alias || '', quickSelection.id])] : []
   const visibleSnapshot = JSON.stringify(visibleThreadKeys)
   visibleChatKeys.current = new Set(visibleThreadKeys)
+  const unreadChats = useMemo(() => new Set(unread.map(entry => chatActivityKey(entry.host, entry.id))), [unread])
+  const announceUnread = useCallback((entry: UnreadChat) => {
+    if (document.hasFocus() && !document.hidden && visibleChatKeys.current.has(chatActivityKey(entry.host, entry.id))) return
+    updateUnread(previous => [entry, ...previous.filter(item => item.id !== entry.id || item.host !== entry.host)].slice(0, 200))
+  }, [updateUnread])
   useEffect(() => {
     const readVisible = () => {
       if (!document.hasFocus() || document.hidden) return
@@ -235,7 +242,35 @@ export default function App() {
   const [sshError, setSshError] = useState('')
   const [connecting, setConnecting] = useState<string>()
   const [nativeRequests, setNativeRequests] = useState<(CodexEvent & { receivedAt: number })[]>([])
-  const { activity: chatActivity, observe: observeChatActivity, onEvent: trackChatEvent } = useChatActivity()
+  const { activity: nativeChatActivity, observe: observeChatActivity, onEvent: trackChatEvent } = useChatActivity()
+  const chatActivity = useMemo(() => {
+    const activity = new Map(nativeChatActivity)
+    for (const item of work?.items || []) {
+      if (item.status !== 'running' || item.tracking === 'unverified') continue
+      const attempt = item.attempts?.find(entry => entry.id === item.runId)
+      const id = attempt?.sessionId || item.sessionId
+      const host = workspace?.hosts.find(entry => entry.id === (attempt?.hostId || item.sessionHostId || item.hostId))
+      if (id && host) activity.set(chatActivityKey(host.alias, id), true)
+    }
+    return activity
+  }, [nativeChatActivity, work?.items, workspace?.hosts])
+  const previouslyRunning = useRef(new Set(loadLocalWork<string[]>(runningWorkKey, [])))
+  useEffect(() => {
+    if (!work || !workspace || !windowContext?.primary) return
+    const next = new Set<string>()
+    for (const item of work.items) {
+      if (item.status === 'running' && item.runId) next.add(item.runId)
+      for (const attempt of previouslyRunning.current.size ? item.attempts || [] : []) {
+        if (!previouslyRunning.current.has(attempt.id) || !['succeeded', 'failed'].includes(attempt.status) || !attempt.sessionId) continue
+        const host = workspace.hosts.find(entry => entry.id === (attempt.hostId || item.sessionHostId || item.hostId))
+        if (host) announceUnread({ id: attempt.sessionId, host: host.alias || '', directory: attempt.directory, title: item.title })
+      }
+    }
+    if (next.size !== previouslyRunning.current.size || [...next].some(id => !previouslyRunning.current.has(id))) {
+      previouslyRunning.current = next
+      saveLocalWork(runningWorkKey, [...next])
+    }
+  }, [work, workspace, windowContext?.primary, announceUnread])
   const reportTurnsBySession = useMemo(() => workReportIndex(work), [work])
   const notify = useCallback((message: string) => setHint(message), [])
   const openViewer = useImageWindows(notify)
@@ -325,13 +360,12 @@ export default function App() {
           ? previous.filter(item => item.runId !== event.runId) : previous)
       }
       if (event.type === 'resourceProposed' && event.workspaceId && event.proposal) setProposal({ workspaceId: event.workspaceId, proposal: event.proposal })
-      if (event.type === 'message' && event.final && event.text?.trim() && event.sessionId) {
-        const id = event.sessionId
-        const host = event.host || ''
+      const completed = !event.connectionLost && (event.type === 'status' && ['succeeded', 'failed'].includes(event.status || '') ||
+        event.type === 'sessionChanged' && event.method === 'turn/completed' && ['completed', 'failed'].includes(String(event.params?.status)))
+      if (completed && event.sessionId) {
         if (event.unreadWindowKey && event.unreadWindowKey !== eventWindow.current) return
-        if (document.hasFocus() && !document.hidden && visibleChatKeys.current.has(JSON.stringify([host, id]))) return
-        const title = event.text.trim().split('\n')[0].slice(0, 70)
-        updateUnread((previous) => [{ id, host, title, directory: event.thread?.cwd }, ...previous.filter((entry) => entry.id !== id || entry.host !== host)].slice(0, 20))
+        const title = event.thread?.title || event.output?.trim().split('\n')[0].slice(0, 70) || '会话有新结果'
+        announceUnread({ id: event.sessionId, host: event.host || '', title, directory: event.thread?.cwd })
       }
       if (event.type === 'workDelegated' && event.workspaceId && event.items?.length) {
         const failures = event.items.filter(item => item.dispatchError)
@@ -354,7 +388,7 @@ export default function App() {
     void pocket.loadWork().then(setWork).catch((error) => setManagementError(errorText(error)))
     void pocket.listAutomations().then(setAutomationState).catch(() => {})
     return () => { unsubscribe(); unsubscribeWindow(); stopListening(); stopTeam(); stopWork(); stopAutomations() }
-  }, [observeChatActivity, trackChatEvent])
+  }, [observeChatActivity, trackChatEvent, announceUnread])
 
   useEffect(() => {
     if (!windowContext?.key) return
@@ -650,8 +684,8 @@ export default function App() {
       text: ['引用项目：' + project.name, project.goal, project.description].filter(Boolean).join('\n').slice(0, 12000),
     })),
     ...(work?.items || []).filter((item) => item.workspaceId === workspaceId && !item.trashedAt).map((item) => ({
-      id: 'task:' + item.id, label: (scope?.taskPrefix || 'CP') + '-' + item.number + ' · ' + item.title,
-      text: [`引用任务 ${scope?.taskPrefix || 'CP'}-${item.number}：${item.title}`, item.description, item.acceptance && '验收要求：' + item.acceptance, item.summary && '交付摘要：' + item.summary].filter(Boolean).join('\n').slice(0, 12000),
+      id: 'task:' + item.id, label: taskCode(item, scope?.taskPrefix || 'CP') + ' · ' + item.title,
+      text: [`引用任务 ${taskCode(item, scope?.taskPrefix || 'CP')}：${item.title}`, item.description, item.acceptance && '验收要求：' + item.acceptance, item.summary && '交付摘要：' + item.summary].filter(Boolean).join('\n').slice(0, 12000),
     })),
   ], [paletteProjects, work?.items, workspaceId, scope?.taskPrefix])
 
@@ -1206,7 +1240,7 @@ export default function App() {
                 taskChatChoices={id => taskChatsFor(targetHost.id, id)}
                 compact sidebarHidden catalogTarget={null} catalogAgents={catalogAgents}
                 openThreadId={target?.id} initialDirectory={target?.directory || task?.directory || targetHost.cwd}
-                workContext={{ workspaceId, executionWorkId }} nativeRequests={nativeRequests} chatActivity={chatActivity} onActivityObserved={observeChatActivity}
+                workContext={{ workspaceId, executionWorkId }} nativeRequests={nativeRequests} chatActivity={chatActivity} unreadChats={unreadChats} onActivityObserved={observeChatActivity}
                 reportTurnsBySession={reportTurnsBySession}
                 onSelectionChange={(picked) => {
                   if (picked && quickSelection?.id !== picked.id) setQuickSelection({ id: picked.id, hostId: targetHost.id, directory: picked.directory, scope: quickScope })
@@ -1258,7 +1292,7 @@ export default function App() {
           {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
           {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} visible={false} paneId="catalog-only"
             {...catalogNavigationFor(host)}
-            catalogTarget={catalogTarget} catalogAgents={catalogAgents} chatActivity={chatActivity} onActivityObserved={observeChatActivity}
+            catalogTarget={catalogTarget} catalogAgents={catalogAgents} chatActivity={chatActivity} unreadChats={unreadChats} onActivityObserved={observeChatActivity}
             onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
           <EditorWorkspace workspace={editor} isTabRunning={tab => {
@@ -1294,7 +1328,7 @@ export default function App() {
               return <Sessions host={paneHost} visible={active} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
                   compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request} focusTaskComposer={!!tab.executionWorkId}
-                  chatActivity={chatActivity} onActivityObserved={observeChatActivity} reportTurnsBySession={reportTurnsBySession}
+                  chatActivity={chatActivity} unreadChats={unreadChats} onActivityObserved={observeChatActivity} reportTurnsBySession={reportTurnsBySession}
                   requestedEvidence={active && view === 'sessions' ? tab.evidence : undefined}
                   onEvidenceHandled={key => { if (tab.evidence?.key === key) editor.updateTab(tab.id, { evidence: undefined }, groupId) }}
                   linkedWork={(id, unavailable, directory, taskId) => linkedChatWork(id, paneHost.id, unavailable, directory, taskId)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}

@@ -20,6 +20,7 @@ import { MiniWorkInbox, WorkInbox, type InboxTarget, type WorkInboxModel } from 
 import { WorkDeliverables, WorkTimeline, useWorkArtifacts } from './WorkTaskExtras'
 import { RunInspector, type RunFocus } from './RunInspector'
 import { deliveryReferencePath } from './artifactPaths'
+import { executionChat } from './collaborationLinks'
 import { artifactKey, createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { defaultWorkFilters, dueFilterMatches, loadLocalWork, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
@@ -440,10 +441,21 @@ export function WorkHub({
   }
 
   function openTaskThread(item: WorkItem) {
-    if (!item.sessionId) return
-    const attempt = item.attempts?.find((entry) => entry.id === item.runId && entry.sessionId === item.sessionId)
-    onOpenThread(item.sessionId, attempt?.hostId || item.sessionHostId || item.hostId || projectMap.get(item.projectId || '')?.hostId || 'local',
-      attempt?.directory || item.directory || '')
+    const chat = executionChat(item, projectMap.get(item.projectId || '')?.hostId)
+    if (chat) onOpenThread(chat.id, chat.hostId, chat.directory)
+  }
+
+  function currentDiscussion(item: WorkItem) {
+    if (!item.sourceChats?.length) return
+    const worker = executionChat(item, projectMap.get(item.projectId || '')?.hostId)
+    return worker && [...item.sourceChats].reverse().find(entry => entry.followUp &&
+      entry.previousThreadId === worker.id && entry.hostId === worker.hostId)
+  }
+
+  function latestFollowUpLink(item: WorkItem) {
+    const chat = [...(item.sourceChats || [])].reverse().find(entry => entry.followUp)
+    return chat && <button type="button" className="button secondary compact"
+      onClick={() => onOpenThread(chat.sessionId, chat.hostId, chat.directory)}><ArrowUpRight size={14} />打开后续讨论</button>
   }
 
   function closeDetail() {
@@ -556,6 +568,8 @@ export function WorkHub({
 
   function doubleClickTask(item: WorkItem) {
     clearTimeout(cardClick.current)
+    const chat = currentDiscussion(item)
+    if (chat) return onOpenThread(chat.sessionId, chat.hostId, chat.directory)
     openTaskThread(item)
   }
 
@@ -848,7 +862,7 @@ export function WorkHub({
     const queued = item.status === 'queued' && item.dispatchRequestedAt !== undefined
     const dependencyTitles = dependencies.map((id) => allById.get(id)?.title || id)
     const cardTooltip = [
-      item.sessionId && '双击打开执行会话',
+      item.sessionId && (currentDiscussion(item) ? '双击打开后续讨论' : '双击打开执行会话'),
       dependencyTitles.length > 0 && '等待 ' + dependencyTitles.join('、'),
       queued && item.queueReason,
       show('labels') && item.labels.length > 2 && item.labels.join('、'),
@@ -1293,7 +1307,7 @@ export function WorkHub({
         {rows.map((item) => <article className="work-list-item" key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)}
           onContextMenu={(event) => showMenu(item, event, event.currentTarget.querySelector<HTMLButtonElement>('.work-actions-trigger') || event.currentTarget)}>
           {selectionButton(item)}
-          <button className="work-list-row" title={item.sessionId ? '双击打开执行会话' : undefined}
+          <button className="work-list-row" title={currentDiscussion(item) ? '双击打开后续讨论' : item.sessionId ? '双击打开执行会话' : undefined}
             onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
             <small className="work-card-id">{cardsShow('priority') && <WorkPriorityIcon priority={item.priority} />}{taskNumber(item)}</small>
             <span className="work-list-name"><strong>{item.title}</strong>
@@ -1340,6 +1354,7 @@ export function WorkHub({
         <div className="work-quick-actions" aria-label="任务快捷操作">
           <button className="button secondary compact" onClick={() => { draftBase.current = detail; setMoveWhileRunning(false); setEditing(detail) }}>编辑</button>
           {detail.sessionId && <button className={'button compact ' + (waitingInput(detail) ? 'primary' : 'secondary')} onClick={() => openTaskThread(detail)}><ArrowUpRight size={14} />{waitingInput(detail) ? '在会话中处理' : '打开执行会话'}</button>}
+          {latestFollowUpLink(detail)}
           {!detailRunning && !detailPending && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
             <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined} onClick={() => void dispatch(detail)}><Terminal size={14} />{detail.status === 'failed' ? '重试执行' : '交给 Codex'}</button>}
           {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
@@ -1547,6 +1562,7 @@ export function WorkHub({
             <ArchiveRestore size={14} />{storedDetail.trashedAt && storedDetail.archivedAt ? '恢复到归档' : '恢复到看板'}
           </button>
           {storedDetail.sessionId && <button type="button" className="button secondary compact" onClick={() => openTaskThread(storedDetail)}><ArrowUpRight size={14} />打开执行会话</button>}
+          {latestFollowUpLink(storedDetail)}
           <button type="button" className="button secondary compact" onClick={() => void pocket.revealWorkItem(storedDetail.id).catch((error) => notify(errorText(error)))}><FileText size={14} />Markdown</button>
           <button type="button" className="button danger compact" disabled={bulkRunning} onClick={() => requestAction('purge', [storedDetail.id])}>
             <Trash2 size={14} />永久删除…</button>

@@ -33,6 +33,10 @@ function missingMethod(error) {
   return error.code === -32601 || /method not found|unknown method/i.test(error.message);
 }
 
+function missingThread(error) {
+  return /\bthread not (?:loaded|found)\b|\bno rollout found for thread\b/i.test(error.message);
+}
+
 function pageSize(value, fallback, max) {
   return Number.isInteger(value) && value > 0 ? Math.min(value, max) : fallback;
 }
@@ -77,6 +81,14 @@ function goalObjective(value) {
   const objective = typeof value === 'string' ? value.trim() : '';
   if (!objective || Buffer.byteLength(objective) > 16_000) throw new Error('Enter a goal under 16 KB.');
   return objective;
+}
+
+function goalBudget(value) {
+  if (value === undefined) return {};
+  if (value !== null && (!Number.isSafeInteger(value) || value <= 0)) {
+    throw new Error('Enter a positive whole number for the goal token budget.');
+  }
+  return { tokenBudget: value };
 }
 
 function threadAccess(host, connection, id) {
@@ -145,7 +157,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
   const runs = new Map();
   const settled = new Map();
   const pendingRequests = new Map();
-  const pendingPromotions = new Set();
+  const pendingQueueMutations = new Set();
   const pendingQueueInterruptions = new Set();
   const queueThreadKey = (host, threadId) => JSON.stringify([host, threadId]);
   const queuedDelegations = new Map();
@@ -639,13 +651,14 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
           nextCursor: nextCursor ?? null,
         };
       } catch (error) {
-        if (!missingMethod(error) && !/paginated history|legacy history/i.test(error.message)) throw error;
+        if (!missingMethod(error) && !missingThread(error) && !/paginated history|legacy history/i.test(error.message)) throw error;
       }
     }
     let thread;
     try {
       ({ thread } = await connection.request('thread/read', { threadId, includeTurns: true }));
     } catch (error) {
+      if (missingThread(error)) throw new Error('[POCKET_THREAD_UNAVAILABLE] ' + error.message);
       if (!missingMethod(error) || cursor) throw error;
       thread = await readMetadata();
       // A new live thread can exist before Codex writes its first history item.
@@ -957,8 +970,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     return thread;
   }
 
-  async function startGoal({ cwd, host: rawHost, objective: rawObjective, model, effort, tier } = {}) {
+  async function startGoal({ cwd, host: rawHost, objective: rawObjective, tokenBudget, model, effort, tier } = {}) {
     const objective = goalObjective(rawObjective);
+    const budget = goalBudget(tokenBudget);
     const host = normalizeHost(rawHost);
     const directory = directoryPath(cwd, host);
     if (!host && directory && !(await stat(directory)).isDirectory()) {
@@ -969,7 +983,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const metadata = describeConnectionThread(thread, host, connection);
     try {
       const result = await connection.request('thread/goal/set', {
-        threadId: thread.id, objective, status: 'active', origin: 'user',
+        threadId: thread.id, objective, status: 'active', origin: 'user', ...budget,
       });
       return { thread: metadata, goal: result.goal ?? null };
     } catch (error) {
@@ -977,7 +991,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     }
   }
 
-  async function loadedThreadRequest(method, { id, host: rawHost } = {}, extras, idleOnly = false) {
+  async function loadedThreadRequest(method, { id, host: rawHost } = {}, extras, { idleOnly = false, resume = true } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
@@ -986,7 +1000,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     let metadata = describeThread(thread, host);
     if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
     if (idleOnly && metadata.status === 'active') throw new Error('Wait until the current Codex turn finishes.');
-    if (metadata.status === 'notLoaded') {
+    if (resume && metadata.status === 'notLoaded') {
       metadata = describeThread(await resumeThread(connection, threadId), host);
       if (idleOnly && metadata.status === 'active') throw new Error('Wait until the current Codex turn finishes.');
     }
@@ -1209,8 +1223,12 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     }
     const queuedSubmissionId = queued.queuedSubmission?.id;
     if (!queuedSubmissionId) throw new Error('Codex did not confirm that the message was queued.');
-    if (currentStatus === 'active') return { id: queuedSubmissionId, status: 'queued' };
+    if (currentStatus === 'active' || pendingQueueInterruptions.has(queueThreadKey(host, threadId))) {
+      return { id: queuedSubmissionId, status: 'queued' };
+    }
     try {
+      const head = (await queuePage(connection, threadId, 1)).data[0];
+      if (head?.id !== queuedSubmissionId) return { id: queuedSubmissionId, status: 'queued' };
       const started = await connection.request('thread/queue/start', { threadId, queuedSubmissionId });
       return { id: queuedSubmissionId, status: 'started', turnId: started.turn?.id };
     } catch {
@@ -1276,6 +1294,50 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     };
   }
 
+  async function reorderQueued({ id, host: rawHost, queuedSubmissionIds, expectedSubmissionIds } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    if (!Array.isArray(queuedSubmissionIds) || !Array.isArray(expectedSubmissionIds) ||
+      queuedSubmissionIds.length !== expectedSubmissionIds.length || queuedSubmissionIds.length < 2) {
+      throw new Error('排队顺序已变化，请刷新后重试。');
+    }
+    const order = new Set(queuedSubmissionIds.map(requireSubmissionId));
+    const expected = new Set(expectedSubmissionIds.map(requireSubmissionId));
+    if (order.size !== queuedSubmissionIds.length || expected.size !== order.size ||
+      [...order].some((submissionId) => submissionId.startsWith('held:') || !expected.has(submissionId))) {
+      throw new Error('排队顺序已变化，请刷新后重试。');
+    }
+    const key = queueThreadKey(host, threadId);
+    if (pendingQueueInterruptions.has(key) || pendingQueueMutations.has(key)) throw new Error('正在处理此会话的排队消息。');
+    pendingQueueMutations.add(key);
+    try {
+      const connection = await acquire(host);
+      requireControl(host, connection, threadId);
+      const actual = [];
+      const cursors = new Set();
+      let cursor;
+      do {
+        const page = await queuePage(connection, threadId, 100, cursor);
+        actual.push(...page.data.map((entry) => entry.id));
+        cursor = page.nextCursor;
+        if (cursors.has(cursor)) throw new Error('Codex returned a repeated queue cursor.');
+        cursors.add(cursor);
+      } while (cursor);
+      if (actual.length !== expectedSubmissionIds.length || actual.some((submissionId, index) => submissionId !== expectedSubmissionIds[index])) {
+        throw new Error('排队顺序已变化，请刷新后重试。');
+      }
+      try {
+        await connection.request('thread/queue/reorder', { threadId, queuedSubmissionIds });
+      } catch (error) {
+        if (missingMethod(error)) throw new Error('当前 Codex 服务版本暂不支持调整排队顺序。');
+        throw error;
+      }
+    } finally {
+      pendingQueueMutations.delete(key);
+      publish({ type: 'sessionChanged', method: 'thread/queue/changed', sessionId: threadId, host });
+    }
+  }
+
   async function interruptAndStartQueued({ id, host: rawHost, queuedSubmissionId, expectedTurnId } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
@@ -1283,7 +1345,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const submissionId = requireSubmissionId(queuedSubmissionId);
     const key = queueThreadKey(host, threadId);
     if (submissionId.startsWith('held:')) throw new Error('请先核对待确认消息。');
-    if (pendingQueueInterruptions.has(key) || [...pendingPromotions].some((lock) => lock.startsWith(key.slice(0, -1) + ','))) {
+    if (pendingQueueInterruptions.has(key) || pendingQueueMutations.has(key)) {
       throw new Error('正在处理此会话的排队消息。');
     }
     pendingQueueInterruptions.add(key);
@@ -1341,9 +1403,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const threadId = requireThreadId(id);
     const submissionId = requireSubmissionId(queuedSubmissionId);
     if (submissionId.startsWith('held:')) throw new Error('请先核对待确认消息，避免重复发送。');
-    const lock = JSON.stringify([host, threadId, submissionId]);
-    if (pendingQueueInterruptions.has(queueThreadKey(host, threadId)) || pendingPromotions.has(lock)) throw new Error('正在处理这条排队消息。');
-    pendingPromotions.add(lock);
+    const lock = queueThreadKey(host, threadId);
+    if (pendingQueueInterruptions.has(lock) || pendingQueueMutations.has(lock)) throw new Error('正在处理排队消息。');
+    pendingQueueMutations.add(lock);
     try {
       const connection = await acquire(host);
       requireControl(host, connection, threadId);
@@ -1360,7 +1422,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         return { status: 'started', turnId: result.turn?.id };
       }
       const current = await activeTurn(connection, threadId);
-      if (!current || (expectedTurnId && expectedTurnId !== current)) {
+      if (!current || expectedTurnId !== current) {
         throw new Error('当前任务已变化，消息仍在队列中。');
       }
       if (!Array.isArray(entry.input) || typeof entry.clientUserMessageId !== 'string' || !entry.clientUserMessageId) {
@@ -1395,7 +1457,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         return { status: 'uncertain', note: '引导结果待确认。原消息已保留，请核对聊天记录，避免重复发送。' };
       }
     } finally {
-      pendingPromotions.delete(lock);
+      pendingQueueMutations.delete(lock);
       publish({ type: 'sessionChanged', method: 'thread/queue/changed', sessionId: threadId, host });
     }
   }
@@ -1404,16 +1466,23 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const submissionId = requireSubmissionId(queuedSubmissionId);
-    const recovery = await recoveryFor(host, threadId);
-    if (submissionId.startsWith('held:')) {
-      await recovery?.remove(requireSubmissionId(submissionId.slice(5)));
-      return { deleted: true };
+    const key = queueThreadKey(host, threadId);
+    if (pendingQueueInterruptions.has(key) || pendingQueueMutations.has(key)) throw new Error('正在处理排队消息。');
+    pendingQueueMutations.add(key);
+    try {
+      const recovery = await recoveryFor(host, threadId);
+      if (submissionId.startsWith('held:')) {
+        await recovery?.remove(requireSubmissionId(submissionId.slice(5)));
+        return { deleted: true };
+      }
+      const result = await threadRequest('thread/queue/delete', { id, host }, { queuedSubmissionId: submissionId }, true);
+      if (!result.deleted) throw new Error('这条消息已离开队列，无法撤回。');
+      await recovery?.remove(submissionId);
+      return result;
+    } finally {
+      pendingQueueMutations.delete(key);
+      publish({ type: 'sessionChanged', method: 'thread/queue/changed', sessionId: threadId, host });
     }
-    if (pendingQueueInterruptions.has(queueThreadKey(host, threadId)) || pendingPromotions.has(JSON.stringify([host, threadId, submissionId]))) throw new Error('正在处理这条排队消息。');
-    const result = await threadRequest('thread/queue/delete', { id, host }, { queuedSubmissionId: submissionId }, true);
-    if (!result.deleted) throw new Error('这条消息已离开队列，无法撤回。');
-    await recovery?.remove(submissionId);
-    return result;
   }
 
   async function editQueued({ id, host: rawHost, queuedSubmissionId } = {}) {
@@ -1421,9 +1490,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const threadId = requireThreadId(id);
     const submission = requireSubmissionId(queuedSubmissionId);
     const submissionId = submission.startsWith('held:') ? requireSubmissionId(submission.slice(5)) : submission;
-    const key = JSON.stringify([host, threadId, submissionId]);
-    if (pendingQueueInterruptions.has(queueThreadKey(host, threadId)) || pendingPromotions.has(key)) throw new Error('正在处理这条排队消息。');
-    pendingPromotions.add(key);
+    const key = queueThreadKey(host, threadId);
+    if (pendingQueueInterruptions.has(key) || pendingQueueMutations.has(key)) throw new Error('正在处理排队消息。');
+    pendingQueueMutations.add(key);
     try {
       const recovery = await recoveryFor(host, threadId);
       if (!recovery) throw new Error('无法保存排队消息草稿。');
@@ -1449,7 +1518,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       await recovery.retain({ ...entry, editState: 'removed' });
       return { status: 'edited', editId: submissionId, ...draft };
     } finally {
-      pendingPromotions.delete(key);
+      pendingQueueMutations.delete(key);
       publish({ type: 'sessionChanged', method: 'thread/queue/changed', sessionId: threadId, host });
     }
   }
@@ -1564,6 +1633,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     promoteQueued,
     interruptAndStartQueued,
     listQueue,
+    reorderQueued,
     cancelThread,
     deleteQueued,
     editQueued,
@@ -1593,11 +1663,12 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         origin: 'user',
         ...(objective ? { objective } : {}),
         ...(args?.status ? { status: args.status } : {}),
-      });
+        ...goalBudget(args?.tokenBudget),
+      }, { resume: !['paused', 'complete'].includes(args?.status) });
       return result.goal ?? null;
     },
-    clearGoal: (args) => loadedThreadRequest('thread/goal/clear', args, { origin: 'user' }),
-    compact: (args) => loadedThreadRequest('thread/compact/start', args, null, true),
+    clearGoal: (args) => loadedThreadRequest('thread/goal/clear', args, { origin: 'user' }, { resume: false }),
+    compact: (args) => loadedThreadRequest('thread/compact/start', args, null, { idleOnly: true }),
     shutdown,
   };
 }

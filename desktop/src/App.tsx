@@ -43,7 +43,7 @@ const unreadKey = 'pocket.chat.unread'
 
 type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'knowledge' | 'workspace' | 'hosts' | 'settings'
 type SessionSelection = { id: string; directory: string; title?: string }
-type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; evidence?: ChatEvidence; restore?: boolean; agentId?: string; externalDraft?: { id: string; text: string } }
+type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; evidence?: ChatEvidence; restore?: boolean; agentId?: string; continueWorkId?: string; previousThreadId?: string; externalDraft?: { id: string; text: string } }
 type DocumentTab = { pinned?: boolean; id: string; title: string; kind: 'document'; source: ArtifactSource; trail?: ArtifactSource[]; trailIndex?: number }
 type WorkspaceTab = ChatTab | DocumentTab
 type AppLocation = { view: View; workspaceId: string; work?: WorkHubLocation; knowledgeProject?: string;
@@ -788,10 +788,27 @@ export default function App() {
     return editor.activeGroup && matches(editor.activeGroup) ? editor.activeGroup : editor.groups.find(matches)
   }
 
-  function linkedChatWork(id: string, profileId: string) {
+  function linkedChatWork(id: string, profileId: string, historyUnavailable: boolean, directory: string) {
     if (!team || !work) return null
-    return <ChatWorkLinks key={workspaceId + ':' + profileId + ':' + id} work={work} team={team} workspaceId={workspaceId}
-      hostId={profileId} threadId={id} openCard={openWork} openChat={target => openThread(target.id, target.hostId, target.directory)} />
+    return <ChatWorkLinks key={workspaceId + ':' + profileId + ':' + id + ':' + historyUnavailable} work={work} team={team} workspaceId={workspaceId}
+      hostId={profileId} threadId={id} openCard={openWork} openChat={target => openThread(target.id, target.hostId, target.directory)}
+      continueWork={historyUnavailable && directory ? item => continueTaskChat(item, profileId, directory, id) : undefined} />
+  }
+
+  function continueTaskChat(item: WorkItem, profileId: string, directory: string, previousThreadId: string) {
+    if (!workspace?.hosts.some(profile => profile.id === profileId)) {
+      notify('此任务的执行环境已移除。')
+      return
+    }
+    const isDraft = (tab: WorkspaceTab) => tab.kind === 'chat' && !tab.threadId &&
+      tab.continueWorkId === item.id && tab.hostId === profileId && tab.directory === directory
+    const existing = editor.groups.find(group => group.tabs.some(isDraft))
+    const draft = existing?.tabs.find(isDraft)
+    if (existing && draft) editor.activateTab(existing.id, draft.id)
+    else editor.openTab({ ...newChat(undefined, profileId), directory, continueWorkId: item.id, previousThreadId,
+      title: '追问 · ' + item.title })
+    setHostId(profileId)
+    setView('sessions')
   }
 
   function openThread(id: string, taskHostId: string, directory: string, focus?: EvidenceFocus) {
@@ -1073,7 +1090,7 @@ export default function App() {
               const targetHost = workspace.hosts.find(item => item.id === profileId)
               if (!targetHost) return <p>此会话的执行环境已移除。</p>
               return <Sessions key={quickScope} host={targetHost} paneId={'quick:' + (windowContext.key || 'primary') + ':' + (task?.id || 'general')}
-                linkedWork={id => linkedChatWork(id, targetHost.id)} onOpenRelatedThread={(id,cwd) => openThread(id,targetHost.id,cwd)}
+                linkedWork={(id, unavailable, directory) => linkedChatWork(id, targetHost.id, unavailable, directory)} onOpenRelatedThread={(id,cwd) => openThread(id,targetHost.id,cwd)}
                 compact sidebarHidden catalogTarget={null} catalogAgents={catalogAgents}
                 openThreadId={target?.id} initialDirectory={target?.directory || task?.directory || targetHost.cwd}
                 workContext={{ workspaceId }} nativeRequests={nativeRequests}
@@ -1147,11 +1164,11 @@ export default function App() {
                   openThreadId={tab.threadId} openRequestId={tab.request}
                   requestedEvidence={active && view === 'sessions' ? tab.evidence : undefined}
                   onEvidenceHandled={key => { if (tab.evidence?.key === key) editor.updateTab(tab.id, { evidence: undefined }, groupId) }}
-                  linkedWork={id => linkedChatWork(id, paneHost.id)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}
+                  linkedWork={(id, unavailable, directory) => linkedChatWork(id, paneHost.id, unavailable, directory)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}
                   references={referenceItems}
                   wakes={(id) => <SessionWakes state={automationState} hostId={paneHost.id} sessionId={id} workspaceId={workspaceId}
                     onEdit={setWakeEdit} onRuns={(run) => { setWakeWorkId(undefined); setAutomationRun(run); setView('automations') }} />}
-                  workContext={scope && paneHost.id !== demoHost.id ? { workspaceId } : undefined}
+                  workContext={scope && paneHost.id !== demoHost.id ? { workspaceId, continueWorkId: tab.threadId ? undefined : tab.continueWorkId, previousThreadId: tab.previousThreadId } : undefined}
                   agent={team?.agents.find((entry) => entry.id === tab.agentId)} externalDraft={tab.externalDraft}
                   onExternalDraftApplied={(id) => { if (tab.externalDraft?.id === id) editor.updateTab(tab.id, { externalDraft: undefined }, groupId) }}
                   nativeRequests={nativeRequests} catalogAgents={catalogAgents} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
@@ -1174,10 +1191,11 @@ export default function App() {
                   onSelectionChange={(selection) => {
                     if (selection && active && groupActive) rememberProject(selection)
                     const title = (tab.agentId && team?.agents.find((entry) => entry.id === tab.agentId)?.name) ||
-                      selection?.title || (selection ? tab.title : '新建会话')
+                      selection?.title || (selection || tab.continueWorkId ? tab.title : '新建会话')
                     const directory = selection?.directory || tab.directory
                     if (selection?.id !== tab.threadId || title !== tab.title || directory !== tab.directory) {
-                      editor.updateTab(tab.id, { hostId: paneHost.id, threadId: selection?.id, title, directory }, groupId)
+                      editor.updateTab(tab.id, { hostId: paneHost.id, threadId: selection?.id, title, directory,
+                        ...(selection?.id && tab.continueWorkId ? { continueWorkId: undefined, previousThreadId: undefined } : {}) }, groupId)
                     }
                   }}
                   onOpenInSplit={(id, directory) => editor.openTab(newChat({ id, directory }, paneHost.id), { groupId, split: 'right' })}

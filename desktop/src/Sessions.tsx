@@ -3,9 +3,9 @@ import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import type { ChatEvidence } from './collaborationLinks'
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
+  ArrowDown, ArrowLeft, ArrowUp, CornerDownRight, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, ListOrdered, LoaderCircle, Maximize2,
-  ExternalLink, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
+  ExternalLink, GripVertical, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -14,9 +14,10 @@ import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import type { Processor } from 'unified'
-import { pocket, type ArtifactSource, type ChatWorkContext, type CodexSkill, type CodexMessage, type CodexThread, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
+import { pocket, type ArtifactSource, type ChatWorkContext, type CodexSkill, type CodexGoal as Goal, type CodexMessage, type CodexThread, type HostProfile, type SkillReference, type TeamAgent } from './desktop'
 import { Dialog } from './components'
 import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSettings } from './desktop'
+import { useFollowUpMode } from './useFollowUpMode'
 import { useResizableSidebar } from './ResizableSidebar'
 import { artifactDirectory, isInlineArtifactReference, localReferencePath } from './artifactPaths'
 import { useSessionArtifacts } from './sessionArtifacts'
@@ -38,7 +39,6 @@ type Message = MessageTime & {
   id: string; role: string; text: string; kind?: string; images?: Image[]; phase?: string; detail?: string; clientId?: string
   status?: string; exitCode?: number; failed?: boolean; streaming?: boolean
 } & Pick<CodexMessage, 'nativeAgents'>
-type Goal = { objective: string; status: string; tokensUsed?: number; timeUsedSeconds?: number }
 export type Request = { id: string; method: string; params: Record<string, unknown> }
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
 type Run = {
@@ -80,7 +80,7 @@ type SessionsProps = {
   requestedEvidence?: ChatEvidence
   onEvidenceHandled?: (key: string) => void
   onOpenRelatedThread?: (id: string, directory: string) => void
-  linkedWork?: (id: string) => ReactNode
+  linkedWork?: (id: string, historyUnavailable: boolean, directory: string) => ReactNode
   nativeRequests?: Event[]
   paneId?: string
   compact?: boolean
@@ -170,6 +170,7 @@ const activityLabel = (kind?: string) => ({
 
 function tierLabel(id: string, name?: string) {
   const names = [id, name].map(value => (value || '').toLowerCase().replace(/[^a-z]/g, ''))
+  if (names.includes('unknown')) return '默认'
   if (id === 'default') return '标准'
   if (names.includes('ultrafast')) return '超快'
   if (names.includes('priority') || names.includes('fast')) return '快速'
@@ -773,7 +774,7 @@ function HostSessions({
   const [selectedThread, setSelectedThread] = useState<Thread | null>(null)
   const [query, setQuery] = useState('')
   const [catalogTerm, setCatalogTerm] = useState('')
-  const [directory, setDirectory] = useState(() => (!openThreadId ? readPreference(scope, 'directory') : '') || initialDirectory || host.cwd || '')
+  const [directory, setDirectory] = useState(() => (!openThreadId && !workContext?.continueWorkId ? readPreference(scope, 'directory') : '') || initialDirectory || host.cwd || '')
   const [filterProject, setFilterProject] = useState(false)
   const [models, setModels] = useState<NativeModel[]>([])
   const [draftModel, setDraftModel] = useState(agent?.model || '')
@@ -804,6 +805,7 @@ function HostSessions({
   const [stoppedDrafts, setStoppedDrafts] = useState(() => readStored<Record<string, StoppedDraft[]>>(scope, 'stopped', {}))
   const [hasCachedHistory, setHasCachedHistory] = useState(false)
   const [connectionError, setConnectionError] = useState('')
+  const [historyError, setHistoryError] = useState<{ missing: boolean; message: string }>()
   const [historyBusy, setHistoryBusy] = useState(false)
   const [historySettled, setHistorySettled] = useState(false)
   const [evidenceFeedback, setEvidenceFeedback] = useState<{ threadId: string; text: string }>()
@@ -818,6 +820,8 @@ function HostSessions({
   const submittingMessage = useRef(false)
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [queuePending, setQueuePending] = useState<string>()
+  const queueRead = useRef(0)
+  const [queueDrag, setQueueDrag] = useState<{ threadId: string; source: string; target?: string }>()
   const [queuePreview, setQueuePreview] = useState<{ threadId: string; item: QueueItem }>()
   const [queueMerge, setQueueMerge] = useState<{ threadId: string; item: QueueItem }>()
   const [expandedComposer, setExpandedComposer] = useState(false)
@@ -825,6 +829,11 @@ function HostSessions({
   const [interruptTarget, setInterruptTarget] = useState<{ threadId: string; turnId: string; item: QueueItem }>()
   const [goal, setGoal] = useState<Goal | null>(null)
   const [goalBusy, setGoalBusy] = useState(false)
+  const goalVersion = useRef(0)
+  const goalMutation = useRef(false)
+  const goalDialogThread = useRef('')
+  const [goalBudget, setGoalBudget] = useState('')
+  const initialGoalBudget = useRef('')
   const [goalDirectory, setGoalDirectory] = useState('')
   const [menu, setMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ thread: Thread; x: number; y: number; trigger: HTMLButtonElement } | null>(null)
@@ -893,6 +902,8 @@ function HostSessions({
     : evidence && (evidenceSearch.current?.key !== evidence.key || !evidenceSearch.current.done) ? '正在定位聊天记录…' : undefined
   const draftKey = selectedId || 'new'
   const draft = drafts[draftKey] || ''
+  const followUp = !selectedId && workContext?.continueWorkId
+    ? references.find(entry => entry.id === 'task:' + workContext.continueWorkId) : undefined
   const chosenReferences = (referenceIds[draftKey] || []).flatMap((id) => references.find((entry) => entry.id === id) || [])
   const recoverable = stoppedDrafts[draftKey]?.[0]
   const attached = attachments[draftKey] || []
@@ -918,18 +929,24 @@ function HostSessions({
   const currentTurnId = running?.turnId || thread?.activeTurnId
   const busy = !!running || launching || externalActive
   const queueOnly = thread?.access === 'queueOnly'
-  const canControl = thread?.canAcceptDirectInput !== false && !queueOnly
+  const canControl = !historyError && thread?.canAcceptDirectInput !== false && !queueOnly
   const updatingSettings = settingsPending === selectedId
   const compactBusy = compacting === selectedId
   const canTune = canControl && !busy && !updatingSettings && !compactBusy
   const canCompact = !!selectedId && canTune
-  const canSubmit = !connectionError && !importingImages[draftKey] && thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
+  const canSubmit = !connectionError && !historyError && !importingImages[draftKey] && thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
     (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length)
   const hasDraft = !!draft.trim() || !!images.length || !!skills.length || !!chosenReferences.length
   const offersQueue = !!selectedId && (busy || queueOnly)
-  const hasPromptText = !!draft.trim() || !!chosenReferences.length
-  const canSteer = offersQueue && busy && canControl && canSubmit && hasPromptText && !images.length && !skills.length
+  const { mode: sendMode, toggle: toggleSendMode } = useFollowUpMode(queueOnly)
+  const canSteer = offersQueue && busy && canControl && canSubmit && hasDraft
+  const modeLabel = sendMode === 'steer' ? '立即发送' : '排队'
+  const modeHint = queueOnly ? '该会话目前仅支持排队发送文字' : sendMode === 'steer'
+    ? '执行时直接引导当前轮次，点击切换为排队'
+    : '执行时等到下一轮发送，点击切换为立即发送'
   const uncertainCount = queue.filter(item => item.uncertain && !item.editable).length
+  const nativeQueue = queue.filter(item => !item.uncertain)
+  const canReorderQueue = canControl && !connectionError && !queuePending && nativeQueue.length > 1
   const requests = [...new Map([
     ...nativeRequests.filter(event => (event.host || undefined) === alias && event.sessionId === selectedId && event.id && event.method)
       .map(event => ({ id: String(event.id), method: event.method || '', params: event.params || {} })),
@@ -1033,7 +1050,10 @@ function HostSessions({
       }
       setSelectedThread(result.thread)
       if (!older) setHasCachedHistory(fromCache)
-      if (!fromCache) setConnectionError('')
+      if (!fromCache && !older) {
+        setConnectionError('')
+        setHistoryError(undefined)
+      }
       if (!fromCache && !older && result.nextCursor) {
         setArtifactCursor(previous => previous || result.nextCursor || undefined)
       }
@@ -1085,8 +1105,16 @@ function HostSessions({
       if (currentRead()) {
         historyReadFailed.current = true
         setHasCachedHistory(hydrated || olderLoaded.current)
-        if (alias && !older) setConnectionError(errorText(error))
-        else setChatError(errorText(error))
+        const message = errorText(error)
+        const missing = message.includes('[POCKET_THREAD_UNAVAILABLE]')
+        if (older) setChatError(message.replace(/\[POCKET_THREAD_UNAVAILABLE\]\s*/, ''))
+        else if (alias && !missing && /connection|network|broken pipe|ssh:|permission denied|timed? out|host key/i.test(message)) {
+          setHistoryError(undefined)
+          setConnectionError(message)
+        } else {
+          setConnectionError('')
+          setHistoryError({ missing, message: message.replace(/\[POCKET_THREAD_UNAVAILABLE\]\s*/, '') })
+        }
       }
     } finally {
       if (generation === historyGeneration.current && read === readGeneration.current) {
@@ -1110,6 +1138,7 @@ function HostSessions({
     pagesLoaded.current = 0
     pendingPosition.current = readPositions.current[id]
     setConnectionError('')
+    setHistoryError(undefined)
     setHasCachedHistory(false)
     olderLoading.current = false
     olderAnchor.current = null
@@ -1129,7 +1158,10 @@ function HostSessions({
     setCursor(null)
     setArtifactCursor(undefined)
     setQueue([])
+    queueRead.current += 1
+    setQueueDrag(undefined)
     setContextMenu(null)
+    goalVersion.current += 1
     setGoal(null)
     followsLiveEnd.current = !pendingPosition.current
     lastTranscriptScroll.current = { top: 0, end: 0 }
@@ -1180,7 +1212,10 @@ function HostSessions({
     let disposed = false
     setHistoryBusy(true)
     void refreshHistory(selectedId)
-    void pocket.getGoal({ id: selectedId, host: alias }).then(result => { if (!disposed) setGoal(result) }, () => {})
+    const version = goalVersion.current
+    void pocket.getGoal({ id: selectedId, host: alias }).then(result => {
+      if (!disposed && selection.current === selectedId && goalVersion.current === version) setGoal(result)
+    }, () => {})
     return () => { disposed = true }
   }, [alias, selectedId, refreshHistory])
   const loadThreads = useCallback(async (after?: string) => {
@@ -1314,14 +1349,28 @@ function HostSessions({
   }, [])
 
   const refreshQueue = useCallback(async (id: string) => {
+    if (selection.current !== id) return
+    const read = ++queueRead.current
     try {
-      const result = await pocket.listQueue({ id, host: alias })
-      if (selection.current === id) setQueue(result.items)
+      const items = new Map<string, QueueItem>()
+      const cursors = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const page = await pocket.listQueue({ id, host: alias, limit: 100, cursor })
+        if (read !== queueRead.current || selection.current !== id) return
+        for (const item of page.items) items.set(item.id, item)
+        cursor = page.nextCursor || undefined
+        if (cursor && cursors.has(cursor)) throw new Error('Codex returned a repeated queue cursor.')
+        if (cursor) cursors.add(cursor)
+      } while (cursor)
+      const entries = [...items.values()]
+      setQueue([...entries.filter(item => !item.uncertain), ...entries.filter(item => item.uncertain)])
     } catch { /* Queue support varies by app-server version. */ }
   }, [alias])
 
   useEffect(() => {
     if (selectedId) void refreshQueue(selectedId)
+    return () => { queueRead.current += 1 }
   }, [refreshQueue, selectedId])
 
   useEffect(() => {
@@ -1329,6 +1378,12 @@ function HostSessions({
     const timer = window.setInterval(() => { void refreshHistory(selectedId) }, 1500)
     return () => clearInterval(timer)
   }, [busy, queue.length, refreshHistory, running?.id, selectedId])
+
+  useEffect(() => {
+    if (!selectedId || !queueOnly) return
+    const timer = window.setInterval(() => { void refreshQueue(selectedId) }, 5000)
+    return () => clearInterval(timer)
+  }, [queueOnly, refreshQueue, selectedId])
 
   useEffect(() => {
     let disposed = false
@@ -1370,11 +1425,19 @@ function HostSessions({
       if (incoming.method === 'thread/settings/updated' && incoming.settings) {
         observeThread(incoming.sessionId, { settings: incoming.settings })
       }
-      if (incoming.method === 'thread/queue/changed') void refreshQueue(incoming.sessionId)
+      if (incoming.method === 'thread/queue/changed' || incoming.method === 'thread/status/changed') void refreshQueue(incoming.sessionId)
       if (incoming.method === 'thread/status/changed' || incoming.method === 'thread/name/updated') void refreshHistory(incoming.sessionId)
       if (incoming.method === 'thread/goal/updated' || incoming.method === 'thread/goal/cleared') {
-        const id = incoming.sessionId
-        void pocket.getGoal({ id, host: alias }).then(value => { if (selection.current === id) setGoal(value) }, () => {})
+        const version = ++goalVersion.current
+        if (incoming.method === 'thread/goal/cleared') setGoal(null)
+        else {
+          const value = incoming.params?.goal
+          if (value && typeof value === 'object' && 'objective' in value && typeof value.objective === 'string' &&
+              'status' in value && typeof value.status === 'string') setGoal({ ...value, objective: value.objective, status: value.status })
+          else void pocket.getGoal({ id: incoming.sessionId, host: alias }).then(result => {
+            if (selection.current === incoming.sessionId && goalVersion.current === version) setGoal(result)
+          }, () => {})
+        }
       }
       return
     }
@@ -1682,7 +1745,7 @@ function HostSessions({
         .filter(Boolean).join('\n\n').slice(0, 24000) })
   }
 
-  async function submit(event?: FormEvent, mode: 'queue' | 'steer' = 'queue', suggestedText?: string) {
+  async function submit(event?: FormEvent, mode: 'queue' | 'steer' = sendMode, suggestedText?: string) {
     event?.preventDefault()
     if (importingImages[draftKey] || submittingMessage.current) return
     const draftText = (suggestedText ?? draft).trim()
@@ -1707,14 +1770,14 @@ function HostSessions({
       else if (await compact()) setDrafts(previous => previous[draftKey] === draft ? { ...previous, [draftKey]: '' } : previous)
       return
     }
-    if (!canSubmit || (!hasDraft && !suggestedText) || mode === 'steer' && (images.length || skills.length)) return
     if (name === 'goal') {
-      openGoal(command?.[2] || goal?.objective || '')
+      await submitGoalCommand(command?.[2]?.trim() || '', suggestedText === undefined)
       return
     }
+    if (!canSubmit || (!hasDraft && !suggestedText)) return
     if (command) {
       if (name === 'help') setDraft('')
-      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task、/tasks、/agent 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容 和 /compact。')
+      setNotice(onCreateWork ? '可用指令包括 /goal、/compact、/task、/tasks、/agent 和 /workflow。' : '可用指令包括 /goal、/goal 目标内容、/goal pause、/goal resume、/goal clear 和 /compact。')
       return
     }
     if (!cwd && !selectedId) { openDialog('directory', directory); return }
@@ -1741,8 +1804,10 @@ function HostSessions({
       }
     }
     try {
-      if ((busy || queueOnly) && idOnStart) {
+      const waiting = mode === 'queue' && queue.some(item => !item.uncertain)
+      if ((busy || queueOnly || waiting) && idOnStart) {
         const result = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
+          expectedTurnId: mode === 'steer' ? currentTurnId || undefined : undefined,
           cwd, agentId: agent?.id, workContext })
         const notices = { queued: '消息已加入 Codex 队列。', steered: '消息已发送到当前轮次。', started: 'Codex 已开始处理消息。' }
         setNotice(notices[result.status])
@@ -1900,6 +1965,7 @@ function HostSessions({
   }
 
   function openDialog(next: typeof dialog, value: string) {
+    if (next === 'goal' || next === 'clear-goal') goalDialogThread.current = selection.current
     setMenu(false)
     setDialog(next)
     setDialogInput(value)
@@ -1912,10 +1978,81 @@ function HostSessions({
     openDialog(action, action === 'rename' ? target.title : '')
   }
 
-  function openGoal(objective = goal?.objective || '') {
+  function openGoal(objective = goal?.objective || '', existing = goal) {
     if (!canControl) { setChatError('此会话当前无法设置目标。'); return }
     setGoalDirectory(cwd)
+    initialGoalBudget.current = existing?.tokenBudget == null ? '' : String(existing.tokenBudget)
+    setGoalBudget(initialGoalBudget.current)
     openDialog('goal', objective)
+  }
+
+  function clearGoalCommandDraft() {
+    if (/^\/goal(?:\s|$)/i.test(draft.trim())) {
+      setDrafts(previous => previous[draftKey] === draft ? { ...previous, [draftKey]: '' } : previous)
+    }
+  }
+
+  async function submitGoalCommand(argument: string, fromDraft: boolean) {
+    if (goalMutation.current || launching) return
+    if (!canControl || connectionError) { setChatError('此会话当前无法设置目标。'); return }
+    const action = argument.toLowerCase()
+    setChatError('')
+    if (!argument || action === 'edit') {
+      openGoal()
+      if (fromDraft) clearGoalCommandDraft()
+      return
+    }
+    if (!selectedId && ['pause', 'resume', 'clear'].includes(action)) {
+      setChatError('当前会话没有目标。')
+      return
+    }
+    if (action === 'clear') { openDialog('clear-goal', ''); return }
+    if (action === 'pause' || action === 'resume') {
+      try {
+        if (await changeGoal(action === 'pause' ? 'paused' : 'active') && fromDraft) clearGoalCommandDraft()
+      } catch (error) { setChatError(errorText(error)) }
+      return
+    }
+    if (!selectedId && !cwd) { openGoal(argument); return }
+    try {
+      const existing = selectedId
+        ? goal || await pocket.getGoal({ id: selectedId, host: alias })
+        : null
+      if (selection.current !== selectedId) return
+      if (existing) { openGoal(argument, existing); return }
+      if (await saveGoal(argument, cwd) && fromDraft) clearGoalCommandDraft()
+    } catch (error) { setChatError(errorText(error)) }
+  }
+
+  async function saveGoal(objective: string, directory: string, tokenBudget?: number | null) {
+    if (goalMutation.current) return false
+    if (!canControl) throw new Error('此会话当前无法设置目标。')
+    if (!selectedId && !directory) throw new Error('请选择工作目录。')
+    goalMutation.current = true
+    setGoalBusy(true)
+    const version = ++goalVersion.current
+    try {
+      if (selectedId) {
+        const result = await pocket.setGoal({ id: selectedId, host: alias, objective, tokenBudget })
+        if (selection.current === selectedId && goalVersion.current === version) setGoal(result)
+      } else {
+        const result = await pocket.startGoal({ cwd: directory, host: alias, objective, tokenBudget,
+          model: model || undefined, effort: effort || undefined, tier: tier || undefined })
+        setCatalogVersion(value => value + 1)
+        if (!selection.current) {
+          selectDirectory(directory)
+          select(result.thread.id)
+          goalDialogThread.current = result.thread.id
+          setSelectedThread(result.thread)
+          setGoal(result.goal)
+        }
+        if (result.error) throw new Error(result.error)
+      }
+      return true
+    } finally {
+      goalMutation.current = false
+      setGoalBusy(false)
+    }
   }
 
   async function readCacheUsage() {
@@ -1999,6 +2136,9 @@ function HostSessions({
     setDialogError('')
     try {
       const input = dialogInput.trim()
+      if ((dialog === 'goal' || dialog === 'clear-goal') && goalDialogThread.current !== selection.current) {
+        throw new Error('当前会话已切换，请重新打开目标。')
+      }
       if (dialog === 'clear-queue' && selectedId && canControl) {
         const pending: QueueItem[] = []
         const cursors = new Set<string>()
@@ -2026,24 +2166,16 @@ function HostSessions({
         addAttachments([{ name: shortPath(input), source: input }])
       }
       if (dialog === 'goal') {
-        if (selectedId) {
-          const existing = goal || await pocket.getGoal({ id: selectedId, host: alias })
-          const value = await pocket.setGoal({ id: selectedId, host: alias, objective: input, status: existing ? undefined : 'active' })
-          if (selection.current === selectedId) setGoal(value)
-        } else {
-          const directory = goalDirectory.trim()
-          if (!directory) { setDialogError('请选择工作目录。'); return }
-          const result = await pocket.startGoal({ cwd: directory, host: alias, objective: input, model: model || undefined, tier: tier || undefined })
-          selectDirectory(directory)
-          select(result.thread.id)
-          setSelectedThread(result.thread)
-          setGoal(result.goal)
-          setCatalogVersion(value => value + 1)
-          if (result.error) { setDialogError(result.error); return }
+        const rawBudget = goalBudget.trim()
+        const budget = rawBudget ? Number(rawBudget) : null
+        if (rawBudget && (!/^\d+$/.test(rawBudget) || !Number.isSafeInteger(budget) || Number(budget) <= 0)) {
+          throw new Error('Token 预算必须是正整数。')
         }
-        if (/^\/goal(?:\s|$)/i.test(draft.trim())) setDraft('')
+        if (await saveGoal(input, goalDirectory.trim(), rawBudget === initialGoalBudget.current ? undefined : budget)) {
+          clearGoalCommandDraft()
+        }
       }
-      if (dialog === 'clear-goal' && selectedId) await changeGoal()
+      if (dialog === 'clear-goal' && await changeGoal()) clearGoalCommandDraft()
       if (dialog === 'rename' && threadTarget) {
         const id = threadTarget.id
         await pocket.renameThread({ id, host: alias, title: input })
@@ -2065,18 +2197,34 @@ function HostSessions({
   }
 
   async function changeGoal(status?: 'active' | 'paused' | 'complete') {
-    if (!selectedId || !canControl || goalBusy) return
+    if (!selectedId || !canControl || goalMutation.current) return false
+    goalMutation.current = true
     setGoalBusy(true)
+    const version = ++goalVersion.current
     try {
-      if (status) {
-        const result = await pocket.setGoal({ id: selectedId, host: alias, status })
-        if (selection.current === selectedId) setGoal(result)
-      } else {
-        await pocket.clearGoal({ id: selectedId, host: alias })
-        if (selection.current === selectedId) setGoal(null)
-      }
-    } catch (error) { setChatError(errorText(error)) }
-    finally { setGoalBusy(false) }
+      let result = null
+      if (status) result = await pocket.setGoal({ id: selectedId, host: alias, status })
+      else await pocket.clearGoal({ id: selectedId, host: alias })
+      if (selection.current === selectedId && goalVersion.current === version) setGoal(result)
+      return true
+    } finally {
+      goalMutation.current = false
+      setGoalBusy(false)
+    }
+  }
+
+  function changeGoalFromButton(status: 'active' | 'paused' | 'complete') {
+    setChatError('')
+    void changeGoal(status).catch(error => setChatError(errorText(error)))
+  }
+
+  function runGoalDialogAction(status: 'active' | 'paused') {
+    if (goalDialogThread.current !== selection.current) {
+      setDialogError('当前会话已切换，请重新打开目标。')
+      return
+    }
+    setDialogError('')
+    void changeGoal(status).then(changed => { if (changed) clearGoalCommandDraft() }, error => setDialogError(errorText(error)))
   }
 
   function loadEarlier(automatic = false) {
@@ -2136,6 +2284,27 @@ function HostSessions({
     else void editQueueItem(item)
   }
 
+  async function moveQueued(source: string, target: string) {
+    if (!selectedId || !canReorderQueue || source === target) return
+    const id = selectedId
+    const expectedSubmissionIds = nativeQueue.map(item => item.id)
+    const from = expectedSubmissionIds.indexOf(source)
+    const to = expectedSubmissionIds.indexOf(target)
+    if (from < 0 || to < 0) return
+    const queuedSubmissionIds = [...expectedSubmissionIds]
+    queuedSubmissionIds.splice(from, 1)
+    queuedSubmissionIds.splice(to, 0, source)
+    setQueuePending(source)
+    try {
+      await pocket.reorderQueued({ id, host: alias, expectedSubmissionIds, queuedSubmissionIds })
+    } catch (error) {
+      if (selection.current === id) setChatError(errorText(error))
+    } finally {
+      await refreshQueue(id)
+      setQueuePending(current => current === source ? undefined : current)
+    }
+  }
+
   async function editQueueItem(item: QueueItem) {
     if (!selectedId || queuePending || item.uncertain && !item.editable) return
     const id = selectedId
@@ -2158,19 +2327,20 @@ function HostSessions({
     } catch (error) {
       if (selection.current === id) setChatError(errorText(error))
     } finally {
-      if (selection.current === id) void refreshQueue(id)
+      await refreshQueue(id)
       setQueuePending((current) => current === item.id ? undefined : current)
     }
   }
   const updateQueued = async (item: QueueItem, promote = false) => {
-    if (!selectedId || queuePending || (promote && (!canControl || item.uncertain || updatingSettings || compactBusy))) return
+    if (!selectedId || queuePending || (!canControl && !item.uncertain) ||
+      (promote && (!canControl || item.uncertain || updatingSettings || compactBusy || busy && !currentTurnId))) return
     const id = selectedId
     setQueuePending(item.id)
     try {
       if (promote) {
         const result = await pocket.promoteQueued({
           id, host: alias, queuedSubmissionId: item.id,
-          expectedTurnId: busy ? running?.turnId || thread?.activeTurnId || undefined : undefined,
+          expectedTurnId: busy ? currentTurnId || undefined : undefined,
         })
         if (selection.current === id) {
           const notes = {
@@ -2187,12 +2357,12 @@ function HostSessions({
     } catch (error) {
       if (selection.current === id) setChatError(errorText(error))
     } finally {
-      if (selection.current === id) void refreshQueue(id)
+      await refreshQueue(id)
       setQueuePending(current => current === item.id ? undefined : current)
     }
   }
   const title = thread?.title || (selectedId ? 'Codex 会话' : '新建会话')
-  const dialogTitle = dialog === 'directory' ? '工作目录' : dialog === 'goal' ? '设置目标' :
+  const dialogTitle = dialog === 'directory' ? '工作目录' : dialog === 'goal' ? (goal ? '会话目标' : '设置目标') :
     dialog === 'clear-goal' ? '清除目标' : dialog === 'delete' ? '删除会话' :
       dialog === 'clear-queue' ? '清空待发送消息' : dialog === 'image' ? '添加远程图片' : dialog === 'cache' ? '缓存管理' : '重命名会话'
 
@@ -2345,16 +2515,17 @@ function HostSessions({
           </div>
         </div>}
       </header>
-      {selectedId && linkedWork?.(selectedId)}
+      {selectedId && linkedWork?.(selectedId, historyError?.missing === true, cwd)}
       {evidenceText && <div className="session-evidence-feedback" role="status">{evidenceText}
         {evidenceFeedback?.threadId === selectedId && <button type="button" className="session-icon-button"
           aria-label="关闭定位提示" onClick={() => setEvidenceFeedback(undefined)}><X size={13} /></button>}
       </div>}
       {goal && <div className="session-goal"><Target size={15} /><strong>{goalLabels[goal.status] || goal.status}</strong><span title={goal.objective}>{goal.objective}</span>
         <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => openGoal()}>编辑</button>
-        {goal.status === 'active' && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => void changeGoal('paused')}>暂停</button>}
-        {['paused', 'blocked'].includes(goal.status) && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => void changeGoal('active')}>继续</button>}
-        {goal.status !== 'complete' && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => void changeGoal('complete')}>完成</button>}
+        {goal.status === 'active' && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => changeGoalFromButton('paused')}>暂停</button>}
+        {['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(goal.status) && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => changeGoalFromButton('active')}>继续</button>}
+        {goal.tokenBudget != null && <small className="session-goal-usage" title="已用 Token / Token 预算">{tokenFormatter.format(goal.tokensUsed ?? 0)} / {tokenFormatter.format(goal.tokenBudget)}</small>}
+        {goal.status !== 'complete' && <button type="button" className="session-inline-link" disabled={!canControl || goalBusy} onClick={() => changeGoalFromButton('complete')}>完成</button>}
         <button type="button" className="session-icon-button" aria-label="清除目标" title="清除目标" disabled={!canControl || goalBusy} onClick={() => openDialog('clear-goal', '')}><X size={13} /></button>
       </div>}
       <div key={selectedId} className="session-transcript" ref={transcript} tabIndex={0} aria-label="聊天记录"
@@ -2400,8 +2571,8 @@ function HostSessions({
           {!allMessages.length && !busy && (historyBusy
             ? <div className="session-empty"><LoaderCircle size={24} className="session-spin" /><p>正在读取会话</p></div>
             : <div className="session-empty"><div className="session-empty-icon"><Bot size={28} strokeWidth={1.65} /></div>
-              <h2>{selectedId ? '这段会话还没有消息' : '开始一段 Codex 会话'}</h2>
-              <p>{selectedId ? '输入消息，继续在当前工作目录中处理任务。' : '从一个问题或任务开始。'}</p>
+              <h2>{historyError?.missing ? '原会话记录不可用' : historyError || connectionError ? '暂时无法读取会话' : selectedId ? '这段会话还没有消息' : '开始一段 Codex 会话'}</h2>
+              <p>{historyError?.missing ? '当前 Codex 服务找不到这段会话。' : historyError || connectionError ? '草稿会保留，可重试读取。' : selectedId ? '输入消息，继续在当前工作目录中处理任务。' : '从一个问题或任务开始。'}</p>
               {!selectedId && !cwd && <button type="button" className="session-quiet" onClick={() => openDialog('directory', directory)}><FolderOpen size={15} /> 选择工作目录</button>}
             </div>)}
           {transcriptRows.map(row => {
@@ -2444,7 +2615,7 @@ function HostSessions({
                 if (event.shiftKey || hasDraft) {
                   setDraft([draft, text].filter(Boolean).join('\n\n'))
                   composer.current?.focus()
-                } else void submit(undefined, 'queue', text)
+                } else void submit(undefined, sendMode, text)
               }}>{action}</button>)}</div>}
           {busy && <div className="session-working"><LoaderCircle size={15} className="session-spin" /> {requests.length ? 'Codex 等待你的输入' : 'Codex 正在处理'}</div>}
           {latestRunError && <button className="session-inline-link" type="button" onClick={() => { if (errorRow.current) { errorRow.current.open = true; errorRow.current.scrollIntoView({ block: 'nearest' }) } }}>查看执行错误</button>}
@@ -2458,10 +2629,14 @@ function HostSessions({
       </div>}
       <div className="session-composer-area">
         {selectedId && wakes?.(selectedId, cwd)}
-        {(hasCachedHistory || connectionError || offersQueue) && <div className="session-connection-state" role="status">
+        {!selectedId && workContext?.continueWorkId && <div className="session-connection-state" role="status">
+          <ClipboardPlus size={14} /><span title={followUp?.text}>将带入任务记录和执行结论 · {followUp?.label || '关联任务'}</span>
+        </div>}
+        {(hasCachedHistory || connectionError || historyError || queueOnly) && <div className="session-connection-state" role="status">
           {hasCachedHistory && <span>正在查看本地缓存</span>}
           {connectionError && <span title={connectionError}>SSH 会话暂不可用，草稿会保留 <button className="session-inline-link" type="button" onClick={() => void refreshHistory(selectedId)}>重试</button></span>}
-          {offersQueue && <span>{queueOnly ? '可加入远端队列' : 'Codex 正忙，可排队'}</span>}
+          {historyError && <span title={historyError.message}>{historyError.missing ? '原会话记录不可用' : '读取会话记录失败'}，草稿会保留 <button className="session-inline-link" type="button" onClick={() => void refreshHistory(selectedId)}>重试</button></span>}
+          {queueOnly && <span>当前连接仅支持排队发送文字</span>}
         </div>}
         {recoverable && <div className="session-error session-notice" role="status">
           <span>尚未收到回复的消息可以恢复，当前草稿会保留。</span>
@@ -2474,40 +2649,66 @@ function HostSessions({
           onClick={() => { setChatError(''); const latest = openRuns.at(-1); if (latest?.error) saveRun({ ...latest, error: undefined }) }}><X size={14} /></button></div>}
         {notice && <div className="session-error session-notice" role="status"><Info size={15} /><span>{notice}</span><button className="session-icon-button" type="button" aria-label="关闭提示" onClick={() => setNotice('')}><X size={14} /></button></div>}
         {download && savingFile && !preview && !previewSource && !previewError && <DownloadProgress transfer={download} cancel={cancelDownload} />}
-        {queue.length > 0 && <details key={selectedId} className="session-queue">
-          <summary><ListPlus size={14} /> 待处理消息 <strong>{queue.length}</strong>
+        {queue.length > 0 && <section key={selectedId} className="session-queue" aria-label="待处理消息">
+          <div className="session-queue-header"><ListPlus size={14} /> 待处理消息 <strong>{queue.length}</strong>
             {uncertainCount > 0 && <small className="session-queue-uncertain">{uncertainCount} 条待核对</small>}
-          </summary>
-          {canControl && <div className="session-queue-tools">
-            <small>排队等待当前轮次结束，立即引导会将纯文字送入当前轮次。</small>
-            <button type="button" className="session-inline-link" disabled={!!queuePending || !queue.some((item) => !item.uncertain || item.editable)}
-              onClick={() => openDialog('clear-queue', '')}>清空队列</button>
-            {busy && host.id !== 'demo' && queue[0] && !queue[0].uncertain && <button type="button" className="session-inline-link"
-              disabled={!currentTurnId || !!queuePending || !!connectionError}
-              onClick={() => {
-                if (!selectedId || !currentTurnId) return
-                setDialogError('')
-                setInterruptTarget({ threadId: selectedId, turnId: currentTurnId, item: queue[0] })
-              }}>停止本轮并执行队首</button>}
-          </div>}
-          <div>{queue.map(item => <div key={item.id} className="session-queue-row">
+            {canControl && <div className="session-queue-tools">
+              <button type="button" className="session-inline-link" disabled={!!queuePending || !queue.some((item) => !item.uncertain || item.editable)}
+                onClick={() => openDialog('clear-queue', '')}>清空队列</button>
+              {busy && host.id !== 'demo' && nativeQueue[0] && <button type="button" className="session-inline-link"
+                disabled={!currentTurnId || !!queuePending || !!connectionError}
+                onClick={() => {
+                  if (!selectedId || !currentTurnId) return
+                  setDialogError('')
+                  setInterruptTarget({ threadId: selectedId, turnId: currentTurnId, item: nativeQueue[0] })
+                }}>停止本轮并执行队首</button>}
+            </div>}
+          </div>
+          <ul className="session-queue-list">{queue.map((item, index) => <li key={item.id} className="session-queue-row"
+            data-drop-target={queueDrag?.target === item.id && queueDrag.source !== item.id || undefined}
+            onDragOver={(event) => {
+              if (!canReorderQueue || item.uncertain || queueDrag?.threadId !== selectedId) return
+              event.preventDefault()
+              if (queueDrag.target !== item.id) setQueueDrag({ ...queueDrag, target: item.id })
+            }}
+            onDrop={(event) => {
+              if (!canReorderQueue || item.uncertain || queueDrag?.threadId !== selectedId) return
+              event.preventDefault()
+              setQueueDrag(undefined)
+              void moveQueued(queueDrag.source, item.id)
+            }}>
+            {canControl && !item.uncertain && nativeQueue.length > 1 && <button type="button" className="session-icon-button session-queue-handle"
+              aria-label={`调整第 ${index + 1} 条消息的位置`} title="拖动排序，或按上、下方向键移动"
+              aria-keyshortcuts="ArrowUp ArrowDown" draggable={canReorderQueue} aria-disabled={!canReorderQueue}
+              onKeyDown={(event) => {
+                const target = event.key === 'ArrowUp' ? nativeQueue[index - 1] : event.key === 'ArrowDown' ? nativeQueue[index + 1] : undefined
+                if (!target) return
+                event.preventDefault()
+                void moveQueued(item.id, target.id)
+              }}
+              onDragStart={(event) => {
+                event.dataTransfer.effectAllowed = 'move'
+                event.dataTransfer.setData('application/x-codex-pocket-queue', item.id)
+                setQueueDrag({ threadId: selectedId, source: item.id })
+              }}
+              onDragEnd={() => setQueueDrag(undefined)}><GripVertical size={14} /></button>}
             {item.text ? <button type="button" className="session-inline-link session-queue-preview"
-              aria-label="预览待处理消息" title={item.text} onClick={() => setQueuePreview({ threadId: selectedId, item })}>{item.text}</button>
+              aria-label={`预览第 ${index + 1} 条待处理消息`} title={item.text} onClick={() => setQueuePreview({ threadId: selectedId, item })}>{item.text}</button>
               : <span>{item.attachmentCount} 个附件</span>}
             {item.text && item.attachmentCount > 0 && <small className="session-queue-attachments">{item.attachmentCount} 个附件</small>}
             <div className="session-queue-actions">
               {item.text && <CopyButton value={item.text} title="复制待处理消息" />}
               {item.uncertain && !item.editable ? <small role="status">发送待核对</small> : !item.uncertain && canControl && <button type="button" className="session-inline-link"
-                disabled={!!queuePending || updatingSettings || compactBusy} onClick={() => void updateQueued(item, true)}>
+                disabled={!!queuePending || !!connectionError || updatingSettings || compactBusy || busy && !currentTurnId} onClick={() => void updateQueued(item, true)}>
                 {busy ? '引导本轮' : '立即开始'}
               </button>}
               {(item.editable || !item.uncertain && canControl) && <button type="button" className="session-inline-link"
                 disabled={!!queuePending} onClick={() => requestQueueEdit(item)}>{item.editable ? '恢复草稿' : '编辑'}</button>}
-              <button className="session-icon-button" type="button" disabled={!!queuePending}
-                aria-label={item.uncertain ? '移除待核对记录' : '移除排队消息'} onClick={() => void updateQueued(item)}><X size={13} /></button>
+              {(canControl || item.uncertain) && <button className="session-icon-button" type="button" disabled={!!queuePending}
+                aria-label={item.uncertain ? '移除待核对记录' : '移除排队消息'} onClick={() => void updateQueued(item)}><X size={13} /></button>}
             </div>
-          </div>)}</div>
-        </details>}
+          </li>)}</ul>
+        </section>}
         {dictation && <div className="session-dictation">
           <div className="session-dictation-text">
             <Mic size={16} />
@@ -2562,7 +2763,7 @@ function HostSessions({
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          <textarea aria-label="消息" ref={composer} rows={1} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : '给 ' + replyActor.name + ' 发消息…'}
+          <textarea aria-label="消息" ref={composer} rows={1} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
             onPaste={event => {
               if (!canControl) return
@@ -2579,7 +2780,7 @@ function HostSessions({
                 : canSubmit && hasDraft || !importingImages[draftKey] && supportsLocalCommand(draft)
               if (!allowed) return
               event.preventDefault()
-              void submit(undefined, event.altKey ? 'steer' : 'queue')
+              void submit(undefined, event.altKey ? 'steer' : sendMode)
             }} />
           <KnowledgeMention key={draftKey} value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />
           <div className="session-composer-controls">
@@ -2629,7 +2830,7 @@ function HostSessions({
             {(!!selectedId || !!serviceTiers.length) && <label className="session-select" title="速度档位"><Zap size={13} />
               <select aria-label="速度档位" value={tier} disabled={!canTune || !serviceTiers.length}
                 onChange={event => selectedId ? void updateSettings({ tier: event.target.value }) : setDraftTier(event.target.value)}>
-                <option value="" disabled={!!selectedId}>{selectedId ? '速度未知' : '跟随 Codex 速度'}</option>
+                <option value="" disabled={!!selectedId}>默认</option>
                 {tier && !serviceTiers.some(item => item.id === tier) && <option value={tier}>{tierLabel(tier)}</option>}
                 {serviceTiers.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
             </select><ChevronDown size={12} /></label>}
@@ -2640,14 +2841,19 @@ function HostSessions({
                 aria-label="压缩上下文" disabled={!canCompact} onClick={() => void compact()}>
                 {compactBusy ? <LoaderCircle size={15} className="session-spin" /> : <Minimize2 size={15} />}<span>压缩</span>
               </button>
+              <button type="button" className="session-send-mode" aria-label={'发送模式：' + modeLabel}
+                title={modeHint} data-mode={sendMode} disabled={!canControl} onClick={() => {
+                  toggleSendMode()
+                  composer.current?.focus({ preventScroll: true })
+                }}>
+                {sendMode === 'steer' ? <CornerDownRight size={14} /> : <ListOrdered size={14} />}
+                {modeLabel}
+              </button>
               {busy && !queueOnly && <button className="session-send session-stop" type="button" title="停止本轮" aria-label="停止本轮"
                 disabled={!running && !externalActive} onClick={stop}><Square size={14} fill="currentColor" /></button>}
-              {offersQueue && <button type="submit" className="session-send session-send-label session-queue-send"
-                title="排队发送，沿用当前会话设置" aria-label="排队发送" disabled={!canSubmit || !hasDraft}>排队</button>}
-              {offersQueue && !queueOnly && <button type="button" className="session-send session-send-label"
-                title="把纯文字发送给正在执行的 Codex（Alt+Enter）" aria-keyshortcuts="Alt+Enter" disabled={!canSteer} onClick={() => void submit(undefined, 'steer')}>立即引导</button>}
-              {!offersQueue && !busy && <button className="session-send" type="submit" title="发送" aria-label="发送"
-                disabled={!canSubmit || !hasDraft}><ArrowUp size={18} /></button>}
+              <button className="session-send" type="submit" title={offersQueue ? modeLabel + ' · Enter' : '发送 · Enter'}
+                aria-label="发送" aria-keyshortcuts={canSteer ? 'Enter Alt+Enter' : 'Enter'}
+                disabled={!canSubmit || !hasDraft}><ArrowUp size={18} /></button>
             </div>
           </div>
         </form>
@@ -2686,7 +2892,7 @@ function HostSessions({
             <div className="form-actions"><button className="button primary" type="button" onClick={() => setSkillOpen(false)}>完成</button></div>
           </div>
         </Dialog>}
-        <div className="session-composer-footer"><span><Terminal size={12} /> {host.id === 'demo' ? '离线演示' : alias ? 'SSH · Codex CLI' : '本机 · Codex CLI'}</span><span><Command size={11} /> Enter 发送，Shift + Enter 换行</span></div>
+        <div className="session-composer-footer"><span><Terminal size={12} /> {host.id === 'demo' ? '离线演示' : alias ? 'SSH · Codex CLI' : '本机 · Codex CLI'}</span><span><Command size={11} /> Enter {offersQueue ? modeLabel : '发送'}，Shift + Enter 换行{busy && canControl && sendMode === 'queue' && '，Alt + Enter 立即发送'}</span></div>
       </div>
     </main>
     {queuePreview?.threadId === selectedId && <Dialog title="待处理消息" onClose={() => setQueuePreview(undefined)}>
@@ -2750,8 +2956,20 @@ function HostSessions({
                   <FolderOpen size={15} /> 浏览
                 </button>}
               </div>}
-              <textarea autoFocus rows={4} placeholder="输入 Codex 要持续推进的目标" value={dialogInput} onChange={event => setDialogInput(event.target.value)} />
-              <p>Codex 可以持续推进启用的目标。暂停会停止后续自动推进。</p>
+              <textarea autoFocus rows={4} aria-label="目标内容" placeholder="输入 Codex 要持续推进的目标" value={dialogInput} onChange={event => setDialogInput(event.target.value)} />
+              <label className="session-goal-budget">
+                Token 预算
+                <input inputMode="numeric" placeholder="不限" value={goalBudget} onChange={event => setGoalBudget(event.target.value)} />
+              </label>
+              {goal?.status === 'budgetLimited' && <p>提高或移除预算后，可继续推进目标。</p>}
+              {goal && <div className="session-goal-actions">
+                {goal.status === 'active' && <button type="button" className="session-quiet" disabled={goalBusy || dialogBusy}
+                  onClick={() => runGoalDialogAction('paused')}>暂停</button>}
+                {['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(goal.status) && <button type="button" className="session-quiet"
+                  disabled={goalBusy || dialogBusy} onClick={() => runGoalDialogAction('active')}>继续</button>}
+                <button type="button" className="session-quiet" disabled={goalBusy || dialogBusy}
+                  onClick={() => openDialog('clear-goal', '')}>清除目标</button>
+              </div>}
             </>
           : <div className="session-dialog-field"><input autoFocus value={dialogInput} maxLength={dialog === 'rename' ? 200 : undefined}
             placeholder={dialog === 'directory' ? '/path/to/project' : dialog === 'image' ? '/path/to/image.png' : '输入会话名称'} onChange={event => setDialogInput(event.target.value)} />
@@ -2760,7 +2978,7 @@ function HostSessions({
         <footer><button type="button" className="session-quiet" autoFocus={dialog === 'delete'}
           disabled={dialogBusy} onClick={() => setDialog(null)}>{dialog === 'cache' ? '完成' : '取消'}</button>
           {dialog !== 'cache' && <button type="submit" className={'session-primary' + (dialog === 'delete' ? ' session-danger' : '')}
-            disabled={dialogBusy || (!['delete', 'clear-goal', 'clear-queue'].includes(dialog) && !dialogInput.trim())}>
+            disabled={dialogBusy || (['goal', 'clear-goal'].includes(dialog) && goalBusy) || (!['delete', 'clear-goal', 'clear-queue'].includes(dialog) && !dialogInput.trim())}>
             {dialog === 'delete' ? '永久删除' : dialog === 'clear-queue' ? '清空队列' : dialog === 'clear-goal' ? '清除' : dialog === 'goal' && !goal ? '创建并启用目标' : '保存'}
           </button>}</footer>
       </form>

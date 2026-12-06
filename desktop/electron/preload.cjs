@@ -122,6 +122,7 @@ const requests = {
   activeRuns: 'codex:active-runs',
   enqueueTurn: 'codex:enqueue-turn',
   listQueue: 'codex:list-queue',
+  reorderQueued: 'codex:reorder-queued',
   editQueued: 'codex:edit-queued',
   ackQueuedEdit: 'codex:ack-queued-edit',
   readRunDetails: 'codex:read-run-details',

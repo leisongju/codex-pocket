@@ -588,8 +588,8 @@ function registerHandlers() {
     return result
   }
   function withChatDelegation(options, record) {
-    const { workContext, id, mode, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills } = options || {}
-    const input = { id, mode, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills }
+    const { workContext, id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills } = options || {}
+    const input = { id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills }
     const workDelegation = runtimeFor(input) === codex && workContext
       ? createChatDelegation({ options, team, workspace, execution, publish: (event) => send(record, 'codex:event', event) })
       : undefined
@@ -765,7 +765,13 @@ function registerHandlers() {
     },
     'codex:start-run': (options, record) => {
       const input = withChatDelegation(options, record)
-      const run = input.agentId ? execution.launchAgentChat(input) : runtimeFor(input).startRun(input)
+      const followUp = !input.sessionId && !input.agentId && options.workContext?.continueWorkId
+        ? work.prepareFollowUp(options.workContext, input.host) : undefined
+      if (followUp) {
+        if (!input.workDelegation) throw new Error('无法加载任务上下文，请重新打开任务。')
+        input.workDelegation.instructions += '\n\n' + followUp.instructions
+      }
+      const run = input.agentId ? execution.launchAgentChat(input) : runtimeFor(input).startRun(input, followUp?.onEvent)
       return { id: run.id }
     },
     'codex:enqueue-turn': (options, record) => {
@@ -793,6 +799,7 @@ function registerHandlers() {
     'codex:unarchive-thread': 'unarchiveThread',
     'codex:delete-thread': 'deleteThread',
     'codex:list-queue': 'listQueue',
+    'codex:reorder-queued': 'reorderQueued',
     'codex:edit-queued': 'editQueued',
     'codex:ack-queued-edit': 'ackQueuedEdit',
     'codex:read-run-details': 'readRunDetails',

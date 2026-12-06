@@ -8,6 +8,38 @@ const test = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
 const { readRolloutProfile } = require('./codex-thread-profile.cjs');
 
+test('unavailable SSH history falls back to a read-only native read and identifies missing threads', async (context) => {
+  const seen = [];
+  const runtime = createCodexRuntime({ connect: async (host) => {
+    assert.equal(host, 'fixture');
+    return {
+      mode: 'shared',
+      async request(method, params) {
+        seen.push([method, params]);
+        if (params.threadId === 'offline-thread') throw new Error('SSH connection closed');
+        if (method === 'thread/items/list') {
+          throw Object.assign(new Error('thread not loaded: ' + params.threadId), { code: -32600 });
+        }
+        assert.equal(method, 'thread/read');
+        if (params.threadId === 'missing-thread') {
+          throw Object.assign(new Error('thread not loaded: ' + params.threadId), { code: -32600 });
+        }
+        return { thread: { id: params.threadId, cwd: '/project', status: { type: 'idle' }, turns: [] } };
+      },
+      close() {},
+    };
+  } });
+  context.after(() => runtime.shutdown());
+
+  await assert.rejects(runtime.readThread({ host: 'fixture', id: 'missing-thread' }),
+    /\[POCKET_THREAD_UNAVAILABLE\].*thread not loaded/);
+  assert.ok(seen.some(([method, params]) => method === 'thread/read' && params.includeTurns));
+  await assert.rejects(runtime.readThread({ host: 'fixture', id: 'offline-thread' }), /^Error: SSH connection closed$/);
+  const fallback = await runtime.readThread({ host: 'fixture', id: 'existing-thread' });
+  assert.equal(fallback.thread.id, 'existing-thread');
+  assert.deepEqual(fallback.messages, []);
+});
+
 test('native planning requests a read-only structured response and only named resumption updates instructions', async (context) => {
   const reads = [];
   let notify;

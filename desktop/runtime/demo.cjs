@@ -153,21 +153,27 @@ function createDemoRuntime({ onEvent = () => {} } = {}) {
       goals.delete(id);
     },
     getGoal: ({ id }) => goals.get(id) ?? null,
-    startGoal: ({ objective, cwd }) => {
+    startGoal: ({ objective, cwd, tokenBudget }) => {
       const text = objective?.trim();
       if (!text) throw new Error('请输入演示目标。');
       const id = randomUUID();
       const thread = { id, title: text.slice(0, 34), cwd: cwd || demoDirectory, host: demoHost,
         status: 'idle', updatedAt: Math.floor(Date.now() / 1000), messages: [] };
-      const goal = { objective: text, status: 'active' };
+      const goal = { objective: text, status: 'active', tokenBudget: tokenBudget ?? null, tokensUsed: 0, timeUsedSeconds: 0 };
       threads.set(id, thread);
       goals.set(id, goal);
       return { thread: summary(thread), goal };
     },
-    setGoal: ({ id, objective, status }) => {
+    setGoal: ({ id, objective, status, tokenBudget }) => {
       get(id);
       const previous = goals.get(id);
-      const next = { objective: objective?.trim() || previous?.objective, status: status || previous?.status || 'active' };
+      const next = {
+        objective: objective?.trim() || previous?.objective,
+        status: status || previous?.status || 'active',
+        tokenBudget: tokenBudget === undefined ? previous?.tokenBudget ?? null : tokenBudget,
+        tokensUsed: previous?.tokensUsed ?? 0,
+        timeUsedSeconds: previous?.timeUsedSeconds ?? 0,
+      };
       if (!next.objective) throw new Error('请输入演示目标。');
       goals.set(id, next);
       return next;

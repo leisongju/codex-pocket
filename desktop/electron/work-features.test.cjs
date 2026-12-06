@@ -22,6 +22,30 @@ function fixture(t) {
   return { work, store, options, draft: { title: '准备结论', workspaceId: 'personal', projectId: 'demo', status: 'backlog' } }
 }
 
+test('a task follow-up links the accepted turn once without changing execution or overwriting edits', t => {
+  const { work, options, draft } = fixture(t)
+  const card = work.save({ ...draft, hostId: 'local', sessionId: 'original', status: 'done', summary: '已保留的结论' }, true)
+  const context = { workspaceId: 'personal', continueWorkId: card.id, previousThreadId: card.sessionId }
+  const { onEvent: notify, instructions } = work.prepareFollowUp(context, '')
+  assert.match(instructions, /已保留的结论/)
+  const event = { type: 'status', status: 'running', sessionId: 'follow-up', turnId: 'accepted', cwd: '/demo' }
+  notify({ ...event, turnId: null })
+  notify({ ...event, host: 'foreign' })
+  assert.throws(() => work.prepareFollowUp({ ...context, workspaceId: 'foreign' }, ''), /任务/)
+  assert.throws(() => work.prepareFollowUp({ ...context, previousThreadId: 'another' }, ''), /会话/)
+  assert.equal(work.get(card.id).sourceChats, undefined)
+  work.save({ id: card.id, title: '新标题' })
+  notify(event)
+  notify({ ...event, status: 'succeeded' })
+  const reopened = createWorkItems(options)
+  t.after(reopened.shutdown)
+  const saved = reopened.get(card.id)
+  assert.equal(saved.title, '新标题')
+  assert.equal(saved.status, 'done')
+  assert.equal(saved.sessionId, 'original')
+  assert.deepEqual(saved.sourceChats, [{ followUp: true, previousThreadId: card.sessionId, hostId: 'local', directory: '/demo', sessionId: 'follow-up', turnId: 'accepted' }])
+})
+
 test('review feedback is committed with its transition and survives replay, reload and competing comment edits', (t) => {
   const { work, options, draft } = fixture(t)
   const card = work.save({ ...draft, projectId: undefined, status: 'review' })

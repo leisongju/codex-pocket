@@ -40,6 +40,12 @@ test('focus on actionable cards, limit large reports and disclose omissions', ()
   assert.equal(linkedWork({items},team,'design','ssh','worker')[0].item.number,0)
 })
 
+test('a replacement discussion inherits its task context as a follow-up', () => {
+  const work = {items:[{...card, sourceChats:[{sessionId:'replacement',hostId:'ssh',followUp:true}]}]}
+  assert.deepEqual(linkedWork(work,team,'design','ssh','replacement')[0].roles,['追问'])
+  assert.match(followUpContext(work,team,'design','ssh','replacement'), /复核清单（追问/)
+})
+
 test('older reused card stays reachable from both the requesting chat and the dedicated planner', () => {
   const reused = {items:[{...card, sourceChats:[{sessionId:'reuse',hostId:'local'}, {sessionId:'dedicated',hostId:'ssh',planner:true}]}]}
   assert.deepEqual(linkedWork(reused,team,'design','local','reuse')[0].roles,['发起'])

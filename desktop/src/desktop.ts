@@ -115,7 +115,9 @@ export interface CodexModel {
 export interface CodexGoal {
   objective: string
   status: string
-  [key: string]: unknown
+  tokenBudget?: number | null
+  tokensUsed?: number
+  timeUsedSeconds?: number
 }
 
 export interface CodexEvent {
@@ -156,7 +158,7 @@ export interface ActiveCodexRun {
 }
 
 interface HostArgs { host?: string | null }
-export interface ChatWorkContext { workspaceId: string }
+export interface ChatWorkContext { workspaceId: string; continueWorkId?: string; previousThreadId?: string }
 interface ThreadArgs extends HostArgs { id: string }
 interface FileArgs extends HostArgs { path: string; cwd: string }
 
@@ -337,7 +339,7 @@ export interface WorkItem {
   sessionHostId?: string
   runId?: string
   sourceSessionId?: string
-  sourceChats?: { sessionId: string; hostId: string; directory: string; turnId?: string; rootTurnId?: string; planner?: boolean }[]
+  sourceChats?: { sessionId: string; hostId: string; directory: string; turnId?: string; rootTurnId?: string; planner?: boolean; followUp?: boolean; previousThreadId?: string }[]
   sourceHostId?: string
   sourceDirectory?: string
   planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; title: string }
@@ -613,8 +615,8 @@ export interface PocketAPI {
   startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string }>
   cancelRun(id: string): Promise<boolean>
   respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>
-  startGoal(args: HostArgs & { cwd: string; objective: string; model?: string; effort?: string; tier?: string }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
-  setGoal(args: ThreadArgs & { objective?: string; status?: string }): Promise<CodexGoal | null>
+  startGoal(args: HostArgs & { cwd: string; objective: string; tokenBudget?: number | null; model?: string; effort?: string; tier?: string }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
+  setGoal(args: ThreadArgs & { objective?: string; status?: string; tokenBudget?: number | null }): Promise<CodexGoal | null>
   getGoal(args: ThreadArgs): Promise<CodexGoal | null>
   clearGoal(args: ThreadArgs): Promise<unknown>
   compact(args: ThreadArgs): Promise<unknown>
@@ -624,10 +626,11 @@ export interface PocketAPI {
   deleteThread(args: ThreadArgs): Promise<unknown>
   activeRuns(): Promise<ActiveCodexRun[]>
   updateThreadSettings(args: ThreadArgs & { model?: string; effort?: string; tier?: string }): Promise<CodexThreadSettings>
-  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; cwd?: string; agentId?: string; workContext?: ChatWorkContext }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
+  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; expectedTurnId?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; cwd?: string; agentId?: string; workContext?: ChatWorkContext }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
   interruptAndStartQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId: string }): Promise<{ status: 'started' | 'queued' | 'left' | 'uncertain'; turnId?: string; note?: string }>
   promoteQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId?: string }): Promise<{ status: 'started' | 'steered' | 'uncertain'; turnId?: string; note?: string }>
   listQueue(args: ThreadArgs & { limit?: number; cursor?: string }): Promise<{ items: { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }[]; nextCursor?: string | null }>
+  reorderQueued(args: ThreadArgs & { queuedSubmissionIds: string[]; expectedSubmissionIds: string[] }): Promise<void>
   cancelThread(args: ThreadArgs): Promise<boolean>
   deleteQueued(args: ThreadArgs & { queuedSubmissionId: string }): Promise<unknown>
   editQueued(args: ThreadArgs & { queuedSubmissionId: string }): Promise<{ status: 'edited' | 'uncertain'; editId?: string; text?: string; images?: string[]; skills?: SkillReference[]; note?: string }>

@@ -38,7 +38,8 @@ export function linkedWork(work: WorkData, team: TeamData, workspaceId: string, 
     const source = originatingChat(item, fallback)
     const roles: string[] = []
     const mentions = (item.sourceChats || []).filter(chat => chat.sessionId === threadId && chat.hostId === hostId)
-    if (matches(source) || mentions.some(chat => !chat.planner)) roles.push('发起')
+    if (matches(source) || mentions.some(chat => !chat.planner && !chat.followUp)) roles.push('发起')
+    if (mentions.some(chat => chat.followUp)) roles.push('追问')
     if (mentions.some(chat => chat.planner) || (item.planRequest?.sessionId === threadId &&
       (item.planRequest.hostId || item.hostId || fallback) === hostId)) roles.push('规划')
     if (matches(worker)) roles.push('执行')

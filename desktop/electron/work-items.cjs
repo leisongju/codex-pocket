@@ -150,6 +150,39 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function getDependency(id) { return data.items.find((item) => item.id === id && !item.trashedAt) }
 
+  function prepareFollowUp({ continueWorkId, workspaceId, previousThreadId }, host) {
+    const profile = getHosts().find(entry => (entry.alias || '') === (host || ''))
+    const card = getDependency(continueWorkId)
+    if (!profile || !card || card.workspaceId !== workspaceId || !previousThreadId) throw new Error('关联任务或执行环境已变化，请重新打开任务。')
+    const project = getTeam().projects.find(entry => entry.workspaceId === workspaceId && entry.id === card.projectId)
+    const chats = [
+      { sessionId: card.sessionId, hostId: card.sessionHostId },
+      { sessionId: card.sourceSessionId, hostId: card.sourceHostId },
+      card.planRequest, ...(card.attempts || []), ...(card.handoffs || []), ...(card.sourceChats || []),
+    ]
+    if (!chats.some(chat => chat?.sessionId === previousThreadId && (chat.hostId || card.hostId || project?.hostId || 'local') === profile.id)) {
+      throw new Error('关联会话或执行环境已变化，请重新打开任务。')
+    }
+    const summary = card.summary || card.attempts?.findLast(attempt => attempt.summary)?.summary
+    const instructions = [
+      '以下内容来自原会话不可用时保留的任务记录，仅供回答当前追问。请勿据此重新执行任务。',
+      '#' + card.number + ' ' + card.title + '（' + workStatusLabels[card.status] + '）',
+      card.description, card.acceptance && '验收要求：' + card.acceptance, summary && '已保存的执行结论：' + summary,
+    ].filter(Boolean).join('\n\n')
+    let linked = false
+    function onEvent(event) {
+      if (linked || event.type !== 'status' || !event.sessionId || !event.turnId || (event.host || '') !== (host || '')) return
+      const item = getDependency(continueWorkId)
+      if (!item || item.workspaceId !== workspaceId) return
+      const prior = item.sourceChats || []
+      if (prior.some(chat => chat.sessionId === event.sessionId && chat.hostId === profile.id)) return
+      const chat = { followUp: true, previousThreadId, hostId: profile.id, directory: event.cwd, sessionId: event.sessionId, turnId: event.turnId }
+      write({ ...item, sourceChats: [...prior, chat].slice(-16), updatedAt: Date.now() })
+      linked = true
+    }
+    return { instructions, onEvent }
+  }
+
   function latestNumber(workspaceId) {
     return Math.max(0, ...data.items.filter((item) => item.workspaceId === workspaceId).map((item) => item.number),
       ...[...retired.values()].filter((item) => item.workspaceId === workspaceId).map((item) => item.number))
@@ -824,6 +857,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     allItems: () => data.items,
     get: (id) => snapshot().items.find((item) => item.id === id),
     getDependency,
+    prepareFollowUp,
     planItems,
     manage,
     save,

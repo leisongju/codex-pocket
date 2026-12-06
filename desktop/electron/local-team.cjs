@@ -162,7 +162,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     return data
   }
 
-  function save({ kind, record } = {}) {
+  function save({ kind, record, sourceChat } = {}) {
     const collection = collections[kind]
     if (!collection || !record) throw new Error('无法保存此记录。')
     const id = identifier(record.id)
@@ -258,11 +258,21 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
           const environmentRevision = JSON.stringify(environment || []) === JSON.stringify(prior?.environment || [])
             ? prior?.environmentRevision : randomUUID()
           const icon = agentIcon(record, prior)
+          let chat = prior?.chat?.hostId === hostId ? prior.chat : undefined
+          if (sourceChat) {
+            const { sessionId, directory: sourceDirectory } = sourceChat
+            const paths = host.alias ? path.posix : path
+            if (sourceChat.hostId !== hostId || typeof sessionId !== 'string' || !/^[\w:-]{1,128}$/.test(sessionId) ||
+                (sourceDirectory && (typeof sourceDirectory !== 'string' || !paths.isAbsolute(sourceDirectory) || /[\r\n\0]/.test(sourceDirectory)))) {
+              throw new Error('来源会话与智能体的执行环境不一致。')
+            }
+            chat = { hostId, sessionId, directory: sourceDirectory || directory, startedAt: Date.now() }
+          }
           result = { ...base, description, hostId, directory, icon, role: label(record.role), instructions: label(record.instructions, 30000),
             model: label(record.model) || undefined, effort: label(record.effort, 40) || undefined, tier: label(record.tier, 40) || undefined,
             starters: starters.length ? starters : undefined, skills: skills?.length ? skills : undefined, ownerId, projectId,
             environment, environmentRevision,
-            archivedAt: prior?.archivedAt, chat: prior?.chat?.hostId === hostId ? prior.chat : undefined, planningSessions: prior?.planningSessions }
+            archivedAt: prior?.archivedAt, chat, planningSessions: prior?.planningSessions }
         }
       } else if (kind === 'squad') {
         const leadId = identifier(record.leadId)

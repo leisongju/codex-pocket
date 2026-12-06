@@ -18,6 +18,7 @@ const { readablePlanFormat, readPlanningReply } = require('./work-plan-markdown.
 
 const directoryBusy = '等待同一工作目录空闲'
 const hostOffline = '等待 SSH 执行环境恢复'
+const planningPending = '规划暂时失去连接。连接恢复且原轮次确认完成后会核对建卡。'
 const executionFields = ['model', 'effort', 'tier']
 
 function requiredCheckKeys(acceptance) {
@@ -585,7 +586,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel,
-    workId, projectId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened }) {
+    workId, projectId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened, onTurnStarted }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
@@ -602,10 +603,11 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, planning,
       workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, resumeColdThread: !!chat,
       environment: agent?.environment, forkEnvironment,
-      trackWorkTurn: !!linkedChat || !!workId,
+      trackWorkTurn: !!linkedChat || !!workId || !!onTurnStarted,
     }, (event) => {
       linkedChat?.onRun(event)
       if (!event.sessionId || (event.type !== 'thread' && (event.type !== 'status' || event.status !== 'running' || !event.turnId))) return
+      if (event.type === 'status') onTurnStarted?.(event)
       if (openedSessionId !== event.sessionId) {
         openedSessionId = event.sessionId
         onSessionOpened?.(openedSessionId)
@@ -798,6 +800,47 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     if (sessionId && currentHost && currentHost.alias === host.alias) team.savePlanningSession(agent.id, scope, sessionId)
   }
 
+  function commitPlanningSubmission(submission, cwd) {
+    const { scope, metadata, hostAlias, dispatch } = submission
+    if (hostById(scope.hostId).alias !== hostAlias) throw new Error('规划期间 SSH 执行环境已更改，请重新规划。')
+    const completed = completedPlan(scope.workspaceId, metadata.id, metadata.fingerprint)
+    if (completed) return completed
+    const available = delegationRoster({ ...scope, agentId: metadata.agentId })
+    const plan = parseWorkPlan(submission.plan, available, metadata.agentId, scopedCards(scope))
+    return savePlan(plan, scope, { ...metadata, directory: cwd || scope.directory }, dispatch, true)
+  }
+
+  async function reconcilePlanningSubmission(submission) {
+    const { scope, metadata, hostAlias, turnId } = submission
+    const host = workspace.load().hosts.find(({ id }) => id === scope.hostId)
+    if (!host || host.alias !== hostAlias || !codex.inspectExecution) return
+    const result = await codex.inspectExecution({ id: metadata.sessionId, host: hostAlias || undefined, turnId,
+      ...(!submission.plan && { recoverPlan: true }) })
+    if (result.turnId !== turnId) return
+    if (result.status === 'succeeded') {
+      if (!submission.plan) {
+        const prefix = team.load().workspaces.find(({ id }) => id === scope.workspaceId)?.taskPrefix || 'TASK'
+        let plan = result.plan
+        if (!plan) {
+          try { plan = readPlanningReply(result.output, scopedCards(scope), prefix) }
+          catch { work.clearPlanSubmission(submission); return }
+        }
+        submission = { ...submission, plan }
+        work.savePlanSubmission(submission)
+      }
+      const saved = commitPlanningSubmission(submission, result.cwd)
+      work.clearPlanSubmission(submission)
+      return saved
+    }
+    if (result.status === 'canceled' || result.status === 'failed') work.clearPlanSubmission(submission)
+  }
+
+  async function recoverPlanningSubmissions() {
+    if (!codex.inspectExecution) return
+    const inactive = work.planSubmissions().filter(({ scope, metadata }) => !plansRunning.has(JSON.stringify([scope.workspaceId, metadata.id])))
+    await Promise.allSettled(inactive.map(reconcilePlanningSubmission))
+  }
+
   async function planWork(options = {}) {
     const { workspaceId, agentId, parentId, source, dispatch = false, requestId = randomUUID() } = options
     const requested = typeof options.prompt === 'string' && options.prompt.trim()
@@ -815,6 +858,16 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     if (inFlight) {
       if (inFlight.fingerprint !== fingerprint) throw new Error('该规划请求正在使用不同的参数。')
       return inFlight.task
+    }
+    const staged = work.planSubmissions().find(({ scope, metadata }) => scope.workspaceId === workspaceId && metadata.id === requestId)
+    if (staged) {
+      if (staged.metadata.fingerprint !== fingerprint) throw new Error('该规划请求已保存另一份方案。')
+      const recovered = await reconcilePlanningSubmission(staged).catch(() => undefined)
+      if (recovered) return recovered
+      if (work.planSubmissions().some(({ scope, metadata }) => scope.workspaceId === workspaceId && metadata.id === requestId)) {
+        throw new Error(planningPending)
+      }
+      throw new Error('原规划轮次没有可恢复的建卡方案，请重新规划。')
     }
 
     const preceding = plannerTurns.get(scope)
@@ -865,8 +918,22 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         excerpt && '来源会话摘录（供参考）\n' + excerpt,
       ].filter(Boolean).join('\n\n')
       const instructions = contextPrompt(workspaceId, { agent }, '本轮只规划；派发由本次界面操作决定。')
+      const planScope = { ...scopeFields, parentId, ...sourceFields }
+      const metadata = { id: requestId, fingerprint, agentId, hostId: host.id, directory, sourceContext }
       async function start(sessionId) {
         let submittedPlan
+        let submission
+        function saveSubmission(event, plan) {
+          if (!event?.sessionId || !event.turnId) return
+          if (submission && (submission.turnId !== event.turnId || submission.metadata.sessionId !== event.sessionId)) {
+            throw new Error('提交的计划与原规划轮次不一致。')
+          }
+          if (submission && !plan) return
+          const receipt = { scope: planScope, hostAlias: host.alias, turnId: event.turnId, plan, dispatch: dispatch === true,
+            metadata: { ...metadata, sessionId: event.sessionId, reusedSession: !!sessionId } }
+          work.savePlanSubmission(receipt)
+          submission = receipt
+        }
         const workDelegation = {
           fallback: false,
           description: '提交本轮任务计划。',
@@ -875,32 +942,45 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
           schema: { type: 'object', properties: { action: { type: 'string', enum: ['create'] }, plan: planSchema },
             required: ['action', 'plan'], additionalProperties: false },
           instructions: '用 create 提交计划。成功结束后由 Pocket 建卡。\n\n' + planningContext,
-          handle({ action, plan }) {
+          handle({ action, plan }, event) {
             if (action !== 'create') throw new Error('此轮看板工具只接受提交规划。')
             parseWorkPlan(plan, delegationRoster({ ...scopeFields, agentId }), agentId, scopedCards(scopeFields))
+            saveSubmission(event, plan)
             submittedPlan = plan
             return { received: true, tasks: plan.tasks.length, message: '方案已收到，待本轮结束后保存。' }
           },
         }
         const result = await execute({ host, directory, prompt: requested, agent, projectId: project?.id, title: '任务规划', titleText: requested,
           sessionId, instructions, planning: true, planningScope: scope, onSessionOpened: (opened) => bindPlanningSession(target, opened),
+          onTurnStarted: (event) => saveSubmission(event),
           workDelegation, model: agent.model, effort: agent.effort, tier: agent.tier }).completion
-        return { ...result, submittedPlan }
+        return { ...result, submittedPlan, submission }
       }
       for (const sessionId of [...sessions, undefined]) {
         const result = await start(sessionId)
         if (sessionId && result.status === 'failed' && result.code === 'POCKET_THREAD_MISSING' &&
             !result.turnId && !result.turnAccepted && !result.connectionLost) continue
-        if (result.status !== 'succeeded') throw new Error(result.error || 'Codex 未完成任务规划。')
+        if (result.status !== 'succeeded') {
+          if (result.submission && result.connectionLost) {
+            const recovered = await reconcilePlanningSubmission(result.submission).catch(() => undefined)
+            if (recovered) return recovered
+            if (!work.planSubmissions().some(({ scope, metadata }) => scope.workspaceId === workspaceId && metadata.id === requestId)) {
+              throw new Error('原规划轮次没有可恢复的建卡方案，请重新规划。')
+            }
+            throw new Error(planningPending)
+          }
+          if (result.submission) work.clearPlanSubmission(result.submission)
+          throw new Error(result.error || 'Codex 未完成任务规划。')
+        }
         if (hostById(host.id).alias !== host.alias) throw new Error('规划期间 SSH 执行环境已更改，请重新规划。')
         bindPlanningSession(target, result.sessionId)
-        const latestRoster = delegationRoster({ ...scopeFields, agentId })
-        const latestCards = scopedCards(scopeFields)
-        const plan = parseWorkPlan(result.submittedPlan || readPlanningReply(result.output, latestCards, prefix), latestRoster, agentId, latestCards)
-        const planningDirectory = result.cwd || directory
-        return savePlan(plan, { ...scopeFields, parentId, ...sourceFields },
-          { id: requestId, fingerprint, agentId, hostId: host.id, directory: planningDirectory, sessionId: result.sessionId,
-            reusedSession: !!sessionId, sourceContext }, dispatch === true, true)
+        const submission = { scope: planScope, hostAlias: host.alias, dispatch: dispatch === true,
+          metadata: { ...metadata, sessionId: result.sessionId, reusedSession: !!sessionId },
+          ...result.submission,
+          plan: result.submittedPlan || readPlanningReply(result.output, scopedCards(scopeFields), prefix) }
+        const saved = commitPlanningSubmission(submission, result.cwd)
+        if (result.submission) work.clearPlanSubmission(submission)
+        return saved
       }
     })().finally(() => {
       plansRunning.delete(key)
@@ -1778,7 +1858,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       }
       const active = new Set(work.load().items.filter((item) => item.tracking).map((item) => item.runId))
       for (const runId of recoveryChecks.keys()) if (!active.has(runId)) recoveryChecks.delete(runId)
-      return Promise.allSettled([chatWork.refresh(), ...(codex.inspectExecution ? candidates.filter((item) => active.has(item.runId))
+      return Promise.allSettled([chatWork.refresh(), recoverPlanningSubmissions(), ...(codex.inspectExecution ? candidates.filter((item) => active.has(item.runId))
         .map((item) => verifyExecution(item, typeof id === 'string')) : [])])
     }
     refreshing = recovery().finally(() => { refreshing = false })

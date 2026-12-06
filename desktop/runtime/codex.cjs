@@ -1221,7 +1221,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     }
   }
 
-  async function inspectExecution({ id, host: rawHost, turnId, executionId } = {}) {
+  async function inspectExecution({ id, host: rawHost, turnId, executionId, recoverPlan } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
@@ -1278,12 +1278,14 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
         }
       }
     }
-    let usage;
+    let usage, plan;
     if (['succeeded', 'canceled', 'failed'].includes(status) && thread.path && connection.info?.codexHome) {
-      const profile = await lookupRolloutProfile({ thread, host, codexHome: connection.info.codexHome, config: await getConfig() });
+      const profile = await lookupRolloutProfile({ thread, host, codexHome: connection.info.codexHome, config: await getConfig(),
+        planningTurnId: recoverPlan && status === 'succeeded' ? turnId : undefined });
       usage = profile?.turnUsages.get(turnId);
+      plan = profile?.planningPlan;
     }
-    return { status, cwd: metadata.cwd, turnId, error: found?.error?.message, output, usage };
+    return { status, cwd: metadata.cwd, turnId, error: found?.error?.message, output, usage, ...(plan && { plan }) };
   }
 
   async function readRunDetails({ id, host: rawHost, turnId, cursor, limit = 80 } = {}) {

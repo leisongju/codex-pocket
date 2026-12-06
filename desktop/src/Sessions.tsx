@@ -120,7 +120,7 @@ type SessionsProps = {
   onCatalogNew?: () => void
   onToggleSidebar?: () => void
   onCreateWork?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
-  onSaveAgent?: (request: { title: string; text: string; directory: string }) => void
+  onSaveAgent?: (request: { title: string; text: string; directory: string; threadId?: string }) => void
   onPlanWork?: (request: { text: string; directory: string; threadId?: string }) => void
   onCreateWorkflow?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
 }
@@ -1265,7 +1265,8 @@ function HostSessions({
     }
     return names
   }, [allMessages, threads])
-  const speakingAgent = agent || (selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined)
+  const catalogAgent = selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined
+  const speakingAgent = catalogAgent?.chat && catalogAgent.chat.sessionId === selectedId ? catalogAgent : agent || catalogAgent
   const replyActor = useMemo(() => chatActor(thread, speakingAgent), [thread, speakingAgent])
   const revealMessage = useMemo(() => {
     if (!evidence) return focusMessage
@@ -2116,6 +2117,7 @@ function HostSessions({
     const excerpts = allMessages.filter((message) => ['user', 'assistant'].includes(message.role) && message.text.trim())
       .slice(-12).map((message) => (message.role === 'user' ? '用户：' : 'Codex：') + message.text.trim().slice(0, 1600))
     onSaveAgent({ title: thread?.title || '会话智能体', directory: cwd,
+      threadId: selectedId && !historyError && thread?.canAcceptDirectInput !== false ? selectedId : undefined,
       text: [seed || draft.trim(), excerpts.length ? '参考本次会话中已经明确的任务、约定与交付要求：\n\n' + excerpts.join('\n\n') : '']
         .filter(Boolean).join('\n\n').slice(0, 24000) })
   }

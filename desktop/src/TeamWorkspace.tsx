@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 're
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type {
-  CodexModel, CodexStatus, HostProfile, LocalProject, LocalWorkspace,
+  AgentSourceChat, CodexModel, CodexStatus, HostProfile, LocalProject, LocalWorkspace,
   CodexRateWindow, TeamAgent, TeamData, TeamRun, TeamSquad, WorkData, WorkItem, Workspace,
 } from './desktop'
 import { SshBoardQueue } from './SshBoardQueue'
@@ -43,7 +43,7 @@ export interface TeamWorkspaceProps {
   onTeamChange?: (data: TeamData) => void
   notify?: (message: string) => void
   preferredHostId?: string
-  setupAgent?: { hostId?: string; projectId?: string; draft?: Partial<TeamAgent> }
+  setupAgent?: { hostId?: string; projectId?: string; draft?: Partial<TeamAgent>; sourceChat?: AgentSourceChat }
   onAgentSetupOpened: () => void
   onPlannerAgentSaved: (agent: TeamAgent) => void
 }
@@ -686,7 +686,9 @@ export function TeamWorkspace({
         directHandoff: values.has('directHandoff'),
         memberRoles: Object.fromEntries(lists.agents.map((agent) => [agent.id, field(values, 'role-' + agent.id)])) }
     }
-    const data = await pocket.saveTeamRecord({ kind, record: next })
+    const sourceChat = kind === 'agent' && !record && agentDefaults?.sourceChat?.hostId === (next as TeamAgent).hostId
+      ? agentDefaults?.sourceChat : undefined
+    const data = await pocket.saveTeamRecord({ kind, record: next, sourceChat })
     onTeamChange?.(data)
     if (kind === 'workspace' && !record) onSelectWorkspace(nextId)
     if (kind === 'agent' && !record && agentDefaults) {

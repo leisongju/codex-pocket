@@ -354,6 +354,21 @@ test('rollout token accounting uses the full exact turn and omits truncated turn
   assert.equal(result.turnUsages.has('truncated'), false);
 });
 
+test('rollout recovers a literal board plan only from the completed requested turn', () => {
+  const event = (type, turn_id) => JSON.stringify({ type: 'event_msg', payload: { type, turn_id } });
+  const call = (input) => JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input } });
+  const plan = { tasks: [{ title: '验收', description: '结果: "对照"' }] };
+  const literal = call('text(await tools.pocket_delegate_work({action:"create", plan:' + JSON.stringify(plan) + '}))');
+  const read = (...rows) => readRolloutProfile(Buffer.from(rows.join('\n')), 'requested').planningPlan;
+  const start = event('task_started', 'requested');
+  const end = event('task_complete', 'requested');
+  assert.deepEqual(read(start, literal, end, event('task_started', 'other'), literal, event('task_complete', 'other')), plan);
+  assert.equal(read(literal, end), undefined);
+  assert.equal(read(start, end, event('task_started', 'other'), literal, event('task_complete', 'other')), undefined);
+  assert.equal(read(start, literal, event('turn_aborted', 'requested')), undefined);
+  assert.equal(read(start, call('text(await tools.pocket_delegate_work({action:"create", plan:{tasks:[buildCard()]}}))'), end), undefined);
+});
+
 test('native profile uses rollout history on opening, then live units and settings', async (context) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-thread-profile-'));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));

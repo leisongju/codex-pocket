@@ -157,6 +157,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   const retirementName = '.retired-task-ids'
   const retirementFile = path.join(directory, retirementName)
   const receiptsDir = path.join(directory, '.execution-receipts')
+  const submissionsDir = path.join(directory, '.planning-submissions')
   let retired = new Map()
   const pendingRemovals = new Set()
   const changedFiles = new Set()
@@ -249,6 +250,29 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
 
   function clearExecutionCompletion(id, runId) {
     fs.rmSync(completionFile(id, runId), { force: true })
+  }
+
+  function submissionFile({ scope, metadata }) {
+    return path.join(submissionsDir, safeId(scope.workspaceId) + '.' + safeId(metadata.id) + '.json')
+  }
+
+  function savePlanSubmission(submission) {
+    fs.mkdirSync(submissionsDir, { recursive: true, mode: 0o700 })
+    replaceFile(submissionFile(submission), JSON.stringify(submission))
+  }
+
+  function planSubmissions() {
+    if (!fs.existsSync(submissionsDir)) return []
+    return fs.readdirSync(submissionsDir).filter((name) => name.endsWith('.json')).flatMap((name) => {
+      try {
+        const record = JSON.parse(fs.readFileSync(path.join(submissionsDir, name), 'utf8'))
+        return record.turnId && record.metadata?.sessionId && path.basename(submissionFile(record)) === name ? [record] : []
+      } catch { return [] }
+    })
+  }
+
+  function clearPlanSubmission(submission) {
+    fs.rmSync(submissionFile(submission), { force: true })
   }
 
   function readTaskFile(name, previous, cleanRetired, inspect = false) {
@@ -1136,6 +1160,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     withdraw,
     failDispatch,
     refreshItem, saveExecutionCompletion, executionCompletions, clearExecutionCompletion,
+    savePlanSubmission, planSubmissions, clearPlanSubmission,
     filename,
     shutdown() { closing = true; clearTimeout(timer); watcher.close() },
   }

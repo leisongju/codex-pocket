@@ -5,6 +5,7 @@ const { open, realpath } = require('node:fs/promises');
 const path = require('node:path');
 const { readRemoteRolloutTail } = require('./codex-transport.cjs');
 const { normalizeUsage, usageDifference } = require('./codex-extras.cjs');
+const { recordedPlanCall } = require('./codex-delegation.cjs');
 
 const tailLimit = 2 * 1024 * 1024;
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -55,21 +56,28 @@ function timestamp(value) {
   return null;
 }
 
-function readRolloutProfile(data) {
+function readRolloutProfile(data, planningTurnId) {
   const result = { settings: {}, contextUsage: null, turnTimes: new Map(), turnUsages: new Map() };
   if (!data?.length) return result;
   const lines = data.toString('utf8').split('\n');
   let foundSettings = false;
   let turnUsage;
+  let readingPlan = false;
+  let plan;
   for (let index = lines.length - 1; index >= 0; index--) {
     const line = lines[index];
-    if (!/"(?:token_count|turn_context|task_started|task_complete|turn_started|turn_completed|turn_aborted)"/.test(line)) continue;
+    if (!/"(?:token_count|turn_context|task_started|task_complete|turn_started|turn_completed|turn_aborted)"/.test(line) &&
+        !(readingPlan && line.includes('pocket_delegate_work'))) continue;
     let event;
     try { event = JSON.parse(line); } catch { continue; }
     const payload = event?.payload;
     if (event?.type === 'event_msg' && payload) {
       if (['task_complete', 'turn_completed', 'turn_aborted'].includes(payload.type)) {
         turnUsage = typeof payload.turn_id === 'string' ? { id: payload.turn_id } : undefined;
+        if (planningTurnId) {
+          readingPlan = payload.turn_id === planningTurnId && payload.type !== 'turn_aborted';
+          plan = undefined;
+        }
       } else if (payload.type === 'token_count' && turnUsage && (!payload.turn_id || payload.turn_id === turnUsage.id)) {
         const total = normalizeUsage(payload.info?.total_token_usage);
         if (total) {
@@ -77,6 +85,8 @@ function readRolloutProfile(data) {
           turnUsage.start = usageDifference(total, normalizeUsage(payload.info?.last_token_usage));
         }
       } else if (['task_started', 'turn_started'].includes(payload.type)) {
+        if (readingPlan && payload.turn_id === planningTurnId && plan) result.planningPlan = plan;
+        readingPlan = false;
         if (turnUsage && turnUsage.id === payload.turn_id) {
           const usage = usageDifference(turnUsage.end, turnUsage.start);
           if (usage) result.turnUsages.set(turnUsage.id, usage);
@@ -84,6 +94,7 @@ function readRolloutProfile(data) {
         turnUsage = undefined;
       }
     }
+    if (readingPlan && !plan && event?.type === 'response_item' && payload) plan = recordedPlanCall(payload);
     if (event?.type === 'turn_context' && !foundSettings && payload) {
       foundSettings = true;
       result.settings = normalizeThreadSettings({
@@ -134,7 +145,7 @@ async function readLocalRolloutTail(home, filename) {
   }
 }
 
-async function lookupRolloutProfile({ thread, host, codexHome, config }) {
+async function lookupRolloutProfile({ thread, host, codexHome, config, planningTurnId }) {
   const filename = thread.path;
   const paths = host ? path.posix : path;
   if (typeof codexHome !== 'string' || !paths.isAbsolute(codexHome) ||
@@ -143,7 +154,7 @@ async function lookupRolloutProfile({ thread, host, codexHome, config }) {
     const bytes = host
       ? await readRemoteRolloutTail({ host, codexHome, filename, config, limit: tailLimit })
       : await readLocalRolloutTail(codexHome, filename);
-    return readRolloutProfile(bytes);
+    return readRolloutProfile(bytes, planningTurnId);
   } catch {
     return null;
   }

@@ -298,7 +298,8 @@ export interface LocalProject {
 export type SkillReference = { name: string; path: string }
 export type AgentStarter = { label: string; prompt: string }
 export type ResourceProposal = { kind: 'agent' | 'squad' | 'automation'; name: string; instructions: string; role?: string; hostId: string; directory?: string; projectId?: string; leadId?: string; agentIds?: string[] }
-export interface TeamAgent { icon?: string; archivedAt?: number; environmentRevision?: string; environmentNames?: string[]; id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; effort?: string; tier?: string; starters?: AgentStarter[]; skills?: SkillReference[]; ownerId?: string; projectId?: string; chat?: { hostId: string; sessionId: string; directory?: string; startedAt: number } }
+export interface AgentSourceChat { hostId: string; sessionId: string; directory?: string }
+export interface TeamAgent { icon?: string; archivedAt?: number; environmentRevision?: string; environmentNames?: string[]; id: string; workspaceId: string; name: string; role: string; description: string; instructions: string; hostId: string; directory: string; model?: string; effort?: string; tier?: string; starters?: AgentStarter[]; skills?: SkillReference[]; ownerId?: string; projectId?: string; chat?: AgentSourceChat & { startedAt: number } }
 export interface TeamSquad { memberRoles?: Record<string, string>; directHandoff?: boolean; id: string; workspaceId: string; name: string; description: string; leadId: string; agentIds: string[]; instructions?: string }
 export interface TeamMember { id: string; workspaceId: string; name: string; email?: string; role: 'owner' | 'admin' | 'member' }
 export interface CodexRunUsage { totalTokens: number; inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; reasoningOutputTokens?: number }
@@ -599,7 +600,7 @@ export interface PocketAPI {
   loadTeam(): Promise<TeamData>
   readAgentEnvironment(args: { id: string; workspaceId: string }): Promise<{ revision?: string; entries: { name: string; value: string }[] }>
   archiveAgent(args: { id: string; archived: boolean }): Promise<TeamData>
-  saveTeamRecord(args: { kind: TeamRecordKind; record: TeamRecord & { environment?: { name: string; value: string }[] } }): Promise<TeamData>
+  saveTeamRecord(args: { kind: TeamRecordKind; record: TeamRecord & { environment?: { name: string; value: string }[] }; sourceChat?: AgentSourceChat }): Promise<TeamData>
   removeTeamRecord(args: { kind: TeamRecordKind; id: string }): Promise<TeamData>
   onTeam(listener: (state: TeamData) => void): () => void
   listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>

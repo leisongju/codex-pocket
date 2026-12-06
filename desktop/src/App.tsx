@@ -6,7 +6,7 @@ import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes,
   CircleCheck, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
   Settings2, Terminal, Users, X, Zap } from 'lucide-react'
 import { basename, pocket } from './desktop'
-import type { AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkExecutionSettings, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
+import type { AgentSourceChat, AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkExecutionSettings, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
 import type { TaskComposerSeed } from './TaskComposer'
 import type { PlanningChat, TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
@@ -116,7 +116,7 @@ export default function App() {
   const [work, setWork] = useState<WorkData>()
   const [workComposer, setWorkComposer] = useState<WorkComposerRequest>()
   const [taskPlanner, setTaskPlanner] = useState<TaskPlannerSeed>()
-  const [agentSetup, setAgentSetup] = useState<{ hostId?: string; projectId?: string; draft?: Partial<TeamAgent> }>()
+  const [agentSetup, setAgentSetup] = useState<{ hostId?: string; projectId?: string; draft?: Partial<TeamAgent>; sourceChat?: AgentSourceChat }>()
   const plannerAfterSetup = useRef<TaskPlannerSeed | undefined>(undefined)
   const workComposerRef = useRef<WorkComposerRequest | undefined>(undefined)
   const chatDirectory = useRef(new Map<string, string>())
@@ -619,7 +619,9 @@ export default function App() {
     const sessions = new Map<string, TeamAgent>()
     const agents = new Map(team?.agents.map((agent) => [agent.id, agent]))
     for (const agent of agents.values()) {
-      if (agent.chat) sessions.set(agent.chat.hostId + ':' + agent.chat.sessionId, agent)
+      if (!agent.chat || agent.archivedAt || agent.workspaceId !== workspaceId) continue
+      const key = agent.chat.hostId + ':' + agent.chat.sessionId
+      if ((sessions.get(key)?.chat?.startedAt || 0) <= agent.chat.startedAt) sessions.set(key, agent)
     }
     for (const run of team?.runs || []) {
       const agent = agents.get(run.agentId)
@@ -638,7 +640,7 @@ export default function App() {
       }
     }
     return sessions
-  }, [team, work?.items])
+  }, [team, work?.items, workspaceId])
 
   const paletteProjects = useMemo(() => team?.projects.filter((project) => project.workspaceId === workspaceId && !project.archivedAt) || noProjects, [team?.projects, workspaceId])
   const palette = usePaletteSearch(modal === 'search', search, workspace?.hosts || noHosts, paletteProjects, activeHost?.id)
@@ -1307,10 +1309,11 @@ export default function App() {
                     prompt: text, agentId: tab.agentId, directory, hostId: paneHost.id === demoHost.id ? undefined : paneHost.id,
                     source: threadId && paneHost.id !== demoHost.id ? { sessionId: threadId, hostId: paneHost.id, directory } : undefined,
                   })}
-                  onSaveAgent={scope && paneHost.id !== demoHost.id ? ({ title, text, directory }) => {
+                  onSaveAgent={scope && paneHost.id !== demoHost.id ? ({ title, text, directory, threadId }) => {
                     const projectId = chatProject(team?.projects || [], workspaceId, paneHost.id, directory)?.id
                     plannerAfterSetup.current = undefined
-                    setAgentSetup({ hostId: paneHost.id, projectId, draft: { name: title.slice(0, 100), instructions: text, directory } })
+                    setAgentSetup({ hostId: paneHost.id, projectId, draft: { name: title.slice(0, 100), instructions: text, directory },
+                      sourceChat: threadId ? { hostId: paneHost.id, sessionId: threadId, directory } : undefined })
                     navigate('team')
                   } : undefined}
                   onCreateWorkflow={(request) => createWorkflowDraft({ ...request, paneHost })}

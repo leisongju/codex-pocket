@@ -50,6 +50,76 @@ test('assigned avatars survive reopening, renaming and editing a legacy Agent', 
   assert.equal(publicTeamSnapshot({ agents: [record] }).agents[0].icon, 'auto:classic')
 })
 
+test('saving an Agent from a chat preserves the original thread and avatar', (context) => {
+  const { team, host, openTeam, remove } = fixture()
+  context.after(remove)
+  const record = { id: 'from-chat', name: 'Blender 开发工程师', workspaceId: 'personal', hostId: host.id,
+    directory: host.cwd, icon: 'emoji:🐸' }
+  const sourceChat = { hostId: host.id, sessionId: 'resolved-work-chat', directory: '/remote/render' }
+  assert.throws(() => team.save({ kind: 'agent', record, sourceChat: { ...sourceChat, hostId: 'other' } }), /执行环境不一致/)
+  team.save({ kind: 'agent', record, sourceChat })
+  const reopen = openTeam()
+  try {
+    const saved = publicTeamSnapshot(reopen.load()).agents.find(({ id }) => id === record.id)
+    assert.equal(saved.icon, record.icon)
+    const { startedAt, ...chat } = saved.chat
+    assert.ok(startedAt > 0)
+    assert.deepEqual(chat, sourceChat)
+    assert.deepEqual(reopen.save({ kind: 'agent', record: { ...record, name: '渲染开发工程师' } }).agents
+      .find(({ id }) => id === record.id).chat, saved.chat)
+  } finally { reopen.shutdown() }
+})
+
+for (const toolReceived of [true, false]) {
+  test(`planning recovers exactly once when disconnected ${toolReceived ? 'after' : 'before'} tool receipt`, async (context) => {
+    const { openWork, team, host, workspace, remove } = fixture()
+    let work = openWork()
+    context.after(() => { work.shutdown(); remove() })
+    const first = { id: 'verify', title: '验收性能结果', description: '核查原始性能数据。', dependencies: [] }
+    const next = { id: 'optimize', title: '按结果优化渲染', description: '在验收基准上复测。', agentId: 'reviewer', dependencies: ['verify'] }
+    const plan = { title:'复测后优化', tasks:[first, next] }
+    const sessionId = 'original-planner-chat'
+    const turnId = 'original-planner-turn'
+    let starts = 0
+    let observed = 'running'
+    const codex = {
+      startRun(options, emit) {
+        starts += 1
+        return { id: 'original-plan-run', completion: Promise.resolve().then(() => {
+          emit({ type: 'status', status: 'running', runId: 'original-plan-run', sessionId, turnId })
+          if (toolReceived) options.workDelegation.handle({ action:'create', plan }, { sessionId, turnId })
+          assert.equal(work.load().items.length, 0)
+          return { status:'failed', connectionLost:true, sessionId, turnId, error:'Disconnected' }
+        }) }
+      },
+      async inspectExecution(args) {
+        assert.deepEqual(args, { id: sessionId, host: host.alias, turnId, ...(!toolReceived && { recoverPlan: true }) })
+        return { turnId, status: observed, ...(observed === 'succeeded' && !toolReceived && { plan }) }
+      },
+    }
+    const input = { workspaceId:'personal', agentId:'author', hostId:host.id, prompt:'先验收，再优化。',
+      requestId:'recover-plan', dispatch:toolReceived }
+    const execution = createTeamExecution({ codex, team, work, workspace })
+    await assert.rejects(execution.planWork(input), /连接恢复且原轮次确认完成/)
+    assert.equal(work.planSubmissions().length, 1)
+    work.shutdown()
+    work = openWork()
+    const recovered = createTeamExecution({ codex, team, work, workspace })
+    await recovered.refreshTracking()
+    assert.equal(work.load().items.length, 0)
+    await assert.rejects(recovered.planWork(input), /连接恢复且原轮次确认完成/)
+    observed = 'succeeded'
+    await recovered.refreshTracking()
+    const result = await recovered.planWork(input)
+    assert.equal(starts, 1)
+    assert.ok(result.items.every(({ dispatchRequestedAt }) => !!dispatchRequestedAt === toolReceived))
+    assert.deepEqual(result.items[1].dependencies, [result.items[0].id])
+    assert.equal(result.items[1].assignee.id, 'reviewer')
+    assert.equal(work.planSubmissions().length, 0)
+    assert.equal(work.load().items.length, 2)
+  })
+}
+
 test('only message-selected Skills reach Codex when an Agent has legacy Skill preferences', async context => {
   const { openWork, team, host, workspace, remove } = fixture()
   const work = openWork()

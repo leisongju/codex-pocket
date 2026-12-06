@@ -57,6 +57,22 @@ function structuredTrailer(text, nonce) {
   }
 }
 
+function recordedPlanCall({ type, name, arguments: args, input } = {}) {
+  let literal;
+  if (type === 'function_call' && name === toolName) literal = args;
+  if (type === 'custom_tool_call' && name === 'exec' && typeof input === 'string' && input.length <= 512 * 1024) {
+    const call = input.match(/^\s*text\(\s*await\s+tools\.pocket_delegate_work\(\s*(\{[\s\S]*\})\s*\)\s*\)\s*;?\s*$/);
+    // The tool bridge records JavaScript object literals. Accept only data that can be parsed as JSON.
+    literal = call?.[1].replace(/"(?:[^"\\]|\\.)*"|[A-Za-z_$][\w$]*(?=\s*:)/g,
+      (token) => token.startsWith('"') ? token : JSON.stringify(token));
+  }
+  if (typeof literal !== 'string' || literal.length > 512 * 1024) return;
+  try {
+    const { action, plan } = JSON.parse(literal) || {};
+    if (action === 'create' && Array.isArray(plan?.tasks)) return plan;
+  } catch { /* The recorded call was not a literal plan. */ }
+}
+
 function visibleDelegationText(text, nonce, streaming = false) {
   if (typeof text !== 'string') return '';
   const header = nonce ? marker + nonce + ']]' : marker;
@@ -74,4 +90,4 @@ function visibleDelegationText(text, nonce, streaming = false) {
   return text;
 }
 
-module.exports = { toolName, createDelegation, toolDefinition, contextFor, structuredTrailer, visibleDelegationText };
+module.exports = { toolName, createDelegation, toolDefinition, contextFor, structuredTrailer, visibleDelegationText, recordedPlanCall };

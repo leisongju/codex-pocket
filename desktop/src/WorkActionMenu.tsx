@@ -11,9 +11,10 @@ export interface WorkMenuAnchor {
 
 export type WorkMenuAction = WorkLifecycleAction | 'detail' | 'edit' | 'duplicate' | 'identifier' | 'thread'
 
-export function WorkActionMenu({ anchor, item, close, choose }: {
+export function WorkActionMenu({ anchor, item, canOpenChat, close, choose }: {
   anchor: WorkMenuAnchor
   item: WorkItem
+  canOpenChat: boolean
   close: () => void
   choose: (action: WorkMenuAction) => void
 }) {
@@ -60,7 +61,7 @@ export function WorkActionMenu({ anchor, item, close, choose }: {
       if (target !== undefined) { event.preventDefault(); buttons[target].focus() }
     }}>
     {action('detail', '查看任务', ListChecks)}
-    {item.sessionId && action('thread', '打开执行会话', ArrowUpRight)}
+    {canOpenChat && action('thread', '打开执行会话', ArrowUpRight)}
     {!stored && action('edit', '编辑任务', Pencil)}
     {!stored && action('duplicate', '复制为新任务', Copy)}
     {action('identifier', '复制任务编号', Clipboard)}

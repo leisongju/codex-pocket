@@ -1,10 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
-import { ArrowUpRight, ClipboardList, Copy, FileText, History, Image, Link, Plus, Trash2 } from 'lucide-react'
-import { pocket, type ArtifactSource, type HostProfile, type LocalProject, type WorkItem, type WorkStatus } from './desktop'
-import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
+import { useEffect, useState } from 'react'
+import { ArrowUpRight, Copy, History, Terminal } from 'lucide-react'
+import { pocket, type WorkItem, type WorkStatus } from './desktop'
+import { errorText } from './components'
 import { workDate } from './workDates'
-import { artifactFileName, deliveryDisplayPath } from './artifactPaths'
-import { artifactContextTrigger, type ArtifactContextEvent } from './ArtifactContextMenu'
 
 interface TaskOpen {
   onOpenThread: (id: string, hostId: string, directory: string) => void
@@ -49,125 +47,43 @@ export function WorkTimeline({ item, statuses, onOpenThread }: TaskOpen & { item
   </section>
 }
 
-type Delivery = NonNullable<WorkItem['deliverables']>[number]
-export interface WorkArtifact { key: string; label: string; path: string; source?: ArtifactSource; reference?: Delivery }
+type PromptPreview = { prompt: string; instructions?: string }
 
-export function useWorkArtifacts(item: WorkItem | undefined, project: LocalProject | undefined, hosts: readonly HostProfile[]) {
-  const list = useMemo(() => {
-    if (!item) return []
-    const byKey = new Map<string, WorkArtifact>()
-    function scope(hostId?: string, directory?: string, id?: string) {
-      const cacheHost = hostId || item?.sessionHostId || item?.hostId || project?.hostId || 'local'
-      const host = hosts.find((profile) => profile.id === cacheHost)
-      if (!host) return
-      return { cacheHost, host: host.alias || undefined, cwd: directory || item?.directory || project?.directory || host.cwd, id }
-    }
-    function add(source: ArtifactSource, label?: string, reference?: Delivery) {
-      const key = artifactKey(source) + (reference?.version ? ':' + reference.version : '')
-      if (!byKey.has(key)) byKey.set(key, { key, label: label || artifactName(source), path: source.path, source, reference })
-    }
-    for (const reference of item.deliverables || []) {
-      const target = scope(reference.hostId, reference.directory, reference.sessionId || item.sessionId)
-      const source = target && createArtifactSource(reference.path, target)
-      if (source) add(source, reference.label, reference)
-      else {
-        const cwd = reference.directory || target?.cwd || item.directory || project?.directory || ''
-        const path = deliveryDisplayPath(reference.path, cwd, target?.host)
-        const key = JSON.stringify([reference.hostId || item.hostId || 'local', path, reference.version || ''])
-        byKey.set(key, { key, path, reference, label: reference.label || artifactFileName(path, target?.host) })
-      }
-    }
-    const taskScope = scope(undefined, undefined, item.sessionId)
-    if (taskScope && item.summary) for (const source of artifactSources(item.summary, taskScope)) add(source)
-    for (const attempt of item.attempts || []) {
-      const target = scope(attempt.hostId, attempt.directory, attempt.sessionId)
-      if (target && attempt.summary) for (const source of artifactSources(attempt.summary, target)) add(source)
-    }
-    return [...byKey.values()]
-  }, [hosts, item, project])
-  const sources = useMemo(() => list.flatMap(({ source }) => source ? [source] : []), [list])
-  const key = JSON.stringify(sources.map(artifactKey))
-  useEffect(() => {
-    let current = true
-    void prefetchArtifacts(sources, () => current)
-    return () => { current = false }
-  }, [key])
-  return list
+export function WorkPromptText({ prompt, instructions, notify }: PromptPreview & { notify: (message: string) => void }) {
+  return <div className="work-prompt-text">
+    <pre>{prompt}</pre>
+    <button type="button" className="button secondary compact"
+      onClick={() => void pocket.copyText(prompt).catch(error => notify(errorText(error)))}><Copy size={13} />复制提示词</button>
+    {instructions && <details><summary>附加执行指令</summary><pre>{instructions}</pre></details>}
+  </div>
 }
 
-export function WorkDeliverables({ artifacts, canOpenImages, onOpen, onFileContextMenu, onAdd, onRemove, notify, onSource, sourceChat }: {
-  artifacts: readonly WorkArtifact[]
-  canOpenImages: boolean
-  onOpen: (source: ArtifactSource) => void
-  onFileContextMenu?: (source: ArtifactSource, event: ArtifactContextEvent) => void
-  onAdd?: (path: string, label: string, options: { version: string; snapshot: boolean; messageId?: string }) => Promise<boolean>
-  onSource?: (reference: Delivery) => void
-  sourceChat?: { id: string; host?: string }
-  onRemove?: (reference: Delivery) => void
-  notify: (message: string) => void
-}) {
-  const [adding, setAdding] = useState(false)
-  const [path, setPath] = useState('')
-  const [label, setLabel] = useState('')
-  const [version, setVersion] = useState('')
-  const [capture, setCapture] = useState(false)
-  const [message, setMessage] = useState('')
-  const [candidates, setCandidates] = useState<{ sessionId: string; host?: string; messages: { id: string; text: string }[] }>()
-  const [compare, setCompare] = useState<string[]>([])
-  const selected = compare.flatMap((id) => artifacts.filter((artifact) => artifact.key === id && artifact.reference?.snapshot !== undefined))
-  const [saving, setSaving] = useState(false)
-  const sessionId = sourceChat?.id
-  const host = sourceChat?.host
-  const messages = candidates && candidates.sessionId === sessionId && candidates.host === host ? candidates.messages : []
+export function WorkExecutionPrompt({ item, hidden, hostId, notify }: { item: WorkItem; hidden?: boolean; hostId?: string; notify: (message: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const [preview, setPreview] = useState<{ at: number; hostId?: string; value?: PromptPreview; error?: string }>()
+  const latest = [...(item.attempts || [])].reverse().find(attempt => !!attempt.prompt)
+  const prompt = latest?.prompt
+  const { id, updatedAt } = item
   useEffect(() => {
-    if (!adding || !sessionId) return
+    if (hidden || !open || prompt) return
     let current = true
-    void pocket.readThread({ id: sessionId, host, limit: 40 }).then(({ messages }) => {
-      if (!current) return
-      setCandidates({ sessionId, host, messages: messages.filter(({ role }) => role !== 'activity') })
-      setMessage(id => messages.some(entry => entry.id === id && entry.role !== 'activity') ? id : '')
-    }).catch(() => {})
+    void pocket.previewWork({ id, dispatchToRunning: true, hostId }).then(value => {
+      if (current) setPreview({ at: updatedAt, hostId, value })
+    }).catch((error: unknown) => {
+      if (current) setPreview({ at: updatedAt, hostId, error: errorText(error) })
+    })
     return () => { current = false }
-  }, [adding, host, sessionId])
-  return <section className="work-detail-section" data-work-section="deliveries" tabIndex={-1}>
-    <div className="work-section-head"><h3><ClipboardList size={15} /> 交付文件</h3>
-      {onAdd && <button type="button" className="button secondary compact" onClick={() => setAdding(!adding)}>{adding ? '取消' : <><Plus size={14} />添加文件引用</>}</button>}
-    </div>
-    {adding && onAdd && <form className="form-stack work-delivery-form" onSubmit={(event) => {
-      event.preventDefault()
-      if (!path.trim() || saving) return
-      setSaving(true)
-      void onAdd(path.trim(), label.trim(), { version: version.trim(), snapshot: capture,
-        messageId: messages.some(({ id }) => id === message) ? message : undefined }).then((saved) => {
-        if (saved) { setPath(''); setLabel(''); setVersion(''); setCapture(false); setMessage(''); setAdding(false) }
-      }).finally(() => setSaving(false))
-    }}>
-      <label>文件路径<input value={path} onChange={(event) => setPath(event.target.value)} required placeholder="绝对路径或相对执行目录" /></label>
-      <label>显示名称<input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="沿用文件名" /></label>
-      <label>版本名称<input value={version} maxLength={120} onChange={(event) => setVersion(event.target.value)} placeholder="例如验收稿 v2" /></label>
-      <label className="work-toggle"><input type="checkbox" checked={capture} onChange={(event) => setCapture(event.target.checked)} />保存文本快照</label>
-      {!!messages.length && <label>来源消息<select value={message} onChange={(event) => setMessage(event.target.value)}>
-        <option value="">不选择</option>{messages.map(({ id, text }) => <option key={id} value={id}>{text.replace(/\s+/g, ' ').slice(0, 100) || id}</option>)}
-      </select></label>}
-      <button className="button secondary compact" disabled={saving}><Link size={14} />保存引用</button>
-    </form>}
-    {artifacts.length ? <div className="work-delivery-list">{artifacts.map(({ key, source, label: name, path, reference }) => <div key={key}>
-      {source ? <button type="button" className="work-linked-task" disabled={source.kind === 'image' && !canOpenImages} title={source.path}
-        {...artifactContextTrigger(event => onFileContextMenu?.(source, event))} onClick={() => onOpen(source)}>
-        {source.kind === 'image' ? <Image size={15} /> : <FileText size={15} />}<span>{name}{reference?.version && ' · ' + reference.version}</span><ArrowUpRight size={14} />
-      </button> : <>
-        <div className="work-delivery-path"><FileText size={15} /><span>{name}{reference?.version && ' · ' + reference.version}<code>{path}</code></span></div>
-        <button type="button" className="icon-button" title="复制文件路径" aria-label={'复制文件路径 ' + name}
-          onClick={() => void pocket.copyText(path).catch(() => notify('复制失败，可直接选择文件路径复制。'))}><Copy size={14} /></button>
-      </>}
-      {reference?.sessionId && onSource && <button type="button" className="button secondary compact"
-        title={reference.messageId ? '消息 ' + reference.messageId : '来源会话'} onClick={() => onSource(reference)}>来源</button>}
-      {reference?.snapshot !== undefined && <label><input type="checkbox" checked={compare.includes(key)}
-        onChange={(event) => setCompare(event.target.checked ? [...compare.slice(-1), key] : compare.filter((id) => id !== key))} />比较</label>}
-      {reference && onRemove && <button type="button" className="icon-button" title="移除引用" aria-label={'移除引用 ' + name} onClick={() => onRemove(reference)}><Trash2 size={14} /></button>}
-    </div>)}</div> : <p>暂无交付文件。</p>}
-    {!!selected.length && <section className="work-delivery-compare" aria-label="交付快照对照">{selected.map(({ key, label, reference }) => <div key={key}>
-      <h4>{label}{reference?.version && ' · ' + reference.version}</h4><pre>{reference?.snapshot}</pre>
-    </div>)}</section>}
-  </section>
+  }, [hidden, hostId, id, open, prompt, updatedAt])
+  const result = preview?.at === updatedAt && preview?.hostId === hostId ? preview : undefined
+  return <details className="work-detail-section work-execution-prompt" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><Terminal size={15} />执行提示词</summary>
+    {open && (latest && prompt ? <>
+      <p>最近保存的执行输入 · {workDate(latest.startedAt, true)}</p>
+      <WorkPromptText prompt={prompt} instructions={latest.instructions} notify={notify} />
+    </> : <>
+      <p>派发前预览，根据任务说明、验收标准和项目上下文生成。</p>
+      {result?.value ? <WorkPromptText {...result.value} notify={notify} />
+        : result?.error ? <p className="check-error" role="alert">{result.error}</p> : <p role="status">正在生成预览…</p>}
+    </>)}
+  </details>
 }

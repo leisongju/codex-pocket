@@ -1,10 +1,11 @@
 import { AgentAvatar } from './AgentAvatar'
 import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
 import { BoardShare } from './BoardShare'
-import { WorkBoardColumn } from './WorkBoardColumn'
+import { restoreWorkColumnWidths, WorkBoardColumn } from './WorkBoardColumn'
+import { WorkInspectorPanel } from './WorkInspectorPanel'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
@@ -19,11 +20,10 @@ import { WorkOverview } from './WorkOverview'
 import { RequestChanges, WorkDiscussion, type DiscussionDraft } from './WorkDiscussion'
 import { WorkCollaboration } from './WorkCollaboration'
 import { MiniWorkInbox, WorkInbox, type InboxTarget, type WorkInboxModel } from './WorkInbox'
-import { WorkDeliverables, WorkTimeline, useWorkArtifacts } from './WorkTaskExtras'
+import { WorkExecutionPrompt, WorkPromptText, WorkTimeline } from './WorkTaskExtras'
 import { RunInspector, type RunFocus } from './RunInspector'
-import { deliveryReferencePath } from './artifactPaths'
 import { executionChat } from './collaborationLinks'
-import { artifactKey, createArtifactSource } from './sessionArtifacts'
+import { artifactKey, artifactSources, createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { defaultWorkFilters, dueFilterMatches, loadLocalWork, prepareWorkSearch, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
 import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
@@ -63,6 +63,8 @@ type BoardMove = { item: WorkItem; lane: BoardLane; placement: CardPlacement }
 const hasLiveRun = (item: WorkItem) => item.status === 'running' && !!(item.runId || item.workflowRunId)
 const noDependencies: readonly string[] = []
 const noCustomStages: readonly ProjectCustomStage[] = []
+const needsActiveHost = ({ hostId, projectId, assignee }: Pick<WorkDraft, 'hostId' | 'projectId' | 'assignee'>) =>
+  !hostId && !projectId && assignee?.kind !== 'agent' && assignee?.kind !== 'squad'
 
 function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archived: boolean; storageKey: string }>) {
   const scrollMemory = useWorkScrollMemory(storageKey, 'scrollLeft')
@@ -203,10 +205,10 @@ interface Props {
   selectionRevision?: number
   inbox?: WorkInboxModel
   sidebarHidden?: boolean
-  quickChatOpen?: boolean
   notify: (text: string) => void
   onCreateTask: (status: WorkStatus, project?: LocalProject, parentId?: string, customStageId?: string) => void
   onOpenThread: (id: string, hostId: string, directory: string, focus?: RunFocus) => void
+  onOpenTaskChat: (item: WorkItem) => void
   onOpenWorkflow?: (id: string, runId?: string) => void
   onOpenAutomation?: (id: string, runId: string) => void
   onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
@@ -216,7 +218,7 @@ interface Props {
   onSchedule: (id: string) => void
 }
 
-type DetailLanding = 'dependencies' | 'summary' | 'deliveries'
+type DetailLanding = 'dependencies' | 'summary'
 
 function WorkSidebarSection({ label, expanded, onExpanded, action, children }: PropsWithChildren<{
   label: string; expanded: boolean; onExpanded: (value: boolean) => void; action?: PropsWithChildren['children']
@@ -233,7 +235,7 @@ function WorkSidebarSection({ label, expanded, onExpanded, action, children }: P
 }
 
 export function WorkHub({
-  hidden, hosts, scope, team, work, activeHostId, approvalRunIds, waitingRequestLabels, sidebarHidden, quickChatOpen, notify, onCreateTask, onOpenThread, onSchedule,
+  hidden, hosts, scope, team, work, activeHostId, approvalRunIds, waitingRequestLabels, sidebarHidden, notify, onCreateTask, onOpenThread, onOpenTaskChat, onSchedule,
   workflowOptions = [], workflowRuns = [], location, onLocationChange, selectionRevision, inbox,
   onOpenWorkflow, onOpenAutomation, onOpenArtifact, onOpenDocuments, onDraftPrompt, onPlanWork,
 }: Props) {
@@ -265,11 +267,13 @@ export function WorkHub({
   const [sort, setSort] = useState<WorkFilters['sort']>('manual')
   const viewKey = 'pocket.work.views.' + scope.id
   const sidebarKey = 'pocket.work.sidebar.' + scope.id
+  const inspectorWidthKey = 'pocket.work.inspector.width.' + scope.id
   const [sidebarSections, setSidebarSections] = useState(() => loadLocalWork<Partial<Record<'inbox' | 'views' | 'saved' | 'projects', boolean>>>(sidebarKey, {}))
   const [inboxShowAll, setInboxShowAll] = useState(false)
   useEffect(() => { saveLocalWork(sidebarKey, sidebarSections) }, [sidebarKey, sidebarSections])
   const [savedViews, setSavedViews] = useState(() => loadLocalWork<SavedWorkView[]>(viewKey, []))
   const [activeSavedView, setActiveSavedView] = useState('')
+  const [columnWidthRevision, setColumnWidthRevision] = useState(0)
   const [saveViewName, setSaveViewName] = useState<string>()
   const [filtersOpen, setFiltersOpen] = useState(false)
   const projectActionsId = useId()
@@ -308,8 +312,6 @@ export function WorkHub({
   const pendingBoardMoves = useRef(new Set<string>())
   const [pendingPlacements, setPendingPlacements] = useState<BoardMove[]>([])
   const draftBase = useRef<WorkDraft | undefined>(undefined)
-  const cardClick = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  useEffect(() => () => clearTimeout(cardClick.current), [])
   useEffect(() => {
     setMenu(undefined)
     setProjectActivity(false)
@@ -374,7 +376,7 @@ export function WorkHub({
   const viewedItem = detail || storedDetail
   const detailProject = projectMap.get(viewedItem?.projectId || '')
   const detailHost = hosts.find(({ id }) => id === (viewedItem?.sessionHostId || viewedItem?.hostId || detailProject?.hostId || 'local'))
-  const deliverables = useWorkArtifacts(viewedItem, detailProject, hosts)
+  const detailExecution = detail && taskExecution(detail)
   useEffect(() => {
     if (!projectEditor?.id) return
     let current = true
@@ -502,21 +504,18 @@ export function WorkHub({
     changeView('inbox')
   }
 
-  function openTaskThread(item: WorkItem) {
-    const chat = executionChat(item, projectMap.get(item.projectId || '')?.hostId)
-    if (chat) onOpenThread(chat.id, chat.hostId, chat.directory)
+  function taskExecution(item: WorkItem) {
+    return executionChat(item, projectMap.get(item.projectId || '')?.hostId)
   }
 
-  function currentDiscussion(item: WorkItem) {
-    if (!item.sourceChats?.length) return
-    const worker = executionChat(item, projectMap.get(item.projectId || '')?.hostId)
-    return worker && [...item.sourceChats].reverse().find(entry => entry.followUp &&
-      entry.previousThreadId === worker.id && entry.hostId === worker.hostId)
+  function openTaskThread(item: WorkItem) {
+    if (taskExecution(item)) onOpenTaskChat(item)
   }
 
   function latestFollowUpLink(item: WorkItem) {
     const chat = [...(item.sourceChats || [])].reverse().find(entry => entry.followUp)
-    return chat && <button type="button" className="button secondary compact"
+    const current = taskExecution(item)
+    return chat && (chat.sessionId !== current?.id || chat.hostId !== current.hostId) && <button type="button" className="button secondary compact"
       onClick={() => onOpenThread(chat.sessionId, chat.hostId, chat.directory)}><ArrowUpRight size={14} />打开后续讨论</button>
   }
 
@@ -616,23 +615,11 @@ export function WorkHub({
   }
 
   function clickTask(item: WorkItem, event: MouseEvent<HTMLButtonElement>) {
-    clearTimeout(cardClick.current)
-    const trigger = event.currentTarget
-    const open = () => {
-      restoreFocus.current = trigger
-      setDetailHistory([])
-      showDetail(item.id)
-      if (event.detail === 0) setDetailLanding({ id: item.id })
-    }
-    if (event.detail === 0 || !item.sessionId || (quickChatOpen && event.detail === 1)) open()
-    else if (event.detail === 1) cardClick.current = setTimeout(open, 450)
-  }
-
-  function doubleClickTask(item: WorkItem) {
-    clearTimeout(cardClick.current)
-    const chat = currentDiscussion(item)
-    if (chat) return onOpenThread(chat.sessionId, chat.hostId, chat.directory)
-    openTaskThread(item)
+    if (event.detail > 1) return
+    restoreFocus.current = event.currentTarget
+    setDetailHistory([])
+    showDetail(item.id)
+    if (event.detail === 0) setDetailLanding({ id: item.id })
   }
 
   function createProject() {
@@ -676,8 +663,7 @@ export function WorkHub({
   }
 
   function withExecutionHost(draft: WorkDraft) {
-    const followsAssignment = draft.assignee?.kind === 'agent' || draft.assignee?.kind === 'squad'
-    if (draft.hostId || draft.projectId || followsAssignment) return draft
+    if (!needsActiveHost(draft)) return draft
     if (!activeHost) throw new Error('请为任务选择执行环境。')
     return { ...draft, hostId: activeHost.id }
   }
@@ -685,7 +671,7 @@ export function WorkHub({
   async function dispatch(item: WorkItem) {
     if (item.status === 'queued' && item.dispatchRequestedAt !== undefined) return
     const { id, title, workspaceId, hostId, projectId, assignee } = item
-    await perform(item, () => pocket.enqueueWorkItem(withExecutionHost({ id, title, workspaceId, hostId, projectId, assignee })))
+    await perform(item, () => pocket.enqueueWorkItem({ ...withExecutionHost({ id, title, workspaceId, hostId, projectId, assignee }), dispatchToRunning: true }))
   }
 
   async function withdraw(id: string) {
@@ -882,7 +868,6 @@ export function WorkHub({
   function showMenu(item: WorkItem, event: MouseEvent<HTMLElement>, trigger = event.currentTarget) {
     event.preventDefault()
     event.stopPropagation()
-    clearTimeout(cardClick.current)
     const box = trigger.getBoundingClientRect()
     const pointer = event.type === 'contextmenu' && (event.clientX !== 0 || event.clientY !== 0)
     setMenu({ id: item.id, x: pointer ? event.clientX : box.left, y: pointer ? event.clientY : box.bottom + 4, trigger })
@@ -1000,8 +985,9 @@ export function WorkHub({
     const otherDependencies = dependencies.length - Number(!!firstDependency)
     const queued = item.status === 'queued' && item.dispatchRequestedAt !== undefined
     const dependencyTitles = dependencies.map((id) => allById.get(id)?.title || id)
+    const execution = taskExecution(item)
     const cardTooltip = [
-      item.sessionId && (currentDiscussion(item) ? '双击打开后续讨论' : '双击打开执行会话'),
+      execution && '双击打开执行会话',
       dependencyTitles.length > 0 && '等待 ' + dependencyTitles.join('、'),
       queued && item.queueReason,
       show('labels') && item.labels.length > 2 && item.labels.join('、'),
@@ -1025,7 +1011,7 @@ export function WorkHub({
       {selectionButton(item)}
       <button type="button" className="work-card-open" aria-label={taskNumber(item) + ' ' + item.title}
         title={cardTooltip || undefined}
-        onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)} />
+        onClick={(event) => clickTask(item, event)} onDoubleClick={() => openTaskThread(item)} />
       <div className="work-card-main">
         <span className="work-card-meta"><span className="work-card-id">{show('priority') && cardPriority(item)}{taskNumber(item)}</span>
           <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} inLane />
@@ -1051,7 +1037,7 @@ export function WorkHub({
             {show('labels') && item.labels.length > 2 && <span className="work-card-tag" title={item.labels.join('、')}>+{item.labels.length - 2}</span>}
           </span>}
       </div>
-      {item.sessionId && <button type="button" className="icon-button work-card-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
+      {execution && <button type="button" className="icon-button work-card-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
         onClick={() => openTaskThread(item)}><ArrowUpRight size={15} /></button>}
       {menuButton(item, 'work-card-menu')}
     </article>
@@ -1145,8 +1131,13 @@ export function WorkHub({
   const nextReviewStage = detail?.stageHandoff?.next || 'done'
   const confirmReviewDispatch = detail && nextReviewStage !== detail.status && stageRule(detail, nextReviewStage)?.autoDispatch
 
-  function openDelivery(source: ArtifactSource, images = deliverables.flatMap((entry) => entry.source?.kind === 'image' ? [entry.source] : []), options?: ArtifactOpenOptions) {
-    if (source.kind === 'image' || options?.independent) onOpenArtifact?.(source, images, options)
+  function openDelivery(source: ArtifactSource, images?: ArtifactSource[], options?: ArtifactOpenOptions) {
+    if (source.kind === 'image' || options?.independent) {
+      const gallery = images || (source.kind === 'image' && viewedItem ? artifactSources(
+        [viewedItem.description, viewedItem.summary, viewedItem.acceptance].filter(Boolean).join('\n\n'), source,
+      ).filter(entry => entry.kind === 'image') : [])
+      onOpenArtifact?.(source, gallery, options)
+    }
     else setArtifact(source)
   }
 
@@ -1165,39 +1156,6 @@ export function WorkHub({
     onError: notify,
   })
 
-  async function addDelivery(path: string, label: string, options: { version: string; snapshot: boolean; messageId?: string }) {
-    if (!detail || !detailHost) { notify('此任务没有可用的执行环境。'); return false }
-    const directory = detail.directory || detailProject?.directory || detailHost.cwd
-    const reference = deliveryReferencePath(path, directory, detailHost.alias || undefined)
-    if (!reference) { notify('请输入本地或 SSH 文件路径。'); return false }
-    const before = detail.deliverables || []
-    const version = options.version || (options.snapshot ? new Date().toISOString() : undefined)
-    if (before.some((item) => item.path === reference && item.hostId === detailHost.id && item.directory === directory && item.version === version)) {
-      notify('这个文件引用已存在。')
-      return false
-    }
-    try {
-      let snapshot: string | undefined
-      if (options.snapshot) {
-        const preview = await pocket.previewFile({ path: reference, cwd: directory, host: detailHost.alias || undefined })
-        if (preview.text === undefined) throw new Error('此文件暂不支持文本快照。')
-        if (preview.text.length > 96000) throw new Error('文本快照最多保存 96,000 字。')
-        snapshot = preview.text
-      }
-      await pocket.updateWorkDelivery({ id: detail.id, workspaceId: scope.id, reference: { path: reference, label: label || undefined,
-        hostId: detailHost.id, directory, sessionId: detail.sessionId, version, snapshot, messageId: options.messageId } })
-      return true
-    } catch (error) { notify(errorText(error)); return false }
-  }
-
-  function openDeliverySource(reference: NonNullable<WorkItem['deliverables']>[number]) {
-    if (!reference.sessionId) return
-    const attempt = [...(viewedItem?.attempts || [])].reverse().find((entry) => entry.sessionId === reference.sessionId &&
-      (!reference.hostId || entry.hostId === reference.hostId))
-    onOpenThread(reference.sessionId, reference.hostId || attempt?.hostId || detailHost?.id || 'local',
-      reference.directory || attempt?.directory || viewedItem?.directory || '', { messageId: reference.messageId })
-  }
-
   async function resolveStage(confirmStageDispatch: boolean) {
     if (!stageConfirm || launching) return
     const { item, patch, after } = stageConfirm
@@ -1209,6 +1167,10 @@ export function WorkHub({
   }
 
   function laneMemory(id: string) { return ['pocket.work.lane', scope.id, selectedView, activeSavedView, id].join('.') }
+  function resetColumnWidths() {
+    restoreWorkColumnWidths(laneMemory('width:'))
+    setColumnWidthRevision(revision => revision + 1)
+  }
   function openService(url: string) { void pocket.openLink(url).catch((error) => notify(errorText(error))) }
   function drillProject(id: string, state: string, agent = '') {
     changeView('project:' + id)
@@ -1303,6 +1265,8 @@ export function WorkHub({
           </>}
           {!shelf && <><button className="button secondary compact" onClick={() => onPlanWork(project)}><Bot size={15} />Agent 规划</button>
           <button className="button primary compact" onClick={() => createTask()}><Plus size={15} />新建任务</button></>}
+          {showingTasks && !shelf && format === 'board' && <button type="button" className="button secondary compact"
+            title="恢复当前看板各列的默认宽度" onClick={resetColumnWidths}><RotateCcw size={14} />恢复列宽</button>}
         </div>
       </header>
       {!!work.errors?.length && <div className="markdown-alert" role="status" title={work.errors.map(({ filename, message }) => filename + ' · ' + message).join('\n')}>
@@ -1407,7 +1371,7 @@ export function WorkHub({
         {[...cardsByLane].map(([key, cards]) => {
           const label = display.group === 'agent' ? key ? ownerMap.get(key) || '执行者已移除' : '默认 Codex' : allById.get(key)?.title || '无父任务'
           const widthKey = laneMemory('width:' + display.group + ':' + key)
-          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label}>
+          return <WorkBoardColumn key={widthKey + ':' + columnWidthRevision} storageKey={widthKey} label={label}>
             <header>{display.group === 'agent' && assigneeIcon(cards[0], 16)}<h2>{label}</h2><span>{cards.length}</span></header>
             <WorkLaneScroll storageKey={laneMemory(display.group + ':' + key)}>{cards.map(showCard)}</WorkLaneScroll>
           </WorkBoardColumn>
@@ -1417,7 +1381,7 @@ export function WorkHub({
           const lane = { id, status: id, projectId: project?.id }
           const cards = cardsByLane.get(id) || []
           const widthKey = laneMemory('width:status:' + id)
-          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label} data-lane={id}
+          return <WorkBoardColumn key={widthKey + ':' + columnWidthRevision} storageKey={widthKey} label={label} data-lane={id}
             onDragOver={hoverLane} onDragLeave={leaveLane} onDrop={event => drop(event, lane)}>
             <header><Icon size={14} aria-hidden="true" /><h2>{label}</h2><span>{cards.length}</span>
               {id !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(id)}><Plus size={14} /></button>}
@@ -1429,7 +1393,7 @@ export function WorkHub({
           const lane = { id, status, customStageId: id, projectId: project?.id }
           const cards = cardsByLane.get('stage:' + id) || []
           const widthKey = laneMemory('width:stage:' + id)
-          return <WorkBoardColumn key={widthKey} storageKey={widthKey} label={label}
+          return <WorkBoardColumn key={widthKey + ':' + columnWidthRevision} storageKey={widthKey} label={label}
             onDragOver={hoverLane} onDragLeave={leaveLane} onDrop={event => drop(event, lane)}>
           <header><Circle size={14} style={{ color }} /><h2>{label}</h2><span>{cards.length}</span>
             {status !== 'canceled' && <button className="icon-button" title={'在' + label + '创建任务'} aria-label={'在' + label + '创建任务'} onClick={() => createTask(status, id)}><Plus size={14} /></button>}
@@ -1443,21 +1407,21 @@ export function WorkHub({
         {rows.map((item) => <article className="work-list-item" key={item.id} data-open={detailId === item.id} data-selected={bulk.has(item.id)}
           onContextMenu={(event) => showMenu(item, event, event.currentTarget.querySelector<HTMLButtonElement>('.work-actions-trigger') || event.currentTarget)}>
           {selectionButton(item)}
-          <button className="work-list-row" title={currentDiscussion(item) ? '双击打开后续讨论' : item.sessionId ? '双击打开执行会话' : undefined}
-            onClick={(event) => clickTask(item, event)} onDoubleClick={() => doubleClickTask(item)}>
+          <button className="work-list-row" title={taskExecution(item) ? '双击打开执行会话' : undefined}
+            onClick={(event) => clickTask(item, event)} onDoubleClick={() => openTaskThread(item)}>
             <small className="work-card-id">{cardsShow('priority') && <WorkPriorityIcon priority={item.priority} />}{taskNumber(item)}</small>
             <span className="work-list-name"><strong>{item.title}</strong>
               {!shelf && <small>{[cardsShow('project') && !project && projectMap.get(item.projectId || '')?.name,
                 cardsShow('assignee') && (item.assignee ? ownerMap.get(item.assignee.id) || '执行者已移除' : item.workerRole || '默认 Codex')].filter(Boolean).join(' · ')}</small>}
             </span>{shelf ? <small>{workDate(item.trashedAt || item.archivedAt || item.updatedAt, true)}</small> : <WorkState item={item} waitingInput={waitingInput(item)} blocked={blocked(item)} />}
           </button>
-          {item.sessionId && <button type="button" className="icon-button work-list-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
+          {taskExecution(item) && <button type="button" className="icon-button work-list-chat" title="打开执行会话" aria-label={`打开执行会话 ${taskNumber(item)}`}
             onClick={() => openTaskThread(item)}><ArrowUpRight size={15} /></button>}
           {menuButton(item, 'work-list-menu')}
         </article>)}
       </div>}
     </section>
-    {detail && <aside className={'work-inspector' + (fullDetail ? ' work-inspector-full' : '')} aria-label="任务详情">
+    {detail && <WorkInspectorPanel full={fullDetail} storageKey={inspectorWidthKey}>
       {artifact ? <DocumentPane key={artifactKey(artifact)} source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
       <header className="work-inspector-heading">
         <button type="button" className="button secondary compact work-copy-task" title="复制任务编号" aria-label={'复制任务编号 ' + taskNumber(detail)}
@@ -1488,16 +1452,19 @@ export function WorkHub({
         {detail.error && <p role="alert" className="check-error">{detail.error}</p>}
         {detail.queueReason && <p className="work-detail-note">{detail.queueReason}</p>}
         <div className="work-quick-actions" aria-label="任务快捷操作">
+          {detailExecution ? <button className="button primary compact" onClick={() => openTaskThread(detail)}
+            title={!detailRunning ? '在原会话里发送补充要求，Codex 开始后任务进入进行中' : undefined}><ArrowUpRight size={14} />
+            {waitingInput(detail) ? '在会话中处理' : detailRunning ? '打开执行会话' : '在会话中继续'}</button>
+            : !detailRunning && !detailPending && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
+              <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined}
+                onClick={() => void dispatch(detail)}><Terminal size={14} />交给 Codex</button>}
           <button className="button secondary compact" onClick={() => { draftBase.current = detail; setMoveWhileRunning(false); setEditing(detail) }}>编辑</button>
-          {detail.sessionId && <button className={'button compact ' + (waitingInput(detail) ? 'primary' : 'secondary')} onClick={() => openTaskThread(detail)}><ArrowUpRight size={14} />{waitingInput(detail) ? '在会话中处理' : '打开执行会话'}</button>}
-          {latestFollowUpLink(detail)}
-          {!detailRunning && !detailPending && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
-            <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined} onClick={() => void dispatch(detail)}><Terminal size={14} />{detail.status === 'failed' ? '重试执行' : '交给 Codex'}</button>}
           {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
             <button className="button secondary compact" onClick={() => transition(detail, { status: detail.status === 'blocked' ? 'queued' : 'blocked' })}><CircleAlert size={14} />{detail.status === 'blocked' ? '恢复待办' : '标记阻塞'}</button>}
-          {onDraftPrompt && <WorkPromptActions notify={notify} workspaceId={scope.id} canRun={!!detail.sessionId} onRun={(prompt) => onDraftPrompt(detail, prompt)} />}
+          {onDraftPrompt && <WorkPromptActions notify={notify} workspaceId={scope.id} canRun={!!detailExecution} onRun={(prompt) => onDraftPrompt(detail, prompt)} />}
           {(detail.serviceUrl || detailProject?.serviceUrl) && <button className="button secondary compact" onClick={() => openService((detail.serviceUrl || detailProject?.serviceUrl)!)}><ArrowUpRight size={14} />打开服务</button>}
         </div>
+        <WorkExecutionPrompt key={detail.id + '-execution-prompt'} item={detail} hidden={hidden} hostId={needsActiveHost(detail) ? activeHost?.id : undefined} notify={notify} />
         {!!Object.keys(detail.customFields || {}).length && <dl className="work-detail-meta">{Object.entries(detail.customFields || {}).map(([name, value]) =>
           <div key={name}><dt>{name}</dt><dd>{String(value)}</dd></div>)}</dl>}
         {detail.description && <><div className="session-message-body" ref={descriptionRef}><Markdown text={detail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
@@ -1512,12 +1479,8 @@ export function WorkHub({
           <h3><ClipboardCheck size={15} /> 验收标准</h3>
           {detail.acceptance ? <div className="session-message-body"><Markdown text={detail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div> : <p>完成后由你验收。</p>}
           {detail.status === 'review' && <>
-            {(detail.summary || deliverables.length > 0) && <div className="work-detail-actions">
-              {detail.summary && <button type="button" className="button secondary compact"
-                onClick={() => setDetailLanding({ id: detail.id, section: 'summary' })}>查看交付摘要</button>}
-              {deliverables.length > 0 && <button type="button" className="button secondary compact"
-                onClick={() => setDetailLanding({ id: detail.id, section: 'deliveries' })}>查看交付文件（{deliverables.length}）</button>}
-            </div>}
+            {detail.summary && <button type="button" className="button secondary compact"
+              onClick={() => setDetailLanding({ id: detail.id, section: 'summary' })}>查看交付摘要</button>}
             <div className="work-detail-actions">
               <button type="button" className="button primary compact" disabled={!!launching}
                 title={confirmReviewDispatch ? '通过后可确认派发至' + statuses[nextReviewStage] : undefined}
@@ -1556,9 +1519,6 @@ export function WorkHub({
             {detail.stageHandoff.returnTo && <button type="button" className="button secondary compact" onClick={() => transition(detail, { status: detail.stageHandoff?.returnTo })}>退回{statuses[detail.stageHandoff.returnTo]}</button>}
           </div>}
         </section>}
-        <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onFileContextMenu={fileActions.showSourceMenu} onAdd={addDelivery} notify={notify} onSource={openDeliverySource}
-          sourceChat={!hidden && detail.sessionId && detailHost ? { id: detail.sessionId, host: detailHost.alias || undefined } : undefined}
-          onRemove={(reference) => void pocket.updateWorkDelivery({ id: detail.id, workspaceId: scope.id, reference, remove: true }).catch((error) => notify(errorText(error)))} />
         <section className="work-detail-section" data-work-section="dependencies" tabIndex={-1}>
           <div className="work-section-head">
             <h3><GitBranch size={15} /> 子任务与依赖</h3>
@@ -1598,8 +1558,10 @@ export function WorkHub({
             <ArrowUpRight size={14} />
           </button> : <p>{workflowRun?.title || '没有关联的工作流。'}</p>}
         </section>}
-        {(detail.sourceSessionId || detail.planRequest?.sessionId || !!detail.attempts?.length || !!detail.handoffs?.length) && <section className="work-detail-section">
+        {(detail.sourceSessionId || detail.planRequest?.sessionId || !!detail.attempts?.length || !!detail.handoffs?.length ||
+          detail.sourceChats?.some(chat => chat.followUp)) && <section className="work-detail-section">
           <h3><History size={15} /> 执行记录</h3>
+          {latestFollowUpLink(detail)}
           {detail.sourceSessionId && <button type="button" className="button secondary compact work-source-link"
             onClick={() => onOpenThread(detail.sourceSessionId!, detail.sourceHostId || detail.hostId || 'local', detail.sourceDirectory || '')}>
             <ArrowUpRight size={14} />来源会话
@@ -1627,10 +1589,13 @@ export function WorkHub({
               </div>
               <small>{workDate(attempt.startedAt, true)}{attempt.finishedAt && ' – ' + workDate(attempt.finishedAt, true)}</small>
               {attempt.error && <p className="work-overdue">{attempt.error}</p>}
-              {(attempt.status === 'failed' || attempt.status === 'interrupted' || attempt.status === 'canceled') && !attemptWorkflow && <div className="work-detail-actions">
+              {attempt.prompt && <details className="work-execution-prompt"><summary>本次执行提示词</summary>
+                <WorkPromptText prompt={attempt.prompt} instructions={attempt.instructions} notify={notify} />
+              </details>}
+              {attempt.status !== 'running' && !attemptWorkflow && <div className="work-detail-actions">
                 <button className="button secondary compact" disabled={!!launching || detailRunning || detailPending || blocked(detail) || !attempt.prompt || !attempt.hostId || !attempt.directory}
-                  title={!attempt.prompt || !attempt.hostId || !attempt.directory ? '此执行没有保存原始输入或执行环境' : undefined}
-                  onClick={() => void perform(detail, () => pocket.retryWorkAttempt({ id: detail.id, attemptId: attempt.id }))}><RefreshCw size={13} />按本次输入重试</button>
+                  title={!attempt.prompt || !attempt.hostId || !attempt.directory ? '此执行没有保存原始提示词或执行环境' : '使用此记录中的提示词和执行配置再次运行'}
+                  onClick={() => void perform(detail, () => pocket.retryWorkAttempt({ id: detail.id, attemptId: attempt.id }))}><RefreshCw size={13} />按本次提示词重试</button>
                 {attempt.model && <small>{[attempt.model, attempt.effort].filter(Boolean).join(' · ')}</small>}
               </div>}
               </li>
@@ -1685,8 +1650,8 @@ export function WorkHub({
           })()}
         </div>
       </div></div></>}
-    </aside>}
-    {storedDetail && <aside className="work-inspector" aria-label="任务详情">
+    </WorkInspectorPanel>}
+    {storedDetail && <WorkInspectorPanel storageKey={inspectorWidthKey}>
       {artifact ? <DocumentPane key={artifactKey(artifact)} source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
       <header className="work-inspector-heading"><span>{taskNumber(storedDetail)}</span>{menuButton(storedDetail)}
         {detailHistory.length > 0 && <button type="button" className="icon-button" aria-label={'返回任务 ' + detailHistory.at(-1)?.title}
@@ -1700,7 +1665,7 @@ export function WorkHub({
           <button type="button" className="button secondary compact" disabled={bulkRunning} onClick={() => requestAction('restore', [storedDetail.id])}>
             <ArchiveRestore size={14} />{storedDetail.trashedAt && storedDetail.archivedAt ? '恢复到归档' : '恢复到看板'}
           </button>
-          {storedDetail.sessionId && <button type="button" className="button secondary compact" onClick={() => openTaskThread(storedDetail)}><ArrowUpRight size={14} />打开执行会话</button>}
+          {taskExecution(storedDetail) && <button type="button" className="button secondary compact" onClick={() => openTaskThread(storedDetail)}><ArrowUpRight size={14} />打开执行会话</button>}
           {latestFollowUpLink(storedDetail)}
           <button type="button" className="button secondary compact" onClick={() => void pocket.revealWorkItem(storedDetail.id).catch((error) => notify(errorText(error)))}><FileText size={14} />Markdown</button>
           <button type="button" className="button danger compact" disabled={bulkRunning} onClick={() => requestAction('purge', [storedDetail.id])}>
@@ -1709,7 +1674,6 @@ export function WorkHub({
         {storedDetail.description && <div className="session-message-body"><Markdown text={storedDetail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>}
         {storedDetail.acceptance && <section className="work-detail-section"><h3>验收标准</h3><Markdown text={storedDetail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></section>}
         {storedDetail.summary && <section className="work-detail-section"><h3>结论与交付</h3><Markdown text={storedDetail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></section>}
-        {deliverables.length > 0 && <WorkDeliverables artifacts={deliverables} canOpenImages={!!onOpenArtifact} onOpen={openDelivery} onFileContextMenu={fileActions.showSourceMenu} notify={notify} onSource={openDeliverySource} />}
         {storedDetail.mergedInto && <section className="work-detail-section"><h3>合并到</h3>{linkedTask(storedDetail.mergedInto)}</section>}
         {storedDetail.parentId && <section className="work-detail-section"><h3>父任务</h3>{linkedTask(storedDetail.parentId)}</section>}
         {!!storedDetail.dependencies?.length && <section className="work-detail-section"><h3>前置任务</h3>{storedDetail.dependencies.map((id) => linkedTask(id))}</section>}
@@ -1717,8 +1681,8 @@ export function WorkHub({
         <WorkDiscussion key={storedDetail.id} item={storedDetail} notify={notify} />
         <WorkTimeline item={storedDetail} statuses={statuses} onOpenThread={onOpenThread} />
       </div></div></>}
-    </aside>}
-    {menu && menuItem && <WorkActionMenu anchor={menu} item={menuItem} close={() => setMenu(undefined)} choose={chooseAction} />}
+    </WorkInspectorPanel>}
+    {menu && menuItem && <WorkActionMenu anchor={menu} item={menuItem} canOpenChat={!!taskExecution(menuItem)} close={() => setMenu(undefined)} choose={chooseAction} />}
     {detail && organize && <WorkOrganize key={detail.id + organize} mode={organize} primary={detail} items={organize === 'batch' ? children : items.filter(({ id }) => id !== detail.id)}
       number={taskNumber} onClose={() => setOrganize(undefined)} notify={notify} />}
     {purgeIds.length > 0 && <Dialog title="永久删除任务" onClose={() => { if (!bulkRunning) setPurgeIds([]) }}>

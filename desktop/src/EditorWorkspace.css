@@ -176,6 +176,8 @@
 
 .editor-tab-select:not(:only-child) { display: block; }
 .editor-tab-select svg { margin-right: 4px; vertical-align: -1px; }
+.editor-tab-select > .chat-activity-spinner { margin-inline-end: 5px; }
+.editor-tab-select > .chat-activity-spinner svg { margin: 0; }
 .editor-tab-menu { position: absolute; z-index: 20; top: 36px; left: 8px; display: grid; width: min(148px, calc(100% - 8px)); padding: 4px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; box-shadow: var(--panel-shadow); }
 .editor-tab-menu button { padding: 7px 9px; text-align: left; color: inherit; font: inherit; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
 .editor-tab-menu button:hover, .editor-tab-menu button:focus-visible { background: var(--hover); }

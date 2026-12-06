@@ -159,12 +159,8 @@
 .session-thread small { flex-shrink: 0; color: var(--session-subtle); font-size: var(--text-micro, 11px); font-variant-numeric: tabular-nums; }
 .session-thread svg { flex-shrink: 0; color: var(--session-muted); }
 .session-thread.selected svg { color: var(--session-accent); }
-.session-thread .session-active-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 100%;
-  background: var(--session-accent);
-}
+.chat-activity-spinner { display: inline-grid; flex: none; place-items: center; vertical-align: -2px; color: var(--accent); }
+.chat-activity-spinner svg, .session-thread .chat-activity-spinner svg { display: block; color: inherit; }
 .session-project-filter {
   display: inline-flex;
   align-items: center;

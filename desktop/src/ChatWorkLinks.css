@@ -1,4 +1,9 @@
 .chat-work-links { flex:none; border-bottom:1px solid var(--border); font-size:.88em; color:var(--muted) }
+.chat-task-context { display:flex; flex:none; align-items:center; gap:8px; min-width:0; padding:4px 14px; border-bottom:1px solid var(--border); color:var(--muted); font-size:var(--text-caption,12px) }
+.chat-task-context button { display:flex; align-items:center; gap:6px; min-width:0; padding:3px 4px; border-radius:var(--radius-control,6px); color:inherit; text-align:start }
+.chat-task-context button:hover { color:var(--text); background:var(--hover) }
+.chat-task-context button span { min-width:0; overflow:hidden; color:var(--text); text-overflow:ellipsis; white-space:nowrap }
+.chat-task-context :is(svg,small) { flex:none }
 .chat-work-links summary { cursor:pointer; width:fit-content }
 .chat-work-links > summary { display:flex; align-items:center; gap:7px; padding:6px 16px; list-style:none }
 .chat-work-links[open] > summary > svg:first-child { transform:rotate(90deg) }

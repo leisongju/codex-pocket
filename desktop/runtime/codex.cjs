@@ -153,7 +153,7 @@ async function confirmDaemonUnavailable(target, proxyError) {
   throw new Error(proxyError || '无法确认共享 Codex 服务的状态。');
 }
 
-function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connect = null } = {}) {
+function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUserTurn, onQueueDiscarded, onExternalTurnCompleted, connect = null } = {}) {
   const connections = new Map();
   const launches = new Map();
   const versions = new Map();
@@ -189,6 +189,22 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     publish({ runId: run.id, host: run.host, sessionId: run.sessionId, ...event }, run);
   }
 
+  function acknowledgeTurn(run, turn) {
+    if (!turn?.id || !runs.has(run.id)) return;
+    if (run.turnAcknowledged && run.turnId !== turn.id) return;
+    run.turnId = turn.id;
+    run.rootTurnId = turn.rootTurnId || run.rootTurnId || turn.id;
+    run.turnTimes = mergeTurnTimes(describeTurnTimes(turn), run.turnTimes);
+    if (run.turnAcknowledged) return;
+    run.turnAcknowledged = true;
+    emit(run, { type: 'status', status: 'running', turnId: run.turnId, turnAccepted: true, cwd: run.cwd, ...run.turnTimes });
+  }
+
+  function notifyTask(callback, event) {
+    try { callback?.(event); }
+    catch (error) { console.error('Codex task turn tracking failed:', error.message); }
+  }
+
   function finish(run, status, error = null) {
     if (!runs.delete(run.id)) return;
     for (const [id, request] of pendingRequests) {
@@ -213,6 +229,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       itemId,
       ...(phase ? { phase } : {}),
       turnId: run.turnId,
+      ...(run.turnAcknowledged ? { turnAccepted: true } : {}),
       ...run.turnTimes,
       startedAt: run.startedAt,
       completedAt: new Date().toISOString(),
@@ -374,6 +391,13 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         profile.activeRootTurnId = params.turn?.rootTurnId || profile.activeTurnId;
       }
       if (turnId) rememberDelegationTurn(host, threadId, turnId, profile.activeRootTurnId, method, params, connection);
+      if (turnId && onUserTurn) {
+        const items = method === 'turn/started' ? params.turn?.items : method === 'item/started' || method === 'item/completed' ? [params.item] : [];
+        for (const item of items || []) {
+          const id = item?.type === 'userMessage' && (item.clientId || item.clientUserMessageId);
+          if (id) notifyTask(onUserTurn, { id, host, sessionId: threadId, turnId, startedAt: describeTurnTimes(params.turn).turnStartedAt });
+        }
+      }
       if (method === 'thread/tokenUsage/updated') {
         const total = normalizeUsage(params.tokenUsage?.total);
         const previousTotal = profile.totalUsage;
@@ -410,6 +434,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     if (!run && threadId && params.turn?.id && (method === 'turn/started' || method === 'turn/completed')) {
       publish({ type: 'sessionChanged', method, sessionId: threadId, host, turnId: params.turn.id,
         params: { status: params.turn.status }, ...describeTurnTimes(params.turn) });
+      if (method === 'turn/completed') notifyTask(onExternalTurnCompleted, { host, sessionId: threadId, turnId: params.turn.id });
       return;
     }
     if (!run && threadId && (method === 'item/started' || method === 'item/completed') &&
@@ -422,11 +447,26 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     }
     if (!run || !run.starting && !run.turnId) return;
     const turnId = params.turnId || params.turn?.id;
+    if (run.trackWorkTurn && !run.turnAcknowledged && turnId) {
+      const items = params.turn?.items || [params.item];
+      if (items.some((item) => item?.type === 'userMessage' && (item.clientId || item.clientUserMessageId) === run.id)) {
+        acknowledgeTurn(run, params.turn || { id: turnId });
+      } else {
+        // A second client may start this thread between preflight and our RPC.
+        // Hold early events until the submitted message or the server receipt identifies our turn.
+        const early = run.earlyTurnEvents ??= [];
+        if (early.length < 100 || method === 'turn/completed') early.push(value);
+        if (method === 'turn/completed') notifyTask(onExternalTurnCompleted, { host, sessionId: threadId, turnId });
+        return;
+      }
+      replayEarlyTurnEvents(run);
+    }
+    if (!runs.has(run.id)) return;
     if (run.turnId && turnId && run.turnId !== turnId) return;
     switch (method) {
       case 'turn/started':
         run.turnId ||= turnId;
-        run.rootTurnId = params.turn?.rootTurnId || turnId;
+        run.rootTurnId = params.turn?.rootTurnId || run.rootTurnId || turnId;
         run.turnTimes = mergeTurnTimes(describeTurnTimes(params.turn), run.turnTimes);
         break;
       case 'item/agentMessage/delta': {
@@ -472,6 +512,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         break;
       }
       case 'turn/completed': {
+        run.turnId ||= turnId;
         run.turnTimes = mergeTurnTimes(describeTurnTimes(params.turn), run.turnTimes);
         for (const raw of params.turn?.items ?? []) {
           if (raw.type !== 'agentMessage' || !raw.text) continue;
@@ -503,6 +544,15 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
           } });
         }
         break;
+    }
+  }
+
+  function replayEarlyTurnEvents(run) {
+    const early = run.earlyTurnEvents || [];
+    run.earlyTurnEvents = undefined;
+    for (const event of early) {
+      const params = event.params;
+      if (run.turnId === (params.turnId || params.turn?.id)) notify(run.host, event, run.connection);
     }
   }
 
@@ -897,12 +947,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       publishSettings(connection, run.host, run.sessionId, patch);
     }
     run.starting = false;
-    run.turnId = turn.id;
-    run.rootTurnId = turn.rootTurnId || run.rootTurnId || turn.id;
-    if (runs.has(run.id)) {
-      run.turnTimes = mergeTurnTimes(run.turnTimes, describeTurnTimes(turn));
-      emit(run, { type: 'status', status: 'running', turnId: turn.id, cwd: run.cwd, ...run.turnTimes });
-    }
+    acknowledgeTurn(run, turn);
+    replayEarlyTurnEvents(run);
     if (runs.has(run.id) && run.cancelRequested) await interrupt(run);
     else if (newThread && !thread.name) {
       void titles.generate({ connection, host: run.host, sessionId: thread.id, cwd: run.cwd,
@@ -915,7 +961,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
   }
 
   function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, titleText, workDelegation, replaceMissingWorkThread,
-    parentTurnId, rootTurnId, environment, forkEnvironment, host: rawHost, images = [], skills = [] } = {}, handler) {
+    parentTurnId, rootTurnId, environment, forkEnvironment, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
     const input = normalizeInputs(prompt, images, skills);
@@ -929,6 +975,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     const completion = new Promise((done) => { resolve = done; });
     const run = {
       id, host, cwd: directory, sessionId: existingId, onEvent: handler, resolve, completion,
+      trackWorkTurn,
       delegation: createDelegation(workDelegation, prompt),
       startedAt: new Date().toISOString(), turnId: null, starting: false, cancelRequested: false,
       messages: new Map(), messagePhases: new Map(),
@@ -1240,7 +1287,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       nextCursor: start ? 'run-legacy:' + (items.length - start) : null };
   }
 
-  async function enqueueTurn({ id, host: rawHost, prompt, images = [], skills = [], mode = 'queue', workDelegation, expectedTurnId: requestedTurnId, ...options } = {}) {
+  async function enqueueTurn({ id, host: rawHost, prompt, images = [], skills = [], mode = 'queue', workDelegation, linkedChat, expectedTurnId: requestedTurnId, ...options } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     if (mode === 'steer' && pendingQueueInterruptions.has(queueThreadKey(host, threadId))) throw new Error('正在停止本轮并处理队首消息。');
@@ -1276,6 +1323,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         threadId, expectedTurnId, input, clientUserMessageId,
         ...contextFor(delegation),
       });
+      if (result.turnId === expectedTurnId) notifyTask(linkedChat?.onAccepted, { id: clientUserMessageId, turnId: result.turnId, cwd: thread.cwd });
       return { status: 'steered', turnId: result.turnId };
     }
     if (mode !== 'queue') throw new Error('Unknown Codex send mode.');
@@ -1293,13 +1341,18 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
     }
     let queued;
     try {
+      linkedChat?.onQueue({ id: clientUserMessageId, cwd: thread.cwd });
       queued = await connection.request('thread/queue/add', { threadId, input, clientUserMessageId });
     } catch (error) {
       queuedDelegations.delete(clientUserMessageId);
+      if (!connectionFailure(error) && !/request timed out/i.test(error?.message || '')) {
+        notifyTask(linkedChat?.onQueue, { id: clientUserMessageId, error });
+      }
       throw error;
     }
     const queuedSubmissionId = queued.queuedSubmission?.id;
     if (!queuedSubmissionId) throw new Error('Codex did not confirm that the message was queued.');
+    notifyTask(linkedChat?.onQueue, { id: clientUserMessageId, submissionId: queuedSubmissionId });
     if (currentStatus === 'active' || pendingQueueInterruptions.has(queueThreadKey(host, threadId))) {
       return { id: queuedSubmissionId, status: 'queued' };
     }
@@ -1307,6 +1360,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       const head = (await queuePage(connection, threadId, 1)).data[0];
       if (head?.id !== queuedSubmissionId) return { id: queuedSubmissionId, status: 'queued' };
       const started = await connection.request('thread/queue/start', { threadId, queuedSubmissionId });
+      if (started.turn?.id) notifyTask(linkedChat?.onAccepted, { id: clientUserMessageId, turnId: started.turn.id,
+        cwd: thread.cwd, startedAt: describeTurnTimes(started.turn).turnStartedAt });
       return { id: queuedSubmissionId, status: 'started', turnId: started.turn?.id };
     } catch {
       // The queue already owns this submission. A concurrent turn can consume it before start arrives.
@@ -1459,7 +1514,11 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
 
           try {
             const result = await connection.request('thread/queue/start', { threadId, queuedSubmissionId: submissionId });
-            if (result?.turn?.id) return { status: 'started', turnId: result.turn.id };
+            if (result?.turn?.id) {
+              if (head.clientUserMessageId) notifyTask(onUserTurn, { id: head.clientUserMessageId, host, sessionId: threadId,
+                turnId: result.turn.id, startedAt: describeTurnTimes(result.turn).turnStartedAt });
+              return { status: 'started', turnId: result.turn.id };
+            }
           } catch {
             if (!await findQueued(connection, threadId, submissionId)) return { status: 'left' };
           }
@@ -1496,6 +1555,8 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       if (metadata.status === 'notLoaded') metadata = describeThread(await resumeThread(connection, threadId), host);
       if (metadata.status !== 'active' && !expectedTurnId) {
         const result = await connection.request('thread/queue/start', params);
+        if (result.turn?.id && entry.clientUserMessageId) notifyTask(onUserTurn, { id: entry.clientUserMessageId, host, sessionId: threadId,
+          turnId: result.turn.id, startedAt: describeTurnTimes(result.turn).turnStartedAt });
         return { status: 'started', turnId: result.turn?.id };
       }
       const current = await activeTurn(connection, threadId);
@@ -1529,6 +1590,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
           return { status: 'uncertain', note: '引导结果待确认。原消息已保留，请核对聊天记录，避免重复发送。' };
         }
         await recovery.remove(entry.id).catch(() => {});
+        notifyTask(onUserTurn, { id: entry.clientUserMessageId, host, sessionId: threadId, turnId: result.turnId });
         return { status: 'steered', turnId: result.turnId };
       } catch {
         return { status: 'uncertain', note: '引导结果待确认。原消息已保留，请核对聊天记录，避免重复发送。' };
@@ -1554,6 +1616,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
       }
       const result = await threadRequest('thread/queue/delete', { id, host }, { queuedSubmissionId: submissionId }, true);
       if (!result.deleted) throw new Error('这条消息已离开队列，无法撤回。');
+      notifyTask(onQueueDiscarded, { id: submissionId, host, sessionId: threadId });
       await recovery?.remove(submissionId);
       return result;
     } finally {
@@ -1593,6 +1656,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, connec
         return { status: 'uncertain', note: '撤回结果待确认。原消息已保留，请刷新队列后核对。' };
       }
       await recovery.retain({ ...entry, editState: 'removed' });
+      notifyTask(onQueueDiscarded, { id: submissionId, host, sessionId: threadId });
       return { status: 'edited', editId: submissionId, ...draft };
     } finally {
       pendingQueueMutations.delete(key);

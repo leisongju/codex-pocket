@@ -1,6 +1,7 @@
 import { openKnowledgeEvent, resolveKnowledgeHref } from './knowledgeReference'
 import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
+import { ChatActivitySpinner, chatActivityKey, type ActivitySnapshot, type ChatActivity } from './ChatActivity'
 import type { ChatEvidence } from './collaborationLinks'
 import {
   ArrowDown, ArrowLeft, ArrowUp, CornerDownRight, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
@@ -90,6 +91,9 @@ type SessionsProps = {
   initialDirectory?: string
   openThreadId?: string | null
   openRequestId?: string | number
+  focusTaskComposer?: boolean
+  chatActivity?: ChatActivity
+  onActivityObserved?: (host: string | undefined, threads: readonly ActivitySnapshot[], startedAt: number) => void
   requestedEvidence?: ChatEvidence
   onEvidenceHandled?: (key: string) => void
   onOpenRelatedThread?: (id: string, directory: string) => void
@@ -902,7 +906,7 @@ export default function Sessions(props: SessionsProps) {
 
 function HostSessions({
   host, visible = true, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork,
+  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, focusTaskComposer, chatActivity, onActivityObserved,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
@@ -995,6 +999,9 @@ function HostSessions({
   const receivesCatalog = externalCatalog ? !!catalogTarget : visible && listOpen
   const presentation = useRef({ visible, receivesCatalog })
   presentation.current = { visible, receivesCatalog }
+  const activityObserver = useRef(onActivityObserved)
+  activityObserver.current = onActivityObserved
+  const focusedTaskRequest = useRef<string | number>(undefined)
   const storedPositions = useRef<Record<string, ScrollPosition> | null>(null)
   const readPositions = storedPositions.current ??= readStored<Record<string, ScrollPosition>>(scope, 'positions', {})
   const [atBottom, setAtBottom] = useState(() => !readPositions[selectedId])
@@ -1095,6 +1102,8 @@ function HostSessions({
   const externalActive = isActive(thread?.status)
   const currentTurnId = running?.turnId || thread?.activeTurnId
   const busy = !!running || launching || externalActive
+  const selectedActivity = selectedId ? chatActivity?.get(chatActivityKey(alias, selectedId)) : undefined
+  const showRunning = selectedActivity ?? (externalActive || !!running?.turnId)
   const queueOnly = thread?.access === 'queueOnly'
   const canControl = !historyError && thread?.canAcceptDirectInput !== false && !queueOnly
   const updatingSettings = settingsPending === selectedId
@@ -1222,6 +1231,7 @@ function HostSessions({
 
   const refreshHistory = useCallback(async (id: string, older?: string) => {
     if (olderLoading.current) return
+    const readingStarted = performance.now()
     const generation = historyGeneration.current
     const cacheVersion = cacheGeneration.current
     const read = ++readGeneration.current
@@ -1268,6 +1278,7 @@ function HostSessions({
         setHasCachedHistory(fromCache)
       }
       if (!fromCache && !older) {
+        activityObserver.current?.(alias, [result.thread], readingStarted)
         setConnectionError('')
         setHistoryError(undefined)
       }
@@ -1440,6 +1451,7 @@ function HostSessions({
     return () => { disposed = true }
   }, [alias, selectedId, refreshHistory, visible])
   const loadThreads = useCallback(async (after?: string) => {
+    const readingStarted = performance.now()
     const generation = ++threadGeneration.current
     const cacheVersion = cacheGeneration.current
     const term = query.trim()
@@ -1474,6 +1486,7 @@ function HostSessions({
     try {
       const result = await pocket.listThreads({ host: alias, query: term || undefined, cwd: projectFilter ? directory : undefined, limit: 40, cursor: after })
       authoritative = true
+      if (generation === threadGeneration.current) activityObserver.current?.(alias, result.threads, readingStarted)
       apply(result)
       if (!filtered && cacheVersion === cacheGeneration.current && generation === threadGeneration.current) {
         void disk.cacheWrite?.({ ...entry, value: result }).catch(() => {})
@@ -1862,6 +1875,14 @@ function HostSessions({
     rememberTranscriptPosition(view, true)
     if (focus) view.focus({ preventScroll: true })
   }
+
+  useLayoutEffect(() => {
+    if (!visible || !focusTaskComposer || !openRequestId || !selectedId || selectedId !== openThreadId || evidence ||
+        focusedTaskRequest.current === openRequestId || !composer.current) return
+    focusedTaskRequest.current = openRequestId
+    jumpToLatest()
+    composer.current.focus({ preventScroll: true })
+  }, [visible, focusTaskComposer, openRequestId, openThreadId, selectedId, evidence])
 
   function jumpPrompt(view: HTMLDivElement, direction: number) {
     const prompts = [...view.querySelectorAll<HTMLElement>('.session-message-user')]
@@ -2673,7 +2694,7 @@ function HostSessions({
                   }}>
                   <span className="session-inbox-avatar" aria-label={actor.name}>
                     <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
-                    {isActive(item.status) && <span className="session-active-dot" aria-label="进行中" />}
+                    {(chatActivity?.get(chatActivityKey(alias, item.id)) ?? isActive(item.status)) && <ChatActivitySpinner size={12} />}
                   </span>
                   <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
                   <time>{threadTime(item.updatedAt)}</time>
@@ -2735,6 +2756,7 @@ function HostSessions({
               <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={20} /><span>{replyActor.name}</span><ChevronRight size={12} />
             </span>}
             <h1 title={title}>{title}</h1>
+            {showRunning && <ChatActivitySpinner size={15} />}
           </div>
           <div className="session-heading-meta">
           <button type="button" title={cwd || '选择工作目录'} className="session-directory" disabled={!!selectedId}

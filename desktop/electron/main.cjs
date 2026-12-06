@@ -104,6 +104,9 @@ const publishCodex = (event) => {
 }
 const codex = createCodexRuntime({
   onEvent: publishCodex,
+  onUserTurn: event => execution?.chatWork.acceptedUser(event),
+  onQueueDiscarded: event => execution?.chatWork.discardedSubmission(event),
+  onExternalTurnCompleted: event => execution?.chatWork.completedTurn(event),
   getConfig: () => ({ queueRecoveryDirectory: path.join(app.getPath('userData'), 'queue-recovery') }),
 })
 const demo = createDemoRuntime({ onEvent: publishCodex })
@@ -702,7 +705,7 @@ function registerHandlers() {
       const profile = workspace.load().hosts.find(entry => (entry.alias || null) === (host || null))
       const state = team.load()
       const scope = state.agents.find(entry => entry.id === agentId)?.workspaceId || workContext.workspaceId
-      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(work.load(), state, scope, profile.id, threadId)
+      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(work.load(), state, scope, profile.id, threadId, workContext.executionWorkId)
       if (context) workDelegation.instructions += '\n\n' + context
     }
     return { ...input, workDelegation }
@@ -880,12 +883,17 @@ function registerHandlers() {
         if (!input.workDelegation) throw new Error('无法加载任务上下文，请重新打开任务。')
         input.workDelegation.instructions += '\n\n' + followUp.instructions
       }
-      const run = input.agentId ? execution.launchAgentChat(input) : runtimeFor(input).startRun(input, followUp?.onEvent)
+      const runtime = runtimeFor(input)
+      const linkedChat = runtime === codex ? execution.chatWork.prepare(input, options?.workContext) : undefined
+      const run = input.agentId ? execution.launchAgentChat(input, linkedChat)
+        : runtime.startRun({ ...input, trackWorkTurn: !!linkedChat }, linkedChat?.onRun || followUp?.onEvent)
       return { id: run.id }
     },
     'codex:enqueue-turn': (options, record) => {
       const input = withChatDelegation(options, record)
-      return runtimeFor(input).enqueueTurn(input)
+      const runtime = runtimeFor(input)
+      const linkedChat = runtime === codex ? execution.chatWork.prepare(input, options?.workContext) : undefined
+      return runtime.enqueueTurn({ ...input, linkedChat })
     },
     'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
     'codex:active-runs': () => [...codex.activeRuns(), ...demo.activeRuns()],

@@ -7,6 +7,15 @@ const defaultWidth = 280
 const minimumWidth = 160
 const maximumWidth = 720
 
+export function restoreWorkColumnWidths(prefix: string) {
+  try {
+    for (let index = localStorage.length - 1; index >= 0; index--) {
+      const key = localStorage.key(index)
+      if (key?.startsWith(prefix)) localStorage.removeItem(key)
+    }
+  } catch { /* The current board can still reset in memory. */ }
+}
+
 function clampWidth(value: number) {
   return Math.min(maximumWidth, Math.max(minimumWidth, Math.round(value)))
 }

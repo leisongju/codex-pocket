@@ -169,7 +169,7 @@ export interface ActiveCodexRun extends CodexTurnTiming {
 }
 
 interface HostArgs { host?: string | null }
-export interface ChatWorkContext { workspaceId: string; continueWorkId?: string; previousThreadId?: string }
+export interface ChatWorkContext { workspaceId: string; continueWorkId?: string; previousThreadId?: string; executionWorkId?: string }
 interface ThreadArgs extends HostArgs { id: string }
 interface FileArgs extends HostArgs { path: string; cwd: string }
 
@@ -341,10 +341,11 @@ export type WorkStageCatalog = { stages: ProjectCustomStage[]; revision: string 
 export type ProjectStageRule = { assignee?: WorkAssignee; instructions?: string; next?: WorkStage; returnTo?: WorkStage; autoDispatch?: boolean }
 export interface WorkAttempt {
   continuity?: string
+  source?: 'chat-follow-up'
   squadPhase?: 'planning' | 'synthesis'
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string
-  prompt?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
+  prompt?: string; instructions?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
   report?: { outcome: 'completed' | 'blocked'; checks: { criterion: string; evidence: string; passed: boolean }[]; deliverables: WorkDeliverable[] }
 }
 export interface WorkEvent { id: string; at: number; kind: string; text?: string; fromStatus?: WorkStatus; toStatus?: WorkStatus; fromProjectId?: string; toProjectId?: string }
@@ -561,7 +562,7 @@ export interface PocketAPI {
   listSshBoard(args: { workspaceId: string }): Promise<SshBoardDispatch[]>
   sendSshBoard(args: { workspaceId: string; ids: string[] }): Promise<SshBoardDispatch[]>
   cancelSshBoard(args: { workspaceId: string; key: string }): Promise<SshBoardDispatch[]>
-  previewWork(args: { id: string; agentId?: string; squadId?: string }): Promise<{ prompt: string; instructions?: string }>
+  previewWork(args: { id: string; agentId?: string; squadId?: string; dispatchToRunning?: boolean; hostId?: string }): Promise<{ prompt: string; instructions?: string; sessionId?: string }>
   consultWork(args: { id: string; agentId?: string; squadId?: string; note: string }): Promise<WorkItem>
   steerWork(args: { id: string; entryId: string; body?: string }): Promise<WorkItem>
   relayWork(args: { id: string; agentId: string; note?: string }): Promise<WorkItem>

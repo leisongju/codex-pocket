@@ -436,8 +436,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     let dispatchRequestedAt
     if (status === 'queued') {
       if (requestDispatch || dispatchStage) {
-        lastDispatchTime = Math.max(now, lastDispatchTime + 1, (before?.dispatchRequestedAt || 0) + 1)
-        dispatchRequestedAt = lastDispatchTime
+        dispatchRequestedAt = Math.max(now, lastDispatchTime + 1, (before?.dispatchRequestedAt || 0) + 1)
+        if (!validateOnly) lastDispatchTime = dispatchRequestedAt
       } else if (!manualTransition && validDispatchTime(input.dispatchRequestedAt)) {
         dispatchRequestedAt = input.dispatchRequestedAt
       }
@@ -487,10 +487,14 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       if (previous.remoteBoard) throw new Error('请先从 SSH 看板队列撤回该任务。')
       if (validDispatchTime(previous.dispatchRequestedAt) || previous.status === 'running' && (previous.runId || previous.workflowRunId)) return previous
       // Resolve the destination's handoff and custom stage now. Only a native run can mark it running.
-      return save({ id: previous.id, status: 'running', customStageId: draft.customStageId,
-        hostId: previous.hostId || draft.hostId }, false, 'running')
+      return runningDispatch(previous, draft)
     }
     return save({ ...draft, status: 'queued' }, false, true)
+  }
+
+  function runningDispatch(previous, draft, preview = false) {
+    return save({ id: previous.id, status: 'running', customStageId: draft.customStageId,
+      hostId: previous.hostId || draft.hostId }, false, 'running', preview)
   }
 
   function createPlannedItems(drafts, { dispatch = false } = {}) {
@@ -933,6 +937,11 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     manage,
     save,
     enqueue,
+    previewRunning(id, hostId) {
+      const item = getActiveItem(id)
+      if (!item) throw new Error('任务已移除。')
+      return item.dispatchRequestedAt || item.status === 'running' ? item : runningDispatch(item, { hostId }, true)
+    },
     createPlannedItems,
     enqueueAutomation,
     retryAttempt,

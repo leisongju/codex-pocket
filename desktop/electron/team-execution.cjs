@@ -7,6 +7,7 @@ const { runSshScript } = require('../runtime/codex-transport.cjs')
 const { connectionFailure } = require('../runtime/codex-extras.cjs')
 const { squadTurnFor, memberPlan } = require('./squad-work.cjs')
 const { createWorkBriefing, publicDiscussion } = require('./work-briefing.cjs')
+const { createWorkChatExecution } = require('./work-chat-execution.cjs')
 const { createChatDelegation, projectAt } = require('./chat-delegation.cjs')
 const { nextHandoff, recordConsultation, recordSteering } = require('./work-collaboration.cjs')
 const { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult, workPlanRules, rosterText } = require('./work-planning.cjs')
@@ -38,6 +39,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   const plansRunning = new Map()
   const plannerTurns = new Map()
   let refreshing = false
+  const chatWork = createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlock, remoteOwnsHost, remoteOwnsCard,
+    locallyRunning: id => workRunning.has(id), updateAttempt, finishWork, onAvailable })
 
   function lookupAgent(agentId, squadId) {
     const data = team.load()
@@ -492,7 +495,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning, agent, squadId, squadPhase, workDelegation, workScope, acceptanceAtStart,
-    workId, projectId, directoryKey, chat, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread }) {
+    workId, projectId, directoryKey, chat, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
@@ -502,11 +505,13 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     }
     const priorEnvironment = agent && sessionId && team.load().runs.find((entry) => entry.agentId === agent.id && entry.hostId === host.id &&
       entry.sessionId === sessionId)?.environmentRevision
-    const forkEnvironment = !!(agent && sessionId && priorEnvironment !== agent.environmentRevision)
+    const forkEnvironment = !!(!linkedChat && agent && sessionId && priorEnvironment !== agent.environmentRevision)
     const run = codex.startRun({
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, outputSchema, planning,
       workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, environment: agent?.environment, forkEnvironment,
+      trackWorkTurn: !!linkedChat,
     }, (event) => {
+      linkedChat?.onRun(event)
       if (!event.sessionId || (event.type !== 'thread' && (event.type !== 'status' || event.status !== 'running' || !event.turnId))) return
       if (workId) {
         const item = work.get(workId)
@@ -599,16 +604,17 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     })
   }
 
-  function launchAgentChat({ agentId, prompt, sessionId, cwd, model, effort, tier, images, skills, workDelegation } = {}) {
+  function launchAgentChat({ agentId, prompt, sessionId, cwd, model, effort, tier, images, skills, workDelegation } = {}, linkedChat) {
     const selected = lookupAgent(agentId)
     const { agent } = selected
     const host = hostById(agent.hostId)
     const project = team.load().projects.find(({ id }) => id === agent.projectId)
     const instructions = contextPrompt(agent.workspaceId, selected, [agent.name, agent.role].filter(Boolean).join(' · '))
+    linkedChat?.setInstructions(instructions)
     return execute({ host, agent, prompt, sessionId, chat: true, directory: cwd || agent.directory || project?.directory || host.cwd,
       projectId: project?.id, images, skills,
       model: model ?? (!sessionId ? agent.model : undefined), effort: effort ?? (!sessionId ? agent.effort : undefined),
-      tier: tier ?? (!sessionId ? agent.tier : undefined), instructions, workDelegation })
+      tier: tier ?? (!sessionId ? agent.tier : undefined), instructions, workDelegation, linkedChat })
   }
 
   async function planWork(options = {}) {
@@ -729,6 +735,9 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     if (!attempt?.prompt || !attempt.hostId || !attempt.directory) throw new Error('该历史执行缺少原始参数，不能精确重试。')
     if (attempt.squadPhase === 'planning' && item.squadCoordination?.squadId === attempt.squadId) throw new Error('这轮分工已建立子卡，请在对应子卡上重试或返工。')
     if (attempt.squadId && (item.assignee?.id !== attempt.squadId || lookupAgent(undefined, attempt.squadId).agent.id !== attempt.agentId)) throw new Error('小队负责人已更换，请使用当前配置重新派发。')
+    if (item.remoteBoard || remoteOwnsCard(id) || remoteOwnsHost(attempt.hostId)) throw new Error('任务由 SSH 常驻队列执行。')
+    const prerequisite = prerequisiteBlock(item)
+    if (prerequisite) throw new Error('等待前置任务完成 · ' + prerequisite)
     return work.retryAttempt(id, attemptId)
   }
 
@@ -937,16 +946,16 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     throw new Error('运行和排队期间不能清理独立工作目录。')
   }
 
-  function previewWork({ id, agentId, squadId } = {}) {
-    const item = work.get(id)
+  function previewWork({ id, agentId, squadId, dispatchToRunning = false, hostId } = {}) {
+    const item = dispatchToRunning ? work.previewRunning(id, hostId) : work.get(id)
     if (!item) throw new Error('任务已移除。')
     const project = team.load().projects.find((entry) => entry.id === item.projectId)
     if (!agentId && !squadId) {
-      const { selected, continuity, retry, host } = targetFor(item)
-      if (retry) return { prompt: retry.prompt, instructions: retry.instructions }
+      const { selected, continuity, retry, host, sessionId } = targetFor(item)
+      if (retry) return { prompt: retry.prompt, instructions: retry.instructions, sessionId }
       const result = briefingFor(item, selected, project, undefined, continuity)
       const coordination = selected?.squad && squadTurnFor(item, selected, squadMembers(item, selected.squad, host.id))
-      return { ...result, instructions: [result.instructions, coordination?.directive].filter(Boolean).join('\n\n') }
+      return { ...result, sessionId, instructions: [result.instructions, coordination?.directive].filter(Boolean).join('\n\n') }
     }
     const selected = lookupAgent(agentId, squadId)
     if (selected.agent.workspaceId !== item.workspaceId) throw new Error('接收人不属于当前工作区。')
@@ -1052,6 +1061,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     workRunning.set(id, execution)
     function release() {
       if (workRunning.get(id) === execution) workRunning.delete(id)
+      if (work.get(id)?.pendingChatTurns?.length) void chatWork.refresh()
       onAvailable()
     }
     function start(cwd) {
@@ -1067,7 +1077,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         sessionId, replaceMissingWorkThread: !!sessionId && !retry && !!item.attempts?.length,
         dispatchRequestedAt: item.dispatchRequestedAt, retryAttemptId: item.retryAttemptId, retryNewSession: item.retryNewSession,
         parentTurnId: sourceTurnId, rootTurnId: sourceTurnId && (item.planRequest.sourceRootTurnId || sourceTurnId),
-        model: profile?.model, effort: profile?.effort, tier: profile?.tier,
+        model: profile?.model, effort: profile?.effort, tier: profile?.tier, skills: retry?.skills,
         instructions: retry ? retry.instructions : [workInstructions, coordination?.directive].filter(Boolean).join('\n\n'),
         planning: !!coordination, squadPhase: coordination?.phase,
         acceptanceAtStart,
@@ -1144,10 +1154,9 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   async function refreshTracking() {
     if (refreshing || !codex.inspectExecution) return
     const candidates = work.load().items.filter((item) => item.tracking && !item.remoteBoard && item.status === 'running' && item.sessionId)
-    if (!candidates.length) return
     refreshing = true
     try {
-      await Promise.allSettled(candidates.map(async (item) => {
+      await Promise.allSettled([chatWork.refresh(), ...candidates.map(async (item) => {
         const attempt = item.attempts?.find((entry) => entry.id === item.runId)
         const host = hostById(item.sessionHostId || item.hostId || 'local')
         let result = await codex.inspectExecution({ id: item.sessionId, host: host.alias || undefined, turnId: attempt?.turnId, executionId: item.runId })
@@ -1166,7 +1175,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         } else if (result.status === 'offline' && current.tracking !== 'reconnecting') {
           work.save({ id: item.id, tracking: 'reconnecting' }, true)
         }
-      }))
+      })])
     } finally { refreshing = false }
   }
 
@@ -1242,7 +1251,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   return { launchAgent, launchAgentChat, planWork, delegationRoster, delegateFromChat, boardAction,
-    launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt, previewWork, consultWork, steerWork, handoffDirect, manageWorktree, planRemoteBoard, applyRemoteBoard }
+    launchWork, launchAutomation, dispatchBlock, stopWork, refreshTracking, retryAttempt, previewWork, consultWork, steerWork, handoffDirect, manageWorktree, planRemoteBoard, applyRemoteBoard, chatWork }
 }
 
 module.exports = { createTeamExecution }

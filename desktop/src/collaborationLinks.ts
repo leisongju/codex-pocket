@@ -62,8 +62,10 @@ export function linkedWork(work: WorkData, team: TeamData, workspaceId: string, 
   }).sort((a,b) => rank(a.item) - rank(b.item) || b.item.updatedAt - a.item.updatedAt || a.item.number - b.item.number)
 }
 
-export function followUpContext(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string) {
-  const linked = linkedWork(work, team, workspaceId, hostId, threadId)
+export function followUpContext(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string, executionWorkId?: string) {
+  const related = linkedWork(work, team, workspaceId, hostId, threadId)
+  const linked = executionWorkId ? related.filter(({ item, roles }) => item.id === executionWorkId && !item.archivedAt &&
+    item.sessionId === threadId && roles.includes('执行')) : related
   if (!linked.length) return ''
   const clip = (value: string, max: number) => value.length > max ? value.slice(0,max - 1) + '…' : value
   const sections: string[] = []

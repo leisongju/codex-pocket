@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { DragEvent, KeyboardEvent, PointerEvent, ReactNode } from 'react'
 import { PanelBottomOpen, PanelRightOpen, Plus, Pin, X } from 'lucide-react'
 import { useDividerDrag } from './DividerDrag'
+import { ChatActivitySpinner } from './ChatActivity'
 import './EditorWorkspace.css'
 
 export interface EditorTab { id: string; title: string; pinned?: boolean }
@@ -303,6 +304,7 @@ interface EditorWorkspaceProps<T extends EditorTab> {
   workspace: ReturnType<typeof useEditorWorkspace<T>>
   renderTab: (tab: T, context: EditorTabContext) => ReactNode
   describeTab?: (tab: T) => string
+  isTabRunning?: (tab: T) => boolean
   createTab?: (groupId: string) => T | undefined
   resolveDroppedTab?: (serialized: string) => T | undefined
 }
@@ -329,7 +331,7 @@ function insertionIndex(event: DragEvent, count: number) {
   return Number(tab.dataset.editorTabIndex) + Number(event.clientX >= left + width / 2)
 }
 
-export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab }: EditorWorkspaceProps<T>) {
+export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab, isTabRunning }: EditorWorkspaceProps<T>) {
   const surface = useRef<HTMLDivElement>(null)
   const dragDivider = useDividerDrag()
   const bounds = useRef<Rectangle>({ left: 0, top: 0, width: 0, height: 0 })
@@ -571,7 +573,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                           (index + (event.key === 'ArrowRight' ? 1 : count - 1)) % count
                         workspace.activateTab(group.id, group.tabs[next].id)
                         event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus({ preventScroll: true })
-                      } }}>{tab.pinned && <Pin size={11} />}{tab.title}</button>
+                      } }}>{isTabRunning?.(tab) && <ChatActivitySpinner />}{tab.pinned && <Pin size={11} />}{tab.title}</button>
                     {!tab.pinned && <button type="button" className="editor-tab-close" tabIndex={tab.id === group.activeTabId ? 0 : -1} aria-label={'关闭 ' + tab.title}
                       onClick={() => workspace.closeTab(tab.id, group.id)}><X size={13} /></button>}
                   </div>

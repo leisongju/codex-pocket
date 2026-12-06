@@ -149,6 +149,10 @@ test('Python rules from the desktop and CLI share the SSH scheduler and history 
   await desktop.syncScripts({ workspaceId: 'personal', hosts: [host] });
   assert.throws(() => desktop.runNow('existing-process'), /已有后台进程/);
   assert.equal(desktop.load().runs.find(({ id }) => id === 'existing-process:latest').resultSummary, 'training step 12');
+  await fs.writeFile(statusFile, JSON.stringify({ runs: [{ id: 'latest', startedAt: 150, finishedAt: 200, status: 'succeeded',
+    resultSummary: 'training completed' }] }));
+  const refreshed = await desktop.syncScripts({ workspaceId: 'personal', hosts: [host], refresh: true });
+  assert.equal(refreshed.runs.find(({ id }) => id === 'existing-process:latest').status, 'succeeded');
   await desktop.remove('existing-process');
   await fs.access(statusFile);
 

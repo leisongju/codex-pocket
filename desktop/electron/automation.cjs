@@ -562,22 +562,24 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     finally { remoteBusy.delete(rule.id); armRemote(); }
   }
 
-  async function refreshRemote(hostIds) {
+  async function refreshRemote(hostIds, scriptsOnly = false) {
     if (closed || !remoteScheduler) return;
     const rules = state.automations.filter((rule) => rule.runner === 'ssh' && !remoteBusy.has(rule.id) &&
-      (!hostIds || hostIds.has(rule.remoteHostId)));
-    await Promise.all(rules.map((rule) => withRemote(rule, async () => {
+      (!hostIds || hostIds.has(rule.remoteHostId)) && (!scriptsOnly || rule.action.type === 'script'));
+    const failures = await Promise.all(rules.map((rule) => withRemote(rule, async () => {
       try {
         const snapshot = await remoteScheduler.status(rule);
         if (!closed && remoteSnapshot(rule, snapshot)) publish();
       } catch (error) {
         if (!closed && error.message !== rule.remoteError) { rule.remoteError = error.message; publish(); }
+        return { hostId: rule.remoteHostId, error: error.message };
       }
     })));
     armRemote();
+    return failures.filter(Boolean);
   }
 
-  async function syncScripts({ workspaceId, hosts }) {
+  async function syncScripts({ workspaceId, hosts, refresh = false }) {
     if (closed || !remoteScheduler?.listScripts) return load();
     let changed = false;
     const failures = await Promise.all(hosts.filter(host => !discovering.has(host.id)).map(async host => {
@@ -599,8 +601,8 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       } finally { discovering.delete(host.id); }
     }));
     if (changed && !closed) publish();
-    if (changed) await refreshRemote(new Set(hosts.map(host => host.id)));
-    return { ...load(), scriptSyncErrors: failures.filter(Boolean) };
+    const statusFailures = changed || refresh ? await refreshRemote(new Set(hosts.map(host => host.id)), true) : [];
+    return { ...load(), scriptSyncErrors: [...failures.filter(Boolean), ...(statusFailures || [])] };
   }
 
   function armTimer() {

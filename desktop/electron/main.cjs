@@ -807,7 +807,7 @@ function registerHandlers() {
       if (!team.load().workspaces.some(scope => scope.id === workspaceId)) throw new Error('工作区已移除。')
       const hosts = workspace.load().hosts.filter(host => host.alias && (!hostId || host.id === hostId))
       if (hostId && !hosts.length) throw new Error('找不到这个 SSH 环境。')
-      return webhook.snapshot(await automations.syncScripts({ workspaceId, hosts }))
+      return webhook.snapshot(await automations.syncScripts({ workspaceId, hosts, refresh: !!hostId }))
     },
     'automation:install-script-cli': ({ hostId } = {}) => remoteScheduler.installScriptCLI(hostId),
     'automation:save': async (draft) => webhook.snapshot(await automations.save(draft)),

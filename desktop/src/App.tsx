@@ -14,7 +14,7 @@ import Sessions from './Sessions'
 import { ChatWorkLinks } from './ChatWorkLinks'
 import { chatActivityKey, useChatActivity } from './ChatActivity'
 import { workReportIndex } from './workReportPresentation'
-import { executionChat, originatingChat, type ChatEvidence, type EvidenceFocus } from './collaborationLinks'
+import { currentExecutionChat, originatingChat, taskChatChoices, type ChatEvidence, type EvidenceFocus } from './collaborationLinks'
 import { ResourceProposalDialog } from './ResourceProposal'
 import { Dialog, errorText } from './components'
 import { Appearance } from './Appearance'
@@ -814,6 +814,10 @@ export default function App() {
       continueWork={historyUnavailable && directory ? item => continueTaskChat(item, profileId, directory, id) : undefined} />
   }
 
+  function taskChatsFor(profileId: string, threadId: string) {
+    return work && team ? taskChatChoices(work, team, workspaceId, profileId, threadId) : []
+  }
+
   function continueTaskChat(item: WorkItem, profileId: string, directory: string, previousThreadId: string) {
     if (!workspace?.hosts.some(profile => profile.id === profileId)) {
       notify('此任务的执行环境已移除。')
@@ -842,8 +846,9 @@ export default function App() {
   }
 
   function openTaskChat(item: WorkItem) {
-    const target = executionChat(item, projects.find(project => project.id === item.projectId)?.hostId)
-    if (target) openThread(target.id, target.hostId, target.directory, undefined, item.id)
+    const target = currentExecutionChat(item, projects.find(project => project.id === item.projectId)?.hostId)
+    if (target) openThread(target.id, target.hostId, target.directory, undefined,
+      item.tracking === 'unverified' || item.remoteBoard ? undefined : item.id)
   }
 
   function openTaskFromChat(id: string) {
@@ -856,7 +861,7 @@ export default function App() {
   function openQuickChatInEditor() {
     if (!quickSelection) return
     const item = work?.items.find(card => card.id === workLocation.detailId)
-    const target = item && executionChat(item, projects.find(project => project.id === item.projectId)?.hostId)
+    const target = item && currentExecutionChat(item, projects.find(project => project.id === item.projectId)?.hostId)
     if (item && target?.id === quickSelection.id && target.hostId === quickSelection.hostId) openTaskChat(item)
     else openThread(quickSelection.id, quickSelection.hostId, quickSelection.directory || '')
   }
@@ -903,7 +908,7 @@ export default function App() {
     })
     const externalDraft = { id: crypto.randomUUID(), text, image }
     if (tab && group) {
-      editor.updateTab(tab.id, { externalDraft, ...(target?.executionWorkId ? { executionWorkId: target.executionWorkId } : {}) }, group.id)
+      editor.updateTab(tab.id, { externalDraft, executionWorkId: target?.executionWorkId }, group.id)
       editor.activateTab(group.id, tab.id)
     } else {
       const profile = workspace?.hosts.find((entry) => entry.id === (target?.hostId || host.id))
@@ -926,7 +931,7 @@ export default function App() {
 
   function draftTaskPrompt(item: WorkItem, text: string) {
     const project = projects.find((entry) => entry.id === item.projectId)
-    const execution = executionChat(item, project?.hostId)
+    const execution = currentExecutionChat(item, project?.hostId)
     const target = execution ? { ...execution, executionWorkId: item.id } : originatingChat(item, project?.hostId) || {
       hostId: item.hostId || project?.hostId || host.id, directory: item.directory || project?.directory,
     }
@@ -973,7 +978,7 @@ export default function App() {
     const existing = group?.tabs.find((tab) => tab.kind === 'chat' && tab.threadId === selection.id && (tab.hostId || host.id) === selectionHostId)
     if (group && existing) {
       if (executionWorkId) editor.updateTab(existing.id, { executionWorkId, request: crypto.randomUUID(), evidence: undefined }, group.id)
-      else if (evidence) editor.updateTab(existing.id, { evidence }, group.id)
+      else editor.updateTab(existing.id, { evidence, executionWorkId: undefined, request: crypto.randomUUID() }, group.id)
       editor.activateTab(group.id, existing.id)
       return
     }
@@ -1135,7 +1140,7 @@ export default function App() {
             {(() => {
               const task = work?.items.find((item) => item.id === workLocation.detailId)
               const projectHost = projects.find(p => p.id === task?.projectId)?.hostId
-              const taskExecution = task && executionChat(task, projectHost)
+              const taskExecution = task && currentExecutionChat(task, projectHost)
               const selectedTaskChat = taskExecution || (task && originatingChat(task, projectHost))
               const target = quickSelection || selectedTaskChat || (!task && activeChat?.threadId ? { id: activeChat.threadId, hostId: activeChat.hostId || host.id, directory: activeChat.directory } : undefined)
               const profileId = target?.hostId || task?.hostId || projectHost || host.id
@@ -1143,7 +1148,8 @@ export default function App() {
               if (!targetHost) return <p>此会话的执行环境已移除。</p>
               const executionWorkId = taskExecution && target?.id === taskExecution.id && profileId === taskExecution.hostId ? task?.id : undefined
               return <Sessions key={quickScope} host={targetHost} paneId={'quick:' + (windowContext.key || 'primary') + ':' + (task?.id || 'general')}
-                linkedWork={(id, unavailable, directory) => linkedChatWork(id, targetHost.id, unavailable, directory, executionWorkId)} onOpenRelatedThread={(id,cwd) => openThread(id,targetHost.id,cwd)}
+                linkedWork={(id, unavailable, directory, taskId) => linkedChatWork(id, targetHost.id, unavailable, directory, taskId)} onOpenRelatedThread={(id,cwd) => openThread(id,targetHost.id,cwd)}
+                taskChatChoices={id => taskChatsFor(targetHost.id, id)}
                 compact sidebarHidden catalogTarget={null} catalogAgents={catalogAgents}
                 openThreadId={target?.id} initialDirectory={target?.directory || task?.directory || targetHost.cwd}
                 workContext={{ workspaceId, executionWorkId }} nativeRequests={nativeRequests} chatActivity={chatActivity} onActivityObserved={observeChatActivity}
@@ -1232,7 +1238,8 @@ export default function App() {
                   chatActivity={chatActivity} onActivityObserved={observeChatActivity} reportTurnsBySession={reportTurnsBySession}
                   requestedEvidence={active && view === 'sessions' ? tab.evidence : undefined}
                   onEvidenceHandled={key => { if (tab.evidence?.key === key) editor.updateTab(tab.id, { evidence: undefined }, groupId) }}
-                  linkedWork={(id, unavailable, directory) => linkedChatWork(id, paneHost.id, unavailable, directory, tab.executionWorkId)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}
+                  linkedWork={(id, unavailable, directory, taskId) => linkedChatWork(id, paneHost.id, unavailable, directory, taskId)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}
+                  taskChatChoices={id => taskChatsFor(paneHost.id, id)}
                   references={referenceItems}
                   wakes={(id) => <SessionWakes state={automationState} hostId={paneHost.id} sessionId={id} workspaceId={workspaceId}
                     onEdit={setWakeEdit} onRuns={(run) => { setWakeWorkId(undefined); setAutomationRun(run); setView('automations') }} />}
@@ -1263,6 +1270,7 @@ export default function App() {
                     const directory = selection?.directory || tab.directory
                     if (selection?.id !== tab.threadId || title !== tab.title || directory !== tab.directory) {
                       editor.updateTab(tab.id, { hostId: paneHost.id, threadId: selection?.id, title, directory,
+                        ...(selection?.id !== tab.threadId ? { executionWorkId: undefined } : {}),
                         ...(selection?.id && tab.continueWorkId ? { continueWorkId: undefined, previousThreadId: undefined } : {}) }, groupId)
                     }
                   }}

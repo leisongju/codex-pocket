@@ -2,7 +2,7 @@ import { openKnowledgeEvent, resolveKnowledgeHref } from './knowledgeReference'
 import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import { ChatActivitySpinner, chatActivityKey, type ActivitySnapshot, type ChatActivity } from './ChatActivity'
-import type { ChatEvidence } from './collaborationLinks'
+import type { ChatEvidence, TaskChatChoice } from './collaborationLinks'
 import {
   ArrowDown, ArrowLeft, ArrowUp, CornerDownRight, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, ListOrdered, LoaderCircle, Maximize2,
@@ -99,7 +99,8 @@ type SessionsProps = {
   requestedEvidence?: ChatEvidence
   onEvidenceHandled?: (key: string) => void
   onOpenRelatedThread?: (id: string, directory: string) => void
-  linkedWork?: (id: string, historyUnavailable: boolean, directory: string) => ReactNode
+  linkedWork?: (id: string, historyUnavailable: boolean, directory: string, executionWorkId?: string) => ReactNode
+  taskChatChoices?: (id: string) => TaskChatChoice[]
   nativeRequests?: Event[]
   paneId?: string
   compact?: boolean
@@ -908,7 +909,7 @@ export default function Sessions(props: SessionsProps) {
 
 function HostSessions({
   host, visible = true, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
-  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, focusTaskComposer, chatActivity, onActivityObserved, reportTurnsBySession,
+  requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, taskChatChoices, focusTaskComposer, chatActivity, onActivityObserved, reportTurnsBySession,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
   const alias = host.alias || undefined
@@ -1107,19 +1108,28 @@ function HostSessions({
   const selectedActivity = selectedId ? chatActivity?.get(chatActivityKey(alias, selectedId)) : undefined
   const showRunning = selectedActivity ?? (externalActive || !!running?.turnId)
   const queueOnly = thread?.access === 'queueOnly'
+  const defaultWorkId = selectedId && selectedId === openThreadId ? workContext?.executionWorkId : undefined
+  const workTargetKey = JSON.stringify([selectedId, openRequestId, defaultWorkId])
+  const [workTarget, setWorkTarget] = useState<{ key: string; id?: string }>()
+  const workTargetId = workTarget?.key === workTargetKey ? workTarget.id : defaultWorkId
+  const taskTargets = useMemo(() => selectedId ? taskChatChoices?.(selectedId) || [] : [], [selectedId, taskChatChoices])
+  const targetTask = taskTargets.find(task => task.id === workTargetId)
+  const workTargetError = workTargetId && (!targetTask ? '原任务已换绑会话。' : queueOnly ? '此连接暂不能跟踪任务执行。' : undefined)
   const canControl = !historyError && thread?.canAcceptDirectInput !== false && !queueOnly
   const updatingSettings = settingsPending === selectedId
   const compactBusy = compacting === selectedId
   const canTune = canControl && !busy && !updatingSettings && !compactBusy
   const canCompact = !!selectedId && canTune
   const canSubmit = !connectionError && !historyError && !importingImages[draftKey] && thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
-    (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length)
+    (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length) && !workTargetError
   const hasDraft = !!draft.trim() || !!images.length || !!skills.length || !!chosenReferences.length
   const offersQueue = !!selectedId && (busy || queueOnly)
-  const { mode: sendMode, toggle: toggleSendMode } = useFollowUpMode(queueOnly)
-  const canSteer = offersQueue && busy && canControl && canSubmit && hasDraft
+  const separateTurn = busy && (workTargetId ? !targetTask?.running || !currentTurnId || currentTurnId !== targetTask.turnId :
+    taskTargets.some(task => task.running && (!task.turnId || !currentTurnId || currentTurnId === task.turnId)))
+  const { mode: sendMode, toggle: toggleSendMode } = useFollowUpMode(queueOnly || separateTurn)
+  const canSteer = offersQueue && busy && !separateTurn && canControl && canSubmit && hasDraft
   const modeLabel = sendMode === 'steer' ? '立即发送' : '排队'
-  const modeHint = queueOnly ? '该会话目前仅支持排队发送文字' : sendMode === 'steer'
+  const modeHint = queueOnly ? '该会话目前仅支持排队发送文字' : separateTurn ? '这条消息会在新的轮次处理' : sendMode === 'steer'
     ? '执行时直接引导当前轮次，点击切换为排队'
     : '执行时等到下一轮发送，点击切换为立即发送'
   const uncertainCount = queue.filter(item => item.uncertain && !item.editable).length
@@ -2081,6 +2091,7 @@ function HostSessions({
     setLaunching(true)
     setChatError('')
     const idOnStart = selection.current
+    const sendWorkContext = workContext && { ...workContext, hostId: host.id, executionWorkId: workTargetId }
     const promptItem: Message = { id: 'draft-' + crypto.randomUUID(), role: 'user', text: prompt,
       images: images.map(source => ({ source, kind: source.startsWith('data:') ? 'url' : 'local' })) }
     const clearSubmitted = () => {
@@ -2104,14 +2115,15 @@ function HostSessions({
       if ((busy || queueOnly || waiting) && idOnStart) {
         await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
           expectedTurnId: mode === 'steer' ? currentTurnId || undefined : undefined,
-          cwd, agentId: agent?.id, workContext })
+          cwd, agentId: agent?.id, workContext: sendWorkContext })
         clearSubmitted()
         void refreshQueue(idOnStart)
         void refreshHistory(idOnStart)
         return
       }
       const nextSettings = idOnStart ? {} : { model: model || undefined, effort: effort || undefined, tier: tier || undefined }
-      const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images, skills, agentId: agent?.id, workContext })
+      const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images, skills, agentId: agent?.id,
+        workContext: sendWorkContext })
       submitted.current.set(result.id, { id: result.id, text: draftText, attachments: attached, skills,
         references: chosenReferences.map(({ id }) => id) })
       const known = runBook.current[result.id]
@@ -2804,7 +2816,7 @@ function HostSessions({
           </div>
         </div>}
       </header>
-      {selectedId && linkedWork?.(selectedId, historyError?.missing === true, cwd)}
+      {selectedId && linkedWork?.(selectedId, historyError?.missing === true, cwd, workTargetId)}
       {evidenceText && <div className="session-evidence-feedback" role="status">{evidenceText}
         {evidenceFeedback?.threadId === selectedId && <button type="button" className="session-icon-button"
           aria-label="关闭定位提示" onClick={() => setEvidenceFeedback(undefined)}><X size={13} /></button>}
@@ -3027,7 +3039,23 @@ function HostSessions({
           {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          <textarea aria-label="消息" ref={composer} rows={3} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
+          {(!!taskTargets.length || workTargetId) && <div className="session-work-target">
+            <label title={targetTask?.title || '选择这条消息是否继续看板任务'}>
+              <ClipboardPlus size={14} aria-hidden="true" />
+              <select aria-label="消息关联任务" value={workTargetId || ''} onChange={event => {
+                setWorkTarget({ key: workTargetKey, id: event.target.value || undefined })
+                setChatError('')
+              }}>
+                <option value="">普通聊天</option>
+                {workTargetId && !targetTask && <option value={workTargetId} disabled>任务会话已变化</option>}
+                {taskTargets.map(task => <option key={task.id} value={task.id} disabled={queueOnly}>
+                  继续 {task.label}{taskTargets.length > 1 ? ' · ' + task.title : ''}
+                </option>)}
+              </select>
+            </label>
+            {workTargetError && <small role="status">{workTargetError}可切换为普通聊天。</small>}
+          </div>}
+          <textarea aria-label="消息" ref={composer} rows={3} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : targetTask ? '给 ' + targetTask.label + ' 补充执行要求…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
             onPaste={event => {
               if (!canControl) return
@@ -3106,7 +3134,7 @@ function HostSessions({
                 {compactBusy ? <LoaderCircle size={15} className="session-spin" /> : <Minimize2 size={15} />}<span>压缩</span>
               </button>
               <button type="button" className="session-send-mode" aria-label={'发送模式：' + modeLabel}
-                title={modeHint} data-mode={sendMode} disabled={!canControl} onClick={() => {
+                title={modeHint} data-mode={sendMode} disabled={!canControl || separateTurn} onClick={() => {
                   toggleSendMode()
                   composer.current?.focus({ preventScroll: true })
                 }}>

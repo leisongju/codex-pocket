@@ -1,24 +1,15 @@
 import type { TeamData, WorkData, WorkItem, WorkStatus } from './desktop'
+import { currentExecutionChat } from '../runtime/work-chat-binding.cjs'
+
+export { currentExecutionChat }
 
 export type ChatLocation = { id: string; hostId: string; directory: string }
 export type EvidenceFocus = { messageId?: string; turnId?: string }
 export type ChatEvidence = EvidenceFocus & { key: string; threadId: string }
+export type TaskChatChoice = { id: string; label: string; title: string; running: boolean; turnId?: string }
 export const collaborationStatus: Record<WorkStatus, string> = {
   backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '待验收',
   blocked: '已阻塞', done: '已完成', failed: '失败', canceled: '已取消',
-}
-
-export function executionChat(item: WorkItem, defaultHost = 'local'): ChatLocation | undefined {
-  const attempts = item.attempts || []
-  const attempt = attempts.find(a => a.id === item.runId && a.sessionId) ||
-    [...attempts].reverse().find(a => a.sessionId && (!item.sessionId || a.sessionId === item.sessionId))
-  const id = attempt?.sessionId || item.sessionId
-  if (id) return { id, hostId: attempt?.hostId || item.sessionHostId || item.hostId || defaultHost, directory: attempt?.directory || item.directory || '' }
-}
-
-export function currentExecutionChat(item: WorkItem, defaultHost?: string) {
-  if (!item.sessionId && !item.attempts?.some(attempt => attempt.id === item.runId && attempt.sessionId)) return undefined
-  return executionChat(item, defaultHost)
 }
 
 export function originatingChat(item: WorkItem, defaultHost = 'local'): ChatLocation | undefined {
@@ -39,7 +30,7 @@ export function linkedWork(work: WorkData, team: TeamData, workspaceId: string, 
   }
   return items.flatMap(item => {
     const fallback = (item.projectId && projectHosts.get(item.projectId)) || 'local'
-    const worker = executionChat(item, fallback)
+    const worker = currentExecutionChat(item, fallback)
     const source = originatingChat(item, fallback)
     const roles: string[] = []
     const mentions = (item.sourceChats || []).filter(chat => chat.sessionId === threadId && chat.hostId === hostId)
@@ -48,7 +39,8 @@ export function linkedWork(work: WorkData, team: TeamData, workspaceId: string, 
     if (mentions.some(chat => chat.planner) || (item.planRequest?.sessionId === threadId &&
       (item.planRequest.hostId || item.hostId || fallback) === hostId)) roles.push('规划')
     if (matches(worker)) roles.push('执行')
-    else if ([...(item.attempts || []), ...(item.handoffs || [])].some(a => a.sessionId === threadId && (a.hostId || item.hostId || fallback) === hostId)) roles.push('历史执行')
+    else if ([...(item.attempts || []), ...(item.handoffs || [])].some(a => a.sessionId === threadId &&
+      (a.hostId || item.sessionHostId || item.hostId || fallback) === hostId)) roles.push('历史执行')
     if (!roles.length) return []
     const assignee = item.assignee
     const roster = assignee?.kind === 'squad' ? team.squads : assignee?.kind === 'member' ? team.members : team.agents
@@ -67,10 +59,20 @@ export function linkedWork(work: WorkData, team: TeamData, workspaceId: string, 
   }).sort((a,b) => rank(a.item) - rank(b.item) || b.item.updatedAt - a.item.updatedAt || a.item.number - b.item.number)
 }
 
+export function taskChatChoices(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string): TaskChatChoice[] {
+  const prefix = team.workspaces.find(workspace => workspace.id === workspaceId)?.taskPrefix
+  return linkedWork(work, team, workspaceId, hostId, threadId).flatMap(({ item, roles }) => {
+    if (item.archivedAt || !roles.includes('执行')) return []
+    const attempt = item.attempts?.find(attempt => attempt.id === item.runId)
+    return [{ id: item.id, label: prefix ? prefix + '-' + item.number : '#' + item.number, title: item.title,
+      running: item.status === 'running' && !!item.runId, turnId: attempt?.turnId }]
+  })
+}
+
 export function followUpContext(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string, executionWorkId?: string) {
   const related = linkedWork(work, team, workspaceId, hostId, threadId)
   const linked = executionWorkId ? related.filter(({ item, roles }) => item.id === executionWorkId && !item.archivedAt &&
-    item.sessionId === threadId && roles.includes('执行')) : related
+    roles.includes('执行')) : related
   if (!linked.length) return ''
   const clip = (value: string, max: number) => value.length > max ? value.slice(0,max - 1) + '…' : value
   const sections: string[] = []

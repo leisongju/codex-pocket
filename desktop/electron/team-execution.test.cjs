@@ -16,8 +16,8 @@ function fixture() {
   const hosts = () => workspace.load().hosts
   const openTeam = () => createLocalTeam({ filename: path.join(root, 'team.json'), hosts, emit: () => {} })
   const team = openTeam()
-  const openWork = () => createWorkItems({
-    directory: path.join(root, 'work'), getTeam: team.load, getHosts: hosts, events: () => {},
+  const openWork = (events = () => {}) => createWorkItems({
+    directory: path.join(root, 'work'), getTeam: team.load, getHosts: hosts, events,
   })
   for (const [id, name] of [['author', '编写'], ['reviewer', '复核']]) {
     team.save({ kind: 'agent', record: {
@@ -151,7 +151,8 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.equal(starts[1].sessionId, first.sessionId)
   assert.equal(reads.length, 1)
   assert.equal(deferred.sourceContext, 'different-host')
-  assert.ok(deferred.items.every((item) => item.status === 'queued' && item.dispatchRequestedAt && !item.sourceSessionId))
+  assert.deepEqual(deferred.items.map(({ id }) => id), first.items.map(({ id }) => id))
+  assert.ok(deferred.items.every((item) => item.status === 'queued' && item.dispatchRequestedAt && item.sourceSessionId === 'source-chat'))
   assert.match(execution.dispatchBlock(deferred.items[1]), /等待前置任务完成 · #\d+/)
 
   result = { ...plan, tasks: plan.tasks.map((entry) => entry.id === 'baseline' ? { ...entry, dependencies: ['review'] } : entry) }
@@ -226,7 +227,7 @@ test('delegated work uses scoped worker identities and releases dependencies onl
   } })
   const calls = []
   let report = { outcome: 'completed', summary: '对照评测记录已提交。', checks: [
-    { criterion: '结果可复核', evidence: '验证脚本成功，版本已记录。', passed: true },
+    { criterion: '保留复核证据', evidence: '验证脚本成功，版本已记录。', passed: true },
   ] }
   const codex = { startRun(options, emit) {
     calls.push(options)
@@ -620,6 +621,41 @@ test('structured results keep attempt provenance and verify each named requireme
   assert.equal(work.get(manualTask.id).attempts.at(-1).report.outcome, 'completed')
 })
 
+test('one required acceptance check also needs its own matching evidence', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const { acceptanceCriteria } = require('./work-acceptance.cjs')
+  const acceptance = '核对交付文件的 SHA256。'
+  const [criterion] = acceptanceCriteria(acceptance)
+  assert.equal(criterion.id, acceptanceCriteria('- [ ] 核对交付文件的 SHA256')[0].id)
+  const reports = [
+    [{ criterion: '文档存在', evidence: '目录里有报告', passed: true }],
+    [{ criterion: acceptance, criterionId: criterion.id, evidence: '摘要匹配', evidenceRef: null, passed: true }],
+    [{ criterion: acceptance, criterionId: criterion.id, evidence: '摘要匹配', evidenceRef: 'shasum -a 256 report.md', passed: true }],
+  ]
+  const requests = []
+  const codex = { startRun(options) {
+    requests.push(options)
+    const checks = reports.shift()
+    return { id: 'verify-' + reports.length, completion: Promise.resolve({ status: 'succeeded', sessionId: 'worker-session',
+      output: JSON.stringify({ outcome: 'completed', summary: '执行完毕', checks, deliverables: [] }) }) }
+  } }
+  const execution = createTeamExecution({ codex, team, workspace, work })
+  const [task] = execution.delegateFromChat({ workspaceId: 'personal', hostId: host.id, directory: host.cwd,
+    sourceSessionId: 'check-chat', sourceTurnId: 'check-turn', requestId: 'single-criterion', dispatch: false,
+    plan: { title: '验收一项', summary: '', tasks: [{ id: 'checksum', title: '验收摘要', description: '核对交付文件。', acceptance, dependencies: [] }] },
+  }).items
+  const dependent = work.enqueue({ title: '使用已核对交付文件', workspaceId: 'personal', hostId: host.id, directory: host.cwd, dependencies: [task.id] })
+  for (const status of ['review', 'review', 'done']) {
+    await execution.launchWork(task.id).completion
+    assert.equal(work.get(task.id).status, status)
+    assert.equal(!!execution.dispatchBlock(dependent), status !== 'done')
+  }
+  assert.ok(requests[0].prompt.includes(criterion.id))
+  assert.match(work.get(task.id).summary, /证据位置 · shasum/)
+})
+
 test('manual handoff discards historical retry and always starts the explicitly named recipient fresh', async (context) => {
   const { openWork, team, workspace, host, remove } = fixture()
   const work = openWork()
@@ -649,7 +685,11 @@ test('manual handoff discards historical retry and always starts the explicitly 
 
 test('relay preflights the recipient and keeps the worker note when rotation returns to the lead', async (context) => {
   const { openWork, team, workspace, host, remove } = fixture()
-  const work = openWork()
+  const states = []
+  const work = openWork(({ items }) => {
+    const status = items.find(({ title }) => title === '检查接力目标')?.status
+    if (status && states.at(-1) !== status) states.push(status)
+  })
   context.after(() => { work.shutdown(); remove() })
   const otherHost = { id: 'alternate', name: 'Alternate SSH', alias: 'alternate', cwd: '/alternate' }
   workspace.load = () => ({ hosts: [host, otherHost] })
@@ -683,6 +723,8 @@ test('relay preflights the recipient and keeps the worker note when rotation ret
   assert.equal(queued.assignee.id, 'author')
   assert.equal(queued.handoffs.at(-1).turnId, 'relay-turn')
   assert.match(queued.handoffs.at(-1).note, /交还队长。\n提交复核并核对版本/)
+  assert.equal(queued.attempts.at(-1).status, 'succeeded')
+  assert.deepEqual(states, ['queued', 'running', 'queued'])
 })
 
 test('consultation deduplicates a question while allowing a new question for the same squad', async (context) => {

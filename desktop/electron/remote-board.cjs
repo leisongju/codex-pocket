@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { gzipSync } = require('node:zlib')
 const { runSshScript } = require('../runtime/codex-transport.cjs')
+const { deliveryAttempt } = require('./work-items.cjs')
 
 const source = fs.readFileSync(path.join(__dirname, 'remote-board.py'), 'utf8')
 const support = fs.readFileSync(path.join(__dirname, 'remote-scheduler.py'), 'utf8')
@@ -22,6 +23,7 @@ const loader = [
 const sh = 'exec python3 -c "$1" "$2" "$3" "$4" "$5"'
 const terminal = new Set(['done', 'review', 'blocked', 'failed', 'canceled'])
 const validBatch = /^[a-f0-9]{32}$/
+const reviewProtocol = 2
 
 function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -32,6 +34,7 @@ function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
     }))
   const pending = new Set()
   let closed = false
+  let scheduled = false
 
   function save(record) {
     const destination = path.join(root, record.key + '.json')
@@ -46,24 +49,43 @@ function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
   function list(workspaceId) {
     return [...records.values()].filter((record) => record.workspaceId === workspaceId)
       .sort((a, b) => b.createdAt - a.createdAt).slice(0, 30).map(({ key, hostId, status, error, cards, createdAt }) => ({
-        key, hostId, status, error, cards: cards.map(({ id, executionId, title }) => ({ id, title, executionId, status: work.get(id)?.status })), createdAt,
+        key, hostId, status, error, cards: cards.map(({ id, executionId, title, waitingFor, waitingReason }) => ({
+          id, title, executionId, status: work.get(id)?.status, waitingFor, waitingReason,
+        })), createdAt,
       }))
   }
 
   const owned = (id) => [...records.values()].find((entry) => ['sending', 'active', 'canceling'].includes(entry.status)
     && entry.cards.some((card) => card.id === id && !card.imported))
 
-  const ownsHost = (hostId) => [...records.values()].some((entry) => entry.hostId === hostId && ['sending', 'active', 'canceling'].includes(entry.status))
+  const ownsHost = (hostId, alias) => [...records.values()].some((entry) => ['sending', 'active', 'canceling'].includes(entry.status) &&
+    (entry.hostId === hostId || alias && entry.alias?.toLowerCase() === alias.toLowerCase()))
 
-  async function call(record, operation) {
+  async function call(record, operation, approvals) {
     try {
+      const batch = record.version ? { version: record.version, cards: record.cards } : { cards: record.cards }
       const result = await runSsh(record.alias, sh, [loader, ...bundled, operation, record.key], {
-        input: operation === 'put' ? JSON.stringify({ batch: { cards: record.cards }, source, support }) : '',
+        input: operation === 'put' ? JSON.stringify({ batch, source, support }) : approvals ? JSON.stringify(approvals) : '',
       })
       return JSON.parse(result.trim().split(/\r?\n/).at(-1))
     } catch (error) {
       throw new Error(error.stderr?.trim().split(/\r?\n/).at(-1) || error.message)
     }
+  }
+
+  function reviewedDependencies(record, status) {
+    const needed = new Set(record.cards.flatMap(card => status.cards?.[card.id]?.waitingFor || []))
+    return record.cards.flatMap(card => {
+      const remote = status.cards?.[card.id]
+      const item = work.get(card.id)
+      if (!needed.has(card.id) || remote?.status !== 'review' || remote.executionId !== card.executionId ||
+          status.approved?.[card.id] === card.executionId || item?.status !== 'done') return []
+      const attempt = deliveryAttempt(item)
+      if (attempt?.id !== card.executionId || attempt.hostId !== record.hostId ||
+          (remote.sessionId || undefined) !== (attempt.sessionId || undefined) ||
+          (remote.turnId || undefined) !== (attempt.turnId || undefined)) return []
+      return [{ id: card.id, executionId: card.executionId, sessionId: remote.sessionId, turnId: remote.turnId }]
+    })
   }
 
   async function sync(key, exposeError = false) {
@@ -87,13 +109,22 @@ function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
       else if (!status.installed) throw new Error('远端队列登记已消失。请检查主机后手动撤回。')
       if (closed) return
       if (!status.installed && record.status !== 'canceling') throw new Error('远端看板服务尚未确认安装。')
+      if (record.version === reviewProtocol && record.status !== 'canceling') {
+        const approvals = reviewedDependencies(record, status)
+        if (approvals.length) status = await call(record, 'approve', approvals)
+        if (closed) return
+      }
       let finished = true
       for (const card of record.cards) {
+        if (status.approved?.[card.id] === card.executionId) card.approved = true
         if (card.imported) continue
         const remote = status.cards?.[card.id] ||
           (!status.installed && record.status === 'canceling' ? { status: 'canceled', executionId: card.executionId, finishedAt: Date.now() } : undefined)
         if (!remote || remote.executionId !== card.executionId) throw new Error('远端返回的执行标识与任务不匹配。')
-        apply(card, record, remote)
+        card.waitingFor = remote.waitingFor?.length ? remote.waitingFor : undefined
+        const cleared = card.waitingFor?.every(id => status.approved?.[id] && status.approved[id] === status.cards?.[id]?.executionId)
+        card.waitingReason = card.waitingFor && (cleared ? 'approved' : remote.waitingReason)
+        apply(card, record, card.waitingFor ? { ...remote, waitingReason: card.waitingReason } : remote)
         if (terminal.has(remote.status)) card.imported = true
         else finished = false
       }
@@ -109,9 +140,9 @@ function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
   async function send({ workspaceId, ids } = {}) {
     if (!Array.isArray(ids) || !ids.length || ids.length > 30 || new Set(ids).size !== ids.length) throw new Error('请选择 1 至 30 张待派发任务。')
     const { host, cards } = plan({ workspaceId, ids })
-    if (ownsHost(host.id) || cards.some((card) => owned(card.id))) throw new Error('该主机已有看板队列交由 SSH 常驻服务处理。')
+    if (ownsHost(host.id, host.alias) || cards.some((card) => owned(card.id))) throw new Error('该主机已有看板队列交由 SSH 常驻服务处理。')
     const key = randomBytes(16).toString('hex')
-    const record = { key, workspaceId, hostId: host.id, alias: host.alias, cards, status: 'sending', createdAt: Date.now() }
+    const record = { key, version: reviewProtocol, workspaceId, hostId: host.id, alias: host.alias, cards, status: 'sending', createdAt: Date.now() }
     // Reserve locally first. From this point the desktop dispatcher excludes
     // these cards and host, including during disconnects or app restarts.
     save(record)
@@ -131,11 +162,22 @@ function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
     return list(workspaceId)
   }
 
-  const timer = setInterval(() => {
-    for (const [key] of records) void sync(key)
-  }, 12_000)
+  function schedule() {
+    if (closed || scheduled) return
+    scheduled = true
+    queueMicrotask(() => {
+      scheduled = false
+      for (const [key, record] of records) {
+        if (record.version !== reviewProtocol || record.status !== 'active') continue
+        const waiting = new Set(record.cards.flatMap(card => card.waitingFor || []))
+        if (record.cards.some(card => waiting.has(card.id) && !card.approved && work.get(card.id)?.status === 'done')) void sync(key)
+      }
+    })
+  }
+
+  const timer = setInterval(() => { for (const [key] of records) void sync(key) }, 12_000)
   timer.unref()
-  return { send, cancel, list, owned, ownsHost, shutdown() { closed = true; clearInterval(timer) } }
+  return { send, cancel, list, owned, ownsHost, schedule, shutdown() { closed = true; clearInterval(timer) } }
 }
 
 module.exports = { createRemoteBoard }

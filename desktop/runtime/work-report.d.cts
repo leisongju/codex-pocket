@@ -1,7 +1,7 @@
 export type WorkerReport = {
   outcome: 'completed' | 'blocked'
   summary: string
-  checks: { criterion: string; evidence: string; passed: boolean }[]
+  checks: { criterion: string; criterionId?: string | null; evidence: string; evidenceRef?: string | null; passed: boolean }[]
   deliverables: { path: string; label?: string }[]
 }
 

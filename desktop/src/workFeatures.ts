@@ -88,6 +88,7 @@ export function searchWorkItems(items: readonly WorkItem[], prefix: string, quer
 }
 
 export function workBoardLane(item: WorkItem, blocked?: boolean): WorkStatus {
+  if (item.tracking === 'unverified') return 'blocked'
   if (item.status === 'failed' || (blocked && (item.status === 'queued' || item.status === 'claimed'))) return 'blocked'
   return item.status === 'claimed' ? 'queued' : item.status
 }

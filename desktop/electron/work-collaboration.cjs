@@ -20,7 +20,30 @@ function createProjectMemory(root) {
     fs.appendFileSync(file, '\n\n## ' + new Date().toISOString() + '\n\n来源：' + source.replace(/[\r\n]/g, ' ') + '\n\n' + content + '\n', { mode: 0o600 })
     return read(project)
   }
-  return { read, append }
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' })
+  const terms = (value) => new Set([...segmenter.segment(String(value || '').normalize('NFKC').toLowerCase())]
+    .filter(({ segment, isWordLike }) => isWordLike && (segment.length > 1 || /\p{Script=Han}/u.test(segment)))
+    .slice(0, 120).map(({ segment }) => segment))
+  function context(project, query) {
+    const source = read(project)
+    if (source.length <= 8000) return source.trim()
+    const records = source.split(/(?=^## \d{4}-\d{2}-\d{2}T[^\n]+\n\n来源：)/m).filter((entry) => entry.trim())
+    const keys = terms(query)
+    const rows = records.slice(-200).map((entry, index) => ({ entry: entry.trim(), index,
+      score: [...terms(entry)].filter((term) => keys.has(term)).length }))
+    const sorted = rows.sort((a, b) => Number(b.index === rows.length - 1) - Number(a.index === rows.length - 1) ||
+      b.score - a.score || b.index - a.index)
+    let remaining = 8000
+    const chosen = []
+    for (const { entry } of sorted) {
+      if (remaining < 250) break
+      const limit = Math.min(3000, remaining - 2)
+      chosen.push(entry.length > limit ? entry.slice(0, limit - 1) + '…' : entry)
+      remaining -= chosen.at(-1).length + 2
+    }
+    return chosen.join('\n\n')
+  }
+  return { read, append, context }
 }
 
 function nextHandoff(item, squad, from, to, agents, now = Date.now()) {

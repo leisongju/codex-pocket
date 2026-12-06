@@ -1,8 +1,8 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { executionChat, originatingChat, linkedWork, followUpContext } = require('../dist/chat-work-context.cjs')
+const { currentExecutionChat, originatingChat, linkedWork, taskChatChoices, followUpContext } = require('../dist/chat-work-context.cjs')
 
-const team = { agents: [{ id:'pat', name:'交付复核员', workspaceId:'design' }], squads:[], members:[], projects:[] }
+const team = { workspaces: [{ id:'design',taskPrefix:'DG' }], agents: [{ id:'pat', name:'交付复核员', workspaceId:'design' }], squads:[], members:[], projects:[] }
 const card = { workspaceId:'design', id:'b', title:'复核清单', number:2, status:'review', hostId:'ssh', updatedAt:1,
   dependencies:['a'], assignee:{kind:'agent',id:'pat'}, sourceSessionId:'plan', sourceHostId:'local', sourceDirectory:'/project',
   planRequest:{ sessionId:'plan',hostId:'local' }, sessionId:'worker', sessionHostId:'ssh', directory:'/project',
@@ -19,7 +19,7 @@ test('one card per relationship; scope by workspace and SSH host, keep historica
   assert.deepEqual(linkedWork(data,team,'design','legacy','old-worker')[0].roles,['历史执行'])
   assert.deepEqual(linkedWork(data,team,'design','other','worker'),[])
   assert.equal(linkedWork({items:[],archived:[card]},team,'design','ssh','worker').length,1)
-  assert.deepEqual(executionChat(card),{id:'worker',hostId:'ssh',directory:'/trees/review'})
+  assert.deepEqual(currentExecutionChat(card),{id:'worker',hostId:'ssh',directory:'/trees/review'})
   assert.deepEqual(originatingChat(card),{id:'plan',hostId:'local',directory:'/project'})
 })
 test('follow-up reflects accepted state, current dependency state and public feedback only', () => {
@@ -52,4 +52,15 @@ test('older reused card stays reachable from both the requesting chat and the de
   assert.deepEqual(linkedWork(reused,team,'design','ssh','dedicated')[0].roles,['规划'])
   assert.deepEqual(linkedWork(reused,team,'design','local','plan')[0].roles,['发起','规划'])
   assert.deepEqual(linkedWork(reused,team,'design','ssh','reuse'),[])
+})
+
+test('send targets include only current executions and use their recorded host', () => {
+  const detached = { ...card, id:'detached', number:3, runId:undefined, sessionId:undefined }
+  const sameIdOnAnotherHost = { ...card, id:'other-host', number:4, sessionHostId:'local' }
+  const sharedThread = { ...card, id:'shared', number:5 }
+  const work = { items:[card, detached, sameIdOnAnotherHost, sharedThread] }
+  assert.deepEqual(linkedWork(work, team, 'design', 'ssh', 'worker').find(({ item }) => item.id === 'detached').roles, ['历史执行'])
+  assert.deepEqual(taskChatChoices(work, team, 'design', 'ssh', 'worker').map(({ id, label }) => [id,label]), [['b','DG-2'],['shared','DG-5']])
+  assert.deepEqual(taskChatChoices(work, team, 'design', 'local', 'worker').map(({ id }) => id), ['other-host'])
+  assert.equal(followUpContext(work, team, 'design', 'ssh', 'worker', 'detached'), '')
 })

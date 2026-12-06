@@ -1,34 +1,44 @@
 const { deliveryAttempt, workRunOwnsCard } = require('./work-items.cjs')
+const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
+const { acceptanceCriteria, continuationReportInstructions } = require('./work-acceptance.cjs')
+const { workerResultSchema } = require('./work-planning.cjs')
 
 const terminal = new Set(['succeeded', 'failed', 'canceled'])
 const pendingLimit = 40
 const pendingLifetime = 7 * 86400_000
 
 function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlock, remoteOwnsHost, remoteOwnsCard,
-  locallyRunning, updateAttempt, finishWork, onAvailable }) {
+  locallyRunning, updateAttempt, finishWork, onAvailable, admissionBlock = () => undefined }) {
   const probes = new Map()
   const lastCheck = new Map()
+  const preparing = new Map()
 
-  function hostByAlias(alias) {
-    return workspace.load().hosts.find(host => (host.alias || '') === (alias || ''))
+  function matchingHost(alias, hostId) {
+    return workspace.load().hosts.find(host => (!hostId || host.id === hostId) && (host.alias || '') === (alias || ''))
+  }
+
+  function binding(item) {
+    const project = team.load().projects.find(project => project.id === item.projectId && project.workspaceId === item.workspaceId)
+    return currentExecutionChat(item, project?.hostId)
   }
 
   function attachedTo(item, threadId, hostId) {
-    if (!threadId || item.sessionId !== threadId) return false
-    const project = team.load().projects.find(project => project.id === item.projectId && project.workspaceId === item.workspaceId)
-    const attempt = deliveryAttempt(item)
-    return (attempt?.hostId || item.sessionHostId || item.hostId || project?.hostId || 'local') === hostId
+    const chat = binding(item)
+    return !!chat && chat.id === threadId && chat.hostId === hostId
   }
 
   function revision(item) {
+    const chat = binding(item)
     return JSON.stringify([item.workspaceId, item.projectId, item.stageRevision, item.assignee, item.workerRole,
-      item.directory, item.hostId, item.isolate, item.sessionId, item.sessionHostId])
+      item.directory, item.hostId, item.isolate, chat?.id, chat?.hostId])
   }
 
-  function available(item, host) {
-    return !item.remoteBoard && !remoteOwnsCard(item.id) && !remoteOwnsHost(host.id) && !item.dispatchRequestedAt &&
-      !prerequisiteBlock(item) && !work.load().items.some(other => other.id !== item.id && other.status === 'running' &&
-        attachedTo(other, item.sessionId, host.id))
+  function executionBlock(item, host, sessionId) {
+    if (item.remoteBoard || remoteOwnsCard(item.id) || remoteOwnsHost(host.id)) return '任务由 SSH 常驻队列管理，请在看板上操作。'
+    if (item.dispatchRequestedAt) return '任务已有待派发执行，请在看板撤回或等待它开始。'
+    if (work.load().items.some(other => other.id !== item.id && other.status === 'running' && attachedTo(other, sessionId, host.id))) {
+      return '此会话正在执行另一张任务卡。'
+    }
   }
 
   function pending(item) {
@@ -44,9 +54,9 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
   function accept(intent, event, external) {
     if (!event.turnId || !event.id || event.sessionId !== intent.sessionId || (event.host || '') !== (intent.alias || '')) return
     const item = work.get(intent.workId)
-    const host = hostByAlias(event.host)
+    const host = matchingHost(event.host, intent.hostId)
     if (!item) return
-    if (!host || intent.hostId !== host.id || !attachedTo(item, intent.sessionId, host.id) || revision(item) !== intent.revision || !available(item, host)) {
+    if (!host || !attachedTo(item, intent.sessionId, host.id) || revision(item) !== intent.revision || executionBlock(item, host, intent.sessionId)) {
       removePending(item, event.id)
       return
     }
@@ -62,7 +72,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       return
     }
     const previous = deliveryAttempt(item)
-    const { prompt, instructions, skills, model, effort, tier } = intent
+    const { prompt, instructions, skills, model, effort, tier, reportSchemaVersion, acceptanceAtStart, criteria, squadId, squadGeneration } = intent
     const startedAt = event.startedAt || Date.now()
     const accepted = work.save({ id: item.id, status: 'running', runId: event.id, startedAt, sessionId: event.sessionId, sessionHostId: host.id,
       tracking: external ? 'monitoring' : undefined, error: undefined, queueReason: undefined, workflowRunId: undefined, automationId: undefined,
@@ -70,7 +80,9 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       pendingChatTurns: pending(item).filter(entry => entry.id !== event.id),
       attempts: updateAttempt(item, event.id, { source: 'chat-follow-up', status: 'running', startedAt, hostId: host.id, sessionId: event.sessionId,
         turnId: event.turnId, directory: event.cwd || previous?.directory || intent.directory, agentId: previous?.agentId,
-        workScope: previous?.workScope, acceptanceAtStart: item.acceptance || '', structuredReport: false,
+        workScope: previous?.workScope, directoryKey: previous?.directoryKey, acceptanceAtStart: acceptanceAtStart ?? (item.acceptance || ''),
+        structuredReport: !!reportSchemaVersion, reportSchemaVersion, acceptanceCriteria: criteria,
+        ...(squadId && { squadId, squadGeneration, squadPhase: 'synthesis' }),
         prompt, instructions, skills, model, effort, tier }),
     }, true)
     lastCheck.delete(event.id)
@@ -91,41 +103,84 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     if (terminal.has(result.status)) onAvailable()
   }
 
-  function prepare(input, context) {
+  function prepare(input = {}, context, { direct = false } = {}) {
+    if (!context?.executionWorkId) {
+      if (input.mode === 'steer') {
+        const host = matchingHost(input.host, context?.hostId)
+        const executing = host && work.load().items.some(item => {
+          if (item.status !== 'running' || !item.runId || !attachedTo(item, input.id, host.id)) return false
+          const turnId = item.attempts?.find(entry => entry.id === item.runId)?.turnId
+          return !input.expectedTurnId || !turnId || turnId === input.expectedTurnId
+        })
+        if (executing) throw new Error('当前轮次正在执行看板任务，普通聊天请在下一轮发送。')
+      }
+      return
+    }
     const sessionId = input.sessionId || input.id
-    const host = hostByAlias(input.host)
-    if (!host || !sessionId || !context?.workspaceId) return
-    const matches = work.load().items.filter(item => item.workspaceId === context.workspaceId && attachedTo(item, sessionId, host.id))
-    const item = context.executionWorkId ? matches.find(item => item.id === context.executionWorkId)
-      : matches.length === 1 ? matches[0] : undefined
-    if (!item || !available(item, host)) return
+    const host = matchingHost(input.host, context.hostId)
+    const item = work.get(context.executionWorkId)
+    if (!host || !sessionId || !item || item.workspaceId !== context.workspaceId || !attachedTo(item, sessionId, host.id)) {
+      throw new Error('任务会话的绑定已变化，请从任务卡重新打开，或切换为普通聊天。')
+    }
+    const currentAttempt = item.attempts?.find(attempt => attempt.id === item.runId)
+    if (input.mode === 'steer' && (item.status !== 'running' || !input.expectedTurnId || currentAttempt?.turnId !== input.expectedTurnId)) {
+      throw new Error('当前轮次并未执行这张任务卡，请使用排队开启新的执行轮次。')
+    }
+    const prerequisite = prerequisiteBlock(item)
+    const blocked = executionBlock(item, host, sessionId) || (prerequisite && '等待前置任务完成 · ' + prerequisite) ||
+      admissionBlock(item, { host, sessionId })
+    if (blocked) throw new Error(blocked)
     const { prompt, cwd: directory, skills, model, effort, tier } = input
+    const prior = deliveryAttempt(item)
+    const coordination = item.squadCoordination
+    const squad = item.assignee?.kind === 'squad' && item.assignee.id === coordination?.squadId ? coordination : undefined
+    if (item.assignee?.kind === 'squad' && input.mode !== 'steer' && (!squad || squad.replan)) {
+      throw new Error('请先在任务卡完成队长分工，再继续此任务。')
+    }
+    const acceptanceAtStart = item.acceptance || ''
+    const reportExpected = !!(squad || item.planRequest?.separateWorkers || acceptanceAtStart || item.reviewRequired)
+    const structured = direct && reportExpected
+    const criteria = reportExpected ? acceptanceCriteria(acceptanceAtStart) : undefined
     const intent = { workId: item.id, hostId: host.id, alias: host.alias, sessionId, revision: revision(item), directory,
-      prompt: typeof prompt === 'string' && prompt.trim() ? prompt : '', skills, model, effort, tier }
+      prompt: typeof prompt === 'string' && prompt.trim() ? prompt : '', instructions: prior?.instructions, skills, model, effort, tier,
+      acceptanceAtStart, criteria, reportSchemaVersion: structured ? 2 : undefined,
+      ...(squad && { squadId: squad.squadId, squadGeneration: squad.generation || 1 }) }
+    const reservation = Symbol(item.id)
+    preparing.set(reservation, intent)
+    function release() {
+      if (preparing.delete(reservation)) onAvailable()
+    }
     function remember(latest, id, cwd) {
       work.save({ id: item.id, pendingChatTurns: [...pending(latest).filter(entry => entry.id !== id && Date.now() - entry.queuedAt < pendingLifetime),
         { ...intent, id, directory: cwd || intent.directory, queuedAt: Date.now() }].slice(-pendingLimit) }, true)
       lastCheck.set(id, Date.now() + 12_000)
+      release()
     }
     return {
+      scope: { workspaceId: item.workspaceId, projectId: item.projectId, parentId: item.id, hostId: host.id,
+        agentId: prior?.agentId },
+      outputSchema: structured ? workerResultSchema : undefined,
+      reportInstructions: structured ? continuationReportInstructions(criteria) : undefined,
+      release,
       setInstructions(instructions) { intent.instructions = instructions },
       onRun(event) {
         if (event.type !== 'status') return
         const id = event.runId || event.id
         if (!id) return
         if (event.turnAccepted) {
-          accept(intent, { ...event, id, startedAt: event.turnStartedAt }, false)
+          try { accept(intent, { ...event, id, startedAt: event.turnStartedAt }, false) }
+          finally { release() }
           if (terminal.has(event.status)) settle(item.id, id, event)
         } else if (event.connectionLost && event.sessionId === intent.sessionId && (event.host || '') === (intent.alias || '')) {
           const latest = work.get(item.id)
-          if (latest && revision(latest) === intent.revision && available(latest, host)) remember(latest, id, event.cwd)
+          if (latest && revision(latest) === intent.revision && !executionBlock(latest, host, sessionId)) remember(latest, id, event.cwd)
         }
       },
       onQueue({ id, cwd, error, submissionId }) {
         const latest = work.get(item.id)
         if (!latest) return
         if (error) { removePending(latest, id); return }
-        if (revision(latest) !== intent.revision || !available(latest, host)) return
+        if (revision(latest) !== intent.revision || executionBlock(latest, host, sessionId)) return
         if (submissionId) {
           if (pending(latest).some(entry => entry.id === id)) work.save({ id: item.id,
             pendingChatTurns: pending(latest).map(entry => entry.id === id ? { ...entry, submissionId } : entry) }, true)
@@ -134,7 +189,8 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
         remember(latest, id, cwd)
       },
       onAccepted(event) {
-        accept(intent, { ...event, host: host.alias, sessionId }, true)
+        try { accept(intent, { ...event, host: host.alias, sessionId }, true) }
+        finally { release() }
       },
     }
   }
@@ -161,16 +217,34 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
   }
 
   function completedTurn({ host, sessionId, turnId }) {
-    const profile = hostByAlias(host)
-    if (!profile) return
     for (const item of work.load().items) {
       const attempt = item.attempts?.find(entry => entry.source === 'chat-follow-up' && entry.status === 'running' &&
-        entry.hostId === profile.id && entry.sessionId === sessionId && entry.turnId === turnId)
+        entry.sessionId === sessionId && entry.turnId === turnId && matchingHost(host, entry.hostId))
       if (attempt) void probe(attempt.id, async () => {
         const result = await codex.inspectExecution({ id: sessionId, host, turnId, executionId: attempt.id })
         if (terminal.has(result.status)) settle(item.id, attempt.id, result)
       })
     }
+  }
+
+  function reservations() {
+    const owners = []
+    const intents = new Map([...preparing.values()].map(entry => [entry.workId, entry]))
+    const now = Date.now()
+    for (const item of work.load().items) {
+      const prepared = intents.get(item.id)
+      const queued = pending(item)
+      if (!prepared && !queued.length) continue
+      const currentRevision = revision(item)
+      const intent = (prepared ? [prepared, ...queued] : queued).find(entry =>
+        (!entry.queuedAt || now - entry.queuedAt <= pendingLifetime) && currentRevision === entry.revision && matchingHost(entry.alias, entry.hostId))
+      if (!intent) continue
+      const prior = deliveryAttempt(item)
+      owners.push({ workId: item.id, hostId: intent.hostId, sessionId: intent.sessionId,
+        agentId: prior?.agentId || (item.assignee?.kind === 'agent' ? item.assignee.id : undefined),
+        projectId: item.projectId, directory: prior?.directory || intent.directory, directoryKey: prior?.directoryKey })
+    }
+    return owners
   }
 
   async function refresh() {
@@ -194,7 +268,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     })))
   }
 
-  return { prepare, acceptedUser, discardedSubmission, completedTurn, refresh }
+  return { prepare, acceptedUser, discardedSubmission, completedTurn, refresh, reservations }
 }
 
 module.exports = { createWorkChatExecution }

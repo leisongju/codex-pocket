@@ -109,7 +109,8 @@ function atomicWrite(filename, contents) {
   fs.renameSync(temporary, filename)
 }
 
-function createWorkspace({ directory, filename, codex, events, contextFor = () => '', resolveAgent = () => undefined, resolveProject = () => undefined }) {
+function createWorkspace({ directory, filename, codex, events, contextFor = () => '', resolveAgent = () => undefined,
+  resolveProject = () => undefined, remoteOwnsHost = () => false }) {
   const active = new Map()
   const completions = new Map()
   const confirmations = new Map()
@@ -223,6 +224,23 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return { host, cwd, agent }
   }
 
+  function requireWorkflowHost(hostId) {
+    if (remoteOwnsHost(hostId)) throw new Error('执行环境由 SSH 看板队列接管，请等待批次结束或撤回后再运行工作流。')
+  }
+
+  function pendingWorkflowHosts(workflow, tasks, targets) {
+    const byId = new Map(tasks.map(task => [task.id, task]))
+    const pending = new Map()
+    function visit(task) {
+      if (task.status === 'completed' || pending.has(task.id)) return
+      pending.set(task.id, task)
+      task.dependencies.forEach(id => visit(byId.get(id)))
+    }
+    targets.forEach(visit)
+    return [...new Set([...pending.values()].filter(task => task.execution !== 'manual').map(task =>
+      task.hostId || (task.agentId && resolveAgent(task.agentId)?.hostId) || workflow.hostId))]
+  }
+
   function remotePlan(id, taskId, workspaceId = 'personal') {
     reload()
     const workflow = workspace.workflows.find((item) => item.id === id && !item.template)
@@ -248,6 +266,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     const tasks = workflow.tasks.filter(({ id: key }) => targets.has(key)).map((task) => {
       if (task.execution === 'manual') throw new Error('SSH 常驻工作流不能包含人工验收节点。')
       const { host, cwd, agent } = taskTarget(workflow, task)
+      requireWorkflowHost(host.id)
       if (!host.alias || (hostId && host.id !== hostId)) throw new Error('SSH 常驻工作流的节点必须在同一台 SSH 主机上。')
       if (!cwd.startsWith('/')) throw new Error('SSH 工作流节点应使用远端绝对路径。')
       if (!task.prompt?.trim()) throw new Error('请填写节点「' + task.title + '」的 Codex 指令。')
@@ -332,6 +351,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     const index = workspace.hosts.findIndex(({ id }) => id === host.id)
     const former = workspace.hosts[index]
     const changed = former && (former.alias !== host.alias || former.cwd !== host.cwd)
+    if (changed && remoteOwnsHost(host.id)) throw new Error('此环境由 SSH 看板队列接管，请等待批次结束后再修改。')
     if (changed && workspace.workflows.some((workflow) => workflow.hostId === host.id && active.has(workflow.id))) {
       throw new Error('此环境有工作流正在运行，请在运行结束后修改。')
     }
@@ -354,6 +374,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
 
   function removeHost(id) {
     if (id === 'local') throw new Error('本机环境为内置环境。')
+    if (remoteOwnsHost(id)) throw new Error('此环境由 SSH 看板队列接管，请等待批次结束后再移除。')
     if (workspace.workflows.some((workflow) => workflow.hostId === id || workflow.tasks.some((task) => task.hostId === id))) {
       throw new Error('请先为使用此环境的工作流切换执行环境。')
     }
@@ -374,11 +395,13 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     if (!cwd) throw new Error('请先设置执行目录。')
     const [issue] = validateWorkflow(workflow.tasks)
     if (issue) throw new Error(issue.message)
-    if (repeat || retry === 'fresh') {
-      workflow.tasks = workflow.tasks.map((task) => taskId && task.id !== taskId ? task : resetWorkflowTask(task))
-    }
-    const pending = workflowTargets(workflow.tasks, taskId, resumeDownstream)
+    const tasks = repeat || retry === 'fresh'
+      ? workflow.tasks.map(task => taskId && task.id !== taskId ? task : resetWorkflowTask(task)) : workflow.tasks
+    const pending = workflowTargets(tasks, taskId, resumeDownstream)
     if (!pending.some((task) => task.status !== 'completed')) throw new Error('没有待运行的任务。')
+    const executionHostIds = pendingWorkflowHosts(workflow, tasks, pending)
+    executionHostIds.forEach(requireWorkflowHost)
+    workflow.tasks = tasks
 
     const run = {
       id: randomUUID(),
@@ -391,6 +414,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       title: workflow.name,
       hostId: host.id,
       hostAlias: host.alias || undefined,
+      executionHostIds,
       directory: cwd,
       startedAt: Date.now(),
       status: 'running',
@@ -443,6 +467,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         return result
       }
       const { host: target, cwd: targetDirectory, agent } = taskTarget(workflow, task)
+      requireWorkflowHost(target.id)
       const onSameTarget = (!task.executionHostId || task.executionHostId === target.id) &&
         (!task.executionDirectory || task.executionDirectory === targetDirectory)
       const prompt = [
@@ -566,6 +591,8 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       return Boolean(controller)
     },
     running: () => active.size > 0,
+    runningOnHost: (id) => workspace.runs.some(run => run.status === 'running' &&
+      (run.executionHostIds ? run.executionHostIds.includes(id) : run.hostId === id || run.tasks.some(task => task.executionHostId === id))),
     shutdown() {
       watcher.close()
       clearTimeout(changeTimer)

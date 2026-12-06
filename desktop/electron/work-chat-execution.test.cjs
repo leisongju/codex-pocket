@@ -68,11 +68,16 @@ test('tracking starts at native acceptance, ties an exact prompt to the current 
   execution = makeExecution(codex);
   const input = { sessionId: 'worker-thread', prompt: '  Refine the render audit.\nKeep the prior context.  ' };
   const scope = { workspaceId: 'personal', executionWorkId: task.id };
-  assert.equal(execution.chatWork.prepare({ ...input, sessionId: 'planner-thread' }, scope), undefined);
-  assert.equal(execution.chatWork.prepare({ ...input, host: 'qa' }, scope), undefined);
-  assert.equal(execution.chatWork.prepare(input, { ...scope, workspaceId: 'unrelated' }), undefined);
-  const denied = codex.startRun({ ...input, trackWorkTurn: true }, execution.chatWork.prepare(input, scope).onRun);
+  assert.throws(() => execution.chatWork.prepare({ ...input, sessionId: 'planner-thread' }, scope), /绑定已变化/);
+  assert.throws(() => execution.chatWork.prepare({ ...input, host: 'qa' }, scope), /绑定已变化/);
+  assert.throws(() => execution.chatWork.prepare(input, { ...scope, workspaceId: 'unrelated' }), /绑定已变化/);
+  assert.equal(execution.chatWork.prepare(input, { workspaceId: 'personal' }), undefined);
+  const rejected = execution.chatWork.prepare(input, scope);
+  assert.equal(execution.chatWork.reservations()[0].workId, task.id);
+  const denied = codex.startRun({ ...input, trackWorkTurn: true }, rejected.onRun);
   assert.equal((await denied.completion).status, 'failed');
+  rejected.release();
+  assert.deepEqual(execution.chatWork.reservations(), []);
   assert.equal(work.get(task.id).attempts.length, 1);
 
   const states = [];
@@ -93,6 +98,67 @@ test('tracking starts at native acceptance, ties an exact prompt to the current 
   assert.equal(last.status, 'succeeded');
 });
 
+test('direct task continuation uses native acceptance evidence and releases dependent cards only after a matching report', async (context) => {
+  const { directory, work, makeExecution, createCard } = await fixture(context);
+  const acceptance = 'Verify the render checksum.';
+  const { acceptanceCriteria } = require('./work-acceptance.cjs');
+  const [criterion] = acceptanceCriteria(acceptance);
+  const task = createCard({ acceptance, planRequest: { separateWorkers: true } });
+  const dependent = work.enqueue({ workspaceId: 'personal', title: 'Use verified render', hostId: 'local', dependencies: [task.id] });
+  const checks = [
+    { criterion: 'Render exists', criterionId: criterion.id, evidence: 'File present', evidenceRef: 'ls render.png', passed: true },
+    { criterion: acceptance, criterionId: criterion.id, evidence: 'Render hash matches', evidenceRef: 'shasum -a 256 render.png', passed: true },
+  ];
+  let notify;
+  const connection = { mode: 'shared', async request(method, params) {
+    const thread = { id: params.threadId, cwd: directory, status: { type: 'idle' } };
+    if (method === 'thread/read' || method === 'thread/resume') return { thread };
+    assert.equal(method, 'turn/start');
+    assert.equal(params.input[0].text, 'Re-check the render after the change.');
+    assert.ok(params.outputSchema.properties.checks.items.properties.evidenceRef);
+    assert.ok(params.additionalContext['codex-pocket-work-board'].value.includes(criterion.id));
+    const check = checks.shift();
+    const turn = { id: 'verify-' + checks.length, status: 'inProgress' };
+    const output = JSON.stringify({ outcome: 'completed', summary: 'New render audit', checks: [check], deliverables: [] });
+    notify({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...turn, status: 'completed',
+      items: [{ id: 'report-' + turn.id, type: 'agentMessage', phase: 'final_answer', text: output }] } } }, connection);
+    return { turn };
+  }, close() {} };
+  const codex = createCodexRuntime({ connect: async (_host, listener) => { notify = listener; return connection; } });
+  context.after(() => codex.shutdown());
+  let execution = makeExecution(codex);
+  const input = { sessionId: task.sessionId, prompt: 'Re-check the render after the change.' };
+  const scope = { workspaceId: 'personal', executionWorkId: task.id };
+  assert.equal(execution.chatWork.prepare(input, { workspaceId: 'personal' }, { direct: true }), undefined);
+  for (const outcome of ['review', 'done']) {
+    const linked = execution.chatWork.prepare(input, scope, { direct: true });
+    const workDelegation = { schema: { type: 'object' }, instructions: linked.reportInstructions, handle() {} };
+    const run = codex.startRun({ ...input, outputSchema: linked.outputSchema, workDelegation, trackWorkTurn: true }, linked.onRun);
+    assert.equal((await run.completion).status, 'succeeded');
+    const latest = work.get(task.id);
+    assert.equal(latest.status, outcome);
+    assert.equal(!!execution.dispatchBlock(dependent), outcome !== 'done');
+    const attempt = latest.attempts.at(-1);
+    assert.equal(attempt.acceptanceAtStart, acceptance);
+    assert.equal(attempt.reportSchemaVersion, 2);
+    assert.deepEqual(attempt.acceptanceCriteria, [criterion]);
+    assert.equal(attempt.report.checks[0].criterionId, criterion.id);
+  }
+
+  execution = makeExecution({ async inspectExecution() { return { status: 'succeeded', turnId: 'queued-prose', output: 'A queue-only response.' }; } });
+  const before = work.get(task.id).summary;
+  const linked = execution.chatWork.prepare({ ...input, mode: 'queue' }, scope);
+  assert.equal(linked.outputSchema, undefined);
+  linked.onQueue({ id: 'queued-message' });
+  execution = makeExecution({ async inspectExecution() { return { status: 'succeeded', turnId: 'queued-prose', output: 'A queue-only response.' }; } });
+  await execution.chatWork.refresh();
+  const after = work.get(task.id);
+  assert.equal(after.status, 'review');
+  assert.equal(after.summary, before);
+  assert.equal(after.attempts.at(-1).summary, 'A queue-only response.');
+  assert.equal(after.attempts.at(-1).structuredReport, false);
+});
+
 test('queue tracks only its exact message, recovers after recreation, and protects shared and manually moved cards', async (context) => {
   const { directory, work, makeExecution, createCard } = await fixture(context);
   const task = createCard({ reviewRequired: true });
@@ -107,17 +173,19 @@ test('queue tracks only its exact message, recovers after recreation, and protec
   let execution = makeExecution(codex);
   assert.equal(execution.chatWork.prepare(input, { workspaceId: 'personal' }), undefined);
   work.save({ id: other.id, status: 'running', runId: 'other-run' }, true);
-  assert.equal(execution.chatWork.prepare(input, scope), undefined);
+  assert.throws(() => execution.chatWork.prepare(input, scope), /正在执行另一张任务卡/);
   work.save({ id: other.id, status: 'done' }, true);
   const first = execution.chatWork.prepare(input, scope);
   first.onQueue({ id: 'message-one', cwd: directory });
   first.onQueue({ id: 'message-one', submissionId: 'submission-one' });
+  assert.equal(execution.chatWork.reservations()[0].workId, task.id);
   execution.chatWork.acceptedUser({ id: 'different-message', sessionId: input.id, turnId: 'wrong-turn' });
   assert.equal(work.get(task.id).pendingChatTurns.length, 1);
   assert.equal(work.get(task.id).status, 'review');
   execution = makeExecution(codex);
   await execution.chatWork.refresh();
   const afterQueue = work.get(task.id);
+  assert.deepEqual(execution.chatWork.reservations(), []);
   assert.equal(afterQueue.attempts.length, 2);
   assert.equal(afterQueue.attempts.at(-1).prompt, input.prompt);
   assert.equal(afterQueue.attempts.at(-1).turnId, 'queued-turn');
@@ -140,6 +208,34 @@ test('queue tracks only its exact message, recovers after recreation, and protec
   assert.equal(final.pendingChatTurns.length, 0);
   assert.equal(final.attempts.length, 2);
 });
+
+test('a task follow-up reserves project capacity and ordinary chat cannot steer or replace the delivery', async (context) => {
+  const { work, project, makeExecution, createCard } = await fixture(context)
+  project.maxConcurrent = 1
+  const task = createCard({ summary: 'Accepted delivery' })
+  const other = work.save({ workspaceId: 'personal', projectId: project.id, title: 'Parallel task' })
+  const input = { id: task.sessionId, prompt: 'How long did the original execution take?' }
+  const discussion = { workspaceId: 'personal', hostId: 'local' }
+  const continuation = { ...discussion, executionWorkId: task.id }
+  const execution = makeExecution({})
+  work.save({ id: other.id, status: 'running', runId: 'parallel', sessionId: 'parallel-chat', sessionHostId: 'local' }, true)
+  assert.equal(execution.chatWork.prepare(input, discussion), undefined)
+  assert.equal(work.get(task.id).summary, 'Accepted delivery')
+  assert.equal(work.get(task.id).attempts.length, 1)
+  assert.throws(() => execution.chatWork.prepare(input, continuation), /项目的并发名额/)
+  assert.throws(() => execution.chatWork.prepare({ id: 'parallel-chat', mode: 'steer' }, discussion), /普通聊天请在下一轮发送/)
+  assert.throws(() => execution.chatWork.prepare({ ...input, mode: 'steer', expectedTurnId: 'other' }, continuation), /使用排队/)
+
+  work.save({ id: other.id, status: 'queued', runId: undefined }, true)
+  const reserved = execution.chatWork.prepare(input, continuation)
+  assert.match(execution.dispatchBlock(work.get(other.id)), /项目的并发名额/)
+  reserved.onQueue({ id: 'task-revision' })
+  assert.match(execution.dispatchBlock(work.get(other.id)), /项目的并发名额/)
+  execution.chatWork.acceptedUser({ id: 'task-revision', sessionId: task.sessionId, turnId: 'revision-turn' })
+  assert.equal(work.get(task.id).status, 'running')
+  assert.equal(work.get(task.id).attempts.at(-1).turnId, 'revision-turn')
+  assert.deepEqual(execution.chatWork.reservations(), [])
+})
 
 test('preview follows the running handoff without writing and an idle card can replay a successful prompt', async (context) => {
   const { directory, work, project, makeExecution, createCard } = await fixture(context);

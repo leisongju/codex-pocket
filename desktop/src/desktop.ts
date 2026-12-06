@@ -170,7 +170,7 @@ export interface ActiveCodexRun extends CodexTurnTiming {
 }
 
 interface HostArgs { host?: string | null }
-export interface ChatWorkContext { workspaceId: string; continueWorkId?: string; previousThreadId?: string; executionWorkId?: string }
+export interface ChatWorkContext { workspaceId: string; hostId?: string; continueWorkId?: string; previousThreadId?: string; executionWorkId?: string }
 interface ThreadArgs extends HostArgs { id: string }
 interface FileArgs extends HostArgs { path: string; cwd: string }
 
@@ -345,19 +345,23 @@ export interface WorkAttempt {
   source?: 'chat-follow-up'
   structuredReport?: boolean
   squadPhase?: 'planning' | 'synthesis'
+  squadGeneration?: number
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string
   prompt?: string; instructions?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
-  report?: { outcome: 'completed' | 'blocked'; checks: { criterion: string; evidence: string; passed: boolean }[]; deliverables: WorkDeliverable[] }
+  report?: { outcome: 'completed' | 'blocked'; checks: { criterion: string; criterionId?: string | null; evidence: string; evidenceRef?: string | null; passed: boolean }[]; deliverables: WorkDeliverable[] }
 }
 export interface WorkEvent { id: string; at: number; kind: string; text?: string; fromStatus?: WorkStatus; toStatus?: WorkStatus; fromProjectId?: string; toProjectId?: string }
 export interface WorkDeliverable { path: string; label?: string; hostId?: string; directory?: string; sessionId?: string; messageId?: string; version?: string; snapshot?: string }
 export interface WorkSteering { id: string; at: number; runId: string; turnId: string; body: string; status: 'sending' | 'delivered' | 'failed' | 'uncertain'; error?: string }
 export interface WorkConsultation { id: string; at: number; agentId: string; agentName: string; squadId?: string; note: string; status: string; output?: string; error?: string; sessionId?: string; hostId?: string; directory?: string }
-export type SshBoardDispatch = { key: string; hostId: string; status: 'sending' | 'active' | 'canceling' | 'canceled' | 'complete'; error?: string; cards: { id: string; title: string; executionId: string; status?: WorkStatus }[]; createdAt: number }
+export type SshBoardDispatch = { key: string; hostId: string; status: 'sending' | 'active' | 'canceling' | 'canceled' | 'complete'; error?: string; cards: {
+  id: string; title: string; executionId: string; status?: WorkStatus; waitingFor?: string[]; waitingReason?: 'review' | 'dependency' | 'approved'
+}[]; createdAt: number }
 export interface WorkItem {
   remoteBoard?: { key: string; executionId: string }
   squadOriginId?: string
+  squadCoordination?: { squadId: string; generation?: number; memberIds?: string[]; removedIds?: string[]; reusedIds?: string[]; replan?: { generation: number; note: string } }
   consultations?: WorkConsultation[]
   steering?: WorkSteering[]
   comments?: { id: string; at: number; editedAt?: number; author: 'user'; body: string; kind: 'comment' | 'changes_requested'; replyTo?: string; quote?: string; reviewRunId?: string; reviewTurnId?: string }[]
@@ -408,7 +412,8 @@ export interface WorkItem {
   workflowId?: string
   workflowRunId?: string
   queueReason?: string
-  tracking?: 'reconnecting' | 'monitoring'
+  tracking?: 'reconnecting' | 'monitoring' | 'unverified'
+  manualBinding?: { workScope: string; directory: string }
   dispatchRequestedAt?: number
   position?: number
   events?: WorkEvent[]
@@ -568,6 +573,7 @@ export interface PocketAPI {
   consultWork(args: { id: string; agentId?: string; squadId?: string; note: string }): Promise<WorkItem>
   steerWork(args: { id: string; entryId: string; body?: string }): Promise<WorkItem>
   relayWork(args: { id: string; agentId: string; note?: string }): Promise<WorkItem>
+  replanSquad(args: { id: string; workspaceId: string; note?: string }): Promise<WorkItem>
   manageWorktree(args: { id: string; remove?: boolean }): Promise<{ exists: boolean; directory?: string; branch?: string; dirty?: boolean }>
   projectMemory(args: { workspaceId: string; projectId: string; workId?: string; body?: string }): Promise<string>
   discussWorkItem(args: { workspaceId: string; id: string; entryId: string; action: 'comment' | 'changes_requested' | 'edit' | 'remove'; body?: string; expectedBody?: string; replyTo?: string; quote?: string }): Promise<WorkItem>
@@ -577,11 +583,14 @@ export interface PocketAPI {
   updateWorkItems(args: { ids: string[]; workspaceId?: string; patch: WorkBulkPatch; addLabels?: string[]; removeLabels?: string[]; perItem?: boolean }): Promise<WorkData & { results?: { id: string; ok: boolean; error?: string }[] }>
   updateWorkDelivery(args: { id: string; workspaceId: string; reference: WorkDeliverable; remove?: boolean }): Promise<WorkItem>
   workPromptActions(args: { workspaceId: string; action?: WorkPromptAction; remove?: boolean }): Promise<WorkPromptAction[]>
-  organizeWorkItems(args: { workspaceId: string; primaryId: string; mergeIds?: string[]; batches?: string[][] }): Promise<WorkData>
+  organizeWorkItems(args: { workspaceId: string; primaryId: string; mergeIds?: string[]; batches?: string[][]; executionCardId?: string }): Promise<WorkData>
   retryWorkAttempt(args: { id: string; attemptId: string }): Promise<WorkItem>
   withdrawWorkItem(id: string): Promise<WorkItem>
-  handoffWorkItem(args: { id: string; agentId: string; note?: string }): Promise<WorkItem>
+  handoffWorkItem(args: { id: string; agentId: string; note?: string; destination?: { hostId: string; directory: string } }): Promise<WorkItem>
   stopWorkItem(id: string): Promise<boolean>
+  reconcileWorkExecution(args: { id: string; runId: string; acknowledgeInterrupted?: boolean }): Promise<WorkItem>
+  bindWorkExecution(args: { id: string; hostId: string; sessionId: string }): Promise<WorkItem>
+  workBindingOptions(id: string): Promise<{ hostId: string; directory: string; threads: CodexThread[] }>
   runWorkItem(id: string): Promise<{ id: string; hostId: string; sessionId?: string; directory: string }>
   revealWorkItem(id: string): Promise<void>
   revealProject(id: string): Promise<void>

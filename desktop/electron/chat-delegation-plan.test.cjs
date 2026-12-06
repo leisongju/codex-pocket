@@ -66,6 +66,25 @@ test('chat tool documents natural-language modes and finds an Agent by its skill
   assert.equal(work.load().items.length, 1)
 })
 
+test('a bound chat in a separate worktree keeps the parent project and can delegate to its roster', async (context) => {
+  const { work, execution, team, workspace, scope } = fixture(context)
+  const directory = '/worktrees/review'
+  const parent = work.save({ ...scope, title: 'Audit', status: 'backlog' })
+  const delegation = createChatDelegation({
+    options: { host: 'fixture', cwd: directory, workContext: { workspaceId: 'ws', hostId: 'test' } },
+    bindingScope: { workspaceId: 'ws', projectId: 'proj', parentId: parent.id, hostId: 'test', agentId: 'planner' },
+    team, workspace, execution, publish() {},
+  })
+  const turn = { host: 'fixture', cwd: directory, sessionId: 'worker', turnId: 'bound-turn' }
+  const people = await delegation.handle({ action: 'people', query: '文档检查' }, turn)
+  assert.deepEqual(people.people.map(({ id }) => id), ['owner'])
+  const { items: [child] } = await delegation.handle({
+    plan: plan(task('detail', { agentId: 'owner' })), dispatch: false,
+  }, turn)
+  assert.equal(work.get(child.id).parentId, parent.id)
+  assert.equal(work.get(child.id).projectId, 'proj')
+})
+
 test('chat dispatch reuses a precise existing card, queues it and persists a full mixed receipt', (context) => {
   const { work, execution, scope, request, open } = fixture(context)
   const prior = work.save({ ...scope, title: '安装说明', description: '核对 Linux 文档', acceptance: '记录版本', assignee: { kind: 'agent', id: 'owner' } })

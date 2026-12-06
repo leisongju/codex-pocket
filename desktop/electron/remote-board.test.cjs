@@ -5,12 +5,13 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
+const { spawnSync } = require('node:child_process')
 const { createRemoteBoard } = require('./remote-board.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
 const { createLocalTeam, publicTeamSnapshot } = require('./local-team.cjs')
 
-test('SSH handoff retains one queue across lost acknowledgement, restart and completed receipt', async (context) => {
+test('SSH handoff reads a legacy reservation after lost acknowledgement and restart', async (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-ssh-board-'))
   const host = { id: 'linux', alias: 'ssh-fixture', cwd: '/srv/board' }
   const workspace = { load: () => ({ hosts: [host] }) }
@@ -79,6 +80,11 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
 
   work.shutdown()
   board.shutdown()
+  const receiptPath = path.join(root, 'board', key + '.json')
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'))
+  delete receipt.version
+  for (const card of receipt.cards) delete card.acceptanceCriteria
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt))
   work = openCards()
   execution = openExecution()
   board = openBoard()
@@ -101,4 +107,218 @@ test('SSH handoff retains one queue across lost acknowledgement, restart and com
   assert.equal(work.get('verify').attempts[0].acceptanceAtStart, '- Check input\n- Check outcome')
   assert.equal(board.owned('build'), undefined)
   assert.equal(board.ownsHost(host.id), false)
+})
+
+test('SSH dependency waits across restart and resumes once the exact attempt is approved', async (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-ssh-review-'))
+  const host = { id: 'remote', alias: 'ssh-fixture', cwd: '/srv/board' }
+  const workspace = { load: () => ({ hosts: [host] }) }
+  const team = createLocalTeam({ filename: path.join(root, 'team.json'), hosts: () => [host], emit() {} })
+  const work = createWorkItems({ directory: path.join(root, 'cards'), getTeam: team.load, getHosts: () => [host], events() {} })
+  const codex = { activeRuns: () => [] }
+  const execution = createTeamExecution({ codex, team, workspace, work })
+  let uploads = 0
+  let installed = false
+  const cards = {}
+  const approved = {}
+  let original
+  const approvals = []
+  const oldSession = '64c42696-7e73-48a3-8d0a-a95c42be59fb'
+
+  function openBoard() {
+    return createRemoteBoard({ root: path.join(root, 'board'), work, plan: execution.planRemoteBoard, apply: execution.applyRemoteBoard,
+      async runSsh(alias, _script, args, options) {
+        assert.equal(alias, host.alias)
+        const operation = args.at(-2)
+        if (operation === 'put') {
+          uploads++
+          installed = true
+          const { batch } = JSON.parse(options.input)
+          assert.equal(batch.version, 2)
+          original = batch.cards[0]
+          assert.equal(original.resumeSessionId, oldSession)
+          assert.equal(original.resumeDirectory, host.cwd)
+          assert.deepEqual(original.acceptanceCriteria.map(({ key }) => key), ['checkinput'])
+          for (const card of batch.cards) cards[card.id] = { executionId: card.executionId, status: 'queued' }
+          Object.assign(cards.build, { status: 'review', sessionId: oldSession, turnId: 'reviewed-turn', output: 'Result for review.' })
+          Object.assign(cards.verify, { waitingFor: ['build'], waitingReason: 'review' })
+        } else if (operation === 'approve') {
+          const [receipt] = JSON.parse(options.input)
+          approvals.push(receipt)
+          approved[receipt.id] = receipt.executionId
+          Object.assign(cards.verify, { status: 'done', sessionId: 'verification-thread', turnId: 'verification-turn',
+            output: 'Checked approved result.', waitingFor: undefined, waitingReason: undefined })
+          throw new Error('SSH disconnected after the approval was saved')
+        } else assert.equal(operation, 'status')
+        return JSON.stringify({ installed, cards, approved })
+      },
+    })
+  }
+
+  let board = openBoard()
+  context.after(() => { board.shutdown(); work.shutdown(); team.shutdown(); fs.rmSync(root, { recursive: true, force: true }) })
+  work.save({ id: 'build', workspaceId: 'personal', title: 'Review an existing result', hostId: host.id,
+    directory: host.cwd, status: 'queued', acceptance: '- Check input', sourceSessionId: oldSession, sourceHostId: host.id, reuseSourceSession: true })
+  work.save({ id: 'verify', workspaceId: 'personal', title: 'Use the approved result', status: 'queued', hostId: host.id, dependencies: ['build'] })
+  await board.send({ workspaceId: 'personal', ids: ['verify', 'build'] })
+  assert.equal(work.get('build').status, 'review')
+  assert.equal(work.get('verify').status, 'queued')
+  assert.match(work.get('verify').queueReason, /等待前置任务验收/)
+  assert.equal(board.list('personal')[0].cards[1].waitingReason, 'review')
+  assert.ok(board.ownsHost(host.id))
+  assert.ok(board.ownsHost('same-ssh-profile', 'SSH-FIXTURE'))
+
+  board.shutdown()
+  board = openBoard()
+  const reviewed = work.get('build')
+  work.save({ id: reviewed.id, status: 'done', runId: 'other-run',
+    attempts: [...reviewed.attempts, { ...reviewed.attempts[0], id: 'other-run', turnId: 'unrelated-turn' }] }, true)
+  board.schedule()
+  await new Promise(resolve => setImmediate(resolve))
+  // The existing thread alone is insufficient: the reviewed execution must match.
+  work.save({ id: reviewed.id, runId: undefined, attempts: reviewed.attempts.map(attempt => ({ ...attempt, turnId: 'unrelated-turn' })) }, true)
+  board.schedule()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(approvals, [])
+
+  work.save({ id: reviewed.id, attempts: reviewed.attempts }, true)
+  board.schedule()
+  await new Promise(resolve => setImmediate(resolve))
+  board.schedule()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(approvals, [{ id: 'build', executionId: original.executionId, sessionId: oldSession, turnId: 'reviewed-turn' }])
+  assert.equal(uploads, 1)
+  assert.equal(work.get('verify').status, 'done')
+  assert.equal(work.get('verify').attempts[0].turnId, 'verification-turn')
+  assert.equal(work.get('verify').attempts[0].hostId, host.id)
+  assert.equal(board.list('personal')[0].status, 'complete')
+  assert.equal(board.ownsHost(host.id), false)
+  board.schedule()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(approvals.length, 1)
+})
+
+test('Linux runner persists the review gate without blocking independent cards and resumes the matched Codex turn', { skip: process.platform === 'win32' }, (context) => {
+  const python = spawnSync('python3', ['--version'])
+  if (python.error?.code === 'ENOENT') return context.skip('Python 3 is not installed')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-ssh-python-'))
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const script = String.raw`
+import json
+from pathlib import Path
+import sys
+from types import ModuleType
+
+module_dir = Path(sys.argv[1])
+root = Path(sys.argv[2])
+Path.home = classmethod(lambda cls: root)
+support = ModuleType('scheduler_support')
+sys.modules[support.__name__] = support
+exec(compile((module_dir / 'remote-scheduler.py').read_text(), 'remote-scheduler.py', 'exec'), support.__dict__)
+runner = ModuleType('remote_board')
+exec(compile((module_dir / 'remote-board.py').read_text(), 'remote-board.py', 'exec'), runner.__dict__)
+runner.verify_background = lambda: None
+runner.locate_codex = lambda: ('fixture-codex', '/fixture')
+system_calls = []
+runner.systemctl = lambda *args, **kwargs: system_calls.append(args)
+session = '64c42696-7e73-48a3-8d0a-a95c42be59fb'
+
+def card(id, dependencies=()):
+    return dict(id=id, title=id, directory=str(root), dependencies=list(dependencies), executionId=id + '-run')
+
+executions = []
+real_execute = runner.execute_card
+def execute(_batch, item, prereqs, _state, execution_found):
+    executions.append(item['id'])
+    execution_found(sessionId=session, turnId=item['id'] + '-turn')
+    if item['id'] == 'reviewed':
+        return dict(status='review', output='Awaiting signoff')
+    if prereqs:
+        assert prereqs[0][1]['output'] == 'Awaiting signoff'
+    return dict(status='done')
+runner.execute_card = execute
+
+board = runner.BoardRun('a' * 32)
+cards = [card('reviewed'), card('dependent', ['reviewed']), card('later', ['dependent']), card('independent')]
+board.put({'version': 2, 'cards': cards}, '', '')
+board.run()
+state = board.status()['cards']
+assert executions == ['reviewed', 'independent'], executions
+assert state['dependent']['status'] == 'queued' and state['dependent']['waitingReason'] == 'review'
+assert state['later']['waitingReason'] == 'dependency'
+assert ('disable', '--now', board.timer) not in system_calls
+try:
+    board.approve([dict(id='reviewed', executionId='reviewed-run', sessionId=session, turnId='wrong-turn')])
+except ValueError:
+    pass
+else:
+    raise AssertionError('Accepted an approval for a different turn')
+board = runner.BoardRun('a' * 32)
+board.run()
+assert executions == ['reviewed', 'independent']
+receipt = dict(id='reviewed', executionId='reviewed-run', sessionId=session, turnId='reviewed-turn')
+board.approve([receipt])
+board.approve([receipt])
+board.run()
+assert executions == ['reviewed', 'independent', 'dependent', 'later']
+assert board.status()['cards']['dependent']['status'] == 'done'
+assert ('disable', '--now', board.timer) in system_calls
+
+legacy = runner.BoardRun('b' * 32)
+legacy.put({'cards': cards}, '', '')
+legacy_file = legacy.directory / 'batch.json'
+legacy_config = support.read_json(legacy_file, {})
+legacy_config.pop('version')
+support.write_json(legacy_file, legacy_config)
+legacy.run()
+assert legacy.status()['cards']['dependent']['status'] == 'blocked'
+
+criterion = dict(id='acceptance-fixture', key='checkinput')
+check = dict(criterion='Check input', evidence='Matching content', passed=True)
+rule = dict(acceptance='- Check input', requiredCheckKeys=['checkinput'], acceptanceCriteria=[criterion])
+assert not runner.covers_acceptance(rule, [dict(check, criterion='Check other data')])
+assert not runner.covers_acceptance(rule, [dict(check, criterionId=None)])
+assert not runner.covers_acceptance(rule, [dict(check, criterionId=criterion['id'])])
+assert runner.covers_acceptance(rule, [check])
+assert runner.covers_acceptance(rule, [dict(check, criterionId=criterion['id'], evidenceRef='result.json')])
+
+home = root / '.codex'
+directory = home / 'sessions' / '2026' / '01' / '01'
+directory.mkdir(parents=True)
+rollout = directory / ('rollout-saved-' + session + '.jsonl')
+def log_event(kind, **payload):
+    with rollout.open('a') as output:
+        output.write(json.dumps(dict(type=kind, payload=payload)) + '\n')
+log_event('turn_context', turn_id='old-turn')
+log_event('event_msg', type='user_message', message='Fixture prompt')
+
+class Codex:
+    def __init__(self, argv, cwd, env, stdin, **_options):
+        assert argv[:3] == ['fixture-codex', 'exec', 'resume']
+        assert argv[-3:] == ['--', session, '-']
+        assert cwd == root
+        log_event('turn_context', turn_id='exact-new-turn')
+        log_event('event_msg', type='user_message', message=stdin.read())
+        log_event('turn_context', turn_id='unrelated-turn')
+        log_event('event_msg', type='user_message', message='Different prompt')
+        self.stdout = map(json.dumps, [dict(type='thread.started', thread_id=session), dict(type='turn.started'),
+            dict(type='item.completed', item=dict(type='agent_message', text='Done.')), dict(type='turn.completed')])
+    def __enter__(self):
+        return self
+    def __exit__(self, *_args):
+        return False
+    def wait(self):
+        return 0
+
+runner.subprocess.Popen = Codex
+observed = {}
+result = real_execute(dict(codex='fixture-codex', path='/fixture', codexHome=str(home)),
+    dict(card('continued'), resumeSessionId=session, resumeDirectory=str(root), instructions='', prompt='Fixture prompt'),
+    [], {}, lambda **fields: observed.update(fields))
+assert observed['sessionId'] == session
+assert result['turnId'] == 'exact-new-turn', result
+assert result['status'] == 'done'
+`
+  const result = spawnSync('python3', ['-c', script, __dirname, root], { encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr || result.error?.message)
 })

@@ -636,7 +636,10 @@ function startLinkedWorkflow(options) {
   const flow = workspace.load().workflows.find(({ id }) => id === options.id)
   if (!item || !flow || item.workspaceId !== (flow.workspaceId || 'personal') ||
       (item.projectId && flow.projectId && item.projectId !== flow.projectId)) throw new Error('任务与工作流需要属于同一工作区和项目。')
-  if (item.status === 'running' || item.dispatchRequestedAt) throw new Error('请先撤回或停止当前任务执行。')
+  if (item.remoteBoard || remoteBoard?.owned(item.id)) throw new Error('此任务由 SSH 看板队列执行，请先撤回批次。')
+  if (item.status === 'running' || item.dispatchRequestedAt || execution.chatWork.reservations().some(({ workId }) => workId === item.id)) {
+    throw new Error('请先撤回或停止当前任务执行。')
+  }
   if ((item.dependencies || []).some((id) => {
     const status = work.getDependency(id)?.status
     return status !== 'done' && !(item.allowCanceledDependencies && status === 'canceled')
@@ -694,21 +697,24 @@ function registerHandlers() {
     if (result.error) throw new Error(result.error)
     return result
   }
-  function withChatDelegation(options, record) {
+  function withChatDelegation(options, record, linkedChat) {
     const { workContext, id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills } = options || {}
-    const input = { id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills }
+    const input = { id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId: linkedChat ? undefined : agentId, model, effort, tier, images, skills }
     const workDelegation = runtimeFor(input) === codex && workContext
-      ? createChatDelegation({ options, team, workspace, execution, publish: (event) => send(record, 'codex:event', event) })
+      ? createChatDelegation({ options, team, workspace, execution, bindingScope: linkedChat?.scope,
+        publish: (event) => send(record, 'codex:event', event) })
       : undefined
+    if (linkedChat?.outputSchema && !workDelegation) throw new Error('无法加载任务验收要求，请从任务卡重新打开执行会话。')
     const threadId = sessionId || id
     if (workDelegation && threadId) {
-      const profile = workspace.load().hosts.find(entry => (entry.alias || null) === (host || null))
+      const profile = workspace.load().hosts.find(entry => (!workContext.hostId || entry.id === workContext.hostId) && (entry.alias || null) === (host || null))
       const state = team.load()
-      const scope = state.agents.find(entry => entry.id === agentId)?.workspaceId || workContext.workspaceId
-      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(work.load(), state, scope, profile.id, threadId, workContext.executionWorkId)
+      const scope = linkedChat?.scope.workspaceId || state.agents.find(entry => entry.id === agentId)?.workspaceId || workContext.workspaceId
+      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(work.load(), state, scope, profile.id, threadId, linkedChat?.scope.parentId)
       if (context) workDelegation.instructions += '\n\n' + context
+      if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
     }
-    return { ...input, workDelegation }
+    return { ...input, workDelegation, outputSchema: linkedChat?.outputSchema }
   }
   const handlers = {
     'window:context': (_options, record) => windowContext(record),
@@ -739,6 +745,7 @@ function registerHandlers() {
     'work:consult': execution.consultWork,
     'work:steer': execution.steerWork,
     'work:relay': execution.handoffDirect,
+    'work:replan-squad': execution.replanSquad,
     'work:worktree': execution.manageWorktree,
     'work:project-memory': ({ workspaceId, projectId, workId, body }) => {
       const project = team.load().projects.find((entry) => entry.workspaceId === workspaceId && entry.id === projectId)
@@ -754,7 +761,7 @@ function registerHandlers() {
     'work-mcp:commands': workMcp.commands,
     'work:load': work.load,
     'work:save': (draft) => work.save(draft),
-    'work:enqueue': work.enqueue,
+    'work:enqueue': execution.enqueueWork,
     'work:reorder': work.reorder,
     'work:update-many': work.updateMany,
     'work:organize': work.organize,
@@ -763,9 +770,12 @@ function registerHandlers() {
     'work:manage': work.manage,
     'work:retry-attempt': ({ id, attemptId }) => execution.retryAttempt({ id, attemptId }),
     'work:withdraw': work.withdraw,
-    'work:handoff': work.handoff,
+    'work:handoff': execution.handoffWork,
     'work:discuss': work.discuss,
     'work:stop': execution.stopWork,
+    'work:reconcile-execution': execution.reconcileWork,
+    'work:bind-execution': execution.bindWorkChat,
+    'work:binding-options': execution.workBindingOptions,
     'work:run': (id) => opened(execution.launchWork(id)),
     'work:reveal': (id) => shell.showItemInFolder(work.filename(id)),
     'project:reveal': (id) => shell.showItemInFolder(team.projectPath(id)),
@@ -876,24 +886,34 @@ function registerHandlers() {
     },
     'system:open-link': openWebLink,
     'codex:start-run': (options, record) => {
-      const input = withChatDelegation(options, record)
-      const followUp = !input.sessionId && !input.agentId && options.workContext?.continueWorkId
-        ? work.prepareFollowUp(options.workContext, input.host) : undefined
-      if (followUp) {
-        if (!input.workDelegation) throw new Error('无法加载任务上下文，请重新打开任务。')
-        input.workDelegation.instructions += '\n\n' + followUp.instructions
+      const runtime = runtimeFor(options)
+      const linkedChat = runtime === codex ? execution.chatWork.prepare(options, options?.workContext, { direct: true }) : undefined
+      try {
+        const input = withChatDelegation(options, record, linkedChat)
+        const followUp = !input.sessionId && !input.agentId && options.workContext?.continueWorkId
+          ? work.prepareFollowUp(options.workContext, input.host) : undefined
+        if (followUp) {
+          if (!input.workDelegation) throw new Error('无法加载任务上下文，请重新打开任务。')
+          input.workDelegation.instructions += '\n\n' + followUp.instructions
+        }
+        const run = input.agentId ? execution.launchAgentChat(input, linkedChat)
+          : runtime.startRun({ ...input, trackWorkTurn: !!linkedChat }, linkedChat?.onRun || followUp?.onEvent)
+        if (linkedChat) void run.completion.then(linkedChat.release, linkedChat.release)
+        return { id: run.id }
+      } catch (error) {
+        linkedChat?.release()
+        throw error
       }
-      const runtime = runtimeFor(input)
-      const linkedChat = runtime === codex ? execution.chatWork.prepare(input, options?.workContext) : undefined
-      const run = input.agentId ? execution.launchAgentChat(input, linkedChat)
-        : runtime.startRun({ ...input, trackWorkTurn: !!linkedChat }, linkedChat?.onRun || followUp?.onEvent)
-      return { id: run.id }
     },
-    'codex:enqueue-turn': (options, record) => {
-      const input = withChatDelegation(options, record)
-      const runtime = runtimeFor(input)
-      const linkedChat = runtime === codex ? execution.chatWork.prepare(input, options?.workContext) : undefined
-      return runtime.enqueueTurn({ ...input, linkedChat })
+    'codex:enqueue-turn': async (options, record) => {
+      const runtime = runtimeFor(options)
+      const linkedChat = runtime === codex ? execution.chatWork.prepare(options, options?.workContext) : undefined
+      try {
+        const input = withChatDelegation(options, record, linkedChat)
+        return await runtime.enqueueTurn({ ...input, linkedChat })
+      } finally {
+        linkedChat?.release()
+      }
     },
     'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
     'codex:active-runs': () => [...codex.activeRuns(), ...demo.activeRuns()],
@@ -1023,6 +1043,7 @@ if (!app.requestSingleInstanceLock()) {
     workspace = createWorkspace({
       directory: app.isPackaged ? app.getPath('home') : path.resolve(app.getAppPath(), '..'),
       codex,
+      remoteOwnsHost: (id) => remoteBoard?.ownsHost(id, workspace?.load().hosts.find((host) => host.id === id)?.alias),
       filename: path.join(userData, 'workspace.json'),
       events: (value) => {
         broadcast('workspace:changed', value)
@@ -1075,6 +1096,7 @@ if (!app.requestSingleInstanceLock()) {
       events: (value) => {
         broadcast('work:changed', value)
         workDispatcher?.schedule()
+        remoteBoard?.schedule()
         automations?.observeWork(value)
       },
     })
@@ -1083,7 +1105,8 @@ if (!app.requestSingleInstanceLock()) {
     await workMcp.start()
     projectMemory = createProjectMemory(path.join(userData, 'project-memory'))
     execution = createTeamExecution({ codex, team, work, workspace, projectMemory, prepareWorktree: createTaskWorktree(path.join(userData, 'worktrees')),
-      remoteOwnsHost: (id) => remoteBoard?.ownsHost(id), remoteOwnsCard: (id) => remoteBoard?.owned(id),
+      remoteOwnsHost: (id) => remoteBoard?.ownsHost(id, workspace.load().hosts.find((host) => host.id === id)?.alias),
+      remoteOwnsCard: (id) => remoteBoard?.owned(id),
       onAvailable: () => workDispatcher?.schedule() })
     remoteBoard = createRemoteBoard({ root: path.join(userData, 'remote-board'), work, plan: execution.planRemoteBoard, apply: execution.applyRemoteBoard })
     workDispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock })

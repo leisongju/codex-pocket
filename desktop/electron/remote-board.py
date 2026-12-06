@@ -13,6 +13,10 @@ import tempfile
 from scheduler_support import locate_codex, read_json, systemctl, timestamp, verify_background, write_json, write_text
 
 
+REVIEW_PROTOCOL = 2
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
 def git(directory, *arguments):
     return subprocess.run(["git", *arguments], cwd=directory, capture_output=True,
                           check=True, text=True, timeout=90).stdout.strip()
@@ -21,6 +25,59 @@ def check_key(text):
     text = re.sub(r"^(?:[-*+]\s+|\d+[.)、]\s*)", "", text.strip())
     text = re.sub(r"^\[[ xX]\]\s*", "", text)
     return re.sub(r"\s+", "", text.rstrip("。.!！?？;；")).lower()
+
+
+def covers_acceptance(card, checks):
+    criteria = card.get("acceptanceCriteria")
+    if criteria is None:
+        keys = {check_key(check["criterion"]) for check in checks if check["evidence"].strip()}
+        required = set(card.get("requiredCheckKeys", []))
+        return required.issubset(keys) and (bool(required) or not card.get("acceptance") or bool(keys))
+    for requirement in criteria:
+        if not any(check_key(check["criterion"]) == requirement["key"] and check["evidence"].strip() and
+                   ("criterionId" not in check or check.get("criterionId") == requirement["id"] and
+                    (check.get("evidenceRef") or "").strip()) for check in checks):
+            return False
+    return bool(criteria) or not card.get("acceptance")
+
+
+def find_rollout(home, session_id):
+    if not SESSION_ID.fullmatch(session_id):
+        return None
+    sessions = home / "sessions"
+    files = list(sessions.glob("*/*/*/rollout-*-" + session_id + ".jsonl"))
+    return files[0] if len(files) == 1 else None
+
+
+def rollout_turn(filename, start, prompt):
+    # Some versions of exec --json emit turn.completed with usage only. Match
+    # this invocation's exact user message in the new portion of its rollout.
+    # Do not substitute the latest turn of a resumed or concurrently used chat.
+    candidates = set()
+    current = None
+    try:
+        with filename.open("rb") as log:
+            tail = max(start, log.seek(0, os.SEEK_END) - 4 * 1024 * 1024)
+            log.seek(tail)
+            if tail > start:
+                log.readline()
+            for line in log:
+                try:
+                    event = json.loads(line)
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                payload = event.get("payload") or {}
+                kind = payload.get("type")
+                if event.get("type") == "turn_context" or event.get("type") == "event_msg" and kind in ("task_started", "turn_started"):
+                    if isinstance(payload.get("turn_id"), str):
+                        current = payload["turn_id"]
+                elif event.get("type") == "event_msg" and kind == "user_message" and payload.get("message") == prompt:
+                    turn = payload.get("turn_id") or current
+                    if isinstance(turn, str):
+                        candidates.add(turn)
+    except OSError:
+        return None
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def work_directory(card):
@@ -54,11 +111,15 @@ class BoardRun:
         self.unit = self.unit_name + ".service"
         self.timer = self.unit_name + ".timer"
         self.state = self.directory / "state.json"
+        self.approved = self.directory / "approved.json"
 
     def put(self, batch, source, support):
         verify_background()
         executable, path = locate_codex()
         cards = batch["cards"]
+        version = batch.get("version", 1)
+        if version not in (1, REVIEW_PROTOCOL):
+            raise ValueError("此 SSH 服务不支持该批次版本。")
         if not 1 <= len(cards) <= 30:
             raise ValueError("请选择 1 至 30 张待派发任务。")
         if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", card["id"]) or
@@ -82,7 +143,7 @@ class BoardRun:
                 raise ValueError("SSH 队列标识已被使用。")
             if not previous:
                 config = {"codex": executable, "path": path, "codexHome": os.environ.get("CODEX_HOME"),
-                          "digest": digest, "cards": cards}
+                          "digest": digest, "cards": cards, "version": version}
                 write_json(self.directory / "batch.json", config)
             if not self.state.exists():
                 write_json(self.state, {card["id"]: {"status": "queued", "executionId": card["executionId"]} for card in cards})
@@ -115,7 +176,28 @@ WantedBy=timers.target
     def status(self):
         installed = read_json(self.directory / "installed.json", False)
         cards = read_json(self.state, {})
-        return {"installed": installed, "cards": cards}
+        return {"installed": installed, "cards": cards, "approved": read_json(self.approved, {})}
+
+    def approve(self, receipts):
+        if not isinstance(receipts, list) or not 1 <= len(receipts) <= 30:
+            raise ValueError("SSH 验收回执无效。")
+        with (self.directory / "install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            config = read_json(self.directory / "batch.json", {})
+            if config.get("version") != REVIEW_PROTOCOL or (self.directory / "canceled.json").exists():
+                raise ValueError("此批次不接受新的验收回执。")
+            states = read_json(self.state, {})
+            approved = read_json(self.approved, {})
+            for receipt in receipts:
+                card_id = receipt["id"]
+                state = states.get(card_id, {})
+                if state.get("status") != "review" or not all(state.get(key) == receipt.get(key)
+                        for key in ("executionId", "sessionId", "turnId")):
+                    raise ValueError("验收与远端执行回执不匹配。")
+                approved[card_id] = state["executionId"]
+            write_json(self.approved, approved)
+            systemctl("start", "--no-block", self.unit)
+        return self.status()
 
     def cancel(self):
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -129,6 +211,8 @@ WantedBy=timers.target
             for state in states.values():
                 if state["status"] in ("queued", "running"):
                     state.update(status="canceled", finishedAt=timestamp())
+                    state.pop("waitingFor", None)
+                    state.pop("waitingReason", None)
             if states:
                 write_json(self.state, states)
         return self.status()
@@ -140,6 +224,7 @@ WantedBy=timers.target
         with (self.root / "dispatch.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             states = read_json(self.state, {})
+            review_enabled = batch.get("version") == REVIEW_PROTOCOL
             for state in states.values():
                 if state["status"] == "running":
                     state.update(status="failed", finishedAt=timestamp(), error="远端执行中断，核对已有 Codex 会话后可重新派发。")
@@ -152,32 +237,57 @@ WantedBy=timers.target
                     state.update(status="canceled", finishedAt=timestamp())
                 else:
                     prerequisites = [(key, states[key]) for key in card["dependencies"]]
-                    blocked = next((key for key, previous in prerequisites if previous["status"] != "done"), None)
-                    if blocked:
-                        state.update(status="blocked", finishedAt=timestamp(), error=f"前置任务尚未通过 · {blocked}。请在桌面复核后重新派发。")
+                    approved = read_json(self.approved, {}) if review_enabled and prerequisites else {}
+                    pending = [(key, previous) for key, previous in prerequisites if previous["status"] != "done" and
+                               not (previous["status"] == "review" and approved.get(key) == previous["executionId"])]
+                    dead = next((key for key, previous in pending if not review_enabled or
+                                 previous["status"] in ("failed", "canceled", "blocked")), None)
+                    if dead:
+                        state.update(status="blocked", finishedAt=timestamp(), error=f"前置任务未能交付 · {dead}。请核对后重新派发。")
+                    elif pending:
+                        state.update(waitingFor=[key for key, _ in pending], waitingReason="review" if any(
+                            previous["status"] == "review" for _, previous in pending) else "dependency")
+                        write_json(self.state, states)
+                        continue
                     else:
                         state.update(status="running", startedAt=timestamp())
+                        state.pop("waitingFor", None)
+                        state.pop("waitingReason", None)
                         write_json(self.state, states)
                         try:
-                            def session_found(value):
-                                state["sessionId"] = value
+                            def execution_found(**fields):
+                                state.update(fields)
                                 write_json(self.state, states)
 
-                            state.update(execute_card(batch, card, prerequisites, state, session_found))
+                            state.update(execute_card(batch, card, prerequisites, state, execution_found))
                         except Exception as error:
                             state.update(status="failed", error=str(error)[:1800])
                         state["finishedAt"] = timestamp()
+                state.pop("waitingFor", None)
+                state.pop("waitingReason", None)
                 write_json(self.state, states)
-            systemctl("disable", "--now", self.timer, check=False)
+            if not any(state["status"] == "queued" for state in states.values()):
+                systemctl("disable", "--now", self.timer, check=False)
 
 
-def execute_card(batch, card, prereqs, state, session_found):
+def execute_card(batch, card, prereqs, state, execution_found):
     directory = work_directory(card)
     state["directory"] = str(directory)
     env = {**os.environ, "PATH": batch["path"], **card.get("environment", {})}
     if batch.get("codexHome") and "CODEX_HOME" not in card.get("environment", {}):
         env["CODEX_HOME"] = batch["codexHome"]
-    argv = [batch["codex"], "exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check"]
+    resume = card.get("resumeSessionId")
+    former_directory = card.get("resumeDirectory")
+    continuity = None
+    if resume and former_directory and Path(former_directory).resolve() != directory.resolve():
+        continuity = "实际执行目录与先前会话不一致，已在本卡当前目录新建会话。"
+        resume = None
+    argv = [batch["codex"], "exec"]
+    if resume:
+        if not SESSION_ID.fullmatch(resume):
+            raise ValueError("原 Codex 会话标识无效，请核对会话后重新派发。")
+        argv.append("resume")
+    argv += ["--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check"]
     if card.get("model"):
         argv += ["--model", card["model"]]
     if card.get("effort"):
@@ -203,10 +313,15 @@ def execute_card(batch, card, prereqs, state, session_found):
             schema_path = Path(temporary) / "schema.json"
             write_json(schema_path, card["schema"])
             argv += ["--output-schema", str(schema_path)]
-        context = [card["instructions"], card["prompt"], "\n\n".join(upstream)]
-        prompt.write("\n\n".join(part for part in context if part))
+        context = [card["instructions"], card["prompt"], "\n\n".join(upstream), continuity]
+        full_prompt = "\n\n".join(part for part in context if part)
+        prompt.write(full_prompt)
         prompt.seek(0)
-        with subprocess.Popen([*argv, "--", "-"], cwd=directory, env=env, stdin=prompt,
+        codex_home = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        original = find_rollout(codex_home, resume) if resume else None
+        previous_size = original.stat().st_size if original else 0
+        actual_session = None
+        with subprocess.Popen([*argv, "--", *([resume] if resume else []), "-"], cwd=directory, env=env, stdin=prompt,
                               stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as codex:
             for line in codex.stdout:
                 try:
@@ -215,13 +330,18 @@ def execute_card(batch, card, prereqs, state, session_found):
                     continue
                 kind = entry.get("type")
                 if kind == "thread.started" and isinstance(entry.get("thread_id"), str):
-                    session_found(entry["thread_id"])
+                    actual_session = entry["thread_id"]
+                    execution_found(sessionId=actual_session)
                 elif kind == "turn.started":
                     started = True
+                    if isinstance(entry.get("turn_id"), str):
+                        turn_id = entry["turn_id"]
+                        execution_found(turnId=turn_id)
                 elif kind == "turn.completed":
                     completed = True
                     usage = entry.get("usage") or {}
-                    turn_id = entry.get("turn_id")
+                    if isinstance(entry.get("turn_id"), str):
+                        turn_id = entry["turn_id"]
                 elif kind == "item.completed" and entry.get("item", {}).get("type") == "agent_message":
                     value = entry["item"].get("text")
                     if isinstance(value, str):
@@ -229,12 +349,22 @@ def execute_card(batch, card, prereqs, state, session_found):
                 elif kind in ("error", "turn.failed"):
                     detail = entry.get("error") or entry
                     error = detail.get("message") if isinstance(detail, dict) else str(detail)
+                    if isinstance(entry.get("turn_id"), str):
+                        turn_id = entry["turn_id"]
             failure = codex.wait() or not completed
+        if started and actual_session and not turn_id:
+            rollout = find_rollout(codex_home, actual_session)
+            if rollout:
+                turn_id = rollout_turn(rollout, previous_size if rollout == original else 0, full_prompt)
     counts = {name: usage[key] for key, name in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
               ("cached_input_tokens", "cachedInputTokens"), ("reasoning_output_tokens", "reasoningOutputTokens")) if isinstance(usage.get(key), int)}
     if "inputTokens" in counts and "outputTokens" in counts:
         counts["totalTokens"] = counts["inputTokens"] + counts["outputTokens"]
-    result = {"output": output, "usage": counts, "turnId": turn_id}
+    result = {"output": output, "usage": counts}
+    if turn_id:
+        result["turnId"] = turn_id
+    if continuity:
+        result["continuity"] = continuity
     if failure:
         return {**result, "status": "failed", "error": str(error or ("Codex 执行未完成。" if started else "Codex 未开始执行。"))[:1800]}
     if card.get("schema"):
@@ -245,9 +375,7 @@ def execute_card(batch, card, prereqs, state, session_found):
                 return {**result, "status": "review"}
             if report["outcome"] == "blocked" or any(check["passed"] is not True for check in checks):
                 return {**result, "status": "blocked"}
-            criteria = {check_key(check["criterion"]) for check in checks if check["evidence"].strip()}
-            required = set(card.get("requiredCheckKeys", []))
-            missing = not required.issubset(criteria) if len(required) > 1 else card.get("acceptance") and not checks
+            missing = not covers_acceptance(card, checks)
             if (report["outcome"] != "completed" or any(not check["criterion"].strip() or not check["evidence"].strip() for check in checks)
                     or missing):
                 return {**result, "status": "review"}
@@ -270,6 +398,8 @@ def main():
         result = batch.status()
     elif operation == "cancel":
         result = batch.cancel()
+    elif operation == "approve":
+        result = batch.approve(json.load(sys.stdin))
     else:
         raise ValueError("SSH 看板操作无效。")
     print(json.dumps(result, ensure_ascii=False))

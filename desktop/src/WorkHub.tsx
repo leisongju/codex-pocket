@@ -15,7 +15,7 @@ import { Dialog, errorText } from './components'
 import { DocumentPane } from './DocumentPane'
 import { Markdown } from './Sessions'
 import { WorkInspectorTable, WorkGantt, WorkLaneScroll, cardFields, groupedProjects, ProjectActivity, workStatusLabels as statuses, type BoardDisplay } from './WorkViews'
-import { WorkOrganize, WorkCustomFields, WorkPromptActions } from './WorkManagement'
+import { WorkBindChat, WorkOrganize, WorkCustomFields, WorkPromptActions } from './WorkManagement'
 import { WorkStageDirectory, stageBehaviors } from './WorkStageDirectory'
 import { WorkOverview } from './WorkOverview'
 import { RequestChanges, WorkDiscussion, type DiscussionDraft } from './WorkDiscussion'
@@ -23,7 +23,7 @@ import { WorkCollaboration } from './WorkCollaboration'
 import { MiniWorkInbox, WorkInbox, type InboxTarget, type WorkInboxModel } from './WorkInbox'
 import { WorkExecutionPrompt, WorkPromptText, WorkTimeline } from './WorkTaskExtras'
 import { RunInspector, type RunFocus } from './RunInspector'
-import { currentExecutionChat, executionChat } from './collaborationLinks'
+import { currentExecutionChat } from './collaborationLinks'
 import { artifactKey, artifactSources, createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { defaultWorkFilters, dueFilterMatches, loadLocalWork, prepareWorkSearch, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
@@ -154,6 +154,9 @@ function WorkBoard({ archived, children, storageKey }: PropsWithChildren<{ archi
 const itemMime = 'application/x-pocket-work'
 
 function WorkState({ item, waitingInput, blocked, inLane = false }: { item: WorkItem; waitingInput: string | undefined; blocked?: boolean; inLane?: boolean }) {
+  if (item.tracking === 'unverified') return <span className="work-state state-blocked">执行待核对</span>
+  if (item.remoteBoard && item.status === 'queued') return <span className="work-state state-dispatch" title={item.queueReason}>
+    {inLane ? 'SSH 队列' : item.queueReason || 'SSH 队列'}</span>
   if (waitingInput) return <span className="work-state state-dispatch" title={waitingInput}>{waitingInput}</span>
   if (item.tracking === 'reconnecting') return <span className="work-state state-dispatch">正在重新连接</span>
   if (blocked && (item.status === 'queued' || item.status === 'claimed')) return <span className="work-state state-blocked">等待依赖</span>
@@ -310,7 +313,10 @@ export function WorkHub({
   const [inspectionId, setInspectionId] = useState<string>()
   const [stageConfirm, setStageConfirm] = useState<{ item: WorkItem; patch: Partial<WorkDraft>; after?: (saved: WorkItem) => void }>()
   const [moveConfirm, setMoveConfirm] = useState<BoardMove>()
-  const [handoff, setHandoff] = useState<{ agentId: string; note: string }>()
+  const [handoff, setHandoff] = useState<{ agentId: string; note: string; directory?: string }>()
+  const [bindChat, setBindChat] = useState(false)
+  const [confirmInterrupted, setConfirmInterrupted] = useState(false)
+  const [replanSquad, setReplanSquad] = useState<{ id: string; note: string }>()
   const [workflowTarget, setWorkflowTarget] = useState<string>()
   const dragFeedback = useRef<{ source?: HTMLElement; lane?: HTMLElement; insert?: HTMLElement }>({})
   const [launching, setLaunching] = useState<string>()
@@ -340,6 +346,8 @@ export function WorkHub({
     setArtifact(undefined)
     setInspectionId(undefined)
     setHandoff(undefined)
+    setBindChat(false)
+    setConfirmInterrupted(false)
     setWorkflowTarget(undefined)
     setQuotedPassage(undefined)
     setOrganize(undefined)
@@ -448,7 +456,17 @@ export function WorkHub({
     return lanes
   }, [shelf, format, customStages, rows, display.group, dependenciesFor])
   const detailPending = detail?.status === 'queued' && detail.dispatchRequestedAt !== undefined
+  const detailSquadPlan = detail?.assignee?.kind === 'squad' && detail.squadCoordination?.squadId === detail.assignee.id
+    ? detail.squadCoordination : undefined
   const detailRunning = detail?.status === 'running' && (!!detail.runId || workflowRun?.status === 'running')
+  const handoffCandidates = detail ? agents.filter(agent => !agent.archivedAt &&
+    (!agent.projectId || agent.projectId === detail.projectId) &&
+    (detail.assignee?.kind !== 'agent' || detail.assignee.id !== agent.id)) : []
+  const currentOwner = detail?.assignee?.kind === 'squad' ? squads.find(squad => squad.id === detail.assignee?.id)?.leadId
+    : detail?.assignee?.kind === 'agent' ? detail.assignee.id : !detail?.planRequest ? detailProject?.defaultAgentId : undefined
+  const handoffHostId = detail?.hostId || detailProject?.hostId || agentMap.get(currentOwner || '')?.hostId || 'local'
+  const handoffAgent = handoffCandidates.find(({ id }) => id === handoff?.agentId)
+  const handoffMoves = !!handoffAgent && handoffAgent.hostId !== handoffHostId
   const children = detail ? items.filter(({ parentId }) => parentId === detail.id) : []
   const parent = detail?.parentId ? allById.get(detail.parentId) : undefined
   const dependents = detail ? items.filter((item) => item.dependencies?.includes(detail.id)) : []
@@ -510,7 +528,7 @@ export function WorkHub({
   }
 
   function taskExecution(item: WorkItem) {
-    return executionChat(item, projectMap.get(item.projectId || '')?.hostId)
+    return currentExecutionChat(item, projectMap.get(item.projectId || '')?.hostId)
   }
 
   function openTaskThread(item: WorkItem) {
@@ -1463,14 +1481,23 @@ export function WorkHub({
         </div>
         {detail.error && <p role="alert" className="check-error">{detail.error}</p>}
         {detail.queueReason && <p className="work-detail-note">{detail.queueReason}</p>}
+        {detail.tracking && detail.runId && !detail.remoteBoard && <div className="work-detail-actions">
+          <button className="button secondary compact" disabled={!!launching} onClick={() => void perform(detail, () =>
+            pocket.reconcileWorkExecution({ id: detail.id, runId: detail.runId! }))}><RefreshCw size={14} />核对原执行</button>
+          {detail.tracking === 'unverified' && <button className="button secondary compact" disabled={!!launching}
+            onClick={() => setConfirmInterrupted(true)}>确认原执行已中断</button>}
+        </div>}
         <div className="work-quick-actions" aria-label="任务快捷操作">
-          {detailExecution ? <button className="button primary compact" onClick={() => openTaskThread(detail)}
+          {detailExecution ? <button className="button primary compact" onClick={() => detail.tracking === 'unverified'
+            ? onOpenThread(detailExecution.id, detailExecution.hostId, detailExecution.directory) : openTaskThread(detail)}
             title={!detailRunning ? '在原会话里发送补充要求，Codex 开始后任务进入进行中' : undefined}><ArrowUpRight size={14} />
             {waitingInput(detail) ? '在会话中处理' : detailRunning ? '打开执行会话' : '在会话中继续'}</button>
-            : !detailRunning && !detailPending && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
+            : !detailRunning && !detailPending && !detail.remoteBoard && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
               <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined}
                 onClick={() => void dispatch(detail)}><Terminal size={14} />交给 Codex</button>}
           <button className="button secondary compact" onClick={() => { draftBase.current = detail; setMoveWhileRunning(false); setEditing(detail) }}>编辑</button>
+          {!detailRunning && !detailPending && !detail.remoteBoard && (!detailExecution || detail.status === 'blocked') &&
+            <button className="button secondary compact" onClick={() => setBindChat(true)}>绑定已有会话</button>}
           {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
             <button className="button secondary compact" onClick={() => transition(detail, { status: detail.status === 'blocked' ? 'queued' : 'blocked' })}><CircleAlert size={14} />{detail.status === 'blocked' ? '恢复待办' : '标记阻塞'}</button>}
           {onDraftPrompt && <WorkPromptActions notify={notify} workspaceId={scope.id} canRun={!!detailExecution} onRun={(prompt) => onDraftPrompt(detail, prompt)} />}
@@ -1536,6 +1563,10 @@ export function WorkHub({
             <h3><GitBranch size={15} /> 子任务与依赖</h3>
             <div className="work-detail-actions">
               {children.length >= 2 && <button type="button" className="button secondary compact" onClick={() => setOrganize('batch')}>按批次放行</button>}
+              {detailSquadPlan && !detail.remoteBoard && <button type="button" className="button secondary compact"
+                disabled={!!launching || detailRunning || !!(detailSquadPlan.replan && detailPending)}
+                onClick={() => setReplanSquad({ id: detail.id, note: detailSquadPlan.replan?.note || '' })}><RefreshCw size={14} />
+                {detailSquadPlan.replan ? detailPending ? '重新分工已排队' : '继续重新分工' : '重新分工'}</button>}
               <button type="button" className="button secondary compact" onClick={() => onPlanWork(detailProject, detail)}><Bot size={14} />Agent 规划</button>
               <button type="button" className="button secondary compact" onClick={() => onCreateTask('queued', detailProject, detail.id)}>
                 <Plus size={14} />新建子任务
@@ -1554,14 +1585,21 @@ export function WorkHub({
             })}
           </div>}
           {detail.allowCanceledDependencies && <p>已取消的前置任务允许通过。</p>}
-          {!!children.length && <div className="work-link-group"><small>子任务</small>{children.map(({ id }) => linkedTask(id))}</div>}
+          {!!detailSquadPlan?.memberIds?.length && <div className="work-link-group">
+            <small>当前小队分工 · 第 {detailSquadPlan.generation || 1} 次</small>
+            {detailSquadPlan.memberIds.map((id) => linkedTask(id, detailSquadPlan.reusedIds?.includes(id) ? '沿用已有成果' : undefined))}
+          </div>}
+          {!!children.some(({ id }) => !detailSquadPlan?.memberIds?.includes(id)) && <div className="work-link-group"><small>子任务</small>
+            {children.filter(({ id }) => !detailSquadPlan?.memberIds?.includes(id)).map(({ id, planRequest }) => linkedTask(id,
+              detailSquadPlan?.memberIds && planRequest?.squadId === detailSquadPlan.squadId ? '已移出当前分工' : undefined))}
+          </div>}
           {!!dependents.length && <div className="work-link-group"><small>依赖此任务</small>{dependents.map(({ id }) => linkedTask(id))}</div>}
           {!parent && !detail.dependencies?.length && !children.length && !dependents.length && <p>尚无子任务或前置任务。</p>}
         </section>
         {(workflow || workflowRun || workflowOptions.length > 0) && <section className="work-detail-section">
           <div className="work-section-head">
             <h3><Network size={15} /> 关联工作流</h3>
-            {!!workflowOptions.length && !detailRunning && !detailPending && <button type="button" className="button secondary compact"
+            {!!workflowOptions.length && !detailRunning && !detailPending && !detail.remoteBoard && <button type="button" className="button secondary compact"
               onClick={() => setWorkflowTarget(workflow?.id || '')}><Terminal size={14} />运行工作流</button>}
           </div>
           {workflow ? <button className="work-linked-task" type="button" onClick={() => onOpenWorkflow?.(workflow.id, workflowRun?.id)}>
@@ -1590,7 +1628,7 @@ export function WorkHub({
               return <li key={attempt.id}>
               <div className="work-attempt-head">
                 {attempt.agentId && <AgentAvatar identity={attempt.agentId} icon={agentMap.get(attempt.agentId)?.icon} size={18} />}
-                <strong>{attemptWorkflow?.title || ownerMap.get(attempt.agentId || '') || 'Codex'} <small>· {attempt.squadPhase === 'planning' ? '小队分工 · ' : attempt.squadPhase === 'synthesis' ? '队长复核 · ' : ''}{hostName(attempt.hostId)}</small></strong>
+                <strong>{attemptWorkflow?.title || ownerMap.get(attempt.agentId || '') || 'Codex'} <small>· {attempt.squadPhase === 'planning' ? '小队分工 · ' : attempt.squadPhase === 'synthesis' ? '队长复核 · ' : ''}{attempt.squadGeneration && attempt.squadGeneration > 1 ? `第 ${attempt.squadGeneration} 次 · ` : ''}{hostName(attempt.hostId)}</small></strong>
                 <span className={'work-state state-' + attempt.status}>{runStatuses[attempt.status] || attempt.status}</span>
                 {attempt.sessionId && <button type="button" className="icon-button" title="查看本次执行" aria-label="查看本次执行"
                   onClick={() => setInspectionId(attempt.id)}>
@@ -1643,11 +1681,11 @@ export function WorkHub({
           {detail.status !== 'done' && detail.status !== 'canceled' && <button className="button secondary compact" onClick={() => onSchedule(detail.id)}>添加唤醒</button>}
           {detail.status === 'queued' && !detailPending && <button className="button secondary compact" onClick={() => void change(detail, { status: 'claimed', assignee: detail.assignee || { kind: 'member', id: myId } })}>领取</button>}
           {detailPending && <button className="button secondary compact" onClick={() => void withdraw(detail.id)}>撤回派发</button>}
-          {detailRunning && <button className="button danger compact" disabled={!!launching} onClick={() => void perform(detail, () =>
+          {detailRunning && detail.tracking !== 'unverified' && !detail.remoteBoard && <button className="button danger compact" disabled={!!launching} onClick={() => void perform(detail, () =>
             workflowRun?.status === 'running' && detail.workflowId ? pocket.stopWorkflow(detail.workflowId) : pocket.stopWorkItem(detail.id)
           )}><Square size={14} />停止执行</button>}
-          {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
-            agents.some(({ id }) => detail.assignee?.kind !== 'agent' || detail.assignee.id !== id) &&
+          {!detailRunning && !detailPending && !detail.remoteBoard && detail.status !== 'done' && detail.status !== 'canceled' &&
+            handoffCandidates.length > 0 &&
             <button className="button secondary compact" onClick={() => setHandoff({ agentId: '', note: '' })}><UserRound size={14} />交接给智能体</button>}
           {format === 'board' && sort === 'manual' && (() => {
             const status = boardLane(detail, blocked(detail))
@@ -1741,23 +1779,58 @@ export function WorkHub({
           <button type="button" className="button primary" disabled={!!launching} onClick={() => void resolveStage(true)}>确认并派发</button></div>
       </div>
     </Dialog>}
+    {detail && detailSquadPlan && replanSquad?.id === detail.id && <Dialog title="重新分工" onClose={() => { if (!launching) setReplanSquad(undefined) }}>
+      <form className="form-stack" onSubmit={(event) => {
+        event.preventDefault()
+        void perform(detail, () => pocket.replanSquad({ id: detail.id, workspaceId: scope.id, note: replanSquad.note })).then((saved) => {
+          if (saved) setReplanSquad(undefined)
+        })
+      }}>
+        <p>队长将按最新要求复用仍有效的已完成子卡，派发剩余工作。旧子卡和会话保留。</p>
+        <label>这次要调整什么<textarea autoFocus rows={4} maxLength={6000} readOnly={!!detailSquadPlan.replan} value={replanSquad.note}
+          onChange={(event) => setReplanSquad({ id: detail.id, note: event.target.value })} /></label>
+        <div className="form-actions"><button type="button" className="button secondary compact" disabled={!!launching} onClick={() => setReplanSquad(undefined)}>取消</button>
+          <button type="submit" className="button primary compact" disabled={!!launching}>交给队长</button></div>
+      </form>
+    </Dialog>}
     {detail && handoff && <Dialog title="交接给智能体" onClose={() => { if (!launching) setHandoff(undefined) }}>
       <form className="form-stack" onSubmit={(event) => {
         event.preventDefault()
-        const { agentId, note } = handoff
-        void perform(detail, () => pocket.handoffWorkItem({ id: detail.id, agentId, note: note.trim() || undefined })).then((saved) => {
+        const { agentId, note, directory } = handoff
+        const destination = handoffMoves && handoffAgent && directory?.trim() ? { hostId: handoffAgent.hostId, directory: directory.trim() } : undefined
+        void perform(detail, () => pocket.handoffWorkItem({ id: detail.id, agentId, note: note.trim() || undefined, destination })).then((saved) => {
           if (saved) setHandoff(undefined)
         })
       }}>
-        <label>接手智能体<select autoFocus required value={handoff.agentId} onChange={(event) => setHandoff({ ...handoff, agentId: event.target.value })}>
-          <option value="">选择智能体</option>{agents.filter(({ id, archivedAt }) => !archivedAt && (detail.assignee?.kind !== 'agent' || detail.assignee.id !== id))
-            .map(({ id, name, hostId }) => <option key={id} value={id}>{name} · {hostName(hostId)}</option>)}
+        <label>接手智能体<select autoFocus required value={handoff.agentId} onChange={(event) => {
+          const agent = handoffCandidates.find(({ id }) => id === event.target.value)
+          const directory = detailProject?.environments?.find(({ hostId }) => hostId === agent?.hostId)?.directory ||
+            agent?.directory || hosts.find(({ id }) => id === agent?.hostId)?.cwd
+          setHandoff({ ...handoff, agentId: event.target.value, directory })
+        }}>
+          <option value="">选择智能体</option>{handoffCandidates.map(({ id, name, hostId }) => <option key={id} value={id}>{name} · {hostName(hostId)}</option>)}
         </select></label>
+        {handoffMoves && <label>接手目录 · {hostName(handoffAgent.hostId)}<input required value={handoff.directory || ''} placeholder="输入目标主机上的绝对目录"
+          onChange={(event) => setHandoff({ ...handoff, directory: event.target.value })} /></label>}
         <label>交接说明<textarea rows={4} maxLength={12000} value={handoff.note} onChange={(event) => setHandoff({ ...handoff, note: event.target.value })}
           placeholder="说明已有成果和下一步" /></label>
         <div className="form-actions"><button type="button" className="button secondary" disabled={!!launching} onClick={() => setHandoff(undefined)}>取消</button>
-          <button type="submit" disabled={!handoff.agentId || !!launching} className="button primary">交接并派发</button></div>
+          <button type="submit" disabled={!handoff.agentId || !!launching || handoffMoves && !handoff.directory?.trim()} className="button primary">
+            {handoffMoves ? '迁移并派发' : '交接并派发'}</button></div>
       </form>
+    </Dialog>}
+    {detail && bindChat && <WorkBindChat item={detail} onClose={() => setBindChat(false)} onBound={saved => {
+      setBindChat(false)
+      onOpenTaskChat(saved)
+    }} />}
+    {detail?.runId && confirmInterrupted && <Dialog title="确认原执行已中断" onClose={() => { if (!launching) setConfirmInterrupted(false) }}>
+      <div className="form-stack">
+        <p>请先检查原会话。确认后，这次执行会保留在历史中，任务可以重新派发。</p>
+        <div className="form-actions"><button type="button" className="button secondary" disabled={!!launching} onClick={() => setConfirmInterrupted(false)}>取消</button>
+          <button type="button" className="button primary" disabled={!!launching} onClick={() => void perform(detail, () =>
+            pocket.reconcileWorkExecution({ id: detail.id, runId: detail.runId!, acknowledgeInterrupted: true })
+          ).then(saved => { if (saved) setConfirmInterrupted(false) })}>确认已中断</button></div>
+      </div>
     </Dialog>}
     {detail && workflowTarget !== undefined && <Dialog title="为任务运行工作流" onClose={() => { if (!launching) setWorkflowTarget(undefined) }}>
       <form className="form-stack" onSubmit={(event) => {

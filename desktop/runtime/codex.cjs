@@ -1197,7 +1197,11 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
-    const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+    const response = await connection.request('thread/read', { threadId, includeTurns: false }).catch((error) => {
+      if (!missingThread(error)) throw error;
+    });
+    if (!response?.thread) return { status: 'missing' };
+    const { thread } = response;
     const metadata = describeThread(thread, host);
     if (!turnId && executionId) {
       turnId = await turnForExecution(connection, threadId, executionId).catch(() => undefined);
@@ -1296,6 +1300,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     const hasSettings = Object.keys(patch).length > 0;
     const connection = await acquire(host);
     if (threadAccess(host, connection, threadId) === 'queueOnly') {
+      if (linkedChat) throw new Error('共享 Codex 服务未连接，暂不能继续看板任务。可切换为普通聊天。');
       if (mode !== 'queue' || images.length || skills.length || hasSettings) {
         throw new Error('共享 Codex 服务未连接时，该会话仅支持排队发送文字。');
       }

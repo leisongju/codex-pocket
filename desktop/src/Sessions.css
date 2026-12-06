@@ -503,6 +503,11 @@
   outline-offset: 2px;
 }
 .session-composer-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; margin: 0 6px; padding: 3px 1px 6px; }
+.session-work-target { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; margin: 7px 9px 0; color: var(--session-muted); }
+.session-work-target label { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding-inline-start: 6px; border-radius: var(--radius-control, 6px); background: var(--session-surface); }
+.session-work-target label svg { flex: 0 0 auto; }
+.session-work-target select { min-width: 0; max-width: min(100%, 240px); padding: 3px 5px; border: 0; background: transparent; color: inherit; text-overflow: ellipsis; font-size: var(--text-micro, 11px); }
+.session-work-target small { padding-inline: 3px; }
 .session-goal-button,
 .session-task-button,
 .session-compact-button {

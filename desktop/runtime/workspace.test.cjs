@@ -156,3 +156,43 @@ test('SSH sends no mutation to an already active shared thread or an isolated fo
     }
   }
 });
+
+test('a linked workflow reserves the hosts of unfinished prerequisites and respects SSH board ownership', { timeout: 5000 }, async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pocket-workflow-ownership-'));
+  const starts = [];
+  let reserved = true;
+  const codex = {
+    startRun(options) {
+      const id = 'run-' + (starts.length + 1);
+      const completion = new Promise((finish) => starts.push({ options, finish }));
+      return { id, completion };
+    },
+  };
+  const workspace = createWorkspace({ directory, filename: path.join(directory, 'workspace.json'), codex,
+    events() {}, resolveAgent: () => ({ id: 'remote-agent', workspaceId: 'personal', hostId: 'remote', directory: '/srv/work' }),
+    remoteOwnsHost: (id) => reserved && id === 'remote',
+  });
+  context.after(async () => { workspace.shutdown(); await rm(directory, { force: true, recursive: true }); });
+  workspace.saveHost({ id: 'remote', name: 'Fixture', alias: 'ssh-fixture', cwd: '/srv/work' });
+  workspace.saveWorkflow({ id: 'mixed-hosts', name: 'Mixed', hostId: 'local', directory, concurrency: 1, tasks: [
+    { id: 'prepare', title: 'Prepare', prompt: 'Prepare', agentId: 'remote-agent', dependencies: [], status: 'ready' },
+    { id: 'finish', title: 'Finish', prompt: 'Finish', dependencies: ['prepare'], status: 'backlog' },
+  ] });
+  const options = { id: 'mixed-hosts', taskId: 'finish', workId: 'fixture-card' };
+  assert.throws(() => workspace.start(options), /SSH 看板队列接管/);
+  assert.throws(() => workspace.saveHost({ id: 'remote', name: 'Fixture', alias: 'other-fixture', cwd: '/srv/work' }), /SSH 看板队列接管/);
+  assert.throws(() => workspace.removeHost('remote'), /SSH 看板队列接管/);
+  assert.equal(starts.length, 0);
+  reserved = false;
+  const { id } = workspace.start(options);
+  assert.equal(workspace.runningOnHost('remote'), true);
+  assert.equal(workspace.runningOnHost('local'), true);
+  assert.equal(starts[0].options.host, 'ssh-fixture');
+  starts[0].finish({ status: 'succeeded' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(starts[1].options.host, undefined);
+  starts[1].finish({ status: 'succeeded' });
+  const result = await workspace.waitRun(id);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(workspace.runningOnHost('remote'), false);
+});

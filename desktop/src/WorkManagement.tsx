@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Plus, Trash2 } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { pocket, type WorkItem, type WorkPromptAction } from './desktop'
+import { currentExecutionChat } from './collaborationLinks'
 
 export function WorkCustomFields({ fields, onChange }: { fields: NonNullable<WorkItem['customFields']>; onChange: (fields: NonNullable<WorkItem['customFields']>) => void }) {
   const [name, setName] = useState('')
@@ -40,7 +41,14 @@ export function WorkOrganize({ mode, primary, items, number, onClose, notify }: 
   const [selections, setSelections] = useState<Record<string, number>>({})
   const [busy, setBusy] = useState(false)
   const [batchCount, setBatchCount] = useState(2)
+  const [currentCard, setCurrentCard] = useState('')
   const selected = Object.entries(selections).filter(([, index]) => index > 0)
+  const chats = mode === 'merge' ? [primary, ...items.filter(({ id }) => selections[id])].flatMap((item) => {
+    const chat = currentExecutionChat(item)
+    return chat ? [{ item, chat }] : []
+  }) : []
+  const conflict = new Set(chats.map(({ chat }) => JSON.stringify([chat.hostId, chat.id]))).size > 1
+  const executionCardId = conflict && chats.some(({ item }) => item.id === currentCard) ? currentCard : undefined
   const batches = [...new Set(selected.map(([, index]) => index))].sort((a, b) => a - b).map((index) => selected.filter(([, value]) => value === index).map(([id]) => id))
   return <Dialog title={mode === 'merge' ? '合并重复任务' : '子任务批次'} onClose={() => { if (!busy) onClose() }}>
     <form className="form-stack" onSubmit={async (event) => {
@@ -48,12 +56,12 @@ export function WorkOrganize({ mode, primary, items, number, onClose, notify }: 
       setBusy(true)
       try {
         await pocket.organizeWorkItems({ workspaceId: primary.workspaceId, primaryId: primary.id,
-          ...(mode === 'merge' ? { mergeIds: selected.map(([id]) => id) } : { batches }) })
+          ...(mode === 'merge' ? { mergeIds: selected.map(([id]) => id), executionCardId } : { batches }) })
         onClose()
       } catch (error) { notify(errorText(error)) }
       finally { setBusy(false) }
     }}>
-      <p>{mode === 'merge' ? '主任务 · ' + primary.title + '。选中的卡片会移入归档并保留来源。' : '同一批次可并行运行。下一批次等待上一批次全部完成。'}</p>
+      <p>{mode === 'merge' ? '主任务 · ' + primary.title + '。执行历史和讨论会合并到主任务。' : '同一批次可并行运行。下一批次等待上一批次全部完成。'}</p>
       {mode === 'batch' && <label>批次数<input type="number" min={2} max={Math.max(2, items.length)} value={batchCount} onChange={(event) => {
         const count = Math.min(items.length, Math.max(2, Number(event.target.value)))
         setBatchCount(count)
@@ -66,9 +74,45 @@ export function WorkOrganize({ mode, primary, items, number, onClose, notify }: 
           </select>}
         <span>{number(item)} · {item.title}</span>
       </label>)}</div>
+      {conflict && <label>合并后的执行会话<select required value={executionCardId || ''} onChange={(event) => setCurrentCard(event.target.value)}>
+        <option value="">选择当前执行</option>
+        {chats.map(({ item, chat }) => <option key={item.id} value={item.id}>{number(item)} · {item.title} · {chat.hostId}</option>)}
+      </select></label>}
       <div className="form-actions"><button type="button" className="button secondary" disabled={busy} onClick={onClose}>取消</button>
-        <button className="button primary" disabled={busy || (mode === 'merge' ? !selected.length : batches.length < 2)}>{mode === 'merge' ? '合并所选任务' : '保存依赖'}</button>
+        <button className="button primary" disabled={busy || (mode === 'merge' ? !selected.length || conflict && !executionCardId : batches.length < 2)}>{mode === 'merge' ? '合并所选任务' : '保存依赖'}</button>
       </div>
+    </form>
+  </Dialog>
+}
+
+export function WorkBindChat({ item, onBound, onClose }: { item: WorkItem; onBound: (saved: WorkItem) => void; onClose: () => void }) {
+  const [options, setOptions] = useState<Awaited<ReturnType<typeof pocket.workBindingOptions>>>()
+  const [sessionId, setSessionId] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    let current = true
+    void pocket.workBindingOptions(item.id).then(value => { if (current) setOptions(value) }, cause => { if (current) setError(errorText(cause)) })
+    return () => { current = false }
+  }, [item.id])
+  return <Dialog title="绑定已有会话" onClose={() => { if (!busy) onClose() }}>
+    <form className="form-stack" onSubmit={async (event) => {
+      event.preventDefault()
+      if (!options || !sessionId) return
+      setBusy(true)
+      setError('')
+      try { onBound(await pocket.bindWorkExecution({ id: item.id, hostId: options.hostId, sessionId })) }
+      catch (cause) { setError(errorText(cause)) }
+      finally { setBusy(false) }
+    }}>
+      {options ? <><p className="work-detail-note">{options.directory}</p><label>Codex 会话<select autoFocus required value={sessionId}
+        onChange={event => setSessionId(event.target.value)} disabled={busy || !options.threads.length}>
+        <option value="">{options.threads.length ? '选择此目录中的会话' : '此目录暂无可绑定会话'}</option>
+        {options.threads.map(thread => <option key={thread.id} value={thread.id}>{thread.title || thread.preview || thread.id}</option>)}
+      </select></label></> : !error && <p role="status">正在读取会话…</p>}
+      {error && <p className="check-error" role="alert">{error}</p>}
+      <div className="form-actions"><button type="button" className="button secondary" disabled={busy} onClick={onClose}>取消</button>
+        <button type="submit" className="button primary" disabled={busy || !sessionId}>绑定会话</button></div>
     </form>
   </Dialog>
 }

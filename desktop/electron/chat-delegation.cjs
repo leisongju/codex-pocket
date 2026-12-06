@@ -42,18 +42,21 @@ function projectAt(projects, workspaceId, host, cwd) {
   return candidates.sort((left, right) => right.length - left.length)[0]?.project
 }
 
-function createChatDelegation({ options, team, workspace, execution, publish }) {
+function createChatDelegation({ options, team, workspace, execution, publish, bindingScope }) {
   const state = team.load()
-  const planner = state.agents.find(({ id }) => id === options?.agentId)
-  const workspaceId = planner?.workspaceId || options?.workContext?.workspaceId
-  const host = workspace.load().hosts.find((item) => (item.alias || null) === (options?.host || null))
+  const hostId = bindingScope?.hostId || options?.workContext?.hostId
+  const host = workspace.load().hosts.find((item) => (!hostId || item.id === hostId) && (item.alias || null) === (options?.host || null))
+  const planner = state.agents.find(agent => agent.id === (bindingScope ? bindingScope.agentId : options?.agentId) &&
+    (!bindingScope || !agent.archivedAt && agent.hostId === host?.id && agent.workspaceId === bindingScope.workspaceId))
+  const workspaceId = bindingScope?.workspaceId || planner?.workspaceId || options?.workContext?.workspaceId
   if (!host || !state.workspaces.some(({ id }) => id === workspaceId) || (planner && planner.hostId !== host.id)) return undefined
 
   const automation = options.automation
   const scopeFor = (cwd) => ({
     workspaceId,
     hostId: host.id,
-    projectId: automation?.projectId || projectAt(team.load().projects, workspaceId, host, cwd)?.id,
+    projectId: bindingScope ? bindingScope.projectId : automation?.projectId || projectAt(team.load().projects, workspaceId, host, cwd)?.id,
+    parentId: bindingScope?.parentId,
     agentId: planner?.id,
     directory: cwd,
   })
@@ -69,6 +72,7 @@ function createChatDelegation({ options, team, workspace, execution, publish }) 
     squad && '你是已获授权执行此自动化的小队队长。需要派工时必须从本小队名单里选择执行人并设置 dispatch=true。',
     ...workPlanRules,
     '成功后报告工具返回的卡片编号及实际状态，说明已有卡片复用、是否入队和仍在等待的前置。',
+    execution.projectFactContext?.(scope, options.prompt),
     roster.length && '可用执行 Agent 和小队（ID、职责、技能）\n' + rosterText(roster),
   ].filter(Boolean).join('\n\n')
   return {

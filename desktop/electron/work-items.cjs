@@ -1,6 +1,7 @@
 const { createHash, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
+const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
 
 const workStatusLabels = {
   backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中',
@@ -137,6 +138,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   let diskFiles = new Map()
   const retirementName = '.retired-task-ids'
   const retirementFile = path.join(directory, retirementName)
+  const receiptsDir = path.join(directory, '.execution-receipts')
   let retired = new Map()
   const pendingRemovals = new Set()
   const changedFiles = new Set()
@@ -202,6 +204,34 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
   }
 
   function filename(id) { return path.join(directory, safeId(id) + '.md') }
+
+  function refreshItem(id) {
+    reloadChangedFiles([safeId(id) + '.md'])
+    return getActiveItem(id)
+  }
+
+  function completionFile(id, runId) {
+    return path.join(receiptsDir, safeId(id) + '.' + safeId(runId) + '.json')
+  }
+
+  function saveExecutionCompletion(id, runId, result) {
+    fs.mkdirSync(receiptsDir, { recursive: true, mode: 0o700 })
+    replaceFile(completionFile(id, runId), JSON.stringify({ id, runId, result }))
+  }
+
+  function executionCompletions() {
+    if (!fs.existsSync(receiptsDir)) return []
+    return fs.readdirSync(receiptsDir).filter((name) => name.endsWith('.json')).flatMap((name) => {
+      try {
+        const record = JSON.parse(fs.readFileSync(path.join(receiptsDir, name), 'utf8'))
+        return path.basename(completionFile(record.id, record.runId)) === name && record.result ? [record] : []
+      } catch { return [] }
+    })
+  }
+
+  function clearExecutionCompletion(id, runId) {
+    fs.rmSync(completionFile(id, runId), { force: true })
+  }
 
   function readTaskFile(name, previous, cleanRetired, inspect = false) {
     const id = name.slice(0, -3)
@@ -314,7 +344,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     let current
     try { current = fs.readFileSync(destination, 'utf8') }
     catch (error) { if (error.code !== 'ENOENT') throw error }
-    if (current !== diskFiles.get(item.id)) throw new Error('任务 Markdown 已在外部修改，请重新打开后再保存。')
+    if (current !== diskFiles.get(item.id)) throw Object.assign(
+      new Error('任务 Markdown 已在外部修改，请重新打开后再保存。'), { code: 'POCKET_WORK_CONFLICT' })
     const source = serialize(item, prefix)
     replaceFile(destination, source)
     diskFiles.set(item.id, source)
@@ -389,6 +420,9 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (rule?.assignee && !internal) input.assignee = rule.assignee
     const dispatchStage = !internal && !!rule?.autoDispatch && draft.confirmStageDispatch === true &&
       ['agent', 'squad'].includes(input.assignee?.kind)
+    if ((requestDispatch || dispatchStage) && before?.pendingChatTurns?.some(({ queuedAt }) => queuedAt > Date.now() - 7 * 86400_000)) {
+      throw new Error('此任务有已发给 Codex 的排队消息，请等待它开始或先从会话撤回。')
+    }
     if (dispatchStage || dispatchToRunning) status = 'queued'
     if (input.assignee) {
       const collection = { member: team.members, agent: team.agents, squad: team.squads }
@@ -423,6 +457,10 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     const completedAt = status === 'done' ? input.completedAt || now : undefined
     const manualTransition = !internal && enteringStage
     const stageRevision = manualTransition && before ? randomUUID() : before?.stageRevision
+    const executionChanged = !internal && before && (
+      input.assignee?.id !== before.assignee?.id || input.assignee?.kind !== before.assignee?.kind ||
+      projectId !== before.projectId || directory !== (before.directory || '') ||
+      ['hostId', 'isolate', 'workerRole'].some((key) => (input[key] || undefined) !== (before[key] || undefined)))
     const deliverables = (Array.isArray(input.deliverables) ? input.deliverables : []).slice(0, 60).map((entry) => {
       const file = text(entry?.path, 3000)
       const hostId = text(entry?.hostId, 128) || undefined
@@ -446,7 +484,9 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       ...input, id, number, workspaceId, stageRevision, title, description: text(input.description, 120000), status,
       ...(manualTransition ? { runId: undefined, automationId: undefined, error: undefined, tracking: undefined, queueReason: undefined,
         startedAt: status === 'running' ? now : undefined } : {}),
-      ...(detachRun ? { sessionId: undefined, sessionHostId: undefined } : {}),
+      ...(detachRun || executionChanged ? { sessionId: undefined, sessionHostId: undefined, runId: undefined,
+        pendingChatTurns: undefined, tracking: undefined, reuseSourceSession: undefined, retryAttemptId: undefined, manualBinding: undefined,
+        ...(executionChanged ? { retryNewSession: undefined } : {}) } : {}),
       ...(!internal && (requestDispatch || dispatchStage) ? { automationRunId: undefined, automationId: undefined,
         automationChain: undefined, dispatchPrompt: undefined, retryAfter: undefined, retryAttemptId: undefined } : {}),
       priority: priorities.includes(input.priority) ? input.priority : 'normal',
@@ -457,7 +497,9 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       serviceUrl: serviceUrl(input.serviceUrl),
       hostId: input.hostId || undefined, directory: directory || undefined,
       sourceSessionId: text(input.sourceSessionId, 128) || undefined, sourceHostId: text(input.sourceHostId, 128) || undefined,
-      sourceDirectory: text(input.sourceDirectory, 3000) || undefined, reuseSourceSession: input.reuseSourceSession === true || undefined,
+      sourceDirectory: text(input.sourceDirectory, 3000) || undefined,
+      reuseSourceSession: !detachRun && !(executionChanged && (before.sessionId || before.attempts?.length)) &&
+        input.reuseSourceSession === true || undefined,
       parentId, dependencies: dependencies.length ? dependencies : undefined, acceptance: text(input.acceptance, 24000) || undefined,
       summary: text(input.summary, 32000) || undefined, reviewRequired: input.reviewRequired === true || undefined,
       isolate: input.isolate === true || undefined, dueAt: Number.isSafeInteger(input.dueAt) && input.dueAt > 0 ? input.dueAt : undefined,
@@ -750,7 +792,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     return records
   }
 
-  function organize({ workspaceId, primaryId, mergeIds, batches } = {}) {
+  function organize({ workspaceId, primaryId, mergeIds, batches, executionCardId } = {}) {
     const primary = getActiveItem(safeId(primaryId))
     if (!primary || primary.workspaceId !== workspaceId) throw new Error('主任务已移除或归档。')
     const plan = new Map()
@@ -760,13 +802,52 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       const duplicates = selectItems(mergeIds).filter((entry) => entry.workspaceId === workspaceId)
       if (duplicates.length !== mergeIds.length) throw new Error('只能合并当前工作区的任务。')
       const keys = new Set(mergeIds)
+      const merged = [primary, ...duplicates]
+      if (merged.some((item) => item.remoteBoard || item.dispatchRequestedAt || item.pendingChatTurns?.length)) {
+        throw new Error('请先撤回选中任务的派发和排队消息，再合并。')
+      }
       const rule = automationReference?.(keys)
       if (rule) throw new Error('请先调整引用重复任务的自动化「' + rule + '」。')
       const now = Date.now()
       const sources = duplicates.flatMap((item) => [{ id: item.id, number: item.number, title: item.title }, ...(item.mergedSources || [])])
       const links = new Map()
-      for (const item of [primary, ...duplicates]) for (const entry of item.deliverables || []) links.set(JSON.stringify(entry), entry)
+      for (const item of merged) for (const entry of item.deliverables || []) links.set(JSON.stringify(entry), entry)
+      const projects = getTeam().projects
+      const candidates = merged.flatMap((item) => {
+        const chat = currentExecutionChat(item, projects.find(({ id }) => id === item.projectId)?.hostId)
+        return chat ? [{ item, chat }] : []
+      })
+      const distinct = new Set(candidates.map(({ chat }) => JSON.stringify([chat.hostId, chat.id])))
+      const selected = executionCardId ? candidates.find(({ item }) => item.id === executionCardId)
+        : candidates.find(({ item }) => item.id === primary.id) || candidates[0]
+      if (executionCardId && !selected || distinct.size > 1 && !executionCardId) {
+        throw new Error('选中的卡片有不同的执行会话，请选择合并后继续使用的会话。')
+      }
+      const adopt = selected && selected.item.id !== primary.id ? selected.item : undefined
+      const combine = (field, key, time) => [...new Map(merged.flatMap((item) => item[field] || [])
+        .map((entry) => [key(entry), entry])).values()].sort((a, b) => time(a) - time(b))
+      const origins = new Map()
+      for (const item of merged) {
+        const fallback = item.hostId || projects.find(({ id }) => id === item.projectId)?.hostId || 'local'
+        const source = item.sourceSessionId && { sessionId: item.sourceSessionId, hostId: item.sourceHostId || fallback,
+          directory: item.sourceDirectory, turnId: item.planRequest?.sourceTurnId }
+        const planRequest = item.planRequest
+        const planner = planRequest?.sessionId && { sessionId: planRequest.sessionId, hostId: planRequest.hostId || fallback,
+          directory: planRequest.directory, turnId: planRequest.sourceTurnId, planner: true }
+        for (const entry of [source, planner, ...(item.sourceChats || [])].filter(Boolean)) {
+          origins.set(JSON.stringify([entry.hostId, entry.sessionId, entry.turnId, !!entry.planner, !!entry.followUp]), entry)
+        }
+      }
       plan.set(primary.id, { ...primary, updatedAt: now, mergedSources: [...new Map([...(primary.mergedSources || []), ...sources].map((item) => [item.id, item])).values()],
+        ...(adopt ? { status: adopt.status, customStageId: adopt.status === primary.status ? primary.customStageId : undefined,
+          summary: adopt.summary || primary.summary, completedAt: adopt.completedAt, runId: adopt.runId,
+          sessionId: selected.chat.id, sessionHostId: selected.chat.hostId, tracking: undefined, error: adopt.error,
+          workflowRunId: undefined, assignee: primary.assignee || adopt.assignee,
+          acceptance: primary.acceptance || adopt.acceptance, deliveryRunId: adopt.deliveryRunId, manualBinding: adopt.manualBinding } : {}),
+        attempts: combine('attempts', (entry) => entry.id, (entry) => entry.startedAt || 0),
+        comments: combine('comments', (entry) => entry.id, (entry) => entry.at),
+        handoffs: combine('handoffs', (entry) => JSON.stringify(entry), (entry) => entry.at),
+        sourceChats: [...origins.values()],
         dependencies: [...new Set([primary, ...duplicates].flatMap((item) => item.dependencies || []))].filter((id) => id !== primary.id && !keys.has(id)),
         parentId: keys.has(primary.parentId) ? undefined : primary.parentId,
         deliverables: [...links.values()], labels: [...new Set([primary, ...duplicates].flatMap((item) => item.labels))].slice(0, 15) })
@@ -829,17 +910,32 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     return snapshot()
   }
 
-  function handoff({ id, agentId, note } = {}) {
+  function handoff({ id, agentId, note, destination } = {}) {
     const item = itemsById.get(safeId(id))
     if (!item) throw new Error('找不到此任务。')
     if (item.remoteBoard) throw new Error('请先从 SSH 看板队列撤回该任务。')
     if (item.status === 'running' && item.runId) throw new Error('请先停止当前执行，或等待它结束后交接。')
-    const agent = getTeam().agents.find((entry) => !entry.archivedAt && entry.id === agentId && entry.workspaceId === item.workspaceId)
+    const { agents, projects, squads } = getTeam()
+    const agent = agents.find((entry) => !entry.archivedAt && entry.id === agentId && entry.workspaceId === item.workspaceId)
     if (!agent) throw new Error('接手 Agent 必须属于当前工作区。')
     if (item.assignee?.kind === 'agent' && item.assignee.id === agentId) throw new Error('请选择另一名接手 Agent。')
+    if (agent.projectId && agent.projectId !== item.projectId) throw new Error('接手 Agent 与此任务所属项目不同。')
+    const project = projects.find(({ id }) => id === item.projectId)
+    const owner = agents.find(({ id }) => id === (item.assignee?.kind === 'squad'
+      ? squads.find(({ id }) => id === item.assignee.id)?.leadId : item.assignee?.kind === 'agent' ? item.assignee.id
+        : !item.planRequest ? project?.defaultAgentId : undefined))
+    const currentHostId = item.hostId || project?.hostId || owner?.hostId || 'local'
+    const targetHost = getHosts().find(({ id }) => id === agent.hostId)
+    if (!targetHost) throw new Error('接手 Agent 的执行环境已移除。')
+    const moving = targetHost.id !== currentHostId
+    const directory = text(destination?.directory, 3000)
+    if (moving && (destination?.hostId !== targetHost.id || !(targetHost.alias ? path.posix : path).isAbsolute(directory))) {
+      throw new Error('跨执行环境交接需要明确选择接手主机和绝对工作目录。')
+    }
     return save({ id, status: 'queued', assignee: { kind: 'agent', id: agent.id }, sessionId: undefined,
       sessionHostId: undefined, runId: undefined, reuseSourceSession: false, retryNewSession: true, tracking: undefined, queueReason: undefined,
-      retryAttemptId: undefined, retryAfter: undefined,
+      retryAttemptId: undefined, retryAfter: undefined, pendingChatTurns: undefined, manualBinding: undefined,
+      ...(moving ? { hostId: targetHost.id, directory } : {}),
       handoffs: [...(item.handoffs || []), { agentId, agentName: agent.name, fromAgentId: item.assignee?.id,
         ...handoffSource(item), note: text(note, 24000), at: Date.now() }],
     }, true, true)
@@ -903,7 +999,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     if (!item.remoteBoard && item.status === 'running' && item.runId) {
       const now = Date.now()
       const error = '应用退出时中断了对本次执行的跟踪，尚未收到会话标识。'
-      write({ ...item, ...(item.sessionId && item.workflowRunId !== item.runId ? { tracking: 'reconnecting' }
+      const recoverable = item.workflowRunId !== item.runId && (item.sessionId || item.attempts?.some(({ id }) => id === item.runId))
+      write({ ...item, ...(recoverable ? { tracking: item.tracking === 'unverified' ? 'unverified' : 'reconnecting' }
         : { status: 'failed', error, attempts: item.attempts?.map((attempt) => attempt.id === item.runId
           ? { ...attempt, status: 'interrupted', finishedAt: now, error } : attempt) }), updatedAt: now }, false)
     }
@@ -954,6 +1051,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     discuss,
     withdraw,
     failDispatch,
+    refreshItem, saveExecutionCompletion, executionCompletions, clearExecutionCompletion,
     filename,
     shutdown() { closing = true; clearTimeout(timer); watcher.close() },
   }

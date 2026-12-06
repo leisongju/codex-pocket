@@ -40,6 +40,7 @@ export interface WorkflowTask extends TaskRun {
   handoff?: 'none' | 'outputs'
   deliverables?: string[]
   execution?: 'codex' | 'manual'
+  readOnly?: boolean
 }
 
 export interface WorkflowSource {
@@ -70,14 +71,38 @@ interface DraftWorkflowInput {
   }
 }
 
-function draftTasksFromJson(text: string): WorkflowTask[] | undefined {
-  const block = text.match(/^```(?:json|workflow)[ \t]*\r?\n([\s\S]*?)^\s*```[ \t]*$/m)
-  const source = block?.[1] || (text.startsWith('{') && text.endsWith('}') ? text : '')
+const draftLimit = 12
+const workflowDraftFields = {
+  id: { type: 'string' },
+  title: { type: 'string' },
+  prompt: { type: 'string' },
+  dependencies: { type: 'array', items: { type: 'string' } },
+  deliverables: { type: 'array', items: { type: 'string' } },
+  execution: { type: 'string', enum: ['codex', 'manual'] },
+  readOnly: { type: 'boolean' },
+}
+
+export const workflowDraftSchema = {
+  type: 'object', required: ['tasks'], additionalProperties: false,
+  properties: {
+    tasks: {
+      type: 'array', minItems: 1, maxItems: draftLimit,
+      items: { type: 'object', required: Object.keys(workflowDraftFields), additionalProperties: false, properties: workflowDraftFields },
+    },
+  },
+}
+
+function draftTasksFromJson(text: string, generated = false): WorkflowTask[] | undefined {
+  const block = !generated && text.match(/^```(?:json|workflow)[ \t]*\r?\n([\s\S]*?)^\s*```[ \t]*$/m)
+  const source = (block ? block[1] : '') || (text.startsWith('{') && text.endsWith('}') ? text : '')
   if (!source) return undefined
   let parsed: unknown
   try { parsed = JSON.parse(source) } catch { return undefined }
   if (!parsed || typeof parsed !== 'object' || !('tasks' in parsed) || !Array.isArray(parsed.tasks)) return undefined
-  if (!parsed.tasks.length || parsed.tasks.length > 24) throw new Error('导入的工作流应包含 1 到 24 个任务。')
+  const limit = generated ? draftLimit : 24
+  if (!parsed.tasks.length || parsed.tasks.length > limit) {
+    throw new Error((generated ? '工作流草稿' : '导入的工作流') + '应包含 1 到 ' + limit + ' 个任务。')
+  }
   const tasks = parsed.tasks.map((entry: Partial<WorkflowTask>): WorkflowTask => {
     if (!entry || typeof entry.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(entry.id) ||
         typeof entry.title !== 'string' || !entry.title.trim() || /[\r\n]/.test(entry.title) ||
@@ -85,6 +110,11 @@ function draftTasksFromJson(text: string): WorkflowTask[] | undefined {
         (entry.dependencies !== undefined && (!Array.isArray(entry.dependencies) ||
           entry.dependencies.some((dependency) => typeof dependency !== 'string')))) {
       throw new Error('每个工作流任务需要 ID、单行标题、指令和有效的依赖列表。')
+    }
+    if (generated && (!Array.isArray(entry.dependencies) || !Array.isArray(entry.deliverables) ||
+      entry.deliverables.length > 20 || entry.deliverables.some((value) => typeof value !== 'string' || !value.trim() || /[\r\n\0]/.test(value)) ||
+      !['codex', 'manual'].includes(entry.execution || '') || typeof entry.readOnly !== 'boolean')) {
+      throw new Error('工作流草稿的执行方式、权限或交付路径无效。')
     }
     const dependencies = [...new Set(entry.dependencies || [])]
     const deliverables = Array.isArray(entry.deliverables) ? entry.deliverables
@@ -95,10 +125,17 @@ function draftTasksFromJson(text: string): WorkflowTask[] | undefined {
       status: dependencies.length ? 'backlog' : 'ready', handoff: 'outputs',
       ...(deliverables?.length ? { deliverables } : {}),
       ...(entry.execution === 'manual' ? { execution: 'manual' as const } : {}),
+      ...(entry.readOnly === true && entry.execution !== 'manual' ? { readOnly: true } : {}),
     }
   })
   const [issue] = validateWorkflow(tasks)
   if (issue) throw new Error(issue.message)
+  return tasks
+}
+
+export function readSuggestedWorkflow(text: string) {
+  const tasks = draftTasksFromJson(text.trim(), true)
+  if (!tasks) throw new Error('Codex 没有返回有效的工作流草稿。')
   return tasks
 }
 

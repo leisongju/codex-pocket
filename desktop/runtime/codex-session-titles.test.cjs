@@ -75,6 +75,8 @@ test('a new Codex session gets a native title from an ephemeral structured turn'
     assert.equal(helper.sandbox, 'read-only');
     const titleTurn = calls.find(({ method, params }) => method === 'turn/start' && params.threadId === 'title-helper');
     assert.equal(titleTurn.params.outputSchema.type, 'object');
+    assert.equal(titleTurn.params.input[0].text, prompt);
+    assert.match(helper.developerInstructions, /36 characters/);
     assert.equal((await runtime.listThreads({ host: 'renderer-test' })).threads[0].title, '检查渲染输出');
     existingName = undefined;
     await runtime.startRun({ host: 'renderer-test', cwd: visible.cwd, prompt }).completion;

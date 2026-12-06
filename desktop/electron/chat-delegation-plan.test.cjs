@@ -80,14 +80,13 @@ test('chat tool documents natural-language modes and finds an Agent by its skill
   const { work, execution, team, workspace } = fixture(context)
   const events = []
   const delegation = createChatDelegation({
-    options: { agentId: 'planner', host: 'fixture', cwd: '/repo/product' },
+    options: { agentId: 'planner', host: 'fixture', cwd: '/repo/product', prompt: '让 QA Agent 核对安装文档' },
     team, workspace, execution, publish: (event) => events.push(event),
   })
-  assert.match(delegation.instructions, /让前端 Agent 修复按钮.*无需|无需斜杠.*让前端 Agent 修复按钮/)
-  assert.match(delegation.instructions, /先列方案.*只回复.*dispatch=false.*dispatch=true/)
-  assert.match(delegation.instructions, /按刚才的方案.*保留文件位置/)
-  assert.match(delegation.instructions, /只建一张卡，由同一个 Codex 会话从头做到尾/)
-  assert.match(delegation.instructions, /后续实施和验证一起规划/)
+  assert.match(delegation.instructions, /使用看板工具/)
+  assert.match(delegation.instructions, /owner/)
+  assert.doesNotMatch(delegation.instructions, /三级编号|正常 Markdown/)
+  assert.match(delegation.legacyInstructions, /看板任务计划/)
   const turn = { host: 'fixture', cwd: '/repo/product', sessionId: 'chat', turnId: 'turn' }
   const people = await delegation.handle({ action: 'people', query: '文档检查' }, turn)
   assert.deepEqual(people.people.map(({ id }) => id), ['owner'])
@@ -189,8 +188,9 @@ test('the planner excludes an explicitly chosen source linked to another registe
   })
   const result = await execution.planWork({ ...scope, requestId: 'source', agentId: 'planner', prompt: '规划产品资料',
     source: { hostId: scope.hostId, directory: '/repo/product', sessionId: 'source-session' } })
-  assert.doesNotMatch(options[0].prompt, /其他项目的专用资料/)
-  assert.match(options[0].prompt, /文档检查/)
+  assert.equal(options[0].prompt, '规划产品资料')
+  assert.doesNotMatch(options[0].workDelegation.instructions, /其他项目的专用资料/)
+  assert.match(options[0].workDelegation.instructions, /文档检查/)
   assert.equal(result.sourceContext, 'different-project')
   assert.equal(result.items[0].sourceSessionId, undefined)
 })

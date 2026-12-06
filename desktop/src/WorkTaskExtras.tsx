@@ -55,14 +55,15 @@ export function WorkTimeline({ item, statuses, onOpenThread }: TaskOpen & { item
   </section>
 }
 
-type PromptPreview = { prompt: string; instructions?: string }
+type PromptPreview = { prompt: string; instructions?: string; toolInstructions?: string }
 
-export function WorkPromptText({ prompt, instructions, notify }: PromptPreview & { notify: (message: string) => void }) {
+export function WorkPromptText({ prompt, instructions, toolInstructions, notify }: PromptPreview & { notify: (message: string) => void }) {
   return <div className="work-prompt-text">
     <pre>{prompt}</pre>
     <button type="button" className="button secondary compact"
       onClick={() => void pocket.copyText(prompt).catch(error => notify(errorText(error)))}><Copy size={13} />复制提示词</button>
-    {instructions && <details><summary>附加执行指令</summary><pre>{instructions}</pre></details>}
+    {instructions && <details><summary>角色与执行指令</summary><pre>{instructions}</pre></details>}
+    {toolInstructions && <details><summary>看板工具说明</summary><pre>{toolInstructions}</pre></details>}
   </div>
 }
 
@@ -87,7 +88,7 @@ export function WorkExecutionPrompt({ item, hidden, hostId, notify }: { item: Wo
     <summary><Terminal size={15} />执行提示词</summary>
     {open && (latest && prompt ? <>
       <p>最近保存的执行输入 · {workDate(latest.startedAt, true)}</p>
-      <WorkPromptText prompt={prompt} instructions={latest.instructions} notify={notify} />
+      <WorkPromptText prompt={prompt} instructions={latest.instructions} toolInstructions={latest.toolInstructions} notify={notify} />
     </> : <>
       <p>派发前预览，根据任务说明、验收标准和项目上下文生成。</p>
       {result?.value ? <WorkPromptText {...result.value} notify={notify} />

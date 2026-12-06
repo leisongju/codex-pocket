@@ -24,7 +24,7 @@ import { useImageWindows } from './ImageWindows'
 import { WorkspaceFileDrop } from './WorkspaceFileDrop'
 import { useResizableSidebar } from './ResizableSidebar'
 import { artifactKey, artifactName, createArtifactSource } from './sessionArtifacts'
-import { copyWorkflowFromTemplate, draftWorkflowFromChat } from './workflow'
+import { copyWorkflowFromTemplate } from './workflow'
 import { loadLocalWork, saveLocalWork, searchWorkItems } from './workFeatures'
 import { nativeRequestLabel, useWorkInbox, type InboxTarget } from './WorkInbox'
 import { useWindowNavigation } from './useWindowNavigation'
@@ -982,12 +982,13 @@ export default function App() {
     if (paneHost.id === demoHost.id) throw new Error('请选择一个 Codex 执行环境。')
     const cwd = directory || paneHost.cwd
     const project = chatProject(team?.projects || [], workspaceId, paneHost.id, cwd)
-    const suggestion = await pocket.suggestWorkflow({ hostId: paneHost.id, directory: cwd, description: text })
-    const draft = draftWorkflowFromChat({ text: suggestion, source: { sessionId: threadId, hostId: paneHost.id, directory: cwd },
-      base: { id: crypto.randomUUID(), name: text.split('\n')[0].trim().slice(0, 70), hostId: paneHost.id,
-        directory: cwd, workspaceId, concurrency: 2, createdAt: Date.now() },
-    })
-    setWorkspace(await pocket.saveWorkflow({ ...draft, projectId: project?.id, description: text }))
+    const tasks = await pocket.suggestWorkflow({ hostId: paneHost.id, directory: cwd, description: text })
+    const draft: WorkspaceWorkflow = {
+      id: crypto.randomUUID(), name: text.trim().split('\n')[0].trim().slice(0, 70), hostId: paneHost.id,
+      directory: cwd, workspaceId, concurrency: 2, createdAt: Date.now(), projectId: project?.id, description: text, tasks,
+      source: { sessionId: threadId, hostId: paneHost.id, directory: cwd },
+    }
+    setWorkspace(await pocket.saveWorkflow(draft))
     openFlow(draft.id)
     return true
   }

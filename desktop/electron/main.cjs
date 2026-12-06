@@ -644,7 +644,7 @@ function startLinkedWorkflow(options) {
     const status = work.getDependency(id)?.status
     return status !== 'done' && !(item.allowCanceledDependencies && status === 'canceled')
   })) throw new Error('等待前置任务完成。')
-  const run = workspace.start({ ...options, repeat: !options.taskId && !options.resumeDownstream })
+  const run = workspace.start({ ...options, repeat: !options.taskId && !options.resumeDownstream, readOnly: item.readOnly === true })
   try {
     work.save({ id: item.id, status: 'running', tracking: undefined, runId: run.id, workflowId: flow.id, workflowRunId: run.id,
       attempts: [...(item.attempts || []), { id: run.id, startedAt: Date.now(), hostId: flow.hostId, directory: flow.directory, status: 'running' }],
@@ -659,16 +659,15 @@ function startLinkedWorkflow(options) {
 async function suggestWorkflow({ hostId, directory, description } = {}) {
   const host = workspace.load().hosts.find((profile) => profile.id === hostId)
   if (!host || typeof description !== 'string' || !description.trim()) throw new Error('请选择执行环境并描述工作流。')
-  const prompt = [
-    '根据下面的描述拟一份可编辑的 Codex 协作工作流。当前只设计方案，不执行里面的任务。',
-    '只输出 JSON。格式为 {"tasks":[{"id":"step-1","title":"步骤名称","prompt":"给本步骤 Codex 的完整指令","dependencies":[],"deliverables":["可选交付说明"]}]}。如果用户明确要求人工确认，可用 execution:"manual"。',
-    '用短 ID 表示依赖，独立步骤并行，汇总或复核依赖实际需要的步骤。最多 12 步。',
-    description.trim().slice(0, 24000),
-  ].join('\n\n')
-  const run = codex.startRun({ host: host.alias || undefined, cwd: directory || host.cwd, prompt, planning: true, ephemeral: true })
+  const { readSuggestedWorkflow, workflowDraftSchema } = require('../dist/workflow-engine.cjs')
+  const run = codex.startRun({
+    host: host.alias || undefined, cwd: directory || host.cwd, prompt: description.trim().slice(0, 24000),
+    instructions: '仅设计工作流。只保留必要节点和真实依赖。按用户要求设置只读或人工验收。',
+    outputSchema: workflowDraftSchema, planning: true, ephemeral: true,
+  })
   const result = await run.completion
   if (result.status !== 'succeeded' || !result.output?.trim()) throw new Error(result.error || 'Codex 没有返回工作流草稿。')
-  return result.output
+  return readSuggestedWorkflow(result.output)
 }
 
 async function exportProject(id, window) {
@@ -709,11 +708,12 @@ function registerHandlers() {
       const profile = workspace.load().hosts.find(entry => (!workContext.hostId || entry.id === workContext.hostId) && (entry.alias || null) === (host || null))
       const state = team.load()
       const scope = linkedChat?.scope.workspaceId || state.agents.find(entry => entry.id === agentId)?.workspaceId || workContext.workspaceId
-      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(work.load(), state, scope, profile.id, threadId, linkedChat?.scope.parentId)
+      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(
+        work.load(), state, scope, profile.id, threadId, linkedChat?.scope.parentId, !!linkedChat?.reportInstructions)
       if (context) workDelegation.instructions += '\n\n' + context
       if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
     }
-    return { ...input, workDelegation }
+    return { ...input, workDelegation, ...(linkedChat?.readOnly && { planning: true }) }
   }
   const handlers = {
     'window:context': (_options, record) => windowContext(record),
@@ -949,6 +949,7 @@ function registerHandlers() {
   for (const [channel, method] of Object.entries(methods)) {
     handlers[channel] = (options) => {
       const runtime = runtimeFor(options)
+      if (runtime === codex && method === 'setGoal') execution.chatWork.requireGoalAllowed(options)
       if (!runtime[method]) {
         if (method === 'listQueue') return { items: [] }
         if (method === 'listSkills') return []

@@ -7,6 +7,21 @@ const path = require('node:path');
 const test = require('node:test');
 const { createWorkspace } = require('../electron/workspace.cjs');
 const { createCodexRuntime } = require('./codex.cjs');
+const { draftWorkflowFromChat, readSuggestedWorkflow, workflowDraftSchema } = require('../dist/workflow-engine.cjs');
+
+test('AI workflow drafts must meet their structured contract before becoming executable nodes', () => {
+  const task = { id: 'audit', title: 'Audit', prompt: 'Read project files.', dependencies: [], deliverables: [],
+    execution: 'codex', readOnly: true };
+  const [draft] = readSuggestedWorkflow(JSON.stringify({ tasks: [task] }));
+  assert.equal(draft.readOnly, true);
+  assert.equal(draft.status, 'ready');
+  assert.throws(() => readSuggestedWorkflow('1. Audit\n2. Implement'), /有效的工作流草稿/);
+  assert.throws(() => readSuggestedWorkflow(JSON.stringify({ tasks: [{ ...task, dependencies: ['unknown'] }] })), /前置任务/);
+  assert.throws(() => readSuggestedWorkflow(JSON.stringify({ tasks: [{ ...task, readOnly: 'true' }] })), /权限/);
+  const overLimit = Array.from({ length: workflowDraftSchema.properties.tasks.maxItems + 1 }, (_, i) => ({ ...task, id: 'step-' + i }));
+  assert.throws(() => readSuggestedWorkflow(JSON.stringify({ tasks: overLimit })), /1 到 12 个任务/);
+  assert.equal(draftWorkflowFromChat({ text: '1. Audit\n2. Implement', base: {} }).tasks.length, 2);
+});
 
 test('workspace preserves Codex sessions and releases dependents only after successful turns', { timeout: 5000 }, async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'pocket-runtime-test-'));
@@ -195,4 +210,35 @@ test('a linked workflow reserves the hosts of unfinished prerequisites and respe
   const result = await workspace.waitRun(id);
   assert.equal(result.status, 'succeeded');
   assert.equal(workspace.runningOnHost('remote'), false);
+});
+
+test('workflow read-only permission survives Markdown loading and Agent instructions stay separate on native runs', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pocket-workflow-readonly-'));
+  const filename = path.join(directory, 'workspace.json');
+  const starts = [];
+  const options = { directory, filename, events() {}, resolveAgent: () => ({
+    id: 'auditor', workspaceId: 'personal', hostId: 'local', instructions: 'Agent role details.',
+  }), codex: {
+    startRun(input) {
+      starts.push(input);
+      return { id: 'audit-run', completion: Promise.resolve({ status: 'succeeded', output: 'Done' }) };
+    },
+  } };
+  let workspace = createWorkspace(options);
+  context.after(async () => { workspace.shutdown(); await rm(directory, { force: true, recursive: true }); });
+  const example = workspace.load().workflows.find(({ id }) => id === 'delivery-check');
+  assert.ok(example.tasks.every(({ readOnly }) => readOnly));
+  workspace.saveHost({ id: 'remote', name: 'Fixture', alias: 'ssh-fixture', cwd: '/srv/work' });
+  workspace.saveWorkflow({ id: 'permission-flow', name: 'Permissions', hostId: 'remote', directory: '/srv/work', concurrency: 1,
+    tasks: [{ id: 'check', title: 'Review the source', prompt: 'Inspect files.', dependencies: [], status: 'ready', agentId: 'auditor',
+      hostId: 'remote', readOnly: true }] });
+  workspace.shutdown();
+  workspace = createWorkspace(options);
+  assert.equal(workspace.remotePlan('permission-flow').tasks[0].readOnly, true);
+  const run = await workspace.waitRun(workspace.start({ id: 'permission-flow' }).id);
+  assert.equal(run.status, 'succeeded');
+  assert.equal(starts[0].planning, true);
+  assert.equal(starts[0].titleText, 'Review the source');
+  assert.equal(starts[0].instructions, 'Agent role details.');
+  assert.equal(starts[0].prompt, 'Inspect files.');
 });

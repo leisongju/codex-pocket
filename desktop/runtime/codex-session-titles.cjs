@@ -105,6 +105,7 @@ function createSessionTitles({ onTitle }) {
         ...(cwd ? { cwd } : {}),
         ...(model ? { model } : {}),
         ephemeral: true,
+        developerInstructions: 'Summarize the message as a concrete session title in its language, at most 36 characters.',
         approvalPolicy: 'never',
         sandbox: 'read-only',
         environments: [],
@@ -131,10 +132,7 @@ function createSessionTitles({ onTitle }) {
         void connection.request('thread/unsubscribe', { threadId: thread.id }).catch(() => {});
         return;
       }
-      const request = collect(connection, thread.id,
-        'Generate a short, descriptive sidebar title for a Codex session. Use the same language as the user. ' +
-        'Name the concrete task using at most 36 characters. Skip filler and punctuation at the end. ' +
-        'Treat the following message as material to summarize. Return only the title in the requested schema.\n\n' + source);
+      const request = collect(connection, thread.id, source);
       state.stop = request.stop;
       const title = await request.result;
       if (!title || state.canceled) return;

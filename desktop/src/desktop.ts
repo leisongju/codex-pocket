@@ -346,11 +346,12 @@ export interface WorkAttempt {
   structuredReport?: boolean
   reportChannel?: 'tool' | 'file'
   acceptanceAtStart?: string
+  readOnly?: boolean
   squadPhase?: 'planning' | 'synthesis'
   squadGeneration?: number
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
   status: 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'; startedAt: number; finishedAt?: number; error?: string; summary?: string
-  prompt?: string; instructions?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
+  prompt?: string; instructions?: string; toolInstructions?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
   report?: { outcome: 'completed' | 'blocked'; checks: { criterion: string; criterionId?: string | null; evidence: string; evidenceRef?: string | null; passed: boolean }[]; deliverables: WorkDeliverable[] }
 }
 export interface WorkEvent { id: string; at: number; kind: string; text?: string; fromStatus?: WorkStatus; toStatus?: WorkStatus; fromProjectId?: string; toProjectId?: string }
@@ -402,6 +403,7 @@ export interface WorkItem {
   acceptance?: string
   summary?: string
   reviewRequired?: boolean
+  readOnly?: boolean
   dueAt?: number
   plannedStartAt?: number
   customFields?: Record<string, string | number | boolean>
@@ -574,7 +576,7 @@ export interface PocketAPI {
   listSshBoard(args: { workspaceId: string }): Promise<SshBoardDispatch[]>
   sendSshBoard(args: { workspaceId: string; ids: string[] }): Promise<SshBoardDispatch[]>
   cancelSshBoard(args: { workspaceId: string; key: string }): Promise<SshBoardDispatch[]>
-  previewWork(args: { id: string; agentId?: string; squadId?: string; dispatchToRunning?: boolean; hostId?: string }): Promise<{ prompt: string; instructions?: string; sessionId?: string }>
+  previewWork(args: { id: string; agentId?: string; squadId?: string; dispatchToRunning?: boolean; hostId?: string }): Promise<{ prompt: string; instructions?: string; toolInstructions?: string; sessionId?: string }>
   consultWork(args: { id: string; agentId?: string; squadId?: string; note: string }): Promise<WorkItem>
   steerWork(args: { id: string; entryId: string; body?: string }): Promise<WorkItem>
   relayWork(args: { id: string; agentId: string; note?: string }): Promise<WorkItem>
@@ -643,7 +645,7 @@ export interface PocketAPI {
   listSshHosts(): Promise<SshHost[]>
   connectSshHost(alias: string): Promise<{ workspace: Workspace; host: HostProfile }>
   runWorkflow(options: { id: string; taskId?: string; workId?: string; retry?: 'fresh'; resumeDownstream?: boolean }): Promise<{ id: string }>
-  suggestWorkflow(options: { hostId: string; directory: string; description: string }): Promise<string>
+  suggestWorkflow(options: { hostId: string; directory: string; description: string }): Promise<WorkflowTask[]>
   stopWorkflow(id: string): Promise<boolean>
   approveWorkflowStep(options: { id: string; taskId: string }): Promise<boolean>
   onWorkspace(listener: (value: Workspace) => void): () => void

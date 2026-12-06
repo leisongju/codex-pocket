@@ -861,7 +861,7 @@ export function WorkHub({
   }
 
   async function duplicateTask(item: WorkItem) {
-    const { workspaceId, description, assignee, workerRole, projectId, directory, hostId, acceptance, reviewRequired, priority,
+    const { workspaceId, description, assignee, workerRole, projectId, directory, hostId, acceptance, reviewRequired, readOnly, priority,
       labels, parentId, dependencies, allowCanceledDependencies, isolate, dueAt, workflowId } = item
     try {
       if ([...(dependencies || []), ...(parentId ? [parentId] : [])].some((id) => !itemsById.has(id))) {
@@ -869,7 +869,7 @@ export function WorkHub({
       }
       const suffix = '（副本）'
       const copy = await pocket.saveWorkItem({ workspaceId, title: item.title.slice(0, 180 - suffix.length) + suffix, status: 'backlog',
-        description, assignee, workerRole, projectId, directory, hostId, acceptance, reviewRequired, priority, labels, parentId,
+        description, assignee, workerRole, projectId, directory, hostId, acceptance, reviewRequired, readOnly, priority, labels, parentId,
         dependencies, allowCanceledDependencies, isolate, dueAt, workflowId })
       setDetailId(copy.id)
     } catch (error) { notify(errorText(error)) }
@@ -1886,6 +1886,8 @@ export function WorkHub({
           onChange={(event) => setEditing({ ...editing, acceptance: event.target.value })} /></label>
         <label className="work-toggle"><input type="checkbox" checked={!!editing.reviewRequired || editingRequiresReview}
           disabled={editingRequiresReview} onChange={(event) => setEditing({ ...editing, reviewRequired: event.target.checked })} />需要人工验收</label>
+        <label className="work-toggle"><input type="checkbox" checked={!!editing.readOnly} disabled={detailRunning || !!detailPending}
+          onChange={(event) => setEditing({ ...editing, readOnly: event.target.checked })} />只读执行</label>
         <label className="work-toggle"><input type="checkbox" checked={!!editing.isolate} disabled={detailRunning}
           onChange={(event) => setEditing({ ...editing, isolate: event.target.checked })} />使用独立 Git 工作树</label>
         <label>交付摘要<textarea rows={2} maxLength={12000} value={editing.summary || ''}

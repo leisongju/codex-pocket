@@ -69,6 +69,25 @@ def locate_codex():
     return executable, search_path
 
 
+def codex_exec_arguments(executable, read_only):
+    if read_only:
+        return [executable, "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"']
+    return [executable, "exec", "--dangerously-bypass-approvals-and-sandbox"]
+
+
+def handoff_context(heading, records, budget=18000):
+    if not records:
+        return ""
+    available = (budget - len(heading)) // len(records) - 2
+    sections = []
+    for record in records:
+        if len(record) > available:
+            tail = available // 3
+            record = record[:available - tail - 3] + "\n…\n" + record[-tail:]
+        sections.append(record)
+    return "\n\n".join([heading, *sections])
+
+
 SERVICE = """[Unit]
 Description=Codex Pocket scheduled run
 
@@ -271,12 +290,11 @@ class Schedule:
                 for prior in upstream:
                     parts = [prior["title"] + " · " + prior["executionDirectory"], prior.get("resultSummary", "")]
                     parts.extend(prior["deliverables"])
-                    brief.append("\n".join(parts))
-                if brief:
-                    context.append("前置任务交付（路径相对于各自执行目录）：\n" + "\n\n".join(brief))
+                    brief.append("\n".join(filter(None, parts)))
+                context.append(handoff_context("前置交付（路径相对于各自执行目录）", brief))
             if task.get("deliverables"):
-                context.append("本任务预期交付路径：\n" + "\n".join(task["deliverables"]))
-            return run_codex(config, {**task, "prompt": "\n\n".join(context)}, session_found)
+                context.append("交付路径\n" + "\n".join(task["deliverables"]))
+            return run_codex(config, {**task, "prompt": "\n\n".join(filter(None, context))}, session_found)
 
         with ThreadPoolExecutor(max_workers=limit) as pool:
             while waiting or active:
@@ -323,7 +341,7 @@ def run_codex(config, task, session_found):
     env = {**os.environ, "PATH": config["path"]}
     if config.get("codexHome"):
         env["CODEX_HOME"] = config["codexHome"]
-    argv = [config["codex"], "exec", "--dangerously-bypass-approvals-and-sandbox"]
+    argv = codex_exec_arguments(config["codex"], task.get("readOnly") is True)
     if task.get("sessionId"):
         argv.append("resume")
     argv += ["--json", "--skip-git-repo-check"]

@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
+const { contextFor } = require('./codex-delegation.cjs');
 const { describeItem } = require('./codex-presentation.cjs');
 
 const schema = { type: 'object', properties: { plan: { type: 'object' }, dispatch: { type: 'boolean' } }, required: ['plan', 'dispatch'] };
@@ -11,6 +12,14 @@ const output = { title: args.plan.title, items: [{ number: 17, title: 'Compare r
 const host = 'render-host';
 const cwd = '/remote/blender';
 const prompt = '把这个目标拆一下，分给几个 Agent 做';
+
+test('context adds legacy format instructions only when the native board tool is unavailable', () => {
+  const delegation = { instructions: 'Delegate when authorized.', legacyInstructions: 'Use the legacy plan heading.', fallback: false };
+  const context = (toolAvailable) => contextFor(delegation, { toolAvailable }).additionalContext['codex-pocket-work-board'].value;
+  assert.equal(context(true), delegation.instructions);
+  assert.equal(context(false), delegation.instructions + '\n\n' + delegation.legacyInstructions);
+  assert.deepEqual(contextFor({ fallback: false }, { toolAvailable: false }), {});
+});
 
 function fixture(context, handle) {
   const requests = [];

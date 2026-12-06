@@ -69,21 +69,21 @@ export function taskChatChoices(work: WorkData, team: TeamData, workspaceId: str
   })
 }
 
-export function followUpContext(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string, executionWorkId?: string) {
+export function followUpContext(work: WorkData, team: TeamData, workspaceId: string, hostId: string, threadId: string, executionWorkId?: string, includesAcceptance = false) {
   const related = linkedWork(work, team, workspaceId, hostId, threadId)
   const linked = executionWorkId ? related.filter(({ item, roles }) => item.id === executionWorkId && !item.archivedAt &&
     roles.includes('执行')) : related
   if (!linked.length) return ''
   const clip = (value: string, max: number) => value.length > max ? value.slice(0,max - 1) + '…' : value
   const sections: string[] = []
-  let remaining = 6000
-  for (const { item, roles, owner, dependencies } of linked.slice(0,8)) {
+  let remaining = 2600
+  for (const { item, roles, owner, dependencies } of linked.slice(0,6)) {
     const feedback = [...(item.comments || [])].reverse().find(c => c.kind === 'changes_requested')
     const files = (item.deliverables || []).slice(-4).map(f => [f.hostId, f.directory, f.path].filter(Boolean).join(' · '))
     const section = [
       '#' + item.number + ' ' + clip(item.title,120) + '（' + roles.join('、') + ' · ' + collaborationStatus[item.status] + (item.archivedAt ? ' · 已归档' : '') + ' · ' + clip(owner,100) + '）',
       dependencies.length && '前置任务：' + clip(dependencies.join('、'),180),
-      item.acceptance && '验收要求：' + clip(item.acceptance,280), item.summary && '交付摘要：' + clip(item.summary,520),
+      !includesAcceptance && item.acceptance && '验收要求：' + clip(item.acceptance,280), item.summary && '交付摘要：' + clip(item.summary,520),
       feedback && '最近退回：' + clip(feedback.body,240), files.length && '交付文件：' + clip(files.join('\n'),400),
     ].filter(Boolean).join('\n')
     if (section.length > remaining) break

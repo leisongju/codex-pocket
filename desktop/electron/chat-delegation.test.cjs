@@ -25,12 +25,17 @@ test('chat delegation uses the originating host and project at the matching nati
     },
     publish: (event) => events.push(event),
   })
-  assert.equal(scopes[0].projectId, 'rendering')
-  assert.match(delegation.instructions, /artist/)
+  assert.ok(delegation.instructions.length < 120)
+  assert.equal(scopes.length, 0, 'ordinary turns do not look up a roster')
+  assert.doesNotMatch(delegation.instructions, /artist|Markdown/)
+  assert.doesNotMatch(JSON.stringify(delegation.schema), /submit_report/)
   const input = { plan: { title: '复核工作' }, dispatch: true }
   const turn = { host: 'render', sessionId: 'chat', turnId: 'turn-1', cwd: '/projects/rendering/assets' }
+  assert.deepEqual((await delegation.handle({ action: 'people' }, turn)).people.map(({ id }) => id), ['artist'])
+  assert.equal(scopes[0].projectId, 'rendering')
   await assert.rejects(delegation.handle(input, { ...turn, host: 'different' }), /无法确认/)
   await assert.rejects(delegation.handle(input, { ...turn, turnId: undefined }), /无法确认/)
+  await assert.rejects(delegation.handle({ action: 'submit_report', report: {} }, turn), /没有待提交/)
   assert.equal(requests.length, 0)
   const first = await delegation.handle(input, turn)
   await delegation.handle(input, { ...turn, callId: 'different-call' })

@@ -31,6 +31,22 @@ async function fixture(context) {
   return { directory, work, project, makeExecution, createCard };
 }
 
+test('a read-only task keeps its sandbox on direct follow-up and blocks unscoped queue or Goal execution', async (context) => {
+  const { createCard, makeExecution } = await fixture(context);
+  const task = createCard({ readOnly: true });
+  const chat = makeExecution({}).chatWork;
+  const input = { id: task.sessionId, prompt: 'Check the result.' };
+  const scope = { workspaceId: 'personal', executionWorkId: task.id };
+  assert.throws(() => chat.prepare({ ...input, mode: 'queue' }, scope), /只读沙箱/);
+  const direct = chat.prepare(input, scope, { direct: true });
+  assert.equal(direct.readOnly, true);
+  direct.release();
+  assert.throws(() => chat.requireGoalAllowed({ id: task.sessionId, objective: 'Repeat the audit.' }), /只读沙箱/);
+  assert.throws(() => chat.requireGoalAllowed({ id: task.sessionId, status: 'active' }), /只读沙箱/);
+  assert.doesNotThrow(() => chat.requireGoalAllowed({ id: task.sessionId, status: 'paused' }));
+  assert.doesNotThrow(() => chat.requireGoalAllowed({ id: 'some-other-chat', status: 'active' }));
+});
+
 test('tracking starts at native acceptance, ties an exact prompt to the current session, and returns for review', async (context) => {
   const { directory, work, makeExecution, createCard } = await fixture(context);
   const task = createCard({ reviewRequired: true, sourceSessionId: 'planner-thread' });

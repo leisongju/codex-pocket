@@ -2,13 +2,12 @@
 
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { readablePlanInstructions, readPlanningReply } = require('./work-plan-markdown.cjs')
+const { readablePlanFormat, readPlanningReply } = require('./work-plan-markdown.cjs')
 const { parseWorkPlan, workPlanRules } = require('./work-planning.cjs')
 
 test('tool and Markdown planning use the same task boundaries and keep ordered work in one card', () => {
-  const scopeRules = workPlanRules.filter((rule) => /同一个 Codex 会话|规划会话的只读要求|后续实施和验证|等待前置验收/.test(rule))
-  assert.equal(scopeRules.length, 4)
-  for (const rule of scopeRules) assert.ok(readablePlanInstructions.includes(rule))
+  assert.match(workPlanRules.join('\n'), /一个可验收结果默认一张卡/)
+  assert.ok(!workPlanRules.some((rule) => readablePlanFormat.includes(rule)))
   const reply = [
     '## 改善加载性能', '',
     '### 1. 定位并改善加载瓶颈', '',
@@ -35,7 +34,7 @@ test('readable plans preserve scoped card references, numbered dependencies and 
     '```markdown', '### 3. 格式示例', '- 负责人：其他人', '```', '',
     '- **负责人**：**复核专员**', '- **验收：**',
     '  - 核对 SHA-256', '  - 标注证据行号', '- 依赖：1、#42',
-    '- 优先级：高', '- 人工验收：是',
+    '- 优先级：高', '- 人工验收：是', '- 只读：是',
   ].join('\n')
   const plan = parseWorkPlan(readPlanningReply(reply, existing, 'CP'), [{ id: 'qa', name: '复核专员' }], 'planner', existing)
   assert.equal(plan.title, '交付核验')
@@ -46,6 +45,7 @@ test('readable plans preserve scoped card references, numbered dependencies and 
   assert.equal(plan.tasks[1].agentId, 'qa')
   assert.equal(plan.tasks[1].priority, 'high')
   assert.equal(plan.tasks[1].reviewRequired, true)
+  assert.equal(plan.tasks[1].readOnly, true)
   assert.equal(plan.tasks[1].acceptance, '- 核对 SHA-256\n- 标注证据行号')
   assert.match(plan.tasks[1].description, /### 3\. 格式示例/)
   assert.throws(() => readPlanningReply(reply.replaceAll('#42', '#43'), existing, 'CP'), /找不到卡片 #43/)

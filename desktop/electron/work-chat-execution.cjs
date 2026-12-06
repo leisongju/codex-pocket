@@ -26,10 +26,18 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     return !!chat && chat.id === threadId && chat.hostId === hostId
   }
 
+  function requireGoalAllowed({ id, host: alias, objective, status } = {}) {
+    if (objective === undefined && status !== 'active') return
+    const host = matchingHost(alias)
+    if (host && work.load().items.some((item) => (item.readOnly || item.assignee?.kind === 'squad') && attachedTo(item, id, host.id))) {
+      throw new Error('此任务需要只读沙箱。请直接发消息继续任务。')
+    }
+  }
+
   function revision(item) {
     const chat = binding(item)
     return JSON.stringify([item.workspaceId, item.projectId, item.stageRevision, item.assignee, item.workerRole,
-      item.directory, item.hostId, item.isolate, chat?.id, chat?.hostId])
+      item.directory, item.hostId, item.isolate, chat?.id, chat?.hostId, ...(item.readOnly ? [true] : [])])
   }
 
   function executionBlock(item, host, sessionId) {
@@ -81,6 +89,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
         turnId: event.turnId, directory: event.cwd || previous?.directory || intent.directory, agentId: previous?.agentId,
         workScope: previous?.workScope, directoryKey: previous?.directoryKey, acceptanceAtStart: acceptanceAtStart ?? (item.acceptance || ''),
         structuredReport: !!(reportChannel || reportSchemaVersion), reportChannel, reportSchemaVersion, acceptanceCriteria: criteria,
+        ...(intent.readOnly && { readOnly: true }),
         ...(squadId && { squadId, squadGeneration, squadPhase: 'synthesis' }),
         prompt, instructions, skills, model, effort, tier }),
     }, true)
@@ -136,13 +145,17 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     if (item.assignee?.kind === 'squad' && input.mode !== 'steer' && (!squad || squad.replan)) {
       throw new Error('请先在任务卡完成队长分工，再继续此任务。')
     }
+    const readOnly = item.readOnly === true || !!squad
+    if (!direct && readOnly && (input.mode !== 'steer' || currentAttempt?.readOnly !== true)) {
+      throw new Error('此任务需要只读沙箱。请在会话空闲时直接发送。')
+    }
     const acceptanceAtStart = item.acceptance || ''
     const reportExpected = !!(squad || item.planRequest?.separateWorkers || acceptanceAtStart || item.reviewRequired)
     const structured = direct && reportExpected
     const criteria = reportExpected ? acceptanceCriteria(acceptanceAtStart) : undefined
     const intent = { workId: item.id, hostId: host.id, alias: host.alias, sessionId, revision: revision(item), directory,
       prompt: typeof prompt === 'string' && prompt.trim() ? prompt : '', instructions: prior?.instructions, skills, model, effort, tier,
-      acceptanceAtStart, criteria, reportChannel: structured ? 'tool' : undefined,
+      acceptanceAtStart, criteria, reportChannel: structured ? 'tool' : undefined, readOnly,
       ...(squad && { squadId: squad.squadId, squadGeneration: squad.generation || 1 }) }
     const reservation = Symbol(item.id)
     preparing.set(reservation, intent)
@@ -156,9 +169,10 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       release()
     }
     return {
+      readOnly,
       scope: { workspaceId: item.workspaceId, projectId: item.projectId, parentId: item.id, hostId: host.id,
         agentId: prior?.agentId },
-      reportInstructions: structured ? continuationReportInstructions(criteria) : undefined,
+      reportInstructions: structured ? continuationReportInstructions(criteria, acceptanceAtStart) : undefined,
       submitReport: structured ? (report, event) => {
         const current = work.get(item.id)
         const attempt = current?.attempts?.find((entry) => entry.id === current.runId)
@@ -276,7 +290,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     })))
   }
 
-  return { prepare, acceptedUser, discardedSubmission, completedTurn, refresh, reservations }
+  return { prepare, acceptedUser, discardedSubmission, completedTurn, refresh, reservations, requireGoalAllowed }
 }
 
 module.exports = { createWorkChatExecution }

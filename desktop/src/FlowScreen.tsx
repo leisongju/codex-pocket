@@ -73,8 +73,8 @@ function position(task: WorkflowTask, index: number) {
   return task.position ?? { x: 34 + (index % 3) * 266, y: 70 + Math.floor(index / 3) * 176 }
 }
 
-function taskDefinition({ prompt, agentId, hostId, directory, model, handoff, deliverables, execution }: WorkflowTask) {
-  return JSON.stringify([prompt.trim(), agentId, hostId, directory, model, handoff || 'none', deliverables || [], execution || 'codex'])
+function taskDefinition({ prompt, agentId, hostId, directory, model, handoff, deliverables, execution, readOnly }: WorkflowTask) {
+  return JSON.stringify([prompt.trim(), agentId, hostId, directory, model, handoff || 'none', deliverables || [], execution || 'codex', readOnly === true])
 }
 
 interface FlowProps {
@@ -337,6 +337,7 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
               {workspace.hosts.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
             </select></label>
             <label>执行目录<input defaultValue={draft.directory} onChange={(event) => setDraft({ ...draft, directory: event.target.value.trim() || undefined })} placeholder="跟随执行环境" /></label>
+            <label className="work-toggle"><input type="checkbox" checked={draft.readOnly === true} onChange={(event) => setDraft({ ...draft, readOnly: event.target.checked })} />只读执行</label>
             <label>模型<input defaultValue={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value.trim() || undefined })} placeholder="跟随智能体或 Codex 设置" /></label>
             <label>前置任务交接<select value={draft.handoff || 'none'} onChange={(event) => setDraft({ ...draft, handoff: event.target.value === 'outputs' ? 'outputs' : 'none' })}>
               <option value="outputs">带上结果摘要及交付路径</option>

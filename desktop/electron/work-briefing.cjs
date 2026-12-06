@@ -14,8 +14,8 @@ function section(title, body) {
   return body && title + '\n' + body
 }
 
-function publicDiscussion(task, limit = 6000) {
-  const recent = (task.comments || []).filter((entry) => typeof entry.body === 'string' && entry.body.trim()).slice(-16)
+function publicDiscussion(task, limit = 2600, excluded) {
+  const recent = (task.comments || []).filter((entry) => entry !== excluded && typeof entry.body === 'string' && entry.body.trim()).slice(-8)
   if (!recent.length) return ''
   const perComment = Math.max(80, Math.floor(limit / recent.length) - 40)
   return recent.map((entry) => {
@@ -26,7 +26,7 @@ function publicDiscussion(task, limit = 6000) {
   }).join('\n')
 }
 
-function createWorkBriefing({ item, project, parent, prerequisites, hosts, agents, extraPrompt, memory }) {
+function createWorkBriefing({ item, project, parent, prerequisites, hosts, agents, extraPrompt, memory, criteria = '' }) {
   const hostNames = new Map(hosts.map((host) => [host.id, host.alias || host.name || host.id]))
   const agentNames = new Map(agents.map((agent) => [agent.id, agent.name]))
   const hostLabel = (id) => hostNames.get(id) || id
@@ -47,7 +47,7 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
     return [entry.label, entry.path, origin && '环境 ' + hostLabel(origin), directory && '目录 ' + directory].filter(Boolean).join(' · ')
   }).join('\n')
 
-  const attempts = (item.attempts || []).filter((attempt) => attempt.status !== 'running' || attempt.summary || attempt.error).slice(-6)
+  const attempts = (item.attempts || []).filter((attempt) => attempt.status !== 'running' || attempt.summary || attempt.error).slice(-2)
   const previous = attempts.map((attempt) => [
     agentLabel(attempt.agentId) + (attempt.status ? ' · ' + ({
       succeeded: '执行完成', failed: '执行失败', canceled: '已取消', interrupted: '执行中断', running: '执行中',
@@ -55,12 +55,12 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
     sessionLink(attempt.sessionId, attempt.hostId, attempt.directory, attempt.turnId),
     excerpt(attempt.summary, 1300), section('执行错误', excerpt(attempt.error, 600)),
   ].filter(Boolean).join('\n')).join('\n\n')
-  const handoffs = (item.handoffs || []).slice(-6).map((entry) => [
+  const handoffs = (item.handoffs || []).slice(-2).map((entry) => [
     agentLabel(entry.fromAgentId) + ' → ' + (entry.agentName || agentLabel(entry.agentId)),
     excerpt(entry.note, 1100), excerpt(entry.summary, 800), sessionLink(entry.sessionId, entry.hostId, entry.directory, entry.turnId),
   ].filter(Boolean).join('\n')).join('\n\n')
-  const linked = prerequisites.slice(0, 60)
-  const share = Math.floor(36000 / Math.max(1, linked.length))
+  const linked = prerequisites.slice(0, 16)
+  const share = Math.min(2400, Math.floor(10000 / Math.max(1, linked.length)))
   const upstream = linked.map((task) => {
     const links = [resultLink(task),
       excerpt(files(task), Math.floor(share * 0.25))].filter(Boolean).join('\n')
@@ -80,21 +80,22 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
   const title = item.title || ''
   return [
     description.startsWith(title.replace(/…$/, '')) ? '' : title, identity(item), description,
-    section('验收要求', item.acceptance), section('项目说明', project?.description), section('项目目标', project?.goal), section('共享项目事实与来源', excerpt(memory, 8000)),
+    criteria || section('验收要求', item.acceptance), section('项目说明', excerpt(project?.description, 1600)),
+    section('项目目标', excerpt(project?.goal, 1800)), section('共享项目事实与来源', excerpt(memory, 2200)),
     section('整体目标与分工', item.planRequest?.summary), section('原始会话', origin),
     planned !== origin && section('规划会话', planned),
     parent && section('父任务', [parent.title, identity(parent), excerpt(parent.description, 1700), section('验收要求', excerpt(parent.acceptance, 900)),
       resultLink(parent), excerpt(files(parent), 2200), excerpt(parent.summary, 1200), publicDiscussion(parent, 1000)].filter(Boolean).join('\n')),
     stage && section('阶段交接', [stage.instructions, stage.next && '建议后续阶段 · ' + (workStatusLabels[stage.next] || stage.next),
       stage.returnTo && '退回阶段 · ' + (workStatusLabels[stage.returnTo] || stage.returnTo)].filter(Boolean).join('\n')),
-    section('资料与交付文件', excerpt(files(item), 8000)),
+    section('资料与交付文件', excerpt(files(item), 3000)),
     section('交接记录', handoffs),
-    section('会诊意见', (item.consultations || []).filter((entry) => entry.status === 'succeeded').slice(-6).map((entry) => entry.agentName + ' · ' + excerpt(entry.note, 300) + '\n' + excerpt(entry.output, 1000)).join('\n\n')), section('本卡已有执行结论', previous),
+    section('会诊意见', (item.consultations || []).filter((entry) => entry.status === 'succeeded').slice(-2).map((entry) => entry.agentName + ' · ' + excerpt(entry.note, 150) + '\n' + excerpt(entry.output, 650)).join('\n\n')), section('本卡已有执行结论', previous),
     item.summary !== latestSummary && section('本卡已记录的结论', excerpt(item.summary, 3200)),
     section('前置任务交付', upstream.join('\n\n')),
     changeRequest && section('最新退回意见', [changeRequest.reviewRunId && '复核执行 ' + changeRequest.reviewRunId,
       changeRequest.reviewTurnId && '复核轮次 ' + changeRequest.reviewTurnId, excerpt(changeRequest.body, 2400)].filter(Boolean).join('\n')),
-    section('本卡讨论与退回意见', publicDiscussion(item)),
+    section('近期讨论', publicDiscussion(item, 1800, changeRequest)),
     extraPrompt || item.dispatchPrompt,
   ].filter(Boolean).join('\n\n')
 }

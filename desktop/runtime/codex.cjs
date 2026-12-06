@@ -112,6 +112,12 @@ function threadProfile(connection, id) {
   return profiles.get(id);
 }
 
+function boardTurnContext(connection, threadId, delegation) {
+  const fields = threadProfile(connection, threadId).boardToolFields;
+  return contextFor(delegation, { toolAvailable: !!fields &&
+    (delegation?.requiredToolFields || []).every((field) => fields.has(field)) });
+}
+
 function rememberSettings(connection, id, value) {
   const profile = threadProfile(connection, id);
   profile.settings = { ...profile.settings, ...normalizeThreadSettings(value) };
@@ -948,7 +954,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
         ...(options.outputSchema ? { outputSchema: options.outputSchema } : {}),
         approvalPolicy: 'never',
         sandboxPolicy: options.planning === true ? { type: 'readOnly', networkAccess: false } : { type: 'dangerFullAccess' },
-        ...contextFor(run.delegation),
+        ...boardTurnContext(connection, run.sessionId, run.delegation),
       }));
     } catch (error) {
       if (connectionFailure(error) || /request timed out/i.test(error?.message || '')) run.connectionLost = true;
@@ -1103,6 +1109,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     });
     const { thread } = response;
     (connection.ownedThreads ??= new Set()).add(thread.id);
+    if (delegation) threadProfile(connection, thread.id).boardToolFields = new Set(Object.keys(delegation.schema.properties || {}));
     rememberSettings(connection, thread.id, response);
     return thread;
   }
@@ -1339,7 +1346,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
       }
       const result = await connection.request('turn/steer', {
         threadId, expectedTurnId, input, clientUserMessageId,
-        ...contextFor(delegation),
+        ...boardTurnContext(connection, threadId, delegation),
       });
       if (result.turnId === expectedTurnId) notifyTask(linkedChat?.onAccepted, { id: clientUserMessageId, turnId: result.turnId, cwd: thread.cwd });
       return { status: 'steered', turnId: result.turnId };

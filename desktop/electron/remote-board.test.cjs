@@ -304,7 +304,7 @@ log_event('event_msg', type='user_message', message='Fixture prompt')
 
 class Codex:
     def __init__(self, argv, cwd, env, stdin, **_options):
-        assert argv[:3] == ['fixture-codex', 'exec', 'resume']
+        assert argv[:4] == ['fixture-codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', 'resume']
         assert argv[-3:] == ['--', session, '-']
         assert cwd == root
         log_event('turn_context', turn_id='exact-new-turn')
@@ -338,7 +338,8 @@ calls = []
 reply = markdown
 side_report = modern_report
 report_destination = None
-legacy_schema = False
+channel = 'file'
+read_only = False
 class MarkdownCodex:
     def __init__(self, argv, cwd, env, stdin, **_options):
         global report_destination
@@ -346,16 +347,24 @@ class MarkdownCodex:
         assert argv[:2] == ['fixture-codex', 'exec']
         assert cwd == root
         calls.append(argv)
-        if legacy_schema:
+        if read_only:
+            assert argv[2:6] == ['--sandbox', 'read-only', '-c', 'approval_policy="never"']
+            assert '--dangerously-bypass-approvals-and-sandbox' not in argv
+        else:
+            assert '--dangerously-bypass-approvals-and-sandbox' in argv
+        assert 'Markdown' not in prompt
+        if channel == 'schema':
             assert '--output-schema' in argv
             assert 'task-report.json' not in prompt
-        else:
+        elif channel == 'file':
             assert '--output-schema' not in argv
-            assert '普通 Markdown' in prompt
-            report_destination = Path(prompt.split('中的约定写到 ')[1].split('。')[0])
+            report_destination = Path(prompt.split('将验收回执写入 ')[1].split('。')[0])
             assert report_destination.parent.joinpath('schema.json').is_file()
             if side_report is not None:
                 report_destination.write_text(json.dumps(side_report))
+        else:
+            assert '--output-schema' not in argv
+            assert prompt == 'Check input', prompt
         self.stdout = map(json.dumps, [dict(type='thread.started', thread_id=session),
             dict(type='turn.started', turn_id='markdown-turn'),
             dict(type='item.completed', item=dict(type='command_execution', aggregated_output='Intermediate tool output')),
@@ -387,9 +396,26 @@ reply = json.dumps(modern_report)
 result = invoke(dict(report_card, reportChannel='file'))
 assert result['status'] == 'review' and 'report' not in result
 
-legacy_schema = True
+channel = 'schema'
 result = invoke(report_card)
 assert result['status'] == 'done' and result['output'] == reply and 'report' not in result
+
+read_only = True
+result = invoke(dict(report_card, readOnly=True))
+assert result['status'] == 'done' and result['output'] == modern_report['summary'] and result['report'] == modern_report
+assert 'resume' not in calls[-1]
+result = invoke(dict(report_card, readOnly=True, resumeSessionId=session, resumeDirectory=str(root)))
+assert calls[-1][6] == 'resume' and calls[-1][-3:] == ['--', session, '-']
+assert result['status'] == 'done' and result['output'] == modern_report['summary'] and result['report'] == modern_report
+
+reply = 'Invalid receipt'
+result = invoke(dict(report_card, readOnly=True))
+assert result['status'] == 'review' and result['output'] == '' and 'report' not in result
+
+channel = 'none'
+read_only = False
+result = invoke(dict(card('plain'), instructions='', prompt='Check input', reportChannel='file'))
+assert result['status'] == 'done' and result['output'] == reply
 `
   const result = spawnSync('python3', ['-c', script, __dirname, root], { encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr || result.error?.message)

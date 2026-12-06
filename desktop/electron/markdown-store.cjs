@@ -34,7 +34,7 @@ function workflowMetadata({ id, hostId, directory, concurrency, createdAt, works
   }
 }
 
-function taskMetadata({ id, dependencies, position, status, agentId, hostId, directory, model, handoff, deliverables, execution }) {
+function taskMetadata({ id, dependencies, position, status, agentId, hostId, directory, model, handoff, deliverables, execution, readOnly }) {
   assertId(id)
   if (!Array.isArray(dependencies)) throw new Error('任务依赖应为 ID 列表。')
   dependencies.forEach(assertId)
@@ -50,6 +50,7 @@ function taskMetadata({ id, dependencies, position, status, agentId, hostId, dir
     throw new Error('任务的交接方式无效。')
   }
   if (execution !== undefined && execution !== 'codex' && execution !== 'manual') throw new Error('任务执行方式无效。')
+  if (readOnly !== undefined && typeof readOnly !== 'boolean') throw new Error('任务的只读权限设置无效。')
   if (deliverables !== undefined && (!Array.isArray(deliverables) || deliverables.length > 20 ||
       deliverables.some((file) => typeof file !== 'string' || !file.trim() || file.length > 1024 || /[\r\n\0]/.test(file)))) {
     throw new Error('交付文件应为路径列表，每个任务最多 20 个。')
@@ -59,7 +60,7 @@ function taskMetadata({ id, dependencies, position, status, agentId, hostId, dir
     dependencies,
     position: position && { x: position.x, y: position.y },
     status: status === 'ready' || status === 'backlog' ? status : dependencies.length ? 'backlog' : 'ready',
-    agentId, hostId, directory, model, handoff, deliverables, execution,
+    agentId, hostId, directory, model, handoff, deliverables, execution, readOnly,
   }
 }
 

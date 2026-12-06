@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from scheduler_support import locate_codex, read_json, systemctl, timestamp, verify_background, write_json, write_text
+from scheduler_support import codex_exec_arguments, handoff_context, locate_codex, read_json, systemctl, timestamp, verify_background, write_json, write_text
 
 
 REVIEW_PROTOCOL = 2
@@ -43,15 +43,10 @@ def covers_acceptance(card, checks):
     return bool(criteria) or not card.get("acceptance")
 
 
-def read_work_report(filename):
+def parse_work_report(contents):
     try:
-        with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > REPORT_LIMIT:
-                return None
-            contents = stream.read(REPORT_LIMIT + 1)
-            if len(contents) > REPORT_LIMIT:
-                return None
+        if len(contents) > REPORT_LIMIT:
+            return None
         report = json.loads(contents)
         if not isinstance(report, dict) or report.get("outcome") not in ("completed", "blocked"):
             return None
@@ -69,7 +64,17 @@ def read_work_report(filename):
                         isinstance(check["criterionId"], str) and re.fullmatch(r"acceptance-[a-f0-9]{16}", check["criterionId"])))):
                 return None
         return report
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
+        return None
+
+
+def read_work_report(filename):
+    try:
+        with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode) and info.st_size <= REPORT_LIMIT:
+                return parse_work_report(stream.read(REPORT_LIMIT + 1))
+    except OSError:
         return None
 
 
@@ -314,12 +319,13 @@ def execute_card(batch, card, prereqs, state, execution_found):
     if resume and former_directory and Path(former_directory).resolve() != directory.resolve():
         continuity = "实际执行目录与先前会话不一致，已在本卡当前目录新建会话。"
         resume = None
-    argv = [batch["codex"], "exec"]
+    read_only = card.get("readOnly") is True
+    argv = codex_exec_arguments(batch["codex"], read_only)
     if resume:
         if not SESSION_ID.fullmatch(resume):
             raise ValueError("原 Codex 会话标识无效，请核对会话后重新派发。")
         argv.append("resume")
-    argv += ["--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check"]
+    argv += ["--json", "--skip-git-repo-check"]
     if card.get("model"):
         argv += ["--model", card["model"]]
     if card.get("effort"):
@@ -329,7 +335,7 @@ def execute_card(batch, card, prereqs, state, execution_found):
     upstream = []
     for key, previous in prereqs:
         upstream.append("\n".join(filter(None, [
-            "已完成的前置任务 · " + key,
+            key,
             "Codex 会话 " + previous["sessionId"] if previous.get("sessionId") else None,
             "轮次 " + previous["turnId"] if previous.get("turnId") else None,
             previous.get("directory"), previous.get("output"),
@@ -341,24 +347,19 @@ def execute_card(batch, card, prereqs, state, execution_found):
     usage = {}
     turn_id = None
     report = None
-    file_report = card.get("reportChannel") == "file"
+    schema = card.get("schema")
+    file_report = schema and not read_only and card.get("reportChannel") == "file"
     with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile(mode="w+", encoding="utf-8") as prompt:
         reply_instructions = None
-        if file_report:
-            reply_instructions = "最终请用面向用户的普通 Markdown 回复，按需要使用标题、列表和链接。"
-        if card.get("schema"):
+        if schema:
             schema_path = Path(temporary) / "schema.json"
-            write_json(schema_path, card["schema"])
+            write_json(schema_path, schema)
             if file_report:
                 report_path = Path(temporary) / "task-report.json"
-                reply_instructions += (
-                    f"\n完成后、最终回复前，把本次看板验收回执按 {schema_path} 中的约定写到 {report_path}。"
-                    "确认回执已经落盘，然后直接在会话里用 Markdown 说明成果、证据和后续事项。"
-                    "不要把验收回执、JSON 字段或传输标记粘贴到会话回复里。"
-                )
+                reply_instructions = f"最终答复前，按 {schema_path} 将验收回执写入 {report_path}。"
             else:
                 argv += ["--output-schema", str(schema_path)]
-        context = [card["instructions"], card["prompt"], "\n\n".join(upstream), continuity, reply_instructions]
+        context = [card["instructions"], card["prompt"], handoff_context("本批已完成的前置任务", upstream), continuity, reply_instructions]
         full_prompt = "\n\n".join(part for part in context if part)
         prompt.write(full_prompt)
         prompt.seek(0)
@@ -401,7 +402,7 @@ def execute_card(batch, card, prereqs, state, execution_found):
             rollout = find_rollout(codex_home, actual_session)
             if rollout:
                 turn_id = rollout_turn(rollout, previous_size if rollout == original else 0, full_prompt)
-        if not failure and file_report and card.get("schema"):
+        if not failure and file_report:
             report = read_work_report(report_path)
     counts = {name: usage[key] for key, name in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
               ("cached_input_tokens", "cachedInputTokens"), ("reasoning_output_tokens", "reasoningOutputTokens")) if isinstance(usage.get(key), int)}
@@ -414,12 +415,19 @@ def execute_card(batch, card, prereqs, state, execution_found):
         result["continuity"] = continuity
     if failure:
         return {**result, "status": "failed", "error": str(error or ("Codex 执行未完成。" if started else "Codex 未开始执行。"))[:1800]}
-    if card.get("schema"):
+    if schema:
         try:
             if file_report:
                 if report is None:
                     return {**result, "status": "review"}
                 result["report"] = report
+            elif read_only:
+                # A read-only shell cannot write a sidecar. Keep the validated
+                # structured response separate from the human-facing board summary.
+                report = parse_work_report(output.encode("utf-8"))
+                if report is None:
+                    return {**result, "output": "", "status": "review"}
+                result.update(report=report, output=report["summary"])
             else:
                 report = json.loads(output)
             checks = report["checks"]

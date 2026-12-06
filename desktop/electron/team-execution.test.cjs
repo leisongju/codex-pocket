@@ -136,9 +136,11 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.equal(starts[0].workDelegation.fallback, false)
   assert.equal(starts[0].workDelegation.schema.properties.plan.type, 'object')
   assert.match(starts[0].instructions, /编写角色指令/)
-  assert.match(starts[0].prompt, /会话的最终回复用正常 Markdown/)
-  assert.match(starts[0].prompt, /查明模型差异[\s\S]+来源研究讨论/)
-  assert.doesNotMatch(starts[0].prompt, /不应纳入的命令输出/)
+  assert.equal(starts[0].prompt, args.prompt)
+  assert.doesNotMatch(starts[0].workDelegation.instructions, /正常 Markdown|### 1\./)
+  assert.match(starts[0].workDelegation.legacyInstructions, /### 1\./)
+  assert.match(starts[0].workDelegation.instructions, /查明模型差异[\s\S]+来源研究讨论/)
+  assert.doesNotMatch(starts[0].workDelegation.instructions, /不应纳入的命令输出/)
   assert.equal(first.sourceContext, 'included')
   assert.equal(first.sessionId, 'session-plan-run-1')
   const [baseline, review] = first.items
@@ -751,7 +753,7 @@ test('one required acceptance check also needs its own matching evidence', async
   const execution = createTeamExecution({ codex, team, workspace, work })
   const [task] = execution.delegateFromChat({ workspaceId: 'personal', hostId: host.id, directory: host.cwd,
     sourceSessionId: 'check-chat', sourceTurnId: 'check-turn', requestId: 'single-criterion', dispatch: false,
-    plan: { title: '验收一项', summary: '', tasks: [{ id: 'checksum', title: '验收摘要', description: '核对交付文件。', acceptance, dependencies: [] }] },
+    plan: { title: '验收一项', summary: '', tasks: [{ id: 'checksum', title: '验收摘要', description: '核对交付文件。', acceptance, readOnly: true, dependencies: [] }] },
   }).items
   const dependent = work.enqueue({ title: '使用已核对交付文件', workspaceId: 'personal', hostId: host.id, directory: host.cwd, dependencies: [task.id] })
   for (const status of ['review', 'review', 'done']) {
@@ -759,8 +761,11 @@ test('one required acceptance check also needs its own matching evidence', async
     assert.equal(work.get(task.id).status, status)
     assert.equal(!!execution.dispatchBlock(dependent), status !== 'done')
   }
-  assert.ok(requests[0].instructions.includes(criterion.id))
-  assert.ok(!requests[0].prompt.includes(criterion.id))
+  assert.ok(requests[0].prompt.includes(criterion.id))
+  assert.equal(requests[0].prompt.split(acceptance).length, 2)
+  assert.equal(requests[0].instructions?.includes(criterion.id) || false, false)
+  assert.equal(work.get(task.id).readOnly, true)
+  assert.ok(requests.every(({ planning }) => planning === true))
   assert.match(work.get(task.id).summary, /证据位置 · shasum/)
 })
 

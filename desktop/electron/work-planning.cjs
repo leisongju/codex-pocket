@@ -7,31 +7,24 @@ const maxTasks = 12;
 const keyFormat = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const cardReference = /^card:([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})$/;
 const workPlanScopeRules = [
-  '按可独立验收的结果建卡。默认每个结果只建一张卡，由同一个 Codex 会话从头做到尾。把这张卡的调查、实施、自检写成卡内步骤。',
-  '用户要求修复或优化时，卡片要包含定位问题、实施变更和验证效果。用户只要求审计、分析或方案时，卡片以对应的只读交付为终点。规划会话的只读要求只约束规划者。',
-  '用户明确指定多人分工，或交付物、权限、独立复核确实需要交接时，才拆成多张卡。把已获授权的后续实施和验证一起规划，写清各卡负责人或职责、交接证据、验收和真实依赖。已确认的实施阶段无需审核通过后再由用户建卡。',
-  '已有审计卡覆盖前置工作时，让新实施卡依赖已有审计卡；后续执行者会收到通过验收的摘要和交付证据。无需重建审计卡。',
-  '仅在用户要求人工批准时设置人工审核。自动验收写清可核对的证据与通过标准。下游任务通过依赖等待前置验收，能独立交付的任务可并行。',
+  '一个可验收结果默认一张卡，定位、实施和验证在同一会话完成。只读任务以审计或方案为交付，设置 readOnly。',
+  '按用户分工或独立交付拆卡，一次排齐获准的后续步骤。沿用已有卡，依赖等待真实交付。',
+  '写清范围、交付和可复核的验收依据。仅在用户要求时设置人工审核。',
 ];
 const workPlanRules = [
   ...workPlanScopeRules,
-  '交给执行者的任务说明须包含目标、输入或文件位置、范围、约束和交付形式。沿用用户确认的术语与结论。',
-  '验收使用可核对的文档、预期结果或可复现的检查。没有确认的输入、结果或验收门槛时，请明确留待核实。',
-  '依赖使用本批任务 ID，或用 card: 加已有卡片 ID。',
-  '已有卡片能满足同一目标时，用 existingCardId 引用其 ID，保留现有负责人和内容。新卡设为 null。',
-  '用户点名的 Agent 或小队优先，从名单选唯一匹配的 ID。职责相同的多个同名人选需要澄清。缺少合适人选时填具体 workerRole。',
-  '点名小队时，把完整目标交给名单中的 squad: ID，由队长按成员职责拆分。规划者的私人角色指令留在规划会话中。',
-  'reviewRequired 表示必须等待人工批准。任务优先级以用户表达或实际时限为依据。',
+  '按用户指定的 Agent、小队或可查证的职责分工。缺少合适人选时填 workerRole。',
 ];
 const priorityNames = ['none', 'low', 'normal', 'high', 'urgent'];
 const string = { type: 'string' };
 const taskFields = {
   id: string, title: string, description: string, acceptance: string,
   existingCardId: { type: ['string', 'null'], description: 'Existing card ID from the current board scope to reuse. Null for a new card.' },
-  dependencies: { type: 'array', items: string },
+  dependencies: { type: 'array', items: string, description: 'Task IDs in this plan or card:<existing ID>.' },
   agentId: { type: ['string', 'null'] },
   workerRole: { type: ['string', 'null'] },
   reviewRequired: { type: 'boolean' },
+  readOnly: { type: 'boolean', description: 'True for observation, audit or advice without project changes.' },
   priority: { type: 'string', enum: priorityNames },
 };
 
@@ -59,7 +52,6 @@ const planSchema = {
     title: string, summary: string,
     tasks: {
       type: 'array',
-      description: 'One task per independently verifiable outcome by default. Keep investigation, implementation and verification as steps in the same task when entrusted to one Codex session. Include authorized handoff stages and dependencies in a single plan.',
       items: { type: 'object', properties: taskFields, required: Object.keys(taskFields), additionalProperties: false },
     },
   },
@@ -159,12 +151,13 @@ function parseWorkPlan(output, assignees, plannerId, existingCards = []) {
     const role = !target && planText(item.workerRole, 120, '执行角色名称', false);
     if (role && /[\r\n]/.test(role)) throw new Error('执行角色名称必须是一行。');
     if (item.reviewRequired !== undefined && typeof item.reviewRequired !== 'boolean') throw new Error('人工审核标志无效。');
+    if (item.readOnly !== undefined && typeof item.readOnly !== 'boolean') throw new Error('任务只读标志无效。');
     definitions.set(item.id, {
       title: labelText(item.title, '任务名称'), description: planText(item.description, 20000, '任务说明'),
       acceptance: planText(item.acceptance, 6000, '验收要求', false),
       priority: priorityNames.includes(item.priority) ? item.priority : 'normal',
       agentId, squadId, workerRole: target ? undefined : role || '执行 Agent',
-      reviewRequired: item.reviewRequired === true, dependencies: [...new Set(item.dependencies)],
+      reviewRequired: item.reviewRequired === true, readOnly: item.readOnly === true, dependencies: [...new Set(item.dependencies)],
     });
   }
   const ordered = [];
@@ -193,10 +186,10 @@ function parseWorkPlan(output, assignees, plannerId, existingCards = []) {
 
 function plannedDrafts(plan, fields, metadata) {
   const ids = new Map(plan.tasks.map(({ id, existingCardId }) => [id, existingCardId || randomUUID()]));
-  return plan.tasks.map(({ id, existingCardId, agentId, squadId, workerRole, reviewRequired, dependencies, title, description, acceptance, priority }, index) => ({
+  return plan.tasks.map(({ id, existingCardId, agentId, squadId, workerRole, reviewRequired, readOnly, dependencies, title, description, acceptance, priority }, index) => ({
     ...fields, id: ids.get(id), existingCardId, title, description, acceptance, priority,
     assignee: squadId ? { kind: 'squad', id: squadId } : agentId ? { kind: 'agent', id: agentId } : undefined,
-    workerRole, reviewRequired,
+    workerRole, reviewRequired, ...(readOnly && { readOnly: true }),
     dependencies: [...new Set(dependencies.map((key) => cardReference.exec(key)?.[1] || ids.get(key)))],
     planRequest: { ...metadata, separateWorkers: true, ...(squadId && acceptance && { autoAcceptSynthesis: true }),
       title: plan.title, summary: plan.summary, index, count: plan.tasks.length },

@@ -14,10 +14,10 @@ function sampleWorkflow(directory) {
     concurrency: 2,
     createdAt: Date.now(),
     tasks: [
-      { id: 'scan', title: '了解项目', prompt: '只读检查当前目录。阅读 README 和目录结构，简述项目用途、关键入口及建议的检查范围。不要修改文件。', dependencies: [], position: { x: 34, y: 178 }, status: 'ready' },
-      { id: 'review', title: '检查实现', prompt: '只读检查当前项目的主要实现，找出最值得关注的问题，记录文件位置和判断依据。可以使用 Codex 原生子智能体。不要修改文件。', dependencies: ['scan'], position: { x: 302, y: 76 }, status: 'backlog' },
-      { id: 'tests', title: '核对测试', prompt: '只读了解当前项目的测试与构建入口，指出已覆盖场景和明显遗漏。不要修改文件或安装依赖。', dependencies: ['scan'], position: { x: 302, y: 280 }, status: 'backlog' },
-      { id: 'report', title: '汇总交付结论', prompt: '从当前项目的 README、主要入口和测试配置独立整理一份简明交付清单，列出最重要的验证项与验证命令。不要修改文件。', dependencies: ['review', 'tests'], position: { x: 570, y: 178 }, status: 'backlog' },
+      { id: 'scan', title: '了解项目', prompt: '阅读 README 和目录结构，说明项目用途、入口和检查范围。', readOnly: true, dependencies: [], position: { x: 34, y: 178 }, status: 'ready' },
+      { id: 'review', title: '检查实现', prompt: '检查主要实现，列出问题、文件位置和判断依据。', readOnly: true, dependencies: ['scan'], position: { x: 302, y: 76 }, status: 'backlog' },
+      { id: 'tests', title: '核对测试', prompt: '检查测试和构建入口，指出覆盖范围及遗漏。', readOnly: true, dependencies: ['scan'], position: { x: 302, y: 280 }, status: 'backlog' },
+      { id: 'report', title: '汇总交付结论', prompt: '根据项目资料整理交付清单、验证项和验证命令。', readOnly: true, dependencies: ['review', 'tests'], position: { x: 570, y: 178 }, status: 'backlog' },
     ],
   }
 }
@@ -42,6 +42,7 @@ function signature(workflow, task, hosts) {
     fields.push(task.agentId, task.hostId, task.directory, task.model, task.handoff, task.deliverables)
   }
   if (task.execution === 'manual') fields.push(task.execution)
+  if (task.readOnly === true) fields.push('read-only')
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 }
 
@@ -278,7 +279,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       const prompt = [context && '工作区背景：\n' + context, project?.description && '项目背景：\n' + project.description,
         agent?.instructions && '智能体指令：\n' + agent.instructions, task.prompt].filter(Boolean).join('\n\n')
       return { id: task.id, title: task.title, prompt, dependencies: task.dependencies, cwd, model: task.model || agent?.model, effort: agent?.effort,
-        handoff: task.handoff, deliverables: task.deliverables }
+        handoff: task.handoff, deliverables: task.deliverables, ...(task.readOnly === true && { readOnly: true }) }
     })
     return { workflowId: id, taskId, title: workflow.name, workspaceId, hostId, hostAlias, directory: tasks[0].cwd,
       concurrency: workflow.concurrency, tasks }
@@ -383,7 +384,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return workspace
   }
 
-  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext }) {
+  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext, readOnly }) {
     reload()
     const workflow = workspace.workflows.find((item) => item.id === id)
     if (!workflow) throw new Error('找不到工作流。')
@@ -473,7 +474,6 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       const prompt = [
         context && '工作区背景：\n' + context,
         project?.description && '项目背景：\n' + project.description,
-        agent?.instructions && '智能体指令：\n' + agent.instructions,
         task.prompt,
         triggerContext && String(triggerContext).slice(0, 16000),
         handoffs && '前置任务交付（来源主机可能与当前主机不同）：\n' + handoffs,
@@ -483,6 +483,9 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         cwd: targetDirectory,
         host: target.alias || undefined,
         prompt,
+        instructions: agent?.instructions,
+        planning: readOnly === true || task.readOnly === true,
+        titleText: task.title,
         sessionId: onSameTarget ? task.sessionId : undefined,
         model: task.model || agent?.model,
         effort: agent?.effort,

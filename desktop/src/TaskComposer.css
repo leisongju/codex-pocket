@@ -7,6 +7,8 @@
   padding: 14px 16px 16px;
 }
 
+.task-planner-actions { flex-wrap: wrap; }
+
 .task-composer.form-stack > textarea {
   min-height: 112px;
   max-height: 35vh;

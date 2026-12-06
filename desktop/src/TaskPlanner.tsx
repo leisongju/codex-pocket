@@ -1,6 +1,6 @@
 import { AgentAvatar } from './AgentAvatar'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ArrowUpRight, Bot, Folder, LoaderCircle, MessageSquare, Server } from 'lucide-react'
+import { ArrowUpRight, Bot, Folder, LoaderCircle, MessageSquare, Play, Server } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { WorkPlanPreview } from './WorkPlanPreview'
 import { pocket } from './desktop'
@@ -28,6 +28,7 @@ function planProgress(items: WorkPlanItem[]) {
 }
 
 const planShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ + Enter' : 'Ctrl + Enter'
+type PlanAction = 'draft' | 'preview' | 'dispatch'
 
 export type TaskPlannerSeed = Omit<WorkPlanRequest, 'agentId' | 'prompt' | 'requestId' | 'dispatch'> & {
   agentId?: string
@@ -63,7 +64,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
     || agents[0]
   const [agentId, setAgentId] = useState(initial?.id || '')
   const [prompt, setPrompt] = useState(seed.prompt || '')
-  const [pendingAction, setPendingAction] = useState<'draft' | 'preview'>()
+  const [pendingAction, setPendingAction] = useState<PlanAction>()
   const [error, setError] = useState('')
   const [result, setResult] = useState<WorkPlanResult>()
   const [previewOpen, setPreviewOpen] = useState(false)
@@ -119,20 +120,22 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
     event.preventDefault()
     if (pending.current || !canSubmit) return
     const submitter = (event.nativeEvent as SubmitEvent).submitter
-    const preview = submitter instanceof HTMLButtonElement && submitter.value === 'preview'
-    const key = JSON.stringify([scope, prompt.trim()])
+    const choice = submitter instanceof HTMLButtonElement && submitter.value
+    const action: PlanAction = choice === 'preview' || choice === 'dispatch' ? choice : 'draft'
+    const dispatch = action === 'dispatch'
+    const key = JSON.stringify([scope, prompt.trim(), dispatch])
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
     pending.current = true
-    setPendingAction(preview ? 'preview' : 'draft')
+    setPendingAction(action)
     setError('')
     try {
       const next = await pocket.planWork({
-        ...scope, prompt: prompt.trim(), requestId: request.current.id,
+        ...scope, prompt: prompt.trim(), requestId: request.current.id, dispatch,
       })
       if (closed.current) onReport(planProgress(next.items))
       else {
         setResult(next)
-        setPreviewOpen(preview)
+        setPreviewOpen(action === 'preview')
       }
     } catch (failure) {
       const message = errorText(failure)
@@ -214,7 +217,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
         ? '规划会参考来源会话最近的讨论。' : '来源会话在另一个执行环境。'}</p>}
       {promptTooLong && <div className="task-composer-error" role="alert">目标含验收标准最多可输入 24,000 字符，请缩短后规划。</div>}
       {error && <div className="task-composer-error" role="alert">{error}</div>}
-      <div className="form-actions">
+      <div className="form-actions task-planner-actions">
         <button className="button secondary" type="button" onClick={close}>{planning ? '转到后台' : '取消'}</button>
         {!agents.length ? <button className="button primary" type="button" onClick={() => { close(); onCreateAgent({ ...seed, prompt }) }}><Bot size={15} />新建 Agent</button>
           : <>
@@ -224,6 +227,11 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
             </button>
             <button className="button primary" type="submit" value="preview" disabled={!canSubmit}>
               {pendingAction === 'preview' ? <><LoaderCircle size={15} className="task-composer-spinner" />正在规划…</> : '建卡并预览'}
+            </button>
+            <button className="button secondary" type="submit" value="dispatch" disabled={!canSubmit}
+              title="规划完成后，按依赖直接加入执行队列">
+              {pendingAction === 'dispatch' ? <><LoaderCircle size={15} className="task-composer-spinner" />正在规划…</>
+                : <><Play size={14} />建卡并直接执行</>}
             </button>
           </>}
       </div>

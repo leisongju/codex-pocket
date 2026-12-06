@@ -1140,6 +1140,11 @@ export function WorkHub({
     returnAgent && hostName(returnAgent.hostId)].filter(Boolean).join(' · ')
   const nextReviewStage = detail?.stageHandoff?.next || 'done'
   const confirmReviewDispatch = detail && nextReviewStage !== detail.status && stageRule(detail, nextReviewStage)?.autoDispatch
+  const queuedAfterReview = detail?.status === 'review' && nextReviewStage === 'done' && !confirmReviewDispatch
+    ? dependents.filter((item) => item.status === 'queued' && item.dispatchRequestedAt) : []
+  const editingAutoAcceptance = editing?.planRequest?.separateWorkers && !editing.workflowId
+    && (editing.assignee?.kind !== 'squad' || editing.planRequest.autoAcceptSynthesis)
+  const editingRequiresReview = !editingAutoAcceptance && (editing?.assignee?.kind === 'squad' || !!editing?.acceptance?.trim())
 
   function openDelivery(source: ArtifactSource, images?: ArtifactSource[], options?: ArtifactOpenOptions) {
     if (source.kind === 'image' || options?.independent) {
@@ -1501,6 +1506,10 @@ export function WorkHub({
           {detail.status === 'review' && <>
             {detail.summary && <button type="button" className="button secondary compact"
               onClick={() => setDetailLanding({ id: detail.id, section: 'summary' })}>查看交付摘要</button>}
+            {queuedAfterReview.length > 0 && <div className="work-link-group">
+              <small>验收通过后，以下已排队任务会在前置齐全时自动执行。</small>
+              {queuedAfterReview.map((item) => linkedTask(item.id, dependenciesFor(item).some((id) => id !== detail.id) ? '还有其他前置' : undefined))}
+            </div>}
             <div className="work-detail-actions">
               <button type="button" className="button primary compact" disabled={!!launching}
                 title={confirmReviewDispatch ? '通过后可确认派发至' + statuses[nextReviewStage] : undefined}
@@ -1875,8 +1884,8 @@ export function WorkHub({
         <WorkCustomFields fields={editing.customFields || {}} onChange={(customFields) => setEditing({ ...editing, customFields })} />
         <label>验收标准<textarea rows={3} maxLength={12000} value={editing.acceptance || ''}
           onChange={(event) => setEditing({ ...editing, acceptance: event.target.value })} /></label>
-        <label className="work-toggle"><input type="checkbox" checked={!!editing.reviewRequired || !!editing.acceptance?.trim()}
-          disabled={!!editing.acceptance?.trim()} onChange={(event) => setEditing({ ...editing, reviewRequired: event.target.checked })} />完成后进入待验收</label>
+        <label className="work-toggle"><input type="checkbox" checked={!!editing.reviewRequired || editingRequiresReview}
+          disabled={editingRequiresReview} onChange={(event) => setEditing({ ...editing, reviewRequired: event.target.checked })} />需要人工验收</label>
         <label className="work-toggle"><input type="checkbox" checked={!!editing.isolate} disabled={detailRunning}
           onChange={(event) => setEditing({ ...editing, isolate: event.target.checked })} />使用独立 Git 工作树</label>
         <label>交付摘要<textarea rows={2} maxLength={12000} value={editing.summary || ''}

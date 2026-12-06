@@ -62,8 +62,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
     || agents[0]
   const [agentId, setAgentId] = useState(initial?.id || '')
   const [prompt, setPrompt] = useState(seed.prompt || '')
-  const [dispatch, setDispatch] = useState(false)
-  const [planning, setPlanning] = useState(false)
+  const [pendingAction, setPendingAction] = useState<'draft' | 'dispatch'>()
   const [error, setError] = useState('')
   const [result, setResult] = useState<WorkPlanResult>()
   const request = useRef<{ key: string; id: string } | undefined>(undefined)
@@ -88,6 +87,8 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   const existingChat = currentLookup?.chat
   const completedChat = result?.sessionId ? { sessionId: result.sessionId, hostId: result.hostId, directory: result.directory } : undefined
   const promptTooLong = prompt.trim().length > 24000
+  const planning = pendingAction !== undefined
+  const canSubmit = !planning && !!agent && !!prompt.trim() && !promptTooLong
 
   useEffect(() => {
     if (!scope.agentId) return
@@ -113,11 +114,13 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending.current || !agent || !prompt.trim() || promptTooLong) return
+    if (pending.current || !canSubmit) return
+    const submitter = (event.nativeEvent as SubmitEvent).submitter
+    const dispatch = submitter instanceof HTMLButtonElement && submitter.value === 'dispatch'
     const key = JSON.stringify([scope, prompt.trim(), dispatch])
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
     pending.current = true
-    setPlanning(true)
+    setPendingAction(dispatch ? 'dispatch' : 'draft')
     setError('')
     try {
       const next = await pocket.planWork({
@@ -131,7 +134,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
       else setError(message)
     } finally {
       pending.current = false
-      if (!closed.current) setPlanning(false)
+      if (!closed.current) setPendingAction(undefined)
     }
   }
 
@@ -156,7 +159,9 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
               <span>{workspace?.taskPrefix || 'TASK'}-{item.number} · {item.title}</span>
               <small className="quiet">{item.reused ? '已复用 · ' : ''}{status}</small><ArrowUpRight size={14} />
             </button>
-            {(assignee || prerequisites?.length) && <small className="quiet">{[assignee, prerequisites?.length && '前置 ' + prerequisites.join('、')].filter(Boolean).join(' · ')}</small>}
+            {(assignee || prerequisites?.length || item.reviewRequired) && <small className="quiet">{[
+              assignee, prerequisites?.length && '前置 ' + prerequisites.join('、'), item.reviewRequired && '需人工验收',
+            ].filter(Boolean).join(' · ')}</small>}
             {item.dispatchError && <small className="task-composer-error">{item.dispatchError}</small>}
           </div>
         })}
@@ -171,7 +176,7 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
         {agents.map((entry) => <option key={entry.id} value={entry.id}>{[entry.name, entry.role].filter(Boolean).join(' · ')}</option>)}
       </select></label>
       <label>目标<textarea autoFocus rows={5} value={prompt} disabled={planning} required maxLength={24000}
-        placeholder="描述目标和约束，Agent 会把执行步骤、验收标准和依赖写入任务卡。"
+        placeholder="描述最终要交付的结果，并注明范围、约束和需要人工验收的环节。"
         onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => {
           if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing || event.repeat) return
           event.preventDefault()
@@ -189,19 +194,21 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
       </div>}
       {seed.source && <p className="quiet">{seed.source.hostId === host?.id
         ? '规划会参考来源会话最近的讨论。' : '来源会话在另一个执行环境。'}</p>}
-      <label className="task-composer-toggle">
-        <input type="checkbox" checked={dispatch} disabled={planning} onChange={(event) => setDispatch(event.target.checked)} />
-        创建后加入队列
-      </label>
+      {agent && <p className="quiet">一个完整目标优先交给一个会话。需要接力时，选「建卡并执行」会一次排好后续任务，前置通过验收后自动接手。</p>}
       {promptTooLong && <div className="task-composer-error" role="alert">目标含验收标准最多可输入 24,000 字符，请缩短后规划。</div>}
       {error && <div className="task-composer-error" role="alert">{error}</div>}
       <div className="form-actions">
         <button className="button secondary" type="button" onClick={close}>{planning ? '转到后台' : '取消'}</button>
         {!agents.length ? <button className="button primary" type="button" onClick={() => { close(); onCreateAgent({ ...seed, prompt }) }}><Bot size={15} />新建 Agent</button>
-          : <button className="button primary" title={'规划并创建 · ' + planShortcut} aria-keyshortcuts="Meta+Enter Control+Enter" disabled={planning || !agent || !prompt.trim() || promptTooLong}>
-            {planning ? <LoaderCircle size={15} className="task-composer-spinner" /> : agent && <AgentAvatar identity={agent.id} icon={agent.icon} size={18} />}
-            {planning ? '正在规划…' : '规划并创建'}{!planning && <kbd>{planShortcut}</kbd>}
-          </button>}
+          : <>
+            <button className="button secondary" type="submit" value="draft" title={'只建卡 · ' + planShortcut}
+              aria-keyshortcuts="Meta+Enter Control+Enter" disabled={!canSubmit}>
+              {pendingAction === 'draft' ? <><LoaderCircle size={15} className="task-composer-spinner" />正在规划…</> : <>只建卡 <kbd>{planShortcut}</kbd></>}
+            </button>
+            <button className="button primary" type="submit" value="dispatch" disabled={!canSubmit}>
+              {pendingAction === 'dispatch' ? <><LoaderCircle size={15} className="task-composer-spinner" />正在规划…</> : '建卡并执行'}
+            </button>
+          </>}
       </div>
     </form>}
   </Dialog>

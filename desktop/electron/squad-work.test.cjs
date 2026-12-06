@@ -11,7 +11,7 @@ const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
 const { acceptanceCriteria } = require('./work-acceptance.cjs')
 
-function squadFixture(context) {
+function squadFixture(context, { fromPlan, reviewRequired = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-squad-'))
   const host = { id: 'ssh-machine', alias: 'squad-test', cwd: '/project' }
   const hosts = () => [host]
@@ -86,9 +86,16 @@ function squadFixture(context) {
   } })
   const execution = createTeamExecution({ team, work, workspace, codex, onAvailable: () => dispatcher?.schedule() })
   dispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock })
-  const task = work.enqueue({ title: 'Deliver a verified report', description: 'Verify the shared manifest.',
-    acceptance: 'Include both evidence records.', workspaceId: 'personal', hostId: host.id, directory: host.cwd,
-    assignee: { kind: 'squad', id: 'delivery' } })
+  const title = 'Deliver a verified report'
+  const description = 'Verify the shared manifest.'
+  const acceptance = 'Include both evidence records.'
+  const scope = { workspaceId: 'personal', hostId: host.id, directory: host.cwd }
+  const task = fromPlan ? execution.delegateFromChat({ ...scope, requestId: 'release-after-audit', sourceSessionId: 'source',
+    plan: { title: 'Verify and implement', tasks: [
+      { id: 'audit', title, description, acceptance, reviewRequired, dependencies: [], agentId: 'squad:delivery' },
+      { id: 'execute', title: 'Apply the verified changes', description: 'Implement the changes based on the accepted evidence.',
+        acceptance: 'Verify the changes.', dependencies: ['audit'], agentId: 'outsider' },
+    ] } }).items[0] : work.enqueue({ ...scope, title, description, acceptance, assignee: { kind: 'squad', id: 'delivery' } })
   context.after(() => {
     dispatcher.shutdown()
     codex.shutdown()
@@ -182,6 +189,42 @@ test('squad runs its leader, distinct dependent members and the same leader for 
   assert.equal(work.get(task.id).deliverables[0].path, 'final.zip')
   assert.deepEqual(work.get(task.id).attempts.map((attempt) => attempt.sessionId), [planning.params.threadId, synthesis.params.threadId])
   assert.equal(turns.length, 5)
+})
+
+test('planned squad review releases the next execution after verified evidence or one requested human approval', async (context) => {
+  for (const reviewRequired of [false, true]) {
+    await context.test(reviewRequired ? 'requested human approval' : 'verified Agent approval', async (run) => {
+      const { work, turns, task } = squadFixture(run, { fromPlan: true, reviewRequired })
+      const executionCard = work.load().items.find(({ title }) => title === 'Apply the verified changes')
+      assert.deepEqual(executionCard.dependencies, [task.id])
+      assert.ok(executionCard.dispatchRequestedAt)
+      await nextTick()
+      turns[0].finish(plan)
+      await nextTick()
+      await turns[1].finishReport(report('Verified input revision.', 'Record input revision.'))
+      await nextTick()
+      await turns[2].finishReport(report('Verified manifest counts.', 'Cite counts.'))
+      await nextTick()
+      assert.equal(turns.length, 4)
+      assert.equal(turns[3].params.threadId, turns[0].params.threadId)
+      await turns[3].finishReport(report('Accepted audit evidence A-41.', 'Include both evidence records.'))
+      await nextTick()
+      if (reviewRequired) {
+        assert.equal(turns.length, 4)
+        assert.equal(work.get(task.id).status, 'review')
+        assert.equal(work.get(executionCard.id).status, 'queued')
+        work.save({ id: task.id, status: 'done' })
+        await nextTick()
+      }
+      assert.equal(work.get(task.id).status, 'done')
+      assert.equal(work.get(executionCard.id).status, 'running')
+      assert.equal(turns.length, 5)
+      assert.match(turns[4].params.input[0].text, /前置任务交付[\s\S]+Accepted audit evidence A-41/)
+      await turns[4].finishReport(report('Implemented and validated.', 'Verify the changes.'))
+      await nextTick()
+      assert.equal(work.get(executionCard.id).status, 'done')
+    })
+  }
 })
 
 test('a squad plan naming a non-member fails before any child is queued and can be corrected', async (context) => {

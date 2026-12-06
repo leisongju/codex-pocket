@@ -394,7 +394,8 @@ export interface WorkItem {
   sourceChats?: { sessionId: string; hostId: string; directory: string; turnId?: string; rootTurnId?: string; planner?: boolean; followUp?: boolean; previousThreadId?: string }[]
   sourceHostId?: string
   sourceDirectory?: string
-  planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; title: string; separateWorkers?: boolean }
+  planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string;
+    title: string; separateWorkers?: boolean; autoAcceptSynthesis?: boolean }
   reuseSourceSession?: boolean
   parentId?: string
   dependencies?: string[]

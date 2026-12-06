@@ -524,7 +524,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       other.id !== attempt.id && other.status === 'succeeded' && other.report?.outcome === 'completed')
     const blocked = report && (report.outcome === 'blocked' || report.checks.some((check) => !check.passed))
     const acceptanceChanged = attempt?.acceptanceAtStart !== undefined && (item.acceptance || '') !== attempt.acceptanceAtStart
-    const review = synthesis || item.reviewRequired || acceptanceChanged ||
+    const review = synthesis && !item.planRequest?.autoAcceptSynthesis || item.reviewRequired || acceptanceChanged ||
       (planned ? !report || !coversAcceptance(report, item.acceptance) : item.acceptance)
     const status = remoteStatus && remoteStatus !== 'done' ? remoteStatus
       : result.status === 'succeeded' ? (blocked ? 'blocked' : review ? 'review' : 'done')
@@ -839,7 +839,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         .slice(0, 12).map((item) => [JSON.stringify(taskReference(item, prefix)), item.summary?.slice(0, 600)].filter(Boolean).join(' · ')).join('\n')
       const roster = rosterText(available, 10000)
       const prompt = [
-        '为下面的用户目标拆分真实任务。只进行规划和必要的只读查阅，不修改项目文件或执行计划里的任务。Pocket 校验方案并在本轮成功结束后保存卡片。',
+        '为下面的用户目标规划可执行的任务。你当前只规划并按需只读核对。每张卡的执行权限和范围以用户目标为准。Pocket 校验方案并在本轮成功结束后保存卡片。',
         readablePlanInstructions,
         '实际工作目录\n' + directory,
         project && ['项目', project.name, project.goal, project.description].filter(Boolean).join('\n'),
@@ -1212,7 +1212,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         environmentRevision: agent?.environmentRevision,
         schema, reportChannel: 'file', requiredCheckKeys: requiredCheckKeys(item.acceptance), acceptanceCriteria: acceptanceCriteria(item.acceptance),
         ...(resumeSessionId ? { resumeSessionId, resumeDirectory: previousAttempt?.directory || item.sourceDirectory || directory } : {}),
-        review: !!(coordination || item.reviewRequired || item.acceptance && !plannedWorker), agentId: agent?.id,
+        review: !!(coordination && !item.planRequest?.autoAcceptSynthesis || item.reviewRequired || item.acceptance && !plannedWorker), agentId: agent?.id,
         squadId: target.selected?.squad?.id, squadPhase: coordination?.phase, squadGeneration: coordination?.generation, workScope: target.workScope,
         model: agent?.model, effort: agent?.effort, tier: agent?.tier,
         environment: Object.fromEntries((agent?.environment || []).map(({ name, value }) => [name, value])),

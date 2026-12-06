@@ -6,14 +6,22 @@ const { parseWorkerResult } = require('../runtime/work-report.cjs');
 const maxTasks = 12;
 const keyFormat = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const cardReference = /^card:([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})$/;
+const workPlanScopeRules = [
+  '按可独立验收的结果建卡。默认每个结果只建一张卡，由同一个 Codex 会话从头做到尾。把这张卡的调查、实施、自检写成卡内步骤。',
+  '用户要求修复或优化时，卡片要包含定位问题、实施变更和验证效果。用户只要求审计、分析或方案时，卡片以对应的只读交付为终点。规划会话的只读要求只约束规划者。',
+  '用户明确指定多人分工，或交付物、权限、独立复核确实需要交接时，才拆成多张卡。把已获授权的后续实施和验证一起规划，写清各卡负责人或职责、交接证据、验收和真实依赖。已确认的实施阶段无需审核通过后再由用户建卡。',
+  '已有审计卡覆盖前置工作时，让新实施卡依赖已有审计卡；后续执行者会收到通过验收的摘要和交付证据。无需重建审计卡。',
+  '仅在用户要求人工批准时设置人工审核。自动验收写清可核对的证据与通过标准。下游任务通过依赖等待前置验收，能独立交付的任务可并行。',
+];
 const workPlanRules = [
+  ...workPlanScopeRules,
   '交给执行者的任务说明须包含目标、输入或文件位置、范围、约束和交付形式。沿用用户确认的术语与结论。',
   '验收使用可核对的文档、预期结果或可复现的检查。没有确认的输入、结果或验收门槛时，请明确留待核实。',
-  '依赖只用于等待前置交付、顺序写入同一产物或已有约定；独立任务可并行。使用本批短 ID，或用 card: 加已有卡片 ID。',
+  '依赖使用本批任务 ID，或用 card: 加已有卡片 ID。',
   '已有卡片能满足同一目标时，用 existingCardId 引用其 ID，保留现有负责人和内容。新卡设为 null。',
   '用户点名的 Agent 或小队优先，从名单选唯一匹配的 ID。职责相同的多个同名人选需要澄清。缺少合适人选时填具体 workerRole。',
   '点名小队时，把完整目标交给名单中的 squad: ID，由队长按成员职责拆分。规划者的私人角色指令留在规划会话中。',
-  '仅在用户要求人工审核时设置 reviewRequired。任务优先级以用户表达或实际时限为依据。',
+  'reviewRequired 表示必须等待人工批准。任务优先级以用户表达或实际时限为依据。',
 ];
 const priorityNames = ['none', 'low', 'normal', 'high', 'urgent'];
 const string = { type: 'string' };
@@ -51,6 +59,7 @@ const planSchema = {
     title: string, summary: string,
     tasks: {
       type: 'array',
+      description: 'One task per independently verifiable outcome by default. Keep investigation, implementation and verification as steps in the same task when entrusted to one Codex session. Include authorized handoff stages and dependencies in a single plan.',
       items: { type: 'object', properties: taskFields, required: Object.keys(taskFields), additionalProperties: false },
     },
   },
@@ -189,8 +198,9 @@ function plannedDrafts(plan, fields, metadata) {
     assignee: squadId ? { kind: 'squad', id: squadId } : agentId ? { kind: 'agent', id: agentId } : undefined,
     workerRole, reviewRequired,
     dependencies: [...new Set(dependencies.map((key) => cardReference.exec(key)?.[1] || ids.get(key)))],
-    planRequest: { ...metadata, separateWorkers: true, title: plan.title, summary: plan.summary, index, count: plan.tasks.length },
+    planRequest: { ...metadata, separateWorkers: true, ...(squadId && acceptance && { autoAcceptSynthesis: true }),
+      title: plan.title, summary: plan.summary, index, count: plan.tasks.length },
   }));
 }
 
-module.exports = { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult, workPlanRules, rosterText };
+module.exports = { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult, workPlanScopeRules, workPlanRules, rosterText };

@@ -745,7 +745,7 @@ export default function App() {
     openTaskPlanner({
       projectId: project?.id, agentId, parentId: item?.id, source,
       hostId: item?.hostId || project?.hostId || item?.sessionHostId, directory: item?.directory || project?.directory,
-      prompt: item ? ['将任务「' + item.title + '」拆成可执行的子任务。', item.description].filter(Boolean).join('\n\n').slice(0, 24000) : undefined,
+      prompt: item ? ['围绕任务「' + item.title + '」规划可验收的交付。', item.description].filter(Boolean).join('\n\n').slice(0, 24000) : undefined,
     })
   }
 

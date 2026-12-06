@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto')
 const path = require('node:path')
 const { planSchema, workerResultSchema, workPlanRules, rosterText } = require('./work-planning.cjs')
-const { readablePlanInstructions } = require('./work-plan-markdown.cjs')
+const { readablePlanFormat } = require('./work-plan-markdown.cjs')
 const boardPlanHeading = '## 看板任务计划'
 
 function directBoardIntent(prompt) {
@@ -80,7 +80,7 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
   const roster = execution.delegationRoster({ ...scope, delegationSquadId: squad?.id })
   const alternateDispatch = directBoardIntent(options.prompt)
   const instructions = [
-    '用户用自然语言交办即使用看板工具，无需斜杠、@ 或先打开看板。例如「让前端 Agent 修复按钮」「这部分交给 QA」「把这两项分给团队做」。独立目标可以只建一张卡。',
+    '用户用自然语言交办即使用看板工具，无需斜杠、@ 或先打开看板。例如「让前端 Agent 修复按钮」「这部分交给 QA」「把这两项分给团队做」。',
     '「讨论怎么做」「先列方案」只回复；「记成待办」「存任务卡，先别跑」用 create + dispatch=false；「现在做」「让某 Agent 接手」用 create + dispatch=true。',
     '「按刚才的方案」「把第二项交出去」先从当前会话找准对象，保留文件位置、已有决定和验收约定；仍有多个可能对象或同名负责人时，先询问一个具体问题。',
     '有重叠任务或前置卡时先用 action=list 搜索卡号或标题，需要内容再用 read；可用 people 按姓名、职责或技能查找负责人。只在用户授权时用 comment 写讨论、deliver 登记交付、remember 记录已确认事实。',
@@ -89,7 +89,7 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
     ...workPlanRules,
     '成功后报告工具返回的卡片编号及实际状态，说明已有卡片复用、是否入队和仍在等待的前置。',
     alternateDispatch !== undefined && '只有在看板工具不可用时，才以「' + boardPlanHeading +
-      '」为首行，给出可读的建卡方案，写清拟做的事。Pocket 会在本轮完成后读取。' + readablePlanInstructions,
+      '」为首行，给出可读的建卡方案，写清拟做的事。Pocket 会在本轮完成后读取。\n' + readablePlanFormat,
     execution.projectFactContext?.(scope, options.prompt),
     roster.length && '可用执行 Agent 和小队（ID、职责、技能）\n' + rosterText(roster),
   ].filter(Boolean).join('\n\n')

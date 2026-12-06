@@ -86,6 +86,8 @@ test('chat tool documents natural-language modes and finds an Agent by its skill
   assert.match(delegation.instructions, /让前端 Agent 修复按钮.*无需|无需斜杠.*让前端 Agent 修复按钮/)
   assert.match(delegation.instructions, /先列方案.*只回复.*dispatch=false.*dispatch=true/)
   assert.match(delegation.instructions, /按刚才的方案.*保留文件位置/)
+  assert.match(delegation.instructions, /只建一张卡，由同一个 Codex 会话从头做到尾/)
+  assert.match(delegation.instructions, /后续实施和验证一起规划/)
   const turn = { host: 'fixture', cwd: '/repo/product', sessionId: 'chat', turnId: 'turn' }
   const people = await delegation.handle({ action: 'people', query: '文档检查' }, turn)
   assert.deepEqual(people.people.map(({ id }) => id), ['owner'])

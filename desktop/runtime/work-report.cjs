@@ -2,7 +2,7 @@
 
 function parseWorkerResult(output) {
   try {
-    const value = JSON.parse(output);
+    const value = typeof output === 'string' ? JSON.parse(output) : output;
     if (!['completed', 'blocked'].includes(value?.outcome) || typeof value.summary !== 'string' || !value.summary.trim() || !Array.isArray(value.checks) ||
         value.checks.length > 40 || value.checks.some((check) => typeof check?.criterion !== 'string' ||
           !check.criterion.trim() || typeof check.evidence !== 'string' || typeof check.passed !== 'boolean' ||

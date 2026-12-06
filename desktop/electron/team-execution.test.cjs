@@ -8,6 +8,7 @@ const avatarDefaults = require('./agent-avatar-defaults.json')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
 const { createCodexRuntime } = require('../runtime/codex.cjs')
+const { acceptanceCriteria } = require('./work-acceptance.cjs')
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-team-attempt-'))
@@ -92,7 +93,11 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
     { id: 'review', title: '核对报告', description: '按相同数据核对。', acceptance: '列出指标差异。', agentId: 'reviewer', dependencies: ['baseline'] },
     { id: 'baseline', title: '记录基线', description: '生成可复现的记录。', acceptance: '', dependencies: [] },
   ] }
-  let result = plan
+  let answer = [
+    '## 对照评测', '', '先产出基线，再核对报告。', '',
+    '### 1. 核对报告', '按相同数据核对。', '- 负责人：**复核**', '- 验收：列出指标差异。', '- 依赖：2', '',
+    '### 2. 记录基线', '生成可复现的记录。',
+  ].join('\n')
   const starts = []
   const reads = []
   const codex = {
@@ -104,8 +109,14 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
     startRun(options) {
       starts.push(options)
       const id = 'plan-run-' + starts.length
-      return { id, completion: Promise.resolve({
-        status: 'succeeded', sessionId: options.sessionId || 'session-' + id, cwd: '/resolved/project', output: JSON.stringify(result),
+      return { id, completion: Promise.resolve().then(() => {
+        if (id === 'plan-run-1') {
+          const receipt = options.workDelegation.handle({ action: 'create', plan })
+          assert.equal(receipt.tasks, 2)
+          assert.equal(work.load().items.length, 1, 'tool submission must wait for successful completion')
+        }
+        return { status: 'succeeded', sessionId: options.sessionId || 'session-' + id, cwd: '/resolved/project',
+          output: id === 'plan-run-1' ? '先建立可复现的基线，再由复核员独立检查报告。' : answer }
       }) }
     },
   }
@@ -121,8 +132,11 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.equal(starts[0].cwd, host.cwd)
   assert.equal(starts[0].sessionId, undefined)
   assert.equal(starts[0].planning, true)
-  assert.equal(starts[0].outputSchema.type, 'object')
+  assert.equal(starts[0].outputSchema, undefined)
+  assert.equal(starts[0].workDelegation.fallback, false)
+  assert.equal(starts[0].workDelegation.schema.properties.plan.type, 'object')
   assert.match(starts[0].instructions, /编写角色指令/)
+  assert.match(starts[0].prompt, /会话的最终回复用正常 Markdown/)
   assert.match(starts[0].prompt, /查明模型差异[\s\S]+来源研究讨论/)
   assert.doesNotMatch(starts[0].prompt, /不应纳入的命令输出/)
   assert.equal(first.sourceContext, 'included')
@@ -155,7 +169,7 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.ok(deferred.items.every((item) => item.status === 'queued' && item.dispatchRequestedAt && item.sourceSessionId === 'source-chat'))
   assert.match(execution.dispatchBlock(deferred.items[1]), /等待前置任务完成 · #\d+/)
 
-  result = { ...plan, tasks: plan.tasks.map((entry) => entry.id === 'baseline' ? { ...entry, dependencies: ['review'] } : entry) }
+  answer += '\n- 依赖：1'
   const previous = work.load().items.length
   await assert.rejects(execution.planWork({ ...args, requestId: 'invalid-cycle' }), /循环依赖/)
   assert.equal(work.load().items.length, previous)
@@ -227,14 +241,18 @@ test('delegated work uses scoped worker identities and releases dependencies onl
   } })
   const calls = []
   let report = { outcome: 'completed', summary: '对照评测记录已提交。', checks: [
-    { criterion: '保留复核证据', evidence: '验证脚本成功，版本已记录。', passed: true },
+    { criterion: '保留复核证据', criterionId: acceptanceCriteria('保留复核证据。')[0].id,
+      evidence: '验证脚本成功，版本已记录。', evidenceRef: 'verification.md', passed: true },
   ] }
   const codex = { startRun(options, emit) {
     calls.push(options)
     const id = 'run-worker-' + calls.length
     const sessionId = 'thread-worker-' + calls.length
-    queueMicrotask(() => emit({ type: 'thread', runId: id, sessionId }))
-    return { id, completion: Promise.resolve({ status: 'succeeded', sessionId, output: JSON.stringify(report) }) }
+    return { id, completion: Promise.resolve().then(async () => {
+      emit({ type: 'thread', runId: id, sessionId })
+      await options.workDelegation.handle({ action: 'submit_report', report }, { sessionId, turnId: id + '-turn' })
+      return { status: 'succeeded', sessionId, output: '## 执行结果\n\n' + report.summary }
+    }) }
   } }
   const execution = createTeamExecution({ codex, team, work, workspace })
   const args = {
@@ -260,7 +278,8 @@ test('delegated work uses scoped worker identities and releases dependencies onl
   assert.equal(work.get(baseline.id).status, 'done')
   assert.equal(work.get(baseline.id).sessionId, 'thread-worker-1')
   assert.match(calls[0].instructions, /基线执行员/)
-  assert.ok(calls[0].outputSchema.properties.outcome)
+  assert.equal(calls[0].outputSchema, undefined)
+  assert.ok(calls[0].workDelegation.schema.properties.report.properties.outcome)
   assert.doesNotMatch(calls[0].instructions, /编写角色指令/)
   assert.equal(calls[0].sessionId, undefined)
   assert.equal(calls[0].parentTurnId, 'planner-turn')
@@ -571,7 +590,7 @@ test('restart reattaches the exact saved Codex turn and leaves unrelated active 
   assert.deepEqual(interrupts, [])
 })
 
-test('structured results keep attempt provenance and verify each named requirement before releasing a dependency', async (context) => {
+test('a Markdown answer and its private report keep provenance and release dependencies only with matching evidence', async (context) => {
   const { openWork, team, workspace, host, remove } = fixture()
   const work = openWork()
   context.after(() => { work.shutdown(); remove() })
@@ -580,42 +599,53 @@ test('structured results keep attempt provenance and verify each named requireme
   work.save({ id: task.id, planRequest: { separateWorkers: true } }, true)
   const dependent = work.save({ workspaceId: 'personal', title: '整理审核记录', hostId: host.id, dependencies: [task.id] })
   const calls = []
-  const codex = { startRun(options) {
+  const codex = { startRun(options, emit) {
     const id = 'evidence-run-' + (calls.length + 1)
-    const completion = new Promise((finish) => calls.push({ options, id, finish }))
+    const completion = new Promise((finish) => calls.push({ options, emit, id, finish }))
     return { id, completion }
   } }
   const execution = createTeamExecution({ codex, team, work, workspace })
-  const check = (criterion) => ({ criterion, evidence: '复核日志', passed: true })
-  const complete = (call, checks) => call.finish({ status: 'succeeded', sessionId: 'evidence-session-' + call.id, turnId: call.id + '-turn',
-    output: JSON.stringify({ outcome: 'completed', summary: '复核结束', checks, deliverables: [{ path: 'review.md' }] }) })
+  const check = (criterion) => ({ criterion, criterionId: acceptanceCriteria(criterion)[0].id,
+    evidence: '复核日志', evidenceRef: 'review.md:4', passed: true })
+  async function complete(call, checks, valid = true) {
+    const sessionId = 'evidence-session-' + call.id
+    const turnId = call.id + '-turn'
+    call.emit({ type: 'status', status: 'running', runId: call.id, sessionId, turnId })
+    const receipt = call.options.workDelegation.handle({ action: 'submit_report', report: {
+      outcome: 'completed', summary: '核对结束', checks, deliverables: [{ path: 'review.md' }],
+    } }, { sessionId, turnId })
+    if (valid) await receipt
+    else await assert.rejects(receipt, /逐项/)
+    call.finish({ status: 'succeeded', sessionId, turnId, output: '## 复核结果\n\n复核结束。' })
+  }
   const incomplete = execution.launchWork(task.id)
-  complete(calls[0], [check('确认输入版本'), check('确认输入版本。')])
+  await complete(calls[0], [check('确认输入版本'), check('确认输入版本。')], false)
   await incomplete.completion
   const review = work.get(task.id)
   assert.equal(review.status, 'review')
-  assert.deepEqual(review.attempts[0].report.checks, [check('确认输入版本'), check('确认输入版本。')])
-  assert.equal(review.attempts[0].report.deliverables[0].directory, host.cwd)
-  assert.equal(review.attempts[0].report.deliverables[0].sessionId, 'evidence-session-' + calls[0].id)
+  assert.equal(review.attempts[0].report, undefined)
   assert.match(execution.dispatchBlock(dependent), /检查指标（审核中）/)
 
   const completeEvidence = execution.launchWork(task.id)
-  complete(calls[1], [check('确认输入版本'), check('确认输出指标')])
+  await complete(calls[1], [check('确认输入版本'), check('确认输出指标')])
   await completeEvidence.completion
   assert.equal(work.get(task.id).status, 'done')
+  assert.equal(work.get(task.id).attempts[1].report.deliverables[0].directory, host.cwd)
+  assert.equal(work.get(task.id).attempts[1].report.deliverables[0].sessionId, 'evidence-session-' + calls[1].id)
+  assert.match(work.get(task.id).summary, /^## 复核结果/)
   assert.equal(execution.dispatchBlock(dependent), undefined)
 
   const changed = execution.launchWork(task.id)
   work.save({ id: task.id, acceptance: undefined })
-  complete(calls[2], [check('确认输入版本'), check('确认输出指标')])
+  await complete(calls[2], [check('确认输入版本'), check('确认输出指标')])
   await changed.completion
   assert.equal(work.get(task.id).status, 'review')
   assert.equal(work.get(task.id).attempts.at(-1).acceptanceAtStart, acceptance)
 
   const manualTask = work.save({ workspaceId: 'personal', title: '人工建卡复核', hostId: host.id, acceptance: '保留输入版本' })
   const manual = execution.launchWork(manualTask.id)
-  assert.ok(calls[3].options.outputSchema.properties.checks)
-  complete(calls[3], [check('保留输入版本')])
+  assert.equal(calls[3].options.outputSchema, undefined)
+  await complete(calls[3], [check('保留输入版本')])
   await manual.completion
   assert.equal(work.get(manualTask.id).status, 'review')
   assert.equal(work.get(manualTask.id).attempts.at(-1).report.outcome, 'completed')
@@ -635,11 +665,19 @@ test('one required acceptance check also needs its own matching evidence', async
     [{ criterion: acceptance, criterionId: criterion.id, evidence: '摘要匹配', evidenceRef: 'shasum -a 256 report.md', passed: true }],
   ]
   const requests = []
-  const codex = { startRun(options) {
+  const codex = { startRun(options, emit) {
     requests.push(options)
     const checks = reports.shift()
-    return { id: 'verify-' + reports.length, completion: Promise.resolve({ status: 'succeeded', sessionId: 'worker-session',
-      output: JSON.stringify({ outcome: 'completed', summary: '执行完毕', checks, deliverables: [] }) }) }
+    const id = 'verify-' + reports.length
+    const sessionId = 'worker-session'
+    return { id, completion: Promise.resolve().then(async () => {
+      emit({ type: 'thread', runId: id, sessionId })
+      const received = options.workDelegation.handle({ action: 'submit_report', report: { outcome: 'completed',
+        summary: '执行完毕', checks, deliverables: [] } }, { sessionId, turnId: id + '-turn' })
+      if (reports.length) await assert.rejects(received, /逐项/)
+      else await received
+      return { status: 'succeeded', sessionId, output: '执行完毕。' }
+    }) }
   } }
   const execution = createTeamExecution({ codex, team, workspace, work })
   const [task] = execution.delegateFromChat({ workspaceId: 'personal', hostId: host.id, directory: host.cwd,
@@ -652,7 +690,8 @@ test('one required acceptance check also needs its own matching evidence', async
     assert.equal(work.get(task.id).status, status)
     assert.equal(!!execution.dispatchBlock(dependent), status !== 'done')
   }
-  assert.ok(requests[0].prompt.includes(criterion.id))
+  assert.ok(requests[0].instructions.includes(criterion.id))
+  assert.ok(!requests[0].prompt.includes(criterion.id))
   assert.match(work.get(task.id).summary, /证据位置 · shasum/)
 })
 

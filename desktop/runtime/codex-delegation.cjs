@@ -29,7 +29,7 @@ function toolDefinition(delegation) {
 function contextFor(delegation) {
   if (!delegation) return {};
   const tool = '若有 ' + toolName + ' 工具，请直接调用工具并根据真实结果回复。';
-  const fallback = [
+  const fallback = delegation.fallback === false ? '会话回复使用正常 Markdown。工具参数和看板内部格式只发送给工具。' : [
     '若当前会话没有该工具，在最终回答末尾新起一行，用以下私有传输格式提交一次；不使用 Markdown 围栏。若没有明确授权或无需创建任务，正常回答且省略传输内容。',
     marker + delegation.nonce + ']]\n<一个严格 JSON 对象>\n' + terminator.trimStart(),
     'JSON Schema：' + JSON.stringify(delegation.schema),

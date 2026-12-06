@@ -14,7 +14,6 @@ import type {
 } from './desktop'
 import { SshBoardQueue } from './SshBoardQueue'
 import { TeamOperations } from './TeamOperations'
-import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
 import { RunInspector, type RunInspectorTarget } from './RunInspector'
 import './TeamWorkspace.css'
 
@@ -253,46 +252,20 @@ function RunMonitor({ link, hosts, close, onOpenSession, onOpenWork }: {
 }) {
   const host = hosts.find((item) => item.id === link.hostId)
   const [showLog, setShowLog] = useState(false)
-  const { agents, error, loading, refresh } = useNativeAgents(host && !showLog ? link.sessionId : undefined, host?.alias || undefined, link.running)
   if (showLog) return <RunInspector target={link} hosts={hosts} onClose={close}
     onOpenSession={(sessionId, hostId, directory) => onOpenSession({ sessionId, hostId, directory })} />
   return <Dialog title={link.title || 'Codex 运行'} onClose={close}>
     <div className="team-run-monitor">
-      <div className="team-run-monitor-top">
-        <span><Server size={14} /> {runtimeName(host)}</span>
-        <button type="button" className="button secondary compact" onClick={() => setShowLog(true)}><Activity size={14} /> 本轮日志</button>
-        <button type="button" className="button secondary compact" disabled={!host} onClick={() => onOpenSession(link)}>
+      <span><Server size={14} /> {runtimeName(host)}</span>
+      <div className="team-run-actions">
+        <button type="button" className="button primary compact" disabled={!host} onClick={() => { close(); onOpenSession(link) }}>
           <MessageSquare size={14} /> 打开会话
         </button>
-      </div>
-      <header className="team-section-header">
-        <h2>Codex 子代理</h2>
+        <button type="button" className="button secondary compact" onClick={() => setShowLog(true)}><Activity size={14} /> 本轮日志</button>
         {link.workId && <button type="button" className="button secondary compact" onClick={() => { close(); onOpenWork(link.workId!) }}>
           所属看板卡片 #{link.workNumber}
         </button>}
-        <button type="button" className="icon-button" disabled={loading || !host} aria-label="刷新子代理" title="刷新子代理" onClick={refresh}>
-          <RefreshCw size={14} className={loading ? 'team-spin' : undefined} />
-        </button>
-      </header>
-      {error && <p className="team-error" role="alert"><CircleAlert size={15} /> {error}</p>}
-      {agents.length ? <div className="team-list">
-        {agents.map((agent) => <div className="team-native-agent" key={agent.id}>
-          <div className="team-row">
-            <AgentAvatar identity={agent.id} size={30} /><div className="team-row-title">
-              <strong>{agent.name || '子代理 ' + agent.id.slice(0, 8)}</strong>{agent.model && <span>{agent.model}</span>}
-            </div>
-            <span className={'team-badge' + (agent.status === 'running' ? ' active' : agent.status === 'errored' ? ' error'
-              : agent.status === 'completed' ? ' ok' : '')}>{nativeAgentStatus(agent.status)}</span>
-            <button type="button" className="icon-button" title="打开子代理会话" aria-label={'打开子代理会话 ' + (agent.name || agent.id)}
-              onClick={() => onOpenSession({ hostId: link.hostId, sessionId: agent.id, directory: link.directory, title: agent.name })}>
-              <ArrowUpRight size={15} />
-            </button>
-          </div>
-          {agent.output && <details className="team-native-output"><summary>查看输出</summary><pre>{agent.output}</pre></details>}
-        </div>)}
-      </div> : !error && <Empty icon={loading ? <LoaderCircle className="team-spin" size={22} /> : <Bot size={22} />}>
-        {loading ? '正在读取 Codex 运行' : host ? '尚未观察到此会话启动子代理' : '执行环境已移除'}
-      </Empty>}
+      </div>
     </div>
   </Dialog>
 }

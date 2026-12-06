@@ -2,12 +2,26 @@
 
 const { createHash } = require('node:crypto')
 const path = require('node:path')
-const { planSchema, workPlanRules, rosterText } = require('./work-planning.cjs')
+const { planSchema, workerResultSchema, workPlanRules, rosterText } = require('./work-planning.cjs')
+const { readablePlanInstructions } = require('./work-plan-markdown.cjs')
+const boardPlanHeading = '## 看板任务计划'
+
+function directBoardIntent(prompt) {
+  const firstLine = String(prompt || '').trim().split(/\r?\n/, 1)[0]
+  if (/^(?:>|`|["“「])|(?:先讨论|只讨论|仅讨论|举例|怎么|如何|能不能|不要(?:建卡|派发)|不用(?:建卡|派发))/.test(firstLine)) return
+  const direct = firstLine.replace(/^(?:(?:请|帮我|麻烦)\s*)+/, '')
+  if (/^(?:把|将).{1,140}(?:拆给|(?:拆分|拆一下|拆开).{0,20}(?:分给|交给|派给))|^(?:交给|分给|派给|让).{1,80}(?:Agent|智能体|小队)/i.test(direct)) {
+    return !/(?:先别跑|先不执行|先别执行|只建卡)/.test(direct)
+  }
+  if (/^(?:建(?:立|一|几)?|新建|创建|保存|记成).{0,20}(?:任务卡|看板卡|待办)/.test(direct)) {
+    return /(?:立即|现在|并)\s*(?:执行|派发|启动)/.test(direct) && !/(?:先别跑|先不执行|先别执行|只建卡)/.test(direct)
+  }
+}
 
 const schema = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['create', 'list', 'read', 'people', 'comment', 'deliver', 'remember', 'propose'] },
+    action: { type: 'string', enum: ['create', 'list', 'read', 'people', 'comment', 'deliver', 'remember', 'propose', 'submit_report'] },
     query: { type: 'string' },
     cardId: { type: 'string' },
     body: { type: 'string' },
@@ -18,6 +32,7 @@ const schema = {
       leadId: { type: 'string' }, agentIds: { type: 'array', items: { type: 'string' } },
     }, required: ['kind', 'name', 'instructions'], additionalProperties: false },
     plan: planSchema,
+    report: workerResultSchema,
     dispatch: { type: 'boolean', description: 'True when the user asked the agents to do the work now. False when they asked only to plan or create cards.' },
   },
   required: [],
@@ -42,7 +57,7 @@ function projectAt(projects, workspaceId, host, cwd) {
   return candidates.sort((left, right) => right.length - left.length)[0]?.project
 }
 
-function createChatDelegation({ options, team, workspace, execution, publish, bindingScope }) {
+function createChatDelegation({ options, team, workspace, execution, publish, bindingScope, submitReport }) {
   const state = team.load()
   const hostId = bindingScope?.hostId || options?.workContext?.hostId
   const host = workspace.load().hosts.find((item) => (!hostId || item.id === hostId) && (item.alias || null) === (options?.host || null))
@@ -63,6 +78,7 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
   const scope = scopeFor(options.cwd || planner?.directory || host.cwd)
   const squad = automation?.squadId && state.squads?.find((entry) => entry.id === automation.squadId)
   const roster = execution.delegationRoster({ ...scope, delegationSquadId: squad?.id })
+  const alternateDispatch = directBoardIntent(options.prompt)
   const instructions = [
     '用户用自然语言交办即使用看板工具，无需斜杠、@ 或先打开看板。例如「让前端 Agent 修复按钮」「这部分交给 QA」「把这两项分给团队做」。独立目标可以只建一张卡。',
     '「讨论怎么做」「先列方案」只回复；「记成待办」「存任务卡，先别跑」用 create + dispatch=false；「现在做」「让某 Agent 接手」用 create + dispatch=true。',
@@ -72,11 +88,18 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
     squad && '你是已获授权执行此自动化的小队队长。需要派工时必须从本小队名单里选择执行人并设置 dispatch=true。',
     ...workPlanRules,
     '成功后报告工具返回的卡片编号及实际状态，说明已有卡片复用、是否入队和仍在等待的前置。',
+    alternateDispatch !== undefined && '只有在看板工具不可用时，才以「' + boardPlanHeading +
+      '」为首行，给出可读的建卡方案，写清拟做的事。Pocket 会在本轮完成后读取。' + readablePlanInstructions,
     execution.projectFactContext?.(scope, options.prompt),
     roster.length && '可用执行 Agent 和小队（ID、职责、技能）\n' + rosterText(roster),
   ].filter(Boolean).join('\n\n')
   return {
     schema,
+    fallback: false,
+    ...(alternateDispatch !== undefined && execution.readChatPlan && { readReply(output, cwd) {
+      if (typeof output !== 'string' || !output.trimStart().startsWith(boardPlanHeading + '\n')) return
+      return { action: 'create', plan: execution.readChatPlan(output, scopeFor(cwd)), dispatch: alternateDispatch }
+    } }),
     instructions,
     async handle(request = {}, event = {}) {
       const { plan, dispatch, action = 'create' } = request
@@ -87,6 +110,10 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
         throw new Error('无法确认会话的任务分派范围。')
       }
       const scoped = scopeFor(cwd)
+      if (action === 'submit_report') {
+        if (!submitReport) throw new Error('当前轮次没有待提交的验收报告。')
+        return submitReport(request.report, event)
+      }
       if (action === 'people') {
         const query = String(request.query || '').normalize('NFKC').toLowerCase().trim()
         const matches = execution.delegationRoster({ ...scoped, delegationSquadId: squad?.id })

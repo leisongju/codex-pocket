@@ -216,16 +216,9 @@
 .team-queue-title small { color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); }
 .team-queue .icon-button { flex-shrink: 0; }
 
-.team-run-monitor { display: grid; gap: 8px; padding: 18px 20px; }
-.team-run-monitor-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); }
-.team-run-monitor-top > span { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
-.team-run-monitor-top .button { flex-shrink: 0; }
-.team-run-monitor .team-section-header { margin-bottom: 0; }
-.team-run-monitor .team-empty { min-height: 115px; }
-.team-native-agent + .team-native-agent { border-top: 1px solid var(--border); }
-.team-native-output { margin: 0 11px 10px 54px; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); }
-.team-native-output summary { display: list-item; cursor: pointer; }
-.team-native-output pre { max-height: 190px; margin: 7px 0 0; padding: 8px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; line-height: 1.5; }
+.team-run-monitor { display: grid; gap: 12px; padding: 18px 20px; }
+.team-run-monitor > span { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; color: var(--muted); }
+.team-run-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 @container (max-width: 700px) {
   .team-workbench-layout { grid-template-columns: minmax(0, 1fr); }

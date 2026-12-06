@@ -175,13 +175,8 @@
 .work-attempt-head > strong { flex: 1; min-width: 0; font-weight: 560; }
 .work-attempt-head > .icon-button { width: 26px; height: 26px; }
 .work-detail-note { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
-.work-handoffs > summary, .work-native-agents > summary { cursor: pointer; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); }
-.work-native-agents > summary { display: flex; align-items: center; gap: 6px; }
-.work-native-agents > summary::-webkit-details-marker { display: none; }
-.work-native-agents[open] > summary > svg:first-child { transform: rotate(90deg); }
-.work-native-agents > summary > span { margin-left: auto; }
-.work-handoffs .work-attempts, .work-agent-rows { display: grid; gap: 6px; margin-top: 7px; }
-.work-agent-rows .work-section-head small { color: var(--muted); }
+.work-handoffs > summary { cursor: pointer; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); }
+.work-handoffs .work-attempts { display: grid; gap: 6px; margin-top: 7px; }
 .work-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .form-stack .work-toggle { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .form-stack .work-toggle input { width: 14px; min-height: 14px; flex: 0 0 auto; margin: 0; accent-color: var(--accent); }

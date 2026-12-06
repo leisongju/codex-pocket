@@ -270,7 +270,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     const delegation = run.delegation;
     const previous = delegation.calls.get(callId);
     if (previous) return previous;
-    const readOnly = ['list', 'read', 'consult', 'preview'].includes(plan.action);
+    // A report is captured on the exact attempt and committed with its terminal
+    // outcome. It can accompany a board action such as a handoff.
+    const readOnly = ['list', 'read', 'consult', 'preview', 'submit_report'].includes(plan.action);
     if (!readOnly && delegation.accepted) return delegation.accepted;
     if (delegation.calls.size >= 5) throw new Error('本轮任务规划请求次数过多。');
     const request = Promise.resolve().then(() => {
@@ -337,7 +339,11 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     if (run.completingDelegation) return true;
     const delegation = run.delegation;
     if (!delegation || delegation.accepted || run.cancelRequested) return false;
-    const plan = structuredTrailer(run.delegationOutput, delegation.nonce);
+    let plan;
+    if (delegation.readReply) {
+      try { plan = delegation.readReply(run.delegationOutput, run.cwd); }
+      catch { return false; }
+    } else if (delegation.fallback !== false) plan = structuredTrailer(run.delegationOutput, delegation.nonce);
     if (!plan) return false;
     run.completingDelegation = true;
     function receipt(text, failed = false) {
@@ -950,7 +956,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     acknowledgeTurn(run, turn);
     replayEarlyTurnEvents(run);
     if (runs.has(run.id) && run.cancelRequested) await interrupt(run);
-    else if (newThread && !thread.name) {
+    else if (newThread && !thread.name && !options.ephemeral) {
       void titles.generate({ connection, host: run.host, sessionId: thread.id, cwd: run.cwd,
         model: options.model || thread.model, prompt: options.titleText || input.find((part) => part.type === 'text')?.text });
     }
@@ -960,7 +966,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
-  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, titleText, workDelegation, replaceMissingWorkThread,
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, workDelegation, replaceMissingWorkThread,
     parentTurnId, rootTurnId, environment, forkEnvironment, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
@@ -983,7 +989,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     runs.set(id, run);
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
-      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, titleText, environment, forkEnvironment, replaceMissingWorkThread, parentTurnId: parent, rootTurnId: root }).catch((error) =>
+      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, environment, forkEnvironment, replaceMissingWorkThread, parentTurnId: parent, rootTurnId: root }).catch((error) =>
         finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
           host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
     });
@@ -1086,6 +1092,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
       ...runConfig(options, effort),
       ...nativeInstructions(options.instructions),
       approvalPolicy: 'never', sandbox: options.planning === true ? 'read-only' : 'danger-full-access',
+      ...(options.ephemeral ? { ephemeral: true } : {}),
       ...(delegation ? { dynamicTools: [toolDefinition(delegation)] } : {}),
     });
     const { thread } = response;

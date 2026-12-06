@@ -42,14 +42,16 @@ test('presents only a confirmed task response as Markdown, with checks and witho
 test('indexes report turns by execution host and session, including archived reports', async () => {
   const { workReportIndex, workReportSessionKey } = await presentation;
   const index = workReportIndex({
-    items: [{ hostId: 'local', sessionId: 'session', sessionHostId: 'wgc', attempts: [
+    items: [{ hostId: 'local', sessionId: 'session', sessionHostId: 'wgc', acceptance: '核对审核证据', attempts: [
       { sessionId: 'session', turnId: 'report', structuredReport: true },
       { sessionId: 'session', turnId: 'chat-follow-up', structuredReport: false },
       { sessionId: 'old-session', hostId: 'local', turnId: 'old-report', structuredReport: true },
+      { sessionId: 'old-session', hostId: 'local', turnId: 'untagged-legacy' },
+      { sessionId: 'session', turnId: 'native-markdown', structuredReport: true, reportChannel: 'tool' },
     ] }],
     archived: [{ attempts: [{ sessionId: 'session', hostId: 'local', turnId: 'archived-report', report: {} }] }],
   });
   assert.deepEqual([...index.get(workReportSessionKey('wgc', 'session'))], ['report']);
   assert.deepEqual([...index.get(workReportSessionKey('local', 'session'))], ['archived-report']);
-  assert.deepEqual([...index.get(workReportSessionKey('local', 'old-session'))], ['old-report']);
+  assert.deepEqual([...index.get(workReportSessionKey('local', 'old-session'))], ['old-report', 'untagged-legacy']);
 });

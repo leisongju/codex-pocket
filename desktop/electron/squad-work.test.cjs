@@ -9,6 +9,7 @@ const { createLocalTeam } = require('./local-team.cjs')
 const { createWorkItems } = require('./work-items.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
+const { acceptanceCriteria } = require('./work-acceptance.cjs')
 
 function squadFixture(context) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-squad-'))
@@ -27,9 +28,17 @@ function squadFixture(context) {
     events: () => dispatcher?.schedule() })
   const threads = new Map()
   const turns = []
+  const replies = new Map()
   let notify
   const connection = {
     mode: 'shared',
+    send(message) {
+      const resolve = replies.get(message.id)
+      if (resolve) {
+        replies.delete(message.id)
+        resolve(message.result)
+      }
+    },
     async request(method, params) {
       if (method === 'thread/start') {
         const id = 'thread-' + (threads.size + 1)
@@ -46,9 +55,22 @@ function squadFixture(context) {
       if (method === 'turn/start') {
         const id = 'turn-' + (turns.length + 1)
         turns.push({ id, params, instructions: record.instructions,
+          submit(action, data) {
+            const callId = id + '-' + action
+            const response = new Promise(resolve => replies.set(callId, resolve))
+            notify({ id: callId, method: 'item/tool/call', params: { threadId: params.threadId, turnId: id,
+              callId, tool: 'pocket_delegate_work', arguments: { action, ...data } } }, connection)
+            return response
+          },
+          async finishReport(report) {
+            const receipt = await this.submit('submit_report', { report })
+            assert.equal(receipt.success, true, receipt.contentItems?.[0]?.text)
+            this.finish(report.summary)
+          },
           finish(result) {
             notify({ method: 'turn/completed', params: { threadId: params.threadId, turn: {
-              id, status: 'completed', items: [{ id: id + '-result', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(result) }],
+              id, status: 'completed', items: [{ id: id + '-result', type: 'agentMessage', phase: 'final_answer',
+                text: typeof result === 'string' ? result : JSON.stringify(result) }],
             } } }, connection)
           } })
         return { turn: { id, status: 'inProgress' } }
@@ -85,21 +107,24 @@ const plan = {
   ],
 }
 const report = (summary, criterion, passed = true) => ({ outcome: passed ? 'completed' : 'blocked', summary,
-  checks: [{ criterion, evidence: summary, passed }] })
+  checks: [{ criterion, criterionId: acceptanceCriteria(criterion)[0].id, evidence: summary, evidenceRef: 'records.md:5', passed }] })
 
 test('squad runs its leader, distinct dependent members and the same leader for review through the Codex RPC surface', async (context) => {
   const { work, turns, task, execution } = squadFixture(context)
   await nextTick()
   assert.equal(turns.length, 1)
   const planning = turns[0]
-  assert.ok(planning.params.outputSchema.properties.tasks)
+  assert.equal(planning.params.outputSchema, undefined)
   assert.deepEqual(planning.params.sandboxPolicy, { type: 'readOnly', networkAccess: false })
   assert.match(planning.instructions, /Private instructions for lead/)
   assert.doesNotMatch(planning.instructions, /Private instructions for builder|outsider/)
-  planning.finish(plan)
+  assert.equal((await planning.submit('create', { plan })).success, true)
+  assert.equal(work.load().items.filter((card) => card.parentId === task.id).length, 0)
+  const reply = '先准备清单，完成后由另一位成员复核。'
+  planning.finish(reply)
   await nextTick()
   // A duplicate completion notification cannot advance the workflow again.
-  planning.finish(plan)
+  planning.finish(reply)
   await nextTick()
   const children = work.load().items.filter((card) => card.parentId === task.id)
   assert.equal(children.length, 2)
@@ -119,7 +144,7 @@ test('squad runs its leader, distinct dependent members and the same leader for 
   assert.equal(build.params.rootTurnId, planning.id)
   work.save({ id: builder.id, deliverables: [{ path: '/project/results.md', label: '保留手工标题', hostId: 'ssh-machine' }] })
   const delivery = { path: './artifacts/debug.json', label: '诊断', hostId: 'forged-host', directory: '/forged', sessionId: 'forged' }
-  build.finish({ ...report('Missing asset revision', 'Record input revision.', false), deliverables: [delivery,
+  await build.finishReport({ ...report('Missing asset revision', 'Record input revision.', false), deliverables: [delivery,
     { path: 'results.md', label: '另一标题' }, { path: 'https://bad.test/file' }, { path: 'bad\nfile.png' }] })
   await nextTick()
   assert.equal(work.get(builder.id).status, 'blocked')
@@ -131,7 +156,7 @@ test('squad runs its leader, distinct dependent members and the same leader for 
   work.enqueue({ id: builder.id })
   await nextTick()
   assert.equal(turns[2].params.threadId, build.params.threadId)
-  turns[2].finish({ ...report('Evidence from build #21', 'Record input revision.'), deliverables: [{ path: '/project/artifacts/debug.json' }, { path: '../reports/checked.csv' }] })
+  await turns[2].finishReport({ ...report('Evidence from build #21', 'Record input revision.'), deliverables: [{ path: '/project/artifacts/debug.json' }, { path: '../reports/checked.csv' }] })
   await nextTick()
   const review = turns[3]
   assert.ok(review)
@@ -142,14 +167,14 @@ test('squad runs its leader, distinct dependent members and the same leader for 
   assert.equal(work.get(builder.id).deliverables.length, 3)
   assert.match(review.instructions, /Private instructions for reviewer/)
   assert.doesNotMatch(review.instructions, /Private instructions for (lead|builder)/)
-  review.finish(report('Checked manifest and counts #22', 'Cite counts.'))
+  await review.finishReport(report('Checked manifest and counts #22', 'Cite counts.'))
   await nextTick()
   const synthesis = turns[4]
   assert.equal(synthesis.params.threadId, planning.params.threadId)
-  assert.ok(synthesis.params.outputSchema.properties.outcome)
+  assert.equal(synthesis.params.outputSchema, undefined)
   assert.match(synthesis.params.input[0].text, /Evidence from build #21/)
   assert.match(synthesis.params.input[0].text, /Checked manifest and counts #22/)
-  synthesis.finish({ ...report('Both records verified #23', 'Include both evidence records.'), deliverables: [{ path: 'final.zip', label: null }] })
+  await synthesis.finishReport({ ...report('Both records verified #23', 'Include both evidence records.'), deliverables: [{ path: 'final.zip', label: null }] })
   await nextTick()
   assert.equal(work.get(task.id).status, 'review')
   assert.match(work.get(task.id).summary, /Both records verified #23/)
@@ -181,14 +206,14 @@ test('replanning on the leader thread preserves usable children and removes the 
   await nextTick()
   turns[0].finish(plan)
   await nextTick()
-  turns[1].finish(report('Baseline recorded.', 'Record input revision.'))
+  await turns[1].finishReport(report('Baseline recorded.', 'Record input revision.'))
   await nextTick()
   const old = work.load().items.filter((card) => card.parentId === task.id)
   const useful = old.find((card) => card.assignee.id === 'builder')
   const obsolete = old.find((card) => card.assignee.id === 'reviewer')
   assert.equal(useful.status, 'done')
   assert.throws(() => execution.replanSquad(input), /等待当前成员/)
-  turns[2].finish(report('No longer the right input.', 'Cite counts.', false))
+  await turns[2].finishReport(report('No longer the right input.', 'Cite counts.', false))
   await nextTick()
   work.enqueue({ id: obsolete.id })
   const queued = execution.replanSquad(input)
@@ -200,10 +225,12 @@ test('replanning on the leader thread preserves usable children and removes the 
   assert.match(change.instructions, /Use the manifest already checked/)
   assert.ok(change.instructions.includes(useful.id))
   assert.ok(!change.instructions.includes(obsolete.id))
-  change.finish({ title: 'Updated manifest', summary: 'Keep the verified baseline.', tasks: [
-    { id: 'retained', existingCardId: useful.id, dependencies: [] },
-    { id: 'replacement', agentId: 'reviewer', title: 'Check the new input', description: 'Compare against the existing baseline.', acceptance: 'Cite the new counts.', dependencies: ['retained'] },
-  ] })
+  change.finish([
+    '## Updated manifest', '', 'Keep the verified baseline.', '',
+    '### 1. Retain checked baseline', '- 沿用卡片：#' + useful.number, '',
+    '### 2. Check the new input', 'Compare against the existing baseline.',
+    '- 负责人：reviewer', '- 验收：Cite the new counts.', '- 依赖：1',
+  ].join('\n'))
   await nextTick()
   const replacement = work.load().items.find((card) => card.title === 'Check the new input')
   assert.ok(replacement)
@@ -218,10 +245,10 @@ test('replanning on the leader thread preserves usable children and removes the 
   assert.equal(work.get(useful.id).attempts.length, 1)
   assert.equal(turns.length, 5)
   assert.match(turns[4].params.input[0].text, /Baseline recorded/)
-  turns[4].finish(report('Verified the new input.', 'Cite the new counts.'))
+  await turns[4].finishReport(report('Verified the new input.', 'Cite the new counts.'))
   await nextTick()
   assert.equal(turns[5].params.threadId, turns[0].params.threadId)
-  turns[5].finish(report('Both outputs checked.', 'Include both evidence records.'))
+  await turns[5].finishReport(report('Both outputs checked.', 'Include both evidence records.'))
   await nextTick()
   assert.equal(work.get(task.id).status, 'review')
   assert.deepEqual(work.get(task.id).attempts.map(({ squadGeneration }) => squadGeneration), [1, 2, 2])

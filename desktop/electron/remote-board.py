@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from scheduler_support import locate_codex, read_json, systemctl, timestamp, ver
 
 
 REVIEW_PROTOCOL = 2
+REPORT_LIMIT = 32 * 1024
 SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
@@ -39,6 +41,36 @@ def covers_acceptance(card, checks):
                     (check.get("evidenceRef") or "").strip()) for check in checks):
             return False
     return bool(criteria) or not card.get("acceptance")
+
+
+def read_work_report(filename):
+    try:
+        with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > REPORT_LIMIT:
+                return None
+            contents = stream.read(REPORT_LIMIT + 1)
+            if len(contents) > REPORT_LIMIT:
+                return None
+        report = json.loads(contents)
+        if not isinstance(report, dict) or report.get("outcome") not in ("completed", "blocked"):
+            return None
+        if not isinstance(report.get("summary"), str) or not report["summary"].strip():
+            return None
+        checks = report.get("checks")
+        if not isinstance(checks, list) or len(checks) > 40 or not isinstance(report.get("deliverables"), list):
+            return None
+        for check in checks:
+            if (not isinstance(check, dict) or not isinstance(check.get("criterion"), str) or not check["criterion"].strip() or
+                    not isinstance(check.get("evidence"), str) or not isinstance(check.get("passed"), bool) or
+                    "criterionId" not in check or "evidenceRef" not in check or
+                    (check["evidenceRef"] is not None and not isinstance(check["evidenceRef"], str)) or
+                    (check["criterionId"] is not None and not (
+                        isinstance(check["criterionId"], str) and re.fullmatch(r"acceptance-[a-f0-9]{16}", check["criterionId"])))):
+                return None
+        return report
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def find_rollout(home, session_id):
@@ -308,12 +340,25 @@ def execute_card(batch, card, prereqs, state, execution_found):
     output = ""
     usage = {}
     turn_id = None
+    report = None
+    file_report = card.get("reportChannel") == "file"
     with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile(mode="w+", encoding="utf-8") as prompt:
+        reply_instructions = None
+        if file_report:
+            reply_instructions = "最终请用面向用户的普通 Markdown 回复，按需要使用标题、列表和链接。"
         if card.get("schema"):
             schema_path = Path(temporary) / "schema.json"
             write_json(schema_path, card["schema"])
-            argv += ["--output-schema", str(schema_path)]
-        context = [card["instructions"], card["prompt"], "\n\n".join(upstream), continuity]
+            if file_report:
+                report_path = Path(temporary) / "task-report.json"
+                reply_instructions += (
+                    f"\n完成后、最终回复前，把本次看板验收回执按 {schema_path} 中的约定写到 {report_path}。"
+                    "确认回执已经落盘，然后直接在会话里用 Markdown 说明成果、证据和后续事项。"
+                    "不要把验收回执、JSON 字段或传输标记粘贴到会话回复里。"
+                )
+            else:
+                argv += ["--output-schema", str(schema_path)]
+        context = [card["instructions"], card["prompt"], "\n\n".join(upstream), continuity, reply_instructions]
         full_prompt = "\n\n".join(part for part in context if part)
         prompt.write(full_prompt)
         prompt.seek(0)
@@ -356,6 +401,8 @@ def execute_card(batch, card, prereqs, state, execution_found):
             rollout = find_rollout(codex_home, actual_session)
             if rollout:
                 turn_id = rollout_turn(rollout, previous_size if rollout == original else 0, full_prompt)
+        if not failure and file_report and card.get("schema"):
+            report = read_work_report(report_path)
     counts = {name: usage[key] for key, name in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
               ("cached_input_tokens", "cachedInputTokens"), ("reasoning_output_tokens", "reasoningOutputTokens")) if isinstance(usage.get(key), int)}
     if "inputTokens" in counts and "outputTokens" in counts:
@@ -369,7 +416,12 @@ def execute_card(batch, card, prereqs, state, execution_found):
         return {**result, "status": "failed", "error": str(error or ("Codex 执行未完成。" if started else "Codex 未开始执行。"))[:1800]}
     if card.get("schema"):
         try:
-            report = json.loads(output)
+            if file_report:
+                if report is None:
+                    return {**result, "status": "review"}
+                result["report"] = report
+            else:
+                report = json.loads(output)
             checks = report["checks"]
             if not isinstance(checks, list) or len(checks) > 40 or not report["summary"].strip():
                 return {**result, "status": "review"}

@@ -41,6 +41,7 @@ test('SSH handoff reads a legacy reservation after lost acknowledgement and rest
           assert.deepEqual(batch.cards[1].dependencies, ['build'])
           assert.deepEqual(batch.cards[1].requiredCheckKeys, ['checkinput', 'checkoutcome'])
           assert.ok(batch.cards[1].schema.properties.checks)
+          assert.equal(batch.cards[1].reportChannel, 'file')
           assert.deepEqual(batch.cards[0].environment, { POCKET_FIXTURE: 'role-specific' })
           assert.doesNotMatch(batch.cards[0].prompt + batch.cards[0].instructions, /role-specific/)
           assert.doesNotMatch(batch.cards[0].prompt + batch.cards[0].instructions, /legacy-fixture|按需读取 Skill/)
@@ -83,7 +84,10 @@ test('SSH handoff reads a legacy reservation after lost acknowledgement and rest
   const receiptPath = path.join(root, 'board', key + '.json')
   const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'))
   delete receipt.version
-  for (const card of receipt.cards) delete card.acceptanceCriteria
+  for (const card of receipt.cards) {
+    delete card.acceptanceCriteria
+    delete card.reportChannel
+  }
   fs.writeFileSync(receiptPath, JSON.stringify(receipt))
   work = openCards()
   execution = openExecution()
@@ -140,7 +144,11 @@ test('SSH dependency waits across restart and resumes once the exact attempt is 
           assert.equal(original.resumeDirectory, host.cwd)
           assert.deepEqual(original.acceptanceCriteria.map(({ key }) => key), ['checkinput'])
           for (const card of batch.cards) cards[card.id] = { executionId: card.executionId, status: 'queued' }
-          Object.assign(cards.build, { status: 'review', sessionId: oldSession, turnId: 'reviewed-turn', output: 'Result for review.' })
+          Object.assign(cards.build, { status: 'review', sessionId: oldSession, turnId: 'reviewed-turn',
+            output: '## Result for review\n\nI checked the input.',
+            report: { outcome: 'completed', summary: 'Internal acceptance note', deliverables: [],
+              checks: [{ criterion: 'Check input', criterionId: original.acceptanceCriteria[0].id, passed: true,
+                evidence: 'Verified input', evidenceRef: 'README.md:10' }] } })
           Object.assign(cards.verify, { waitingFor: ['build'], waitingReason: 'review' })
         } else if (operation === 'approve') {
           const [receipt] = JSON.parse(options.input)
@@ -162,6 +170,8 @@ test('SSH dependency waits across restart and resumes once the exact attempt is 
   work.save({ id: 'verify', workspaceId: 'personal', title: 'Use the approved result', status: 'queued', hostId: host.id, dependencies: ['build'] })
   await board.send({ workspaceId: 'personal', ids: ['verify', 'build'] })
   assert.equal(work.get('build').status, 'review')
+  assert.match(work.get('build').summary, /^## Result for review/)
+  assert.equal(work.get('build').attempts[0].report.checks[0].evidenceRef, 'README.md:10')
   assert.equal(work.get('verify').status, 'queued')
   assert.match(work.get('verify').queueReason, /等待前置任务验收/)
   assert.equal(board.list('personal')[0].cards[1].waitingReason, 'review')
@@ -318,6 +328,68 @@ result = real_execute(dict(codex='fixture-codex', path='/fixture', codexHome=str
 assert observed['sessionId'] == session
 assert result['turnId'] == 'exact-new-turn', result
 assert result['status'] == 'done'
+
+schema = dict(type='object', properties={'outcome': {'type': 'string'}})
+modern_criterion = dict(id='acceptance-0123456789abcdef', key='checkinput')
+modern_report = dict(outcome='completed', summary='Checked the input.', deliverables=[],
+    checks=[dict(check, criterionId=modern_criterion['id'], evidenceRef='README.md:10')])
+markdown = '# Completed\n\n- Checked the input.'
+calls = []
+reply = markdown
+side_report = modern_report
+report_destination = None
+legacy_schema = False
+class MarkdownCodex:
+    def __init__(self, argv, cwd, env, stdin, **_options):
+        global report_destination
+        prompt = stdin.read()
+        assert argv[:2] == ['fixture-codex', 'exec']
+        assert cwd == root
+        calls.append(argv)
+        if legacy_schema:
+            assert '--output-schema' in argv
+            assert 'task-report.json' not in prompt
+        else:
+            assert '--output-schema' not in argv
+            assert '普通 Markdown' in prompt
+            report_destination = Path(prompt.split('中的约定写到 ')[1].split('。')[0])
+            assert report_destination.parent.joinpath('schema.json').is_file()
+            if side_report is not None:
+                report_destination.write_text(json.dumps(side_report))
+        self.stdout = map(json.dumps, [dict(type='thread.started', thread_id=session),
+            dict(type='turn.started', turn_id='markdown-turn'),
+            dict(type='item.completed', item=dict(type='command_execution', aggregated_output='Intermediate tool output')),
+            dict(type='item.completed', item=dict(type='agent_message', text=reply)),
+            dict(type='turn.completed', turn_id='markdown-turn')])
+    def __enter__(self):
+        return self
+    def __exit__(self, *_args):
+        return False
+    def wait(self):
+        return 0
+
+runner.subprocess.Popen = MarkdownCodex
+report_card = dict(card('markdown'), instructions='', prompt='Check input', schema=schema,
+    acceptance='Check input', acceptanceCriteria=[modern_criterion])
+def invoke(card):
+    return real_execute(dict(codex='fixture-codex', path='/fixture', codexHome=str(home)),
+        card, [], {}, lambda **fields: None)
+result = invoke(dict(report_card, reportChannel='file'))
+assert result['status'] == 'done' and result['output'] == markdown and result['report'] == modern_report, result
+assert not report_destination.exists(), report_destination
+
+side_report = dict(modern_report, checks=[dict(modern_report['checks'][0], evidenceRef=None)])
+result = invoke(dict(report_card, reportChannel='file'))
+assert result['status'] == 'review' and result['output'] == markdown and result['report'] == side_report
+
+side_report = None
+reply = json.dumps(modern_report)
+result = invoke(dict(report_card, reportChannel='file'))
+assert result['status'] == 'review' and 'report' not in result
+
+legacy_schema = True
+result = invoke(report_card)
+assert result['status'] == 'done' and result['output'] == reply and 'report' not in result
 `
   const result = spawnSync('python3', ['-c', script, __dirname, root], { encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr || result.error?.message)

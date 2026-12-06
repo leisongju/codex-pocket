@@ -110,20 +110,29 @@ test('direct task continuation uses native acceptance evidence and releases depe
     { criterion: acceptance, criterionId: criterion.id, evidence: 'Render hash matches', evidenceRef: 'shasum -a 256 render.png', passed: true },
   ];
   let notify;
+  let toolReply;
   const connection = { mode: 'shared', async request(method, params) {
     const thread = { id: params.threadId, cwd: directory, status: { type: 'idle' } };
     if (method === 'thread/read' || method === 'thread/resume') return { thread };
     assert.equal(method, 'turn/start');
     assert.equal(params.input[0].text, 'Re-check the render after the change.');
-    assert.ok(params.outputSchema.properties.checks.items.properties.evidenceRef);
+    assert.equal(params.outputSchema, undefined);
     assert.ok(params.additionalContext['codex-pocket-work-board'].value.includes(criterion.id));
+    assert.doesNotMatch(params.additionalContext['codex-pocket-work-board'].value, /\[\[codex-pocket-delegation:/);
     const check = checks.shift();
-    const turn = { id: 'verify-' + checks.length, status: 'inProgress' };
-    const output = JSON.stringify({ outcome: 'completed', summary: 'New render audit', checks: [check], deliverables: [] });
+    const turn = { id: 'verify-' + checks.length, status: 'inProgress',
+      items: [{ type: 'userMessage', clientId: params.clientUserMessageId }] };
+    notify({ method: 'turn/started', params: { threadId: thread.id, turn } }, connection);
+    const receipt = new Promise(resolve => { toolReply = resolve; });
+    notify({ id: 80, method: 'item/tool/call', params: { threadId: thread.id, turnId: turn.id, callId: 'submit-' + turn.id,
+      tool: 'pocket_delegate_work', arguments: { action: 'submit_report',
+        report: { outcome: 'completed', summary: 'New render audit', checks: [check], deliverables: [] } } } }, connection);
+    assert.equal((await receipt).result.success, checks.length === 0);
+    const output = '## Render audit\n\nThe render was checked.';
     notify({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...turn, status: 'completed',
       items: [{ id: 'report-' + turn.id, type: 'agentMessage', phase: 'final_answer', text: output }] } } }, connection);
     return { turn };
-  }, close() {} };
+  }, send(value) { toolReply(value); }, close() {} };
   const codex = createCodexRuntime({ connect: async (_host, listener) => { notify = listener; return connection; } });
   context.after(() => codex.shutdown());
   let execution = makeExecution(codex);
@@ -132,23 +141,26 @@ test('direct task continuation uses native acceptance evidence and releases depe
   assert.equal(execution.chatWork.prepare(input, { workspaceId: 'personal' }, { direct: true }), undefined);
   for (const outcome of ['review', 'done']) {
     const linked = execution.chatWork.prepare(input, scope, { direct: true });
-    const workDelegation = { schema: { type: 'object' }, instructions: linked.reportInstructions, handle() {} };
-    const run = codex.startRun({ ...input, outputSchema: linked.outputSchema, workDelegation, trackWorkTurn: true }, linked.onRun);
-    assert.equal((await run.completion).status, 'succeeded');
+    const workDelegation = { schema: { type: 'object' }, fallback: false, instructions: linked.reportInstructions,
+      handle(request, event) { return linked.submitReport(request.report, event); } };
+    const run = codex.startRun({ ...input, workDelegation, trackWorkTurn: true }, linked.onRun);
+    const final = await run.completion;
+    assert.equal(final.status, 'succeeded');
+    assert.equal(final.output, '## Render audit\n\nThe render was checked.');
     const latest = work.get(task.id);
     assert.equal(latest.status, outcome);
     assert.equal(!!execution.dispatchBlock(dependent), outcome !== 'done');
     const attempt = latest.attempts.at(-1);
     assert.equal(attempt.acceptanceAtStart, acceptance);
-    assert.equal(attempt.reportSchemaVersion, 2);
+    assert.equal(attempt.reportChannel, 'tool');
     assert.deepEqual(attempt.acceptanceCriteria, [criterion]);
-    assert.equal(attempt.report.checks[0].criterionId, criterion.id);
+    assert.equal(attempt.report?.checks[0].criterionId, outcome === 'done' ? criterion.id : undefined);
   }
 
   execution = makeExecution({ async inspectExecution() { return { status: 'succeeded', turnId: 'queued-prose', output: 'A queue-only response.' }; } });
   const before = work.get(task.id).summary;
   const linked = execution.chatWork.prepare({ ...input, mode: 'queue' }, scope);
-  assert.equal(linked.outputSchema, undefined);
+  assert.equal(linked.submitReport, undefined);
   linked.onQueue({ id: 'queued-message' });
   execution = makeExecution({ async inspectExecution() { return { status: 'succeeded', turnId: 'queued-prose', output: 'A queue-only response.' }; } });
   await execution.chatWork.refresh();

@@ -1,7 +1,6 @@
 const { deliveryAttempt, workRunOwnsCard } = require('./work-items.cjs')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
-const { acceptanceCriteria, continuationReportInstructions } = require('./work-acceptance.cjs')
-const { workerResultSchema } = require('./work-planning.cjs')
+const { acceptanceCriteria, continuationReportInstructions, storeSubmittedReport } = require('./work-acceptance.cjs')
 
 const terminal = new Set(['succeeded', 'failed', 'canceled'])
 const pendingLimit = 40
@@ -72,7 +71,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       return
     }
     const previous = deliveryAttempt(item)
-    const { prompt, instructions, skills, model, effort, tier, reportSchemaVersion, acceptanceAtStart, criteria, squadId, squadGeneration } = intent
+    const { prompt, instructions, skills, model, effort, tier, reportSchemaVersion, reportChannel, acceptanceAtStart, criteria, squadId, squadGeneration } = intent
     const startedAt = event.startedAt || Date.now()
     const accepted = work.save({ id: item.id, status: 'running', runId: event.id, startedAt, sessionId: event.sessionId, sessionHostId: host.id,
       tracking: external ? 'monitoring' : undefined, error: undefined, queueReason: undefined, workflowRunId: undefined, automationId: undefined,
@@ -81,7 +80,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       attempts: updateAttempt(item, event.id, { source: 'chat-follow-up', status: 'running', startedAt, hostId: host.id, sessionId: event.sessionId,
         turnId: event.turnId, directory: event.cwd || previous?.directory || intent.directory, agentId: previous?.agentId,
         workScope: previous?.workScope, directoryKey: previous?.directoryKey, acceptanceAtStart: acceptanceAtStart ?? (item.acceptance || ''),
-        structuredReport: !!reportSchemaVersion, reportSchemaVersion, acceptanceCriteria: criteria,
+        structuredReport: !!(reportChannel || reportSchemaVersion), reportChannel, reportSchemaVersion, acceptanceCriteria: criteria,
         ...(squadId && { squadId, squadGeneration, squadPhase: 'synthesis' }),
         prompt, instructions, skills, model, effort, tier }),
     }, true)
@@ -143,7 +142,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     const criteria = reportExpected ? acceptanceCriteria(acceptanceAtStart) : undefined
     const intent = { workId: item.id, hostId: host.id, alias: host.alias, sessionId, revision: revision(item), directory,
       prompt: typeof prompt === 'string' && prompt.trim() ? prompt : '', instructions: prior?.instructions, skills, model, effort, tier,
-      acceptanceAtStart, criteria, reportSchemaVersion: structured ? 2 : undefined,
+      acceptanceAtStart, criteria, reportChannel: structured ? 'tool' : undefined,
       ...(squad && { squadId: squad.squadId, squadGeneration: squad.generation || 1 }) }
     const reservation = Symbol(item.id)
     preparing.set(reservation, intent)
@@ -159,8 +158,17 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     return {
       scope: { workspaceId: item.workspaceId, projectId: item.projectId, parentId: item.id, hostId: host.id,
         agentId: prior?.agentId },
-      outputSchema: structured ? workerResultSchema : undefined,
       reportInstructions: structured ? continuationReportInstructions(criteria) : undefined,
+      submitReport: structured ? (report, event) => {
+        const current = work.get(item.id)
+        const attempt = current?.attempts?.find((entry) => entry.id === current.runId)
+        if (!current || !attempt || !workRunOwnsCard(current, attempt.id) || revision(current) !== intent.revision ||
+            event.sessionId !== intent.sessionId || (event.host || '') !== (intent.alias || '') ||
+            attempt.sessionId !== event.sessionId || attempt.turnId !== event.turnId || attempt.source !== 'chat-follow-up') {
+          throw new Error('此验收报告未匹配当前任务轮次。')
+        }
+        return storeSubmittedReport(work, current, attempt, report)
+      } : undefined,
       release,
       setInstructions(instructions) { intent.instructions = instructions },
       onRun(event) {

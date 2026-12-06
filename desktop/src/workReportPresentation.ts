@@ -1,15 +1,20 @@
 import { formatWorkerReport, parseWorkerResult } from '../runtime/work-report.cjs'
-import type { WorkData } from './desktop'
+import type { WorkData, WorkItem } from './desktop'
 
 export function workReportSessionKey(host: string, sessionId: string) {
   return JSON.stringify([host, sessionId])
+}
+
+export function isLegacyTaskReport(card: WorkItem, attempt: NonNullable<WorkItem['attempts']>[number]) {
+  return !attempt.reportChannel && (!!attempt.report ||
+    (attempt.structuredReport ?? !!(attempt.acceptanceAtStart || card.acceptance || card.planRequest?.separateWorkers)))
 }
 
 export function workReportIndex(work?: WorkData) {
   const sessions = new Map<string, Set<string>>()
   for (const card of [...(work?.items || []), ...(work?.archived || [])]) {
     for (const attempt of card.attempts || []) {
-      if (!(attempt.structuredReport || attempt.report) || !attempt.turnId || !attempt.sessionId) continue
+      if (!isLegacyTaskReport(card, attempt) || !attempt.turnId || !attempt.sessionId) continue
       const host = attempt.hostId || (card.sessionId === attempt.sessionId ? card.sessionHostId : undefined) || card.hostId || 'local'
       const key = workReportSessionKey(host, attempt.sessionId)
       const turns = sessions.get(key)

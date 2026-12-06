@@ -8,6 +8,7 @@ const { createCodexRuntime } = require('../runtime/codex.cjs')
 const { createTeamExecution } = require('../electron/team-execution.cjs')
 const { createWorkItems } = require('../electron/work-items.cjs')
 const { createChatDelegation } = require('../electron/chat-delegation.cjs')
+const { acceptanceCriteria } = require('../electron/work-acceptance.cjs')
 const { followUpContext } = require('../dist/chat-work-context.cjs')
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-collaboration-smoke-'))
 const codexHome = path.join(root, 'codex')
@@ -98,6 +99,7 @@ const fixtureTool = {
   },
 }
 const requests = []
+const workerReplies = new Map()
 let acceptFirst = 0,
   acceptSecond = 0
 const server = http.createServer(async (req, res) => {
@@ -105,10 +107,15 @@ const server = http.createServer(async (req, res) => {
   for await (const chunk of req) body += chunk
   const data = JSON.parse(body)
   const tool = data.tools?.find(({ name }) => name === 'pocket_delegate_work')
-  const worker = !!data.text?.format?.schema?.properties?.outcome
-  const hasResult = data.input?.some(
+  const worker = tool?.parameters?.properties?.action?.enum?.includes('consult') &&
+    !!tool.parameters.properties.report
+  const format = data.text?.format?.schema
+  const titleRequest = format?.required?.length === 1 && format.required[0] === 'title' && !!format.properties?.title
+  const turn = data.input.slice(data.input.findLastIndex(({ role }) => role === 'user') + 1)
+  const hasResult = turn.some(
     ({ type, call_id }) => type === 'function_call_output' && call_id === 'pocket_fixture',
   )
+  const reportResult = turn.findLast(({ type, call_id }) => type === 'function_call_output' && workerReplies.has(call_id))
   const content = JSON.stringify(data.input)
   const follow = content.includes('这两张卡最终交付了什么')
   const asksDispatch = content.includes('请安排两位同事实际处理')
@@ -118,12 +125,20 @@ const server = http.createServer(async (req, res) => {
     asksDispatch,
     tool: !!tool,
     hasResult,
+    reportResult: reportResult && JSON.stringify(reportResult.output),
+    forcedSchema: titleRequest ? undefined : format,
     contextLink: content.includes('当前聊天关联的看板记录'),
     upstream: content.includes('接手证据'),
     reviewFeedback: content.includes('补记 README 对照点'),
   })
+  let action
+  let callId
   let finalText = '这里仅讨论可选方案。'
-  if (worker) {
+  if (titleRequest) {
+    finalText = JSON.stringify({ title: '安装验证' })
+  } else if (worker && reportResult) {
+    finalText = workerReplies.get(reportResult.call_id)
+  } else if (worker) {
     const second = content.includes('审核角色私有规则')
     const count = second ? ++acceptSecond : ++acceptFirst
     const criterion = second ? '核对 README 所需环境' : '列出安装环境和说明章节'
@@ -134,31 +149,35 @@ const server = http.createServer(async (req, res) => {
       : count === 1
         ? '初检证据'
         : '接手证据'
-    finalText = JSON.stringify({
+    callId = 'pocket_report_' + requests.length
+    workerReplies.set(callId, '## ' + summary + '\n\n- README 安装说明记录了 Node 和 npm。')
+    action = { action: 'submit_report', report: {
       outcome: 'completed',
       summary,
-      checks: [{ criterion, evidence: 'README 安装说明记录 Node 和 npm', passed: true }],
+      checks: [{ criterion, criterionId: acceptanceCriteria(criterion)[0].id, evidence: 'README 安装说明记录 Node 和 npm',
+        evidenceRef: 'README.md:3', passed: true }],
       deliverables: count > 1 ? [{ path: 'verification.txt', label: '本地验证记录' }] : [],
-    })
+    } }
   } else if (follow) finalText = '初检已由接手人补齐，复核记录是 verification.txt。'
   else if (hasResult) finalText = '已通过任务工具派发两张卡。'
-  const result =
-    tool && asksDispatch && !worker && !hasResult && !follow
-      ? {
-          type: 'function_call',
-          id: 'fc_pocket',
-          call_id: 'pocket_fixture',
-          name: tool.name,
-          arguments: JSON.stringify(fixtureTool),
-          status: 'completed',
-        }
-      : {
-          type: 'message',
-          id: 'msg_pocket',
-          role: 'assistant',
-          content: [{ type: 'output_text', text: finalText, annotations: [] }],
-          status: 'completed',
-        }
+  else if (tool && asksDispatch) {
+    action = fixtureTool
+    callId = 'pocket_fixture'
+  }
+  const result = action ? {
+    type: 'function_call',
+    id: 'fc_pocket_' + requests.length,
+    call_id: callId,
+    name: tool.name,
+    arguments: JSON.stringify(action),
+    status: 'completed',
+  } : {
+    type: 'message',
+    id: 'msg_pocket_' + requests.length,
+    role: 'assistant',
+    content: [{ type: 'output_text', text: finalText, annotations: [] }],
+    status: 'completed',
+  }
   res.writeHead(200, { 'Content-Type': 'text/event-stream' })
   let seq = 0
   const emit = (type, value) =>
@@ -287,6 +306,18 @@ const delegation = createChatDelegation({
     const revised = await execution.launchWork(second.id).completion
     assert.equal(revised.status, 'succeeded', revised.error)
     assert.equal(work.get(second.id).status, 'review')
+    for (const [completed, summary] of [[report1, '初检证据'], [report2, '接手证据'], [secondReport, '首轮审核'], [revised, '最终复核证据']]) {
+      assert.equal(completed.output, '## ' + summary + '\n\n- README 安装说明记录了 Node 和 npm。')
+      const history = await codex.readThread({ id: completed.sessionId, limit: 50 })
+      const answers = history.messages.filter(({ role }) => role === 'assistant').map(({ text }) => text)
+      assert.ok(answers.includes(completed.output), `native history includes ${summary}`)
+      assert.ok(answers.every(text => !text.includes('"deliverables"') && !text.includes('"criterionId"')))
+    }
+    for (const id of [first.id, second.id]) {
+      for (const attempt of work.get(id).attempts) {
+        assert.equal(attempt.report.checks[0].evidenceRef, 'README.md:3')
+      }
+    }
     work.save({ id: second.id, status: 'done' })
     const context = followUpContext(work.load(), team.load(), 'fixture', host.id, result.sessionId)
     assert.match(context, /初检安装条件[\s\S]*接手证据/)
@@ -313,9 +344,11 @@ const delegation = createChatDelegation({
     assert.ok(requests.some((r) => r.follow && r.contextLink && r.upstream && r.reviewFeedback))
     assert.ok(requests.some((r) => r.worker && r.upstream))
     assert.ok(requests.some((r) => r.worker && r.reviewFeedback))
+    assert.equal(requests.filter((r) => r.worker && r.reportResult).length, 4)
+    assert.deepEqual(requests.map(r => r.forcedSchema).filter(Boolean), [])
     assert.equal(work.load().items.length, 2)
     console.log(
-      'verified: native tool dispatch, two dependent cards, independent handoff session, human review + requested changes, worker evidence fed to downstream, and same source thread follow-up',
+      'verified: native tool dispatch, dependent cards, private evidence receipts, visible Markdown replies, handoff, human review, requested changes and original chat follow-up',
     )
   } finally {
     await codex.shutdown()

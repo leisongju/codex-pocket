@@ -24,10 +24,10 @@ import { MiniWorkInbox, WorkInbox, type InboxTarget, type WorkInboxModel } from 
 import { WorkExecutionPrompt, WorkPromptText, WorkTimeline } from './WorkTaskExtras'
 import { RunInspector, type RunFocus } from './RunInspector'
 import { currentExecutionChat } from './collaborationLinks'
+import { isLegacyTaskReport } from './workReportPresentation'
 import { artifactKey, artifactSources, createArtifactSource } from './sessionArtifacts'
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { defaultWorkFilters, dueFilterMatches, loadLocalWork, prepareWorkSearch, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
-import { nativeAgentStatus, useNativeAgents } from './nativeAgents'
 import { useWorkScrollMemory } from './useWorkScrollMemory'
 import './WorkHub.css'
 
@@ -165,25 +165,6 @@ function WorkState({ item, waitingInput, blocked, inLane = false }: { item: Work
   return <span className={'work-state state-' + (pending ? 'dispatch' : item.status)} title={item.queueReason}>
     {pending ? inLane ? '排队中' : item.queueReason || '等待 Codex' : statuses[item.status]}
   </span>
-}
-
-function TaskAgents({ item, host, onOpenThread, visible }: { item: WorkItem; host: HostProfile; onOpenThread: Props['onOpenThread']; visible: boolean }) {
-  const [open, setOpen] = useState(false)
-  const { agents, loading, error, refresh } = useNativeAgents(item.sessionId, host.alias || undefined, item.status === 'running', visible && open)
-  return <details className="work-detail-section work-native-agents" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary><ChevronRight size={14} /><Network size={15} /> 原生子代理{agents.length > 0 && <span>{agents.length}</span>}</summary>
-    <div className="work-agent-rows">
-      <div className="work-section-head">
-        <small>{loading ? '正在读取原生会话…' : error || (agents.length ? '' : '暂无已发现的子代理。')}</small>
-        <button type="button" className="icon-button" aria-label="刷新子代理" title="刷新子代理" disabled={loading} onClick={refresh}><RefreshCw size={14} /></button>
-      </div>
-      {agents.map((agent) => <button type="button" className="work-linked-task" key={agent.id}
-        onClick={() => onOpenThread(agent.id, host.id, item.directory || '')}>
-        <AgentAvatar identity={agent.id} size={20} /><span>{agent.name || 'Codex 子代理'}{agent.model && ' · ' + agent.model}</span>
-        <small>{nativeAgentStatus(agent.status)}</small><ArrowUpRight size={14} />
-      </button>)}
-    </div>
-  </details>
 }
 
 export interface WorkHubLocation {
@@ -1672,7 +1653,6 @@ export function WorkHub({
           </details>}
         </section>}
         <WorkTimeline item={detail} statuses={statuses} onOpenThread={onOpenThread} />
-        {detail.sessionId && detailHost && <TaskAgents item={detail} host={detailHost} onOpenThread={onOpenThread} visible={!hidden} />}
         <div className="work-detail-actions">
           <button className="button secondary compact" onClick={() => void change(detail, {
             subscribers: detail.subscribers.includes(myId) ? detail.subscribers.filter((id) => id !== myId) : [...detail.subscribers, myId],
@@ -1748,7 +1728,7 @@ export function WorkHub({
       target={{ hostId: inspected.hostId || detail.sessionHostId || detail.hostId || 'local', sessionId: inspected.sessionId,
         turnId: inspected.turnId, directory: inspected.directory || detail.directory, title: taskNumber(detail) + ' · 本次执行',
         agentId: inspected.agentId, agentName: ownerMap.get(inspected.agentId || ''), agentIcon: agentMap.get(inspected.agentId || '')?.icon,
-        running: inspected.status === 'running', structuredReport: inspected.structuredReport || !!inspected.report,
+        running: inspected.status === 'running', structuredReport: isLegacyTaskReport(detail, inspected),
         summary: inspected.summary, error: inspected.error, usage: inspected.usage }}
       onClose={() => setInspectionId(undefined)} onOpenSession={onOpenThread} />}
     {saveViewName !== undefined && <Dialog title="保存当前视图" onClose={() => setSaveViewName(undefined)}>

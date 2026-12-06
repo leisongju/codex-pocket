@@ -5,5 +5,5 @@ export type WorkerReport = {
   deliverables: { path: string; label?: string }[]
 }
 
-export function parseWorkerResult(output: string): WorkerReport | undefined
+export function parseWorkerResult(output: unknown): WorkerReport | undefined
 export function formatWorkerReport(report: WorkerReport): string

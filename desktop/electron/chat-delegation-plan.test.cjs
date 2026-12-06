@@ -8,6 +8,7 @@ const test = require('node:test')
 const { createChatDelegation } = require('./chat-delegation.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
+const { createCodexRuntime } = require('../runtime/codex.cjs')
 
 const task = (id, attrs = {}) => ({ id, title: id, description: '交付 ' + id, acceptance: '复核交付', dependencies: [], ...attrs })
 const plan = (...tasks) => ({ title: '协作验证', summary: '产品交付', tasks })
@@ -40,6 +41,40 @@ function fixture(context, codex = {}) {
   const request = { ...scope, agentId: 'planner', sourceSessionId: 'source', sourceTurnId: 'turn', dispatch: true }
   return { ...open(), team, workspace, scope, request, open, data }
 }
+
+test('an explicitly delegated legacy conversation creates cards from its readable reply without publishing a protocol envelope', async (context) => {
+  const reply = '## 看板任务计划\n\n### 1. 核对版本\n\n核对交付文档里记录的版本。\n\n- 负责人：QA\n- 验收：记录版本和证据。'
+  let notify
+  let turnNumber = 0
+  const connection = { mode: 'shared', async request(method, params) {
+    const thread = { id: params.threadId, cwd: '/repo/product', status: { type: 'idle' } }
+    if (method === 'thread/read' || method === 'thread/resume') return { thread }
+    assert.equal(method, 'turn/start')
+    assert.equal(params.outputSchema, undefined)
+    assert.doesNotMatch(params.additionalContext['codex-pocket-work-board'].value, /\[\[codex-pocket-delegation:/)
+    const turn = { id: 'legacy-turn-' + ++turnNumber, status: 'inProgress' }
+    queueMicrotask(() => notify({ method: 'turn/completed', params: { threadId: thread.id, turn: {
+      ...turn, status: 'completed', items: [{ id: 'answer', type: 'agentMessage', phase: 'final_answer', text: reply }],
+    } } }, connection))
+    return { turn }
+  }, close() {} }
+  const codex = createCodexRuntime({ connect: async (_host, listener) => { notify = listener; return connection } })
+  context.after(() => codex.shutdown())
+  const { work, execution, team, workspace } = fixture(context, codex)
+  async function send(prompt) {
+    const options = { agentId: 'planner', host: 'fixture', cwd: '/repo/product', sessionId: 'legacy-source', prompt }
+    const workDelegation = createChatDelegation({ options, team, workspace, execution, publish() {} })
+    return codex.startRun({ ...options, workDelegation }).completion
+  }
+  await send('先讨论怎么把这个目标拆给几个 Agent 做')
+  assert.equal(work.load().items.length, 0)
+  assert.equal((await send('把这个目标拆一下，分给几个 Agent 做')).output, reply)
+  const [card] = work.load().items
+  assert.equal(card.title, '核对版本')
+  assert.equal(card.status, 'queued')
+  assert.ok(card.dispatchRequestedAt)
+  assert.equal(card.sourceSessionId, 'legacy-source')
+})
 
 test('chat tool documents natural-language modes and finds an Agent by its skills before assigning by unique name', async (context) => {
   const { work, execution, team, workspace } = fixture(context)

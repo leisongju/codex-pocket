@@ -665,7 +665,7 @@ async function suggestWorkflow({ hostId, directory, description } = {}) {
     '用短 ID 表示依赖，独立步骤并行，汇总或复核依赖实际需要的步骤。最多 12 步。',
     description.trim().slice(0, 24000),
   ].join('\n\n')
-  const run = codex.startRun({ host: host.alias || undefined, cwd: directory || host.cwd, prompt })
+  const run = codex.startRun({ host: host.alias || undefined, cwd: directory || host.cwd, prompt, planning: true, ephemeral: true })
   const result = await run.completion
   if (result.status !== 'succeeded' || !result.output?.trim()) throw new Error(result.error || 'Codex 没有返回工作流草稿。')
   return result.output
@@ -701,10 +701,9 @@ function registerHandlers() {
     const { workContext, id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills } = options || {}
     const input = { id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId: linkedChat ? undefined : agentId, model, effort, tier, images, skills }
     const workDelegation = runtimeFor(input) === codex && workContext
-      ? createChatDelegation({ options, team, workspace, execution, bindingScope: linkedChat?.scope,
+      ? createChatDelegation({ options, team, workspace, execution, bindingScope: linkedChat?.scope, submitReport: linkedChat?.submitReport,
         publish: (event) => send(record, 'codex:event', event) })
       : undefined
-    if (linkedChat?.outputSchema && !workDelegation) throw new Error('无法加载任务验收要求，请从任务卡重新打开执行会话。')
     const threadId = sessionId || id
     if (workDelegation && threadId) {
       const profile = workspace.load().hosts.find(entry => (!workContext.hostId || entry.id === workContext.hostId) && (entry.alias || null) === (host || null))
@@ -714,7 +713,7 @@ function registerHandlers() {
       if (context) workDelegation.instructions += '\n\n' + context
       if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
     }
-    return { ...input, workDelegation, outputSchema: linkedChat?.outputSchema }
+    return { ...input, workDelegation }
   }
   const handlers = {
     'window:context': (_options, record) => windowContext(record),

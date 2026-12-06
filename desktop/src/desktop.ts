@@ -344,6 +344,8 @@ export interface WorkAttempt {
   continuity?: string
   source?: 'chat-follow-up'
   structuredReport?: boolean
+  reportChannel?: 'tool' | 'file'
+  acceptanceAtStart?: string
   squadPhase?: 'planning' | 'synthesis'
   squadGeneration?: number
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
@@ -392,7 +394,7 @@ export interface WorkItem {
   sourceChats?: { sessionId: string; hostId: string; directory: string; turnId?: string; rootTurnId?: string; planner?: boolean; followUp?: boolean; previousThreadId?: string }[]
   sourceHostId?: string
   sourceDirectory?: string
-  planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; title: string }
+  planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; title: string; separateWorkers?: boolean }
   reuseSourceSession?: boolean
   parentId?: string
   dependencies?: string[]

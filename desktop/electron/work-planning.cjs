@@ -58,27 +58,27 @@ const planSchema = {
   additionalProperties: false,
 };
 
-const legacyWorkerChecks = { criterion: string, evidence: string, passed: { type: 'boolean' } };
+const workerChecks = {
+  criterion: string,
+  evidence: string,
+  passed: { type: 'boolean' },
+  criterionId: { type: ['string', 'null'], description: '验收条目的固定 ID。补充检查没有固定条目时填 null。' },
+  evidenceRef: { type: ['string', 'null'], description: '可复核的文件与行号、会话消息或准确的检查命令。无法定位时填 null。' },
+};
 
-const workerSchema = (checks) => ({
+const workerResultSchema = {
   type: 'object',
   properties: {
     outcome: { type: 'string', enum: ['completed', 'blocked'] },
     summary: string,
-    checks: { type: 'array', items: { type: 'object', properties: checks, required: Object.keys(checks), additionalProperties: false } },
+    checks: { type: 'array', items: { type: 'object', properties: workerChecks, required: Object.keys(workerChecks), additionalProperties: false } },
     deliverables: { type: 'array', description: '本次实际产出或核验的文件，使用当前执行环境的绝对路径或相对工作目录的路径。没有文件时填写空数组。',
       items: { type: 'object', properties: { path: string, label: { type: ['string', 'null'] } },
         required: ['path', 'label'], additionalProperties: false } },
   },
   required: ['outcome', 'summary', 'checks', 'deliverables'],
   additionalProperties: false,
-});
-
-const legacyWorkerResultSchema = workerSchema(legacyWorkerChecks);
-const workerResultSchema = workerSchema({ ...legacyWorkerChecks,
-  criterionId: { type: ['string', 'null'], description: '验收条目的固定 ID。补充检查没有固定条目时填 null。' },
-  evidenceRef: { type: ['string', 'null'], description: '可复核的文件与行号、会话消息或准确的检查命令。无法定位时填 null。' },
-});
+};
 
 function planText(value, bound, label, required = true) {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -193,4 +193,4 @@ function plannedDrafts(plan, fields, metadata) {
   }));
 }
 
-module.exports = { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, legacyWorkerResultSchema, parseWorkerResult, workPlanRules, rosterText };
+module.exports = { maxTasks, planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult, workPlanRules, rosterText };

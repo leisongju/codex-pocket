@@ -5,6 +5,7 @@ const actions = [
   { id: 'search', label: '搜索工作台', defaultKey: 'Mod+K' },
   { id: 'new-chat', label: '新建会话标签页', defaultKey: 'Mod+Shift+T' },
   { id: 'quick-chat', label: '打开看板快捷会话', defaultKey: 'Mod+Shift+M' },
+  { id: 'workspace-assistant', label: '打开工作台 Agent', defaultKey: 'Mod+Shift+J' },
 ] as const
 export type ShortcutAction = typeof actions[number]['id']
 const isMac = navigator.platform.startsWith('Mac')

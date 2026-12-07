@@ -4,7 +4,7 @@ import type { KnowledgePath } from './desktop'
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes, ChevronDown, Columns2, Layers3,
-  CircleCheck, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
+  CircleCheck, Compass, Folder, GitBranch, HardDrive, ListChecks, MessageSquare, PanelLeft, Plus, RefreshCw, Rows2, Search, Server, SquarePlus,
   Settings2, Terminal, Users, X, Zap } from 'lucide-react'
 import { basename, pocket } from './desktop'
 import type { AgentSourceChat, AppearancePatch, ArtifactOpenOptions, ArtifactSource, AutomationDefinition, AutomationState, CodexEvent, CodexStatus, HostProfile, KnowledgeDoc, LocalProject, ResourceProposal, SshHost, TeamAgent, TeamData, WindowContext, WorkData, WorkDeliverable, WorkDraft, WorkExecutionSettings, WorkItem, WorkStatus, Workspace, WorkspaceWorkflow } from './desktop'
@@ -33,6 +33,7 @@ import { usePaletteSearch } from './usePaletteSearch'
 import { shortcutAction, useShortcutLabel } from './Shortcuts'
 import { SessionWakes } from './SessionWakes'
 import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
+import { assistantName, WorkspaceAssistant } from './WorkspaceAssistant'
 
 const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
 const WorkHub = lazy(() => import('./WorkHub').then(({ WorkHub }) => ({ default: WorkHub })))
@@ -126,6 +127,10 @@ export default function App() {
   const [managementError, setManagementError] = useState('')
   const [wakeWorkId, setWakeWorkId] = useState<string>()
   const [automationRun, setAutomationRun] = useState<string>()
+  const [assistantOpen, setAssistantOpen] = useState(false)
+  const assistantShortcut = useShortcutLabel('workspace-assistant')
+  const [selectedAutomation, setSelectedAutomation] = useState<string>()
+  const [selectedKnowledge, setSelectedKnowledge] = useState<KnowledgePath>()
   const [view, setView] = useState<View>('sessions')
   const [windowContext, setWindowContext] = useState<WindowContext>()
   const rememberingProject = useRef(false)
@@ -504,6 +509,7 @@ export default function App() {
       if (!action) return
       event.preventDefault()
       if (action === 'search') setModal('search')
+      if (action === 'workspace-assistant') setAssistantOpen(value => !value)
       if (action === 'new-chat') {
         editor.openTab(newChat(undefined, activeHost?.id))
         setView('sessions')
@@ -1160,6 +1166,10 @@ export default function App() {
     <div className="app-body">
       <aside className="rail" aria-label="主导航">
         <button className="rail-home" onClick={() => navigate('sessions')} aria-label="Codex Pocket 工作台"><Logo /></button>
+        <button type="button" className={assistantOpen ? 'rail-button workspace-assistant-button active' : 'rail-button workspace-assistant-button'}
+          disabled={!scope} onClick={() => setAssistantOpen(value => !value)} aria-label={assistantName}
+          aria-expanded={assistantOpen} aria-controls={assistantOpen ? 'workspace-assistant-panel' : undefined}
+          title={assistantName + ' · ' + assistantShortcut}><Compass size={19} strokeWidth={1.8} /></button>
         <button className="icon-button rail-create" onClick={() => { void openWorkComposer() }} aria-label="快速新建任务" title="快速新建任务"><Plus size={18} strokeWidth={1.8} /></button>
         <div className="rail-group">
           {mainNavigation.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'rail-button active' : 'rail-button'} onClick={() => navigate(id)} title={label} aria-label={label} aria-current={view === id ? 'page' : undefined}><Icon size={18} strokeWidth={1.8} /><span>{label}</span></button>)}
@@ -1257,7 +1267,7 @@ export default function App() {
         </div>}
         {view === 'automations' && (team && work
           ? <Automations key={workspaceId} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} notify={notify}
-              tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} initialRunId={automationRun} onOpenThread={openThread}
+              tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} initialRunId={automationRun} onOpenThread={openThread} onSelection={setSelectedAutomation}
               onOpenWorkflow={openFlow} onOpenWork={openWork} onOpenReport={(path, hostId, cwd) => {
                 const ssh = scopedWorkspace.hosts.find(host => host.id === hostId)
                 if (ssh) openArtifact({ path, cwd, host: ssh.alias || undefined, cacheHost: ssh.id,
@@ -1278,7 +1288,7 @@ export default function App() {
               onPlanWork={(agent) => openTaskPlanner(agentPlanningScope(agent))}
               onLaunchAgent={launchAgent} onOpenAgentChat={openAgentChat} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
           : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
-        {view === 'knowledge' && <KnowledgeScreen target={knowledgeTarget} key={workspaceId} agents={team?.agents || []} onWork={openWork} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork} onProject={setKnowledgeProject}
+        {view === 'knowledge' && <KnowledgeScreen target={knowledgeTarget} key={workspaceId} agents={team?.agents || []} onWork={openWork} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork} onProject={setKnowledgeProject} onSelection={setSelectedKnowledge}
           onUseInChat={(doc, path) => draftInChat(knowledgeReference(doc, path, activeChat?.hostId || host.id))}
           onUseInTask={(doc, path, project) => { void openWorkComposer({ project, text: knowledgeReference(doc, path, project.hostId), deliverables: [
             { path: doc.absolute, label: doc.relative, hostId: doc.hostId, directory: doc.directory },
@@ -1379,6 +1389,14 @@ export default function App() {
           sshHosts={sshHosts} unsavedSsh={unsavedSsh} loading={sshLoading} sshError={sshError}
           connecting={connecting} onConnect={(alias) => void connectSsh(alias)} onReload={() => void refreshSsh()} />}
         </main>
+        {assistantOpen && scope && <WorkspaceAssistant key={workspaceId} workspaceId={workspaceId} hosts={workspace.hosts} activeHostId={host.id}
+          location={{ hostId: host.id, projectId: view === 'knowledge' ? selectedKnowledge?.projectId || knowledgeProject || projects[0]?.id
+            : view === 'tasks' && workLocation.view.startsWith('project:') ? workLocation.view.slice('project:'.length) : undefined,
+            taskId: view === 'tasks' ? workLocation.detailId : view === 'sessions' ? activeChat?.executionWorkId : undefined,
+            workflowId: view === 'flows' ? flow?.id : undefined, automationId: view === 'automations' ? selectedAutomation : undefined,
+            document: view === 'knowledge' ? selectedKnowledge : undefined }}
+          requests={nativeRequests} onClose={() => setAssistantOpen(false)}
+          onOpenArtifact={(source, gallery, options) => openArtifact(source, gallery, { ...options, independent: true })} />}
       </div>
     </div>
 
@@ -1461,6 +1479,8 @@ export default function App() {
       <div className="search-results" ref={searchList} id={searchListId} role="listbox" aria-label="搜索结果">
         {!search.trim() || search.startsWith('>') ? <>
           <div className="search-section-label">操作</div>
+          {searchOption('action:workspace-assistant', () => { closeModal(); setAssistantOpen(true) },
+            <><Compass size={16} /><span>{assistantName}</span></>)}
           {searchOption('action:new-chat', () => {
             closeModal(); editor.openTab(newChat(undefined, host.id)); setView('sessions')
           }, <><Plus size={16} /><span>新建会话</span></>)}

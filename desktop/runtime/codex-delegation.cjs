@@ -10,11 +10,21 @@ const boardWrites = new Set(['comment', 'deliver', 'remember', 'propose', 'consu
 
 function createDelegation(options, prompt) {
   if (!options || typeof options.handle !== 'function' || !options.schema) return null;
-  return { ...options, prompt, nonce: randomUUID(), calls: new Map(), writes: new Map(), recentReads: new Map() };
+  const additionalTools = (options.additionalTools || []).map(tool => createDelegation(tool, prompt)).filter(Boolean);
+  return { ...options, additionalTools, prompt, nonce: randomUUID(), calls: new Map(), writes: new Map(), recentReads: new Map() };
 }
 
 function boardWriteKey(request) {
-  if (!boardWrites.has(request.action)) return;
+  const legacyWorkspace = request.action === 'people' && typeof request.query === 'string' && request.query.startsWith('pocket-workspace:');
+  if (legacyWorkspace) {
+    try {
+      const call = JSON.parse(request.query.slice('pocket-workspace:'.length));
+      if (call?.area) return boardWriteKey(call);
+    } catch { /* The tool handler reports the invalid request. */ }
+    return;
+  }
+  if (!boardWrites.has(request.action) &&
+      (!request.area || ['list', 'read', 'describe', 'history', 'version', 'notes', 'context', 'plan_preview'].includes(request.action))) return;
   const canonical = JSON.stringify(request, (_key, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
@@ -25,11 +35,19 @@ function boardWriteKey(request) {
 function toolDefinition(delegation) {
   return {
     type: 'function',
-    name: toolName,
+    name: delegation.toolName || toolName,
     description: delegation.description || description,
     inputSchema: delegation.schema,
     deferLoading: false,
   };
+}
+
+function delegationTools(delegation) {
+  return delegation ? [delegation, ...(delegation.additionalTools || [])] : [];
+}
+
+function delegationFor(delegation, name) {
+  return delegationTools(delegation).find(tool => (tool.toolName || toolName) === name);
 }
 
 function contextFor(delegation, { toolAvailable = true } = {}) {
@@ -100,4 +118,4 @@ function visibleDelegationText(text, nonce, streaming = false) {
   return text;
 }
 
-module.exports = { toolName, createDelegation, boardWriteKey, toolDefinition, contextFor, structuredTrailer, visibleDelegationText, recordedPlanCall };
+module.exports = { toolName, createDelegation, boardWriteKey, toolDefinition, delegationTools, delegationFor, contextFor, structuredTrailer, visibleDelegationText, recordedPlanCall };

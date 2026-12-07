@@ -195,6 +195,29 @@ test('interrupting a native turn discards board writes still waiting for admissi
   assert.deepEqual(writes, []);
 });
 
+test('saved Agent chats can use both work planning and named workspace management tools in one turn', async context => {
+  const calls = [];
+  const f = fixture(context, () => {});
+  const run = f.start(undefined, { workDelegation: {
+    schema, handle(input) { calls.push(['plan', input]); return output; },
+    instructions: 'Plan with the board.',
+    additionalTools: [{ toolName: 'pocket_workspace', schema: { type: 'object', properties: { area: { type: 'string' } } },
+      handle(input) { calls.push(['workspace', input]); return { id: input.data.name }; } }],
+  } });
+  const { turn } = await f.started;
+  assert.deepEqual(f.requests.find(({ method }) => method === 'thread/start').params.dynamicTools.map(tool => tool.name),
+    ['pocket_delegate_work', 'pocket_workspace']);
+  f.userToolCall('plan-one', 'fresh', turn.id, 'plan-one', args);
+  for (const area of ['automations', 'workflows']) f.publish('item/tool/call', {
+    threadId: 'fresh', turnId: turn.id, tool: 'pocket_workspace', callId: area,
+    arguments: { action: 'create', area, data: { name: area } },
+  }, area);
+  assert((await Promise.all(['plan-one', 'automations', 'workflows'].map(f.reply))).every(reply => reply.success));
+  assert.deepEqual(calls.map(([kind, request]) => [kind, request.area]), [['plan', undefined], ['workspace', 'automations'], ['workspace', 'workflows']]);
+  f.publish('turn/completed', { threadId: 'fresh', turn: { ...turn, status: 'completed' } });
+  assert.equal((await run.completion).status, 'succeeded');
+});
+
 test('a delegated worker can inherit a saved Agent chat without sending a turn to the original thread', async context => {
   const f = fixture(context, () => output);
   const run = f.start(undefined, { forkAgentChat: 'saved-agent-chat' });

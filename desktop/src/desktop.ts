@@ -174,7 +174,11 @@ export interface ActiveCodexRun extends CodexTurnTiming {
 }
 
 interface HostArgs { host?: string | null }
-export interface ChatWorkContext { workspaceId: string; hostId?: string; continueWorkId?: string; previousThreadId?: string; executionWorkId?: string }
+export interface WorkspaceAssistantLocation {
+  hostId?: string; projectId?: string; taskId?: string; workflowId?: string; automationId?: string; document?: KnowledgePath
+}
+export interface WorkspaceAssistantChat { hostId: string; sessionId?: string; directory: string }
+export interface ChatWorkContext { workspaceId: string; hostId?: string; continueWorkId?: string; previousThreadId?: string; executionWorkId?: string; assistantLocation?: WorkspaceAssistantLocation }
 interface ThreadArgs extends HostArgs { id: string }
 interface FileArgs extends HostArgs { path: string; cwd: string }
 
@@ -606,12 +610,16 @@ export interface AutomationState {
   scriptSyncErrors?: { hostId: string; error: string }[]
 }
 
-export interface WorkMcpStatus { enabled: boolean; occupied: boolean; port?: number; error?: string }
+export interface WorkMcpStatus { enabled: boolean; occupied: boolean; management?: boolean; port?: number; error?: string }
+export type WorkMcpAction = 'enable' | 'disable' | 'rotate' | 'manage' | 'unmanage'
 
 export interface PocketAPI {
   workMcpStatus(args: { workspaceId: string }): Promise<WorkMcpStatus>
-  configureWorkMcp(args: { workspaceId: string; action: 'enable' | 'disable' | 'rotate' }): Promise<WorkMcpStatus>
+  configureWorkMcp(args: { workspaceId: string; action: WorkMcpAction }): Promise<WorkMcpStatus>
   workMcpCommands(args: { workspaceId: string; hostId?: string; remotePort?: number }): Promise<{ local?: string; remote?: string; tunnel?: string }>
+  workspaceAssistantChat(args: { workspaceId: string; hostId?: string }): Promise<WorkspaceAssistantChat>
+  onWorkspaceAssistant(listener: (value: { workspaceId: string; chat: WorkspaceAssistantChat }) => void): () => void
+  onKnowledgeChanged(listener: (value: KnowledgePath & { target?: string }) => void): () => void
 
   loadTeam(): Promise<TeamData>
   readAgentEnvironment(args: { id: string; workspaceId: string }): Promise<{ revision?: string; entries: { name: string; value: string }[] }>

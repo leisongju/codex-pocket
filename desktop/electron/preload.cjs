@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 const requests = {
   loadWorkspace: 'workspace:load',
+  workspaceAssistantChat: 'workspace-assistant:chat',
   loadTeam: 'team:load',
   saveTeamRecord: 'team:save',
   removeTeamRecord: 'team:remove',
@@ -177,6 +178,8 @@ contextBridge.exposeInMainWorld('pocket', {
   onDownload:(listener) => listen('download:event', listener),
   onDictation: (listener) => listen('voice:event', listener),
   onWorkspace: (listener) => listen('workspace:changed', listener),
+  onWorkspaceAssistant: (listener) => listen('workspace-assistant:changed', listener),
+  onKnowledgeChanged: (listener) => listen('knowledge:changed', listener),
   onTeam: (listener) => listen('team:changed', listener),
   onWork: (listener) => listen('work:changed', listener),
   onAutomations: (listener) => listen('automation:changed', listener),

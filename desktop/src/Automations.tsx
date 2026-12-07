@@ -26,6 +26,7 @@ interface AutomationProps {
   onOpenWorkflow?: (id: string, taskId?: string, runId?: string) => void
   onOpenWork?: (id: string) => void
   onOpenReport?: (path: string, hostId: string, directory: string) => void
+  onSelection?: (id?: string) => void
 }
 
 type Inputs = Pick<AutomationProps, 'workspace' | 'workspaceId' | 'team' | 'work'>
@@ -144,7 +145,7 @@ function Status({ status }: { status: AutomationRun['status'] }) {
   </span>
 }
 
-export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, onOpenThread, onOpenWorkflow, onOpenWork, onOpenReport, ...inputs }: AutomationProps) {
+export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, onOpenThread, onOpenWorkflow, onOpenWork, onOpenReport, onSelection, ...inputs }: AutomationProps) {
   const [mode, setMode] = useState(tab)
   const kind: AutomationKind = mode === 'wakes' ? 'wake' : 'automation'
   const [state, setState] = useState<AutomationState>(emptyState)
@@ -253,6 +254,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const ruleNameCounts = new Map<string, number>()
   for (const name of runRules.values()) ruleNameCounts.set(name, (ruleNameCounts.get(name) || 0) + 1)
   const selected = visible.find((rule) => rule.id === selectedId) ?? visible[0]
+  useEffect(() => { onSelection?.(screen === 'definitions' ? selected?.id : undefined) }, [onSelection, screen, selected?.id])
   const [forwardHost, setForwardHost] = useState('')
   const sshHosts = inputs.workspace.hosts.filter(host => host.alias)
   const selectedSsh = sshHosts.find(host => host.id === forwardHost)

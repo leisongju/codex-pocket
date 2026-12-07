@@ -5,6 +5,9 @@ const { createServer } = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { taskCode, taskMatchesCode } = require('./task-code.cjs');
+const { assistantTool, assistantSchema } = require('./workspace-assistant.cjs');
+const { createBoardQueues } = require('../runtime/codex-board-queue.cjs');
+const { boardWriteKey } = require('../runtime/codex-delegation.cjs');
 
 const loopback = '127.0.0.1';
 const supportedVersions = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
@@ -23,6 +26,9 @@ const tools = [
   { name: 'comment_on_task', description: 'Add a comment to a visible task in the authorized workspace.', inputSchema: schema({ task: itemId, body: string('Comment text.'), requestKey: string('Unique client key for safe retries.') }, ['task', 'body']) },
   { name: 'add_delivery', description: 'Link a file from the task working directory as a delivery.', inputSchema: schema({ task: itemId, path: string('Path relative to the task working directory.'), label: string('Optional display label.') }, ['task', 'path']) },
 ];
+const managementTool = { name: assistantTool,
+  description: 'Manage tasks, automations, workflows, knowledge, projects and agents in the authorized Pocket workspace. Use describe for operations and arguments.',
+  inputSchema: { ...assistantSchema, properties: { ...assistantSchema.properties, requestKey: string('Reuse this key when retrying the same write.') } } };
 
 const summarize = (task, prefix) => ({ id: task.id, number: taskCode(task, prefix), title: task.title, status: task.status,
   ...(task.projectId ? { projectId: task.projectId } : {}), ...(task.parentId ? { parentId: task.parentId } : {}), updatedAt: task.updatedAt });
@@ -136,18 +142,47 @@ async function readRequest(request) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-function createWorkMcp({ filename, work, getTeam, getHosts, appVersion = '0.1.0' }) {
+function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, appVersion = '0.1.0' }) {
   let state;
   let server;
   let transition = Promise.resolve();
   let startupError;
+  const requests = createBoardQueues();
+  const receipts = new Map();
   const workspaceFor = (id) => getTeam().workspaces.find((entry) => entry.id === id);
   const status = (workspaceId) => ({
     enabled: server?.listening === true && state?.workspaceId === workspaceId,
     occupied: !!state && !!workspaceFor(state.workspaceId) && state.workspaceId !== workspaceId,
+    management: state?.workspaceId === workspaceId && state?.management === true,
     port: state?.workspaceId === workspaceId ? state.port : undefined,
     error: startupError,
   });
+
+  function manageRequest(active, input) {
+    if (!workspaceAccess || !active.management) throw new Error('请在 Codex CLI 接入中授权管理工作台。');
+    if (!input || typeof input !== 'object' || Array.isArray(input) ||
+        Object.keys(input).some(key => !Object.hasOwn(managementTool.inputSchema.properties, key))) throw new Error('工作台操作参数无效。');
+    const { requestKey, ...args } = input;
+    const key = bounded(requestKey, 128, '请求编号');
+    const hash = key && boardWriteKey(args);
+    const receipt = hash && receipts.get(key);
+    if (receipt) {
+      if (receipt.hash !== hash) throw new Error('此请求编号已用于其他工作台操作。');
+      return receipt.result;
+    }
+    const result = requests.add(active, false, () => {
+      if (state !== active) throw new Error('连接授权已变更。');
+      return workspaceAccess(active.workspaceId).handle(args);
+    });
+    if (hash) {
+      receipts.set(key, { hash, result });
+      void result.then(() => {
+        // Retain recent completed write receipts, even across transport retries.
+        if (receipts.size > 512 && receipts.get(key)?.result === result) receipts.delete(receipts.keys().next().value);
+      }, () => { if (receipts.get(key)?.result === result) receipts.delete(key); });
+    }
+    return result;
+  }
 
   async function handle(request, response) {
     const requestedHost = request.headers.host || '';
@@ -173,13 +208,14 @@ function createWorkMcp({ filename, work, getTeam, getHosts, appVersion = '0.1.0'
     if (packet.method === 'initialize') return reply({
       protocolVersion: supportedVersions.has(packet.params?.protocolVersion) ? packet.params.protocolVersion : transportVersion,
       capabilities: { tools: {} }, serverInfo: { name: 'codex-pocket-workspace', version: appVersion },
-      instructions: 'Access is limited to one Pocket workspace. Tasks are saved for planning. Delivery tools register file references.',
+      instructions: 'Access is limited to one Pocket workspace. Call describe on pocket_workspace to discover management operations when authorized.',
     });
     if (packet.method === 'ping') return reply({});
-    if (packet.method === 'tools/list') return reply({ tools });
+    if (packet.method === 'tools/list') return reply({ tools: active.management && workspaceAccess ? [...tools, managementTool] : tools });
     if (packet.method === 'tools/call') {
       try {
-        const result = callTool({ workspace, work, getTeam }, packet.params?.name, packet.params?.arguments);
+        const { name, arguments: args } = packet.params || {};
+        const result = name === assistantTool ? await manageRequest(active, args) : callTool({ workspace, work, getTeam }, name, args);
         return reply({ content: [{ type: 'text', text: JSON.stringify(result) }] });
       } catch (error) { return reply({ content: [{ type: 'text', text: error.message }], isError: true }); }
     }
@@ -239,7 +275,13 @@ function createWorkMcp({ filename, work, getTeam, getHosts, appVersion = '0.1.0'
         await close();
       }
       if (state && state.workspaceId !== workspaceId) throw new Error('请先前往当前接入所在工作区关闭接口。');
-      if (action === 'disable') {
+      const previous = state;
+      if (action === 'manage' || action === 'unmanage') {
+        if (!server?.listening || !previous || !workspaceAccess) throw new Error('请先启用 Codex 接口。');
+        const next = { ...previous, management: action === 'manage' };
+        await persist(next);
+        state = next;
+      } else if (action === 'disable') {
         await fs.rm(filename, { force: true });
         state = undefined;
         startupError = undefined;
@@ -249,12 +291,13 @@ function createWorkMcp({ filename, work, getTeam, getHosts, appVersion = '0.1.0'
         if (action === 'enable' && server?.listening) return status(workspaceId);
         const existingListener = !!server?.listening;
         const port = existingListener ? server.address().port : await listen(0);
-        const next = { workspaceId, port, token: randomBytes(32).toString('base64url') };
+        const next = { workspaceId, port, token: randomBytes(32).toString('base64url'), management: previous?.management === true };
         try { await persist(next); }
         catch (error) { if (!existingListener) await close(); throw error; }
         state = next;
         startupError = undefined;
       } else throw new Error('无效的接口管理操作。');
+      if (previous && previous !== state) { requests.cancel(previous); receipts.clear(); }
       return status(workspaceId);
     });
     transition = operation;
@@ -283,7 +326,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, appVersion = '0.1.0'
   return {
     start() { transition = start(); return transition; },
     status: ({ workspaceId } = {}) => status(workspaceId), configure, commands,
-    shutdown() { state = undefined; void close(); },
+    shutdown() { state = undefined; requests.cancel(); receipts.clear(); void close(); },
   };
 }
 

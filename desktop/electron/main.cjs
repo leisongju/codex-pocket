@@ -19,6 +19,7 @@ const { createKnowledge } = require('./knowledge.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createProjectMemory } = require('./work-collaboration.cjs')
 const { createChatDelegation } = require('./chat-delegation.cjs')
+const { assistantId, assistantName, assistantChats, createWorkspaceAssistant, withWorkspaceTool } = require('./workspace-assistant.cjs')
 const { createWorkItems, workStatusLabels, finishLinkedWorkflow } = require('./work-items.cjs')
 const { taskCode } = require('./task-code.cjs')
 const { createWorkMcp } = require('./work-mcp.cjs')
@@ -98,6 +99,8 @@ let execution
 let automations
 let remoteScheduler
 let webhook
+let assistant
+let assistantSessions
 let tray
 let quitting = false
 const publishCodex = (event) => {
@@ -700,26 +703,62 @@ function registerHandlers() {
     if (result.error) throw new Error(result.error)
     return result
   }
+  const assistantStarting = new Set()
+  function assistantTarget({ workspaceId, hostId } = {}) {
+    if (!team.load().workspaces.some(row => row.id === workspaceId)) throw new Error('请选择工作区。')
+    const saved = assistantSessions.get(workspaceId)
+    const hosts = workspace.load().hosts
+    const remembered = saved && hosts.find(row => row.id === saved.hostId)
+    if (remembered) return saved
+    const host = hosts.find(row => row.id === hostId && row.alias !== demoHost) || hosts.find(row => row.id === 'local')
+    return { hostId: host.id, directory: host.cwd }
+  }
+  function assistantContext(options) {
+    const host = workspace.load().hosts.find(row => (row.alias || null) === (options?.host || null))
+    const thread = options?.sessionId || options?.id
+    const workspaceId = thread && host && assistantSessions.find(host.id, thread)
+    if (options?.agentId !== assistantId && !workspaceId) return
+    const scope = options.workContext || {}
+    if (workspaceId && scope.workspaceId && scope.workspaceId !== workspaceId) throw new Error('请切换到此工作台 Agent 所属的工作区。')
+    const selected = workspaceId || scope.workspaceId
+    const target = assistantTarget({ workspaceId: selected, hostId: scope.hostId })
+    if (host?.id !== target.hostId || thread && thread !== target.sessionId || !thread && target.sessionId) {
+      throw new Error('工作台 Agent 的会话已更新，请重新打开工作台 Agent。')
+    }
+    const workDelegation = assistant.forChat({ workspaceId: selected, home: host, location: scope.assistantLocation })
+    const { prompt, cwd, model, effort, tier, images, skills, mode, expectedTurnId } = options
+    return { workspaceId: selected, host, input: { id: thread, sessionId: thread, host: host.alias || undefined,
+      cwd: target.directory || cwd, prompt, model, effort, tier, images, skills, mode, expectedTurnId, workDelegation, planning: true,
+      instructions: workDelegation.instructions.split('\n', 1)[0], resumeColdThread: true, replaceMissingWorkThread: true,
+      titleText: assistantName } }
+  }
   function withChatDelegation(options, record, linkedChat) {
     const { workContext, id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId, model, effort, tier, images, skills } = options || {}
     const input = { id, mode, expectedTurnId, prompt, cwd, sessionId, host, agentId: linkedChat ? undefined : agentId, model, effort, tier, images, skills }
-    const workDelegation = runtimeFor(input) === codex && workContext
-      ? createChatDelegation({ options, team, workspace, execution, bindingScope: linkedChat?.scope, submitReport: linkedChat?.submitReport,
+    const threadId = sessionId || id
+    const state = team.load()
+    const profile = workspace.load().hosts.find(entry => (!workContext?.hostId || entry.id === workContext.hostId) && (entry.alias || null) === (host || null))
+    const saved = !linkedChat && workContext && state.agents.find(entry => !entry.archivedAt &&
+      entry.workspaceId === workContext.workspaceId && entry.hostId === profile?.id &&
+      (agentId ? entry.id === agentId : threadId && (entry.chat?.sessionId === threadId || Object.values(entry.planningSessions || {}).includes(threadId))))
+    let workDelegation = runtimeFor(input) === codex && workContext
+      ? createChatDelegation({ options: saved ? { ...options, agentId: saved.id } : options, team, workspace, execution, bindingScope: linkedChat?.scope, submitReport: linkedChat?.submitReport,
         publish: (event) => send(record, 'codex:event', event) })
       : undefined
-    const threadId = sessionId || id
     if (workDelegation && threadId) {
-      const profile = workspace.load().hosts.find(entry => (!workContext.hostId || entry.id === workContext.hostId) && (entry.alias || null) === (host || null))
-      const state = team.load()
-      const scope = linkedChat?.scope.workspaceId || state.agents.find(entry => entry.id === agentId)?.workspaceId || workContext.workspaceId
+      const scope = linkedChat?.scope.workspaceId || saved?.workspaceId || workContext.workspaceId
       const context = profile && require('../dist/chat-work-context.cjs').followUpContext(
         work.load(), state, scope, profile.id, threadId, linkedChat?.scope.parentId, !!linkedChat?.reportInstructions)
       if (context) workDelegation.instructions += '\n\n' + context
       if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
     }
+    if (workDelegation && saved) workDelegation = withWorkspaceTool(workDelegation, assistant.forChat({
+      workspaceId: saved.workspaceId, home: profile, location: { projectId: saved.projectId, hostId: profile.id },
+    }))
     return { ...input, workDelegation, ...(linkedChat?.readOnly && { planning: true }) }
   }
   const handlers = {
+    'workspace-assistant:chat': assistantTarget,
     'window:context': (_options, record) => windowContext(record),
     'window:settings': updateWindowSettings,
     'window:remember-project': rememberWindowProject,
@@ -899,6 +938,22 @@ function registerHandlers() {
     },
     'system:open-link': openWebLink,
     'codex:start-run': (options, record) => {
+      const builtIn = assistantContext(options)
+      if (builtIn) {
+        const { workspaceId, host, input } = builtIn
+        if (!input.sessionId && assistantStarting.has(workspaceId)) throw new Error('工作台 Agent 正在打开会话，请稍后再发送。')
+        if (!input.sessionId) assistantStarting.add(workspaceId)
+        try {
+          const run = codex.startRun(input, (event) => {
+            if (event.type !== 'thread' || event.sessionId === input.sessionId) return
+            const chat = assistantSessions.save(workspaceId, { hostId: host.id, sessionId: event.sessionId,
+              directory: event.thread?.cwd || input.cwd })
+            broadcast('workspace-assistant:changed', { workspaceId, chat })
+          })
+          void run.completion.finally(() => assistantStarting.delete(workspaceId))
+          return { id: run.id }
+        } catch (error) { assistantStarting.delete(workspaceId); throw error }
+      }
       const runtime = runtimeFor(options)
       const linkedChat = runtime === codex ? execution.chatWork.prepare(options, options?.workContext, { direct: true }) : undefined
       try {
@@ -919,6 +974,8 @@ function registerHandlers() {
       }
     },
     'codex:enqueue-turn': async (options, record) => {
+      const builtIn = assistantContext(options)
+      if (builtIn) return codex.enqueueTurn(builtIn.input)
       const runtime = runtimeFor(options)
       const linkedChat = runtime === codex ? execution.chatWork.prepare(options, options?.workContext) : undefined
       try {
@@ -1115,11 +1172,9 @@ if (!app.requestSingleInstanceLock()) {
         automations?.observeWork(value)
       },
     })
-    workMcp = createWorkMcp({ filename: path.join(userData, 'work-mcp.json'), work, getTeam: team.load,
-      getHosts: () => workspace.load().hosts, appVersion: app.getVersion() })
-    await workMcp.start()
     projectMemory = createProjectMemory(path.join(userData, 'project-memory'))
     execution = createTeamExecution({ codex, team, work, workspace, projectMemory, prepareWorktree: createTaskWorktree(path.join(userData, 'worktrees')),
+      workspaceAccess: (context) => assistant.forChat(context),
       remoteOwnsHost: (id) => remoteBoard?.ownsHost(id, workspace.load().hosts.find((host) => host.id === id)?.alias),
       remoteOwnsCard: (id) => remoteBoard?.owned(id),
       onAvailable: () => workDispatcher?.schedule() })
@@ -1146,6 +1201,20 @@ if (!app.requestSingleInstanceLock()) {
       currentWorkspace: workspace.load,
       emit: (state) => broadcast('automation:changed', webhook.snapshot(state)),
     })
+    assistantSessions = assistantChats(path.join(userData, 'workspace-assistant.json'))
+    assistant = createWorkspaceAssistant({ team, workspace, work, execution, knowledge, automations, startWorkflow: startLinkedWorkflow,
+      onKnowledgeChanged: (change) => broadcast('knowledge:changed', change),
+      async confirm(kind, name) {
+        const owner = activeWindow()?.window
+        if (!owner || owner.isDestroyed()) throw new Error('打开 Codex Pocket 窗口以确认移除。')
+        const result = await dialog.showMessageBox(owner, { type: 'warning', title: '工作台 Agent',
+          message: '移除' + kind + '「' + name + '」？', buttons: ['取消', '移除'], defaultId: 0, cancelId: 0 })
+        if (result.response !== 1) throw new Error('用户取消了移除。')
+      } })
+    workMcp = createWorkMcp({ filename: path.join(userData, 'work-mcp.json'), work, getTeam: team.load,
+      getHosts: () => workspace.load().hosts, appVersion: app.getVersion(),
+      workspaceAccess: (workspaceId) => assistant.forChat({ workspaceId, home: workspace.load().hosts.find(host => host.id === 'local') }) })
+    await workMcp.start()
     automations.observeWork(work.load())
     automations.observeWorkspace(workspace.load())
     automations.refresh()

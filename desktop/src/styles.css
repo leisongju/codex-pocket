@@ -545,6 +545,14 @@ time { font-variant-numeric: tabular-nums; }
 .quick-chat-panel > header { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--border); background: var(--sidebar-fill); }
 .quick-chat-panel > header strong { margin-right: auto; }
 .quick-chat-panel > .sessions { flex: 1; min-height: 0; }
+.workspace-assistant-button { color: var(--accent); }
+.workspace-assistant-panel { position: absolute; z-index: 34; top: 10px; bottom: 10px; right: 10px; display: flex; flex-direction: column; width: min(540px, calc(100% - 20px)); background: var(--panel); border: 1px solid var(--frame-border); border-radius: var(--radius-panel); box-shadow: var(--floating-shadow); overflow: hidden; }
+.workspace-assistant-panel > header { display: flex; align-items: center; gap: 9px; padding: 8px 10px 8px 13px; background: var(--sidebar-fill); border-bottom: 1px solid var(--border); }
+.workspace-assistant-panel > header > svg { color: var(--accent); }
+.workspace-assistant-panel > header small { margin-left: auto; color: var(--muted); }
+.workspace-assistant-panel > header button { margin-left: auto; }
+.workspace-assistant-panel > header small + button { margin-left: 0; }
+.workspace-assistant-panel > .sessions { flex: 1; min-height: 0; }
 .quick-chat-unread { display: flex; gap: 4px; padding: 6px; overflow-x: auto; }
 .quick-chat-unread > button { flex: 0 0 auto; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shortcut-settings { margin-top: 16px; }

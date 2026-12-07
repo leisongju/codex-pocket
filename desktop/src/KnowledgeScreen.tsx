@@ -19,6 +19,7 @@ interface Props {
   projectId?: string
   workItems: WorkItem[]
   onProject: (id: string) => void
+  onSelection?: (path?: KnowledgePath) => void
   onUseInChat: (doc: KnowledgeDoc, path: KnowledgePath) => void
   onUseInTask: (doc: KnowledgeDoc, path: KnowledgePath, project: LocalProject) => void
   onOpenFile: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
@@ -112,7 +113,7 @@ function VersionDiff({ old, current }: { old: string; current: string }) {
   </div>
 }
 
-export function KnowledgeScreen({ target, agents, onWork, projects, projectId, workItems, onProject, onUseInChat, onUseInTask, onOpenFile }: Props) {
+export function KnowledgeScreen({ target, agents, onWork, projects, projectId, workItems, onProject, onSelection, onUseInChat, onUseInTask, onOpenFile }: Props) {
   const project = projects.find(({ id }) => id === projectId) || projects[0]
   const [location, setLocation] = useState('library')
   const [query, setQuery] = useState('')
@@ -125,6 +126,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  const [externalRevision, setExternalRevision] = useState(0)
   const [saving, setSaving] = useState(false)
   const [operation, setOperation] = useState<{ action: 'move' | 'delete'; source: KnowledgeDoc; target: string }>()
   const [notice, setNotice] = useState('')
@@ -158,6 +160,14 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     !project?.environments?.[Number(location.slice(4))] ? 'library' : location
   const scope = useMemo(() => ({ projectId: project?.id || '', location: selectedLocation }), [project?.id, selectedLocation])
   const documentPath = useMemo<KnowledgePath>(() => ({ ...scope, relative }), [scope, relative])
+  useEffect(() => { onSelection?.(scope.projectId ? documentPath : undefined) }, [onSelection, scope.projectId, documentPath])
+  useEffect(() => pocket.onKnowledgeChanged(change => {
+    if (change.projectId !== scope.projectId || change.location !== scope.location) return
+    setRefresh(value => value + 1)
+    if (change.relative !== relative) return
+    if (change.target) setRelative(change.target)
+    else setExternalRevision(value => value + 1)
+  }), [scope, relative])
   const draftKey = JSON.stringify(documentPath)
   const catalogKey = JSON.stringify([scope.projectId, scope.location, query, refresh])
   const matchingCatalog = catalogResult?.key === catalogKey ? catalogResult : undefined
@@ -212,7 +222,7 @@ export function KnowledgeScreen({ target, agents, onWork, projects, projectId, w
     void pocket.listKnowledgeNotes(documentPath).then((value) => { if (current) setNotes(value) })
       .catch((value) => { if (current) setError(errorText(value)) })
     return () => { current = false }
-  }, [scope, relative, documentPath, draftKey])
+  }, [scope, relative, documentPath, draftKey, externalRevision])
 
   useEffect(() => {
     if (mode !== 'history' || !doc) return

@@ -54,6 +54,12 @@ npm run package:mac
 
 关闭窗口后，应用与运行中的任务仍可留在后台。Windows 可从系统托盘重开或退出应用。重新打开时，任务依据已记录的原生轮次查询远端状态。桌面完全退出时，由桌面调度的工作流及自动化暂停调度。SSH 常驻定时规则使用远端的 systemd 用户服务，需要 Linux、Python 3、已启用的用户常驻，以及能以该用户运行的 Codex CLI。常驻支持直接运行 Codex，以及部署到同一 SSH 主机且无需人工验收的工作流。远端使用保存规则时的工作流快照，更新工作流后重新保存规则即可部署新版。桌面使用原 SSH 环境取回执行记录。
 
+## 工作台 Agent 与 MCP
+
+从左侧指南针或 `⌘⇧J`（Windows 为 `Ctrl+Shift+J`）打开工作台 Agent。每个工作区继续使用原 Codex 会话，发送时会带上当前选中的任务、规则、工作流或资料。可以直接交办修改、派发和验收，改动会出现在对应页面。已保存的规划 Agent 在普通会话里也能接收操作指令，从「规划」入口发起的规划轮可查阅工作台，并沿用原有建卡与执行模式。
+
+外部 Codex CLI 在「工作区设置 → Codex CLI 接入」启用接入后，可选择「允许管理工作台」。MCP 会列出 `pocket_workspace`，用 `{"area":"tasks","action":"describe"}` 查看参数。其他区域为 `automations`、`workflows`、`knowledge`、`projects`、`agents`、`squads` 和 `environment`。重试同一个写操作时沿用原 `requestKey`。
+
 ## Python 自动化
 
 在「自动化 → 新建自动化」选择「Python 脚本」，填写 SSH 主机、绝对工作目录、脚本路径或 `-m package.module`、参数和触发时间。也可在「接入脚本」安装命令行工具后，让 Agent 在同一 SSH 主机保存以下规则并注册。两种方式共用主机上的 systemd 调度、规则配置和历史记录。脚本规则只需要 Python 3 和已启用 linger 的 systemd 用户服务。

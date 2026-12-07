@@ -16,6 +16,7 @@ const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
 const { planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult, workPlanRules, rosterText } = require('./work-planning.cjs')
 const { readablePlanFormat, readPlanningReply } = require('./work-plan-markdown.cjs')
 const { taskCode, taskMatchesCode } = require('./task-code.cjs')
+const { withWorkspaceTool } = require('./workspace-assistant.cjs')
 
 const directoryBusy = '等待同一工作目录空闲'
 const hostOffline = '等待 SSH 执行环境恢复'
@@ -38,7 +39,7 @@ function workExecutionProfile(override, agent, defaults) {
   }
 }
 
-function createTeamExecution({ codex, team, work, workspace, prepareWorktree, projectMemory, remoteOwnsHost = () => false, remoteOwnsCard = () => false, onAvailable = () => {} }) {
+function createTeamExecution({ codex, team, work, workspace, prepareWorktree, projectMemory, workspaceAccess, remoteOwnsHost = () => false, remoteOwnsCard = () => false, onAvailable = () => {} }) {
   const workRunning = new Map()
   const plansRunning = new Map()
   const plannerTurns = new Map()
@@ -953,7 +954,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
           work.savePlanSubmission(receipt)
           submission = receipt
         }
-        const workDelegation = {
+        const workDelegation = withWorkspaceTool({
           fallback: false,
           description: '查找负责人或提交本轮任务计划。',
           requiredToolFields: ['plan'],
@@ -969,7 +970,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
             submittedPlan = plan
             return { received: true, tasks: plan.tasks.length, message: '方案已收到，待本轮结束后保存。' }
           },
-        }
+        }, workspaceAccess?.({ workspaceId, home: host, location: { hostId: host.id, projectId: project?.id, taskId: parentId }, planning: true }))
         const result = await execute({ host, directory, prompt: requested, agent, projectId: project?.id, title: '任务规划', titleText: requested,
           sessionId, instructions, planning: true, planningScope: scope, onSessionOpened: (opened) => bindPlanningSession(target, opened),
           onTurnStarted: (event) => saveSubmission(event),

@@ -6,6 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { createWorkMcp } = require('./work-mcp.cjs');
 const { createWorkItems } = require('./work-items.cjs');
+const { createWorkspaceAssistant } = require('./workspace-assistant.cjs');
 
 test('standalone Codex uses workspace-scoped tools with idempotent writes and revocable credentials', async () => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-mcp-'));
@@ -15,7 +16,10 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
   const hosts = [{ id: 'local', name: 'Local', alias: '', cwd: folder }, { id: 'remote', name: 'Fixture SSH', alias: 'fixture-ssh', cwd: '/tmp' }];
   const work = createWorkItems({ directory: path.join(folder, 'work'), getTeam: () => team, getHosts: () => hosts,
     projectForDirectory: () => undefined, events: () => {} });
-  const config = { filename: path.join(folder, 'mcp.json'), work, getTeam: () => team, getHosts: () => hosts };
+  const assistant = createWorkspaceAssistant({ work, team: { load: () => team }, workspace: { load: () => ({ hosts, workflows: [] }) },
+    automations: { load: () => ({ automations: [] }) } });
+  const config = { filename: path.join(folder, 'mcp.json'), work, getTeam: () => team, getHosts: () => hosts,
+    workspaceAccess: workspaceId => assistant.forChat({ workspaceId, home: hosts[0] }) };
   let connector = createWorkMcp(config);
   let port;
   let token;
@@ -75,6 +79,16 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     const record = (await call('read_task', { task: created.task.number.toLowerCase() })).task;
     assert.equal(record.commentCount, 1);
     assert.equal(record.deliverables[0].path, 'report.md');
+    const query = { area: 'tasks', action: 'describe' };
+    assert.match((await call('pocket_workspace', query)).error, /授权管理/);
+    assert.equal((await configure('manage')).management, true);
+    assert.match((await call('pocket_workspace', query)).update, /修改/);
+    assert((await rpc('tools/list')).body.result.tools.some(tool => tool.name === 'pocket_workspace'));
+    const patch = { area: 'tasks', action: 'update', id: created.task.id, requestKey: 'priority-update', data: { priority: 'high' } };
+    assert.equal((await call('pocket_workspace', patch)).priority, 'high');
+    assert.equal((await call('pocket_workspace', patch)).priority, 'high');
+    assert.match((await call('pocket_workspace', { ...patch, data: { priority: 'urgent' } })).error, /请求编号已用于其他/);
+    assert.match((await call('pocket_workspace', { ...patch, requestKey: 'other-update', id: 'private-task' })).error, /当前工作区/);
     await configure('rotate');
     assert.equal((await rpc('tools/list')).status, 401);
     token = (await readConfig()).token;
@@ -84,6 +98,10 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     await connector.start();
     assert.equal(connector.status({ workspaceId: 'personal' }).port, port);
     assert.equal((await rpc('tools/list')).status, 200);
+    assert.equal(connector.status({ workspaceId: 'personal' }).management, true);
+    assert.equal((await configure('unmanage')).management, false);
+    assert.match((await call('pocket_workspace', query)).error, /授权管理/);
+    assert.equal((await call('read_task', { task: created.task.id })).task.id, created.task.id);
     await configure('disable');
     await assert.rejects(rpc('tools/list'), /ECONNREFUSED/);
     await assert.rejects(fs.stat(config.filename), /ENOENT/);

@@ -85,6 +85,7 @@ type SessionsProps = {
   host: HostProfile
   visible?: boolean
   agent?: TeamAgent
+  workspaceAssistant?: boolean
   references?: SessionReference[]
   wakes?: (threadId: string, directory: string) => React.ReactNode
   workContext?: ChatWorkContext
@@ -967,7 +968,7 @@ function ProjectSessionChats({ path, regionId, term, version, recent, load, rend
 }
 
 function HostSessions({
-  host, visible = true, agent, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
+  host, visible = true, agent, workspaceAssistant, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
   requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, taskChatChoices, focusTaskComposer, chatActivity, unreadChats, onActivityObserved, reportTurnsBySession,
   onOpenInSplit, onOpenInWindow, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, catalogNavigation, onCatalogNavigation, catalogPages, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
 }: SessionsProps) {
@@ -2149,6 +2150,7 @@ function HostSessions({
       return
     }
     if (name === 'goal') {
+      if (workspaceAssistant) { setChatError('可用任务或工作流持续推进，在此直接描述要交办的目标。'); return }
       await submitGoalCommand(command?.[2]?.trim() || '', suggestedText === undefined)
       return
     }
@@ -2893,13 +2895,13 @@ function HostSessions({
           aria-controls={!externalCatalog || catalogTarget ? listId : undefined} aria-expanded={catalogVisible}
           onClick={() => externalCatalog ? onToggleSidebar?.() : setListOpen(value => !value)}><PanelLeft size={16} /></button>}
         <div className="session-header-text">
-          <div className="session-heading-line">
-            {replyActor.identity !== 'Codex' && <span className="session-heading-actor" title={replyActor.name}>
+          {(!workspaceAssistant || showRunning) && <div className="session-heading-line">
+            {!workspaceAssistant && replyActor.identity !== 'Codex' && <span className="session-heading-actor" title={replyActor.name}>
               <AgentAvatar identity={replyActor.identity} icon={replyActor.icon} size={20} /><span>{replyActor.name}</span><ChevronRight size={12} />
             </span>}
-            <h1 title={title}>{title}</h1>
+            {!workspaceAssistant && <h1 title={title}>{title}</h1>}
             {showRunning && <ChatActivitySpinner size={15} />}
-          </div>
+          </div>}
           <div className="session-heading-meta">
           <button type="button" title={cwd || '选择工作目录'} className="session-directory" disabled={!!selectedId}
             onClick={() => openDialog('directory', directory)}><Folder size={13} /><span>{cwd || '选择工作目录'}</span>{!selectedId && <ChevronDown size={12} />}</button>
@@ -2921,11 +2923,11 @@ function HostSessions({
                 <ExternalLink size={14} /> 在新窗口打开
               </button>}
               <button type="button" disabled={!thread || queueOnly} onClick={() => thread && openThreadDialog('rename', thread)}><Pencil size={14} />重命名</button>
-              <button type="button" disabled={!canControl} onClick={() => openGoal()}><Target size={14} /> Goal · {goal ? '管理目标' : '设置目标'}</button>
+              {!workspaceAssistant && <button type="button" disabled={!canControl} onClick={() => openGoal()}><Target size={14} /> Goal · {goal ? '管理目标' : '设置目标'}</button>}
               <button type="button" disabled={!canCompact} onClick={() => void compact()}><Minimize2 size={14} /> 压缩上下文 <small>/compact</small></button>
               {disk.cacheStats && <button type="button" onClick={openCacheManagement}><Database size={14} /> 缓存管理</button>}
-              <button type="button" className="session-danger" disabled={!thread || busy || queueOnly}
-                onClick={() => thread && openThreadDialog('delete', thread)}><Trash2 size={14} />删除会话</button>
+              {!workspaceAssistant && <button type="button" className="session-danger" disabled={!thread || busy || queueOnly}
+                onClick={() => thread && openThreadDialog('delete', thread)}><Trash2 size={14} />删除会话</button>}
             </div>}
           </div>
         </div>}
@@ -2986,8 +2988,8 @@ function HostSessions({
           {!allMessages.length && !busy && (historyBusy
             ? <div className="session-empty"><LoaderCircle size={24} className="session-spin" /><p>正在读取会话</p></div>
             : <div className="session-empty"><div className="session-empty-icon"><Bot size={28} strokeWidth={1.65} /></div>
-              <h2>{historyError?.missing ? '原会话记录不可用' : historyError || connectionError ? '暂时无法读取会话' : selectedId ? '这段会话还没有消息' : '开始一段 Codex 会话'}</h2>
-              <p>{historyError?.missing ? '当前 Codex 服务找不到这段会话。' : historyError || connectionError ? '草稿会保留，可重试读取。' : selectedId ? '输入消息，继续在当前工作目录中处理任务。' : '从一个问题或任务开始。'}</p>
+              <h2>{historyError?.missing ? '原会话记录不可用' : historyError || connectionError ? '暂时无法读取会话' : workspaceAssistant ? '有什么事要交办？' : selectedId ? '这段会话还没有消息' : '开始一段 Codex 会话'}</h2>
+              <p>{historyError?.missing ? '当前 Codex 服务找不到这段会话。' : historyError || connectionError ? '草稿会保留，可重试读取。' : workspaceAssistant ? '可以直接修改任务、安排自动化、运行工作流或更新项目资料。' : selectedId ? '输入消息，继续在当前工作目录中处理任务。' : '从一个问题或任务开始。'}</p>
               {!selectedId && !cwd && <button type="button" className="session-quiet" onClick={() => openDialog('directory', directory)}><FolderOpen size={15} /> 选择工作目录</button>}
             </div>)}
           <ChatTranscriptRows rows={transcriptRows} actor={replyActor} names={nativeAgentNames} streamingIds={streamingIds}
@@ -3217,8 +3219,8 @@ function HostSessions({
               {expandedComposer ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
             </button>}
             <button type="button" className={`session-icon-button ${dictation ? 'session-recording' : ''}`} title="听写" aria-label="听写" disabled={!!dictation} onClick={() => void startVoice()}><Mic size={16} /></button>
-            <button type="button" className={`session-goal-button ${goal?.status === 'active' ? 'active' : ''}`}
-              title="Goal · 会话目标" aria-label="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /><span>Goal</span></button>
+            {!workspaceAssistant && <button type="button" className={`session-goal-button ${goal?.status === 'active' ? 'active' : ''}`}
+              title="Goal · 会话目标" aria-label="Goal · 会话目标" disabled={!canControl || goalBusy || launching} onClick={() => openGoal()}><Target size={15} /><span>Goal</span></button>}
             <span className="session-composer-divider" />
             <label className="session-select" title="模型"><Cpu size={14} /><select aria-label="模型" value={modelValue} disabled={!models.length || !canTune}
               onChange={event => chooseModel(event.target.value)}>

@@ -15,7 +15,7 @@ const { queueRecovery } = require('./codex-queue-recovery.cjs');
 const { connectionFailure, nativeRateLimits, normalizeUsage, queueDraft, usageDifference } = require('./codex-extras.cjs');
 const { artifactType } = require('./artifact-types.cjs');
 const {
-  toolName, createDelegation, boardWriteKey, toolDefinition, contextFor, structuredTrailer, visibleDelegationText,
+  toolName, createDelegation, boardWriteKey, toolDefinition, delegationTools, delegationFor, contextFor, structuredTrailer, visibleDelegationText,
 } = require('./codex-delegation.cjs');
 const { createBoardQueues, turnEnded } = require('./codex-board-queue.cjs');
 const { createSessionTitles } = require('./codex-session-titles.cjs');
@@ -114,7 +114,10 @@ function threadProfile(connection, id) {
 }
 
 function boardTurnContext(connection, threadId, delegation) {
-  const fields = threadProfile(connection, threadId).boardToolFields;
+  const profile = threadProfile(connection, threadId);
+  const fields = profile.boardToolFields;
+  if (delegation?.additionalTools?.length && !profile.workspaceTool) delegation = { ...delegation,
+    instructions: [delegation.instructions, delegation.legacyWorkspaceInstructions].filter(Boolean).join('\n') };
   return contextFor(delegation, { toolAvailable: !!fields &&
     (delegation?.requiredToolFields || []).every((field) => fields.has(field)) });
 }
@@ -275,11 +278,10 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     return null;
   }
 
-  function submitDelegation(run, plan, callId, turnId) {
-    const delegation = run.delegation;
+  function submitDelegation(run, plan, callId, turnId, delegation = run.delegation) {
     const previous = delegation.calls.get(callId) || delegation.recentReads.get(callId);
     if (previous) return previous;
-    const createsPlan = plan.action == null || plan.action === 'create';
+    const createsPlan = !delegation.toolName && (plan.action == null || plan.action === 'create');
     const writeKey = boardWriteKey(plan);
     const duplicate = createsPlan ? delegation.accepted : delegation.writes.get(writeKey);
     if (duplicate) {
@@ -313,20 +315,21 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
 
   function respondToDelegation(value, connection, run) {
     const { tool, namespace, arguments: plan, turnId, callId } = value.params || {};
-    if (tool !== toolName || namespace != null && namespace !== '' && namespace !== 'default') return false;
+    if (![toolName, 'pocket_workspace'].includes(tool) || namespace != null && namespace !== '' && namespace !== 'default') return false;
+    const delegation = delegationFor(run?.delegation, tool);
     const respond = (content, success) => {
       if (connection.closed) return;
       try {
         connection.send({ id: value.id, result: { contentItems: [{ type: 'inputText', text: JSON.stringify(content) }], success } });
       } catch { /* The native server can disconnect while the board is saving. */ }
     };
-    if (!run?.delegation || run.connection !== connection || run.cancelRequested || !run.starting && !run.turnId ||
+    if (!delegation || run.connection !== connection || run.cancelRequested || !run.starting && !run.turnId ||
         typeof turnId !== 'string' || turnId !== (run.turnId || threadProfile(connection, run.sessionId).activeTurnId) ||
         typeof callId !== 'string' || !callId || callId.length > 256 || !plan || typeof plan !== 'object' || Array.isArray(plan)) {
       respond({ error: '当前轮次没有可用的 Pocket 任务看板。' }, false);
     } else {
       try {
-        void submitDelegation(run, plan, callId, turnId).then(
+        void submitDelegation(run, plan, callId, turnId, delegation).then(
           (result) => respond(result, true),
           (error) => respond({ error: error.message || '创建任务失败。' }, false),
         );
@@ -1137,11 +1140,15 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
       ...nativeInstructions(options.instructions),
       approvalPolicy: 'never', sandbox: options.planning === true ? 'read-only' : 'danger-full-access',
       ...(options.ephemeral ? { ephemeral: true } : {}),
-      ...(delegation ? { dynamicTools: [toolDefinition(delegation)] } : {}),
+      ...(delegation ? { dynamicTools: delegationTools(delegation).map(toolDefinition) } : {}),
     });
     const { thread } = response;
     (connection.ownedThreads ??= new Set()).add(thread.id);
-    if (delegation) threadProfile(connection, thread.id).boardToolFields = new Set(Object.keys(delegation.schema.properties || {}));
+    if (delegation) {
+      const profile = threadProfile(connection, thread.id);
+      profile.boardToolFields = new Set(Object.keys(delegation.schema.properties || {}));
+      profile.workspaceTool = !!delegationFor(delegation, 'pocket_workspace');
+    }
     rememberSettings(connection, thread.id, response);
     return thread;
   }
@@ -1354,6 +1361,7 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     const hasSettings = Object.keys(patch).length > 0;
     const connection = await acquire(host);
     if (threadAccess(host, connection, threadId) === 'queueOnly') {
+      if (workDelegation?.requireNativeTool) throw new Error('共享 Codex 服务未连接，工作台操作暂不可用。');
       if (linkedChat) throw new Error('共享 Codex 服务未连接，暂不能继续看板任务。可切换为普通聊天。');
       if (mode !== 'queue' || images.length || skills.length || hasSettings) {
         throw new Error('共享 Codex 服务未连接时，该会话仅支持排队发送文字。');
@@ -1375,7 +1383,13 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
       const ownsTurn = run && run.connection === connection && run.turnId === expectedTurnId;
       const delegation = ownsTurn && (run.delegation || createDelegation(workDelegation, prompt));
       if (delegation && !delegation.accepted && workDelegation) {
-        Object.assign(delegation, workDelegation, { prompt });
+        const { additionalTools, ...options } = workDelegation;
+        Object.assign(delegation, options, { prompt });
+        if (additionalTools) for (const tool of additionalTools) {
+          const previous = delegationFor(delegation, tool.toolName);
+          if (previous) Object.assign(previous, tool, { prompt });
+          else delegation.additionalTools.push(createDelegation(tool, prompt));
+        }
         run.delegation = delegation;
       }
       const result = await connection.request('turn/steer', {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, Palette, PanelTop, RotateCw, Search, X } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, X } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactCitation, ArtifactInfo, ArtifactOpenOptions, ArtifactPreview, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
@@ -10,10 +10,12 @@ import { parsePreviewTable } from './previewTable'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { comparableDocument, DocumentCompare } from './DocumentCompare'
 import { createDocumentFinder, htmlSearchBridge } from './documentFind'
-import { markdownAppearances, setMarkdownAppearance, useMarkdownAppearance } from './markdownAppearance'
+import { useMarkdownAppearance } from './markdownAppearance'
+import { MarkdownThemeSelect } from './MarkdownThemeSelect'
 import { readMarkdownFolds, restoreMarkdownFolds, type MarkdownFoldState } from './markdownFoldState'
 import { captureMarkdownTablePositions, captureReadingPosition, restoreReadingPosition, type ReadingPosition } from './markdownReadingPosition'
 import './DocumentPane.css'
+import './MarkdownThemes.css'
 
 function htmlPreview(input: string, interactive: boolean, positionKey: string) {
   const nonce = crypto.randomUUID()
@@ -642,15 +644,9 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       </>}
       {comparableDocument(source) && preview?.text != null && <button type="button" className="button secondary compact"
         aria-pressed={comparing} onClick={() => { saveMarkdownViewport(); positionWriter.flush(); setComparing(!comparing) }}><Columns2 size={14} />版本对比</button>}
-      {source.kind === 'markdown' && <label className="artifact-appearance" title="Markdown 阅读样式">
-        <Palette size={14} aria-hidden="true" />
-        <select value={appearance} aria-label="Markdown 阅读样式" onChange={event => {
+      {source.kind === 'markdown' && <MarkdownThemeSelect toolbar beforeChange={() => {
           if (!comparing && !raw && body.current?.clientHeight) pendingPosition.current = markdownSnapshot(body.current)
-          setMarkdownAppearance(event.target.value)
-        }}>
-          {Object.entries(markdownAppearances).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
-      </label>}
+      }} />}
       {!comparing && <>
       {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button"
         onClick={() => { saveMarkdownViewport(); setRaw(!raw) }}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}

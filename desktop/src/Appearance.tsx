@@ -1,7 +1,9 @@
 import { Check, Minus, Monitor, Moon, Plus, Sun } from 'lucide-react'
 import { useState } from 'react'
 import { Shortcuts } from './Shortcuts'
+import { MarkdownThemeSelect } from './MarkdownThemeSelect'
 import type { AppearancePalette, AppearancePatch, WindowContext } from './desktop'
+import './Controls.css'
 
 const themes = [
   { id: 'light', label: '浅色', icon: Sun },
@@ -22,6 +24,16 @@ const palettes: { name: string; colors: AppearancePalette }[] = [
   { name: '石墨蓝', colors: { background: '#171d25', 'sidebar-fill': '#121820', panel: '#222c38', surface: '#293546', text: '#edf3ff', 'body-text': '#dbe4f5', muted: '#a9bacf', accent: '#a4caff', 'work-lane-fill': '#1d2633' } },
   { name: '暖纸', colors: { background: '#faf5eb', 'sidebar-fill': '#f0e7d9', panel: '#fffaf1', surface: '#f5ede2', text: '#302822', 'body-text': '#453a31', muted: '#69584b', accent: '#86522f', 'work-lane-fill': '#f4eada' } },
 ]
+
+function FontSizeControl({ label, value, onChange }: { label: string; value: number; onChange: (size: number) => void }) {
+  return <div className="font-picker" role="group" aria-label={label}>
+    <button type="button" aria-label={'减小' + label} disabled={value <= 11} onClick={() => onChange(value - 1)}><Minus size={15} /></button>
+    <select className="control-select" aria-label={label} value={value} onChange={event => onChange(Number(event.target.value))}>
+      {Array.from({ length: 14 }, (_, index) => index + 11).map(size => <option key={size} value={size}>{size} px</option>)}
+    </select>
+    <button type="button" aria-label={'增大' + label} disabled={value >= 24} onClick={() => onChange(value + 1)}><Plus size={15} /></button>
+  </div>
+}
 
 export function Appearance({ context, update }: { context: WindowContext; update: (patch: AppearancePatch) => void }) {
   const [themeError, setThemeError] = useState('')
@@ -44,7 +56,7 @@ export function Appearance({ context, update }: { context: WindowContext; update
       </form>
       <div className="setting-row">
         <div><h2>主题</h2><p>适用于所有窗口</p></div>
-        <div className="theme-picker" role="group" aria-label="主题">
+        <div className="segmented-control" role="group" aria-label="主题">
           {themes.map(({ id, label, icon: Icon }) => <button
             type="button" key={id} className={context.theme === id ? 'selected' : ''}
             aria-pressed={context.theme === id} onClick={() => update({ theme: id, palette: null })}>
@@ -54,34 +66,27 @@ export function Appearance({ context, update }: { context: WindowContext; update
       </div>
       <div className="setting-row">
         <div><h2>界面字号</h2><p>调整任务、导航和菜单文字</p></div>
-        <div className="font-picker" role="group" aria-label="界面字号">
-          <button type="button" className="icon-button" aria-label="减小字号" disabled={context.fontSize <= 11} onClick={() => update({ fontSize: context.fontSize - 1 })}><Minus size={15} /></button>
-          <select aria-label="选择字号" value={context.fontSize} onChange={(event) => update({ fontSize: Number(event.target.value) })}>
-            {Array.from({ length: 14 }, (_, index) => index + 11).map((size) => <option key={size} value={size}>{size} px</option>)}
-          </select>
-          <button type="button" className="icon-button" aria-label="增大字号" disabled={context.fontSize >= 24} onClick={() => update({ fontSize: context.fontSize + 1 })}><Plus size={15} /></button>
-        </div>
+        <FontSizeControl label="界面字号" value={context.fontSize} onChange={fontSize => update({ fontSize })} />
       </div>
       <div className="setting-row">
-        <div><h2>聊天字号</h2><p>应用于对话正文和输入框</p></div>
-        <select aria-label="聊天字号" value={context.chatFontSize ?? 14} onChange={(event) => update({ chatFontSize: Number(event.target.value) })}>
-          {Array.from({ length: 14 }, (_, index) => index + 11).map((size) => <option key={size} value={size}>{size} px</option>)}
-        </select>
+        <div><h2>聊天字号</h2><p className="appearance-chat-sample">对话正文预览</p></div>
+        <FontSizeControl label="聊天字号" value={context.chatFontSize ?? 14} onChange={chatFontSize => update({ chatFontSize })} />
       </div>
       <div className="setting-row">
         <div><h2>中文字体</h2><p>适用于导航与阅读正文</p></div>
-        <select aria-label="中文字体" value={context.chineseFont ?? 'system'} onChange={(event) => update({ chineseFont: event.target.value as WindowContext['chineseFont'] })}>
+        <select className="control-select" aria-label="中文字体" value={context.chineseFont ?? 'system'} onChange={(event) => update({ chineseFont: event.target.value as WindowContext['chineseFont'] })}>
           <option value="system">跟随系统</option><option value="sans">黑体</option><option value="serif">宋体</option>
         </select>
       </div>
-      <div className="setting-row"><div><h2>聊天正文预览</h2>
-        <div style={{ fontSize: 'var(--chat-font-size)', lineHeight: 1.65, color: 'var(--body-text)' }}>Agent 已完成 3 项任务，耗时 12.5 秒。</div>
-      </div></div>
       <div className="setting-row">
         <div><h2>界面密度</h2><p>调整会话、侧栏与任务卡的间距</p></div>
-        <select aria-label="界面密度" value={context.density ?? 'roomy'} onChange={(event) => update({ density: event.target.value as WindowContext['density'] })}>
+        <select className="control-select" aria-label="界面密度" value={context.density ?? 'roomy'} onChange={(event) => update({ density: event.target.value as WindowContext['density'] })}>
           <option value="compact">紧凑</option><option value="roomy">宽松</option>
         </select>
+      </div>
+      <div className="setting-row">
+        <div><h2>Markdown 阅读主题</h2><p>用于分屏和独立窗口的文档预览</p></div>
+        <MarkdownThemeSelect />
       </div>
       <div className="setting-row">
         <div><h2>配色主题</h2><p>预览内置配色，或导入 JSON 颜色表</p></div>

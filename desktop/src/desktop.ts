@@ -630,6 +630,7 @@ export interface PocketAPI {
   workspaceAssistantChat(args: { workspaceId: string; hostId?: string }): Promise<WorkspaceAssistantChat>
   openWorkspaceAssistant(args: WorkspaceAssistantWindowRequest): Promise<void>
   syncWorkspaceAssistantLocation(args: WorkspaceAssistantWindowRequest): Promise<void>
+  adjustWorkspaceAssistantWindow(args: { kind: 'move' | 'resize'; phase: 'start' | 'update' | 'end'; dx?: number; dy?: number }): Promise<void>
   workspaceAssistantRequests(): Promise<CodexEvent[]>
   openWorkspaceAssistantKnowledge(document: KnowledgePath): Promise<void>
   onWorkspaceAssistant(listener: (value: { workspaceId: string; chat: WorkspaceAssistantChat }) => void): () => void

@@ -7,6 +7,7 @@ import { useImageWindows } from './ImageWindows'
 import { openKnowledgeEvent } from './knowledgeReference'
 import { shortcutAction } from './Shortcuts'
 import { useWindowAppearance } from './useWindowAppearance'
+import { AssistantWindowHandle } from './AssistantWindowHandle'
 
 const assistantId = 'pocket-workspace-agent'
 const assistantName = '工作台 Agent'
@@ -117,8 +118,12 @@ export default function WorkspaceAssistant() {
 
   const assistant = context?.assistant
   return <div className="workspace-assistant-window" aria-label={assistantName} data-platform={context?.platform}>
+    {context?.platform === 'darwin' && <header className="workspace-assistant-titlebar">
+      <AssistantWindowHandle kind="move">{assistantName}</AssistantWindowHandle>
+    </header>}
     {error ? <div className="center-state"><p role="alert">{error}</p></div>
       : assistant ? <AssistantChat {...assistant} hosts={hosts} />
         : <div className="center-state">正在打开会话…</div>}
+    {context?.platform === 'darwin' && <AssistantWindowHandle kind="resize" />}
   </div>
 }

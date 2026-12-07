@@ -5,6 +5,7 @@ const requests = {
   workspaceAssistantChat: 'workspace-assistant:chat',
   openWorkspaceAssistant: 'workspace-assistant:open-window',
   syncWorkspaceAssistantLocation: 'workspace-assistant:location',
+  adjustWorkspaceAssistantWindow: 'workspace-assistant:adjust-window',
   workspaceAssistantRequests: 'workspace-assistant:requests',
   openWorkspaceAssistantKnowledge: 'workspace-assistant:open-knowledge',
   loadTeam: 'team:load',

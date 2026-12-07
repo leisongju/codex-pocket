@@ -7,7 +7,7 @@ import { WorkInspectorPanel } from './WorkInspectorPanel'
 import { useResizableSidebar } from './ResizableSidebar'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChartGantt, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, PanelTop, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Table2, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkExecutionSettings, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
@@ -32,6 +32,7 @@ import { artifactKey, artifactSources, createArtifactSource } from './sessionArt
 import { dateInputValue, taskDueAt, workDate } from './workDates'
 import { defaultWorkFilters, dueFilterMatches, loadLocalWork, prepareWorkSearch, projectStates, reorderWorkLane, saveLocalWork, sortWorkItems, unresolvedWorkDependencies, workBoardLane as boardLane, workSearchScore, type SavedWorkView, type WorkFilters } from './workFeatures'
 import { useWorkScrollMemory } from './useWorkScrollMemory'
+import './Controls.css'
 import './WorkHub.css'
 
 const views = [
@@ -269,6 +270,7 @@ export function WorkHub({
   const [saveViewName, setSaveViewName] = useState<string>()
   const [filtersOpen, setFiltersOpen] = useState(false)
   const projectActionsId = useId()
+  const boardDisplayId = useId()
   const [bulkMode, setBulkMode] = useState(false)
   const [bulk, setBulk] = useState<Set<string>>(() => new Set())
   const [bulkAction, setBulkAction] = useState('')
@@ -1283,16 +1285,33 @@ export function WorkHub({
               {query && <button type="button" aria-label="清除任务搜索" title="清除任务搜索" onClick={() => { setQuery(''); searchInput.current?.focus() }}><X size={13} /></button>}
             </div>
             {showingTasks && !shelf && <button type="button" className="button secondary compact work-filter-toggle" aria-expanded={filtersOpen}
-              title="筛选、排序及看板显示" onClick={() => setFiltersOpen(value => !value)}>
-              <SlidersHorizontal size={14} />筛选与视图
+              title="筛选和排序" onClick={() => setFiltersOpen(value => !value)}>
+              <SlidersHorizontal size={14} />筛选
               {activeFilters.length || ''}
             </button>}
-            {!shelf && <div className="work-format" role="group" aria-label="任务显示">
-            <button title="看板" aria-label="看板" aria-pressed={format === 'board'} onClick={() => setFormat('board')}><Columns3 size={16} /></button>
-            <button title="列表" aria-label="列表" aria-pressed={format === 'list'} onClick={() => setFormat('list')}><List size={16} /></button>
-            <button title="表格" aria-pressed={format === 'table'} onClick={() => setFormat('table')}>表格</button>
-            <button title="甘特" aria-pressed={format === 'gantt'} onClick={() => setFormat('gantt')}>甘特</button>
+            {!shelf && <div className="segmented-control work-view-switch" role="group" aria-label="任务显示">
+              {([
+                ['board', '看板', Columns3], ['list', '列表', List], ['table', '表格', Table2], ['gantt', '甘特', ChartGantt],
+              ] as const).map(([id, label, Icon]) => <button key={id} type="button" title={label} aria-label={label}
+                aria-pressed={format === id} onClick={() => setFormat(id)}><Icon size={15} /><span>{label}</span></button>)}
             </div>}
+            {showingTasks && !shelf && format === 'board' && <>
+              <button className="button secondary compact work-board-display-button" type="button" popoverTarget={boardDisplayId}>
+                <PanelTop size={15} />看板显示<ChevronDown size={12} />
+              </button>
+              <div id={boardDisplayId} className="work-board-display" aria-label="看板显示" popover="auto">
+                <label className="work-board-display-group">分组<select className="control-select" value={display.group || ''} onChange={(event) => setDisplay({ ...display, group: (event.target.value || undefined) as BoardDisplay['group'] })}>
+                  <option value="">按状态</option><option value="agent">按 Agent</option><option value="parent">按父任务</option>
+                </select></label>
+                <label><input type="checkbox" checked={display.includeChildren !== false} onChange={(event) => setDisplay({ ...display, includeChildren: event.target.checked })} />显示子任务</label>
+                <fieldset><legend>卡片字段</legend>{Object.entries(cardFields).map(([key, label]) => {
+                  const id = key as keyof typeof cardFields
+                  const selected = display.fields || Object.keys(cardFields) as (keyof typeof cardFields)[]
+                  return <label key={key}><input type="checkbox" checked={selected.includes(id)} onChange={(event) => setDisplay({ ...display, fields: event.target.checked ? [...selected, id] : selected.filter((field) => field !== id) })} />{label}</label>
+                })}</fieldset>
+                {!display.group && <fieldset><legend>显示列</legend>{[...columns, ...customColumns].map(({ id, label }) => <label key={id}><input type="checkbox" checked={!display.hidden?.includes(id)} onChange={(event) => setDisplay({ ...display, hidden: event.target.checked ? display.hidden?.filter((value) => value !== id) : [...(display.hidden || []), id] })} />{label}</label>)}</fieldset>}
+              </div>
+            </>}
           </>}
           {project && <>
             <button type="button" className="icon-button" aria-label="项目操作" title="项目操作" popoverTarget={projectActionsId}><Ellipsis size={17} /></button>
@@ -1328,42 +1347,31 @@ export function WorkHub({
       {showingTasks && (shelf || filtersOpen) && <div className="work-filters" aria-label="任务筛选">
         {!shelf && <>
         <SlidersHorizontal size={14} aria-hidden="true" />
-        <select value={statusFilter} aria-label="按状态筛选" onChange={(event) => setStatusFilter(event.target.value)}>
+        <select className="control-select" value={statusFilter} aria-label="按状态筛选" onChange={(event) => setStatusFilter(event.target.value)}>
           <option value="">所有状态</option>{editableStates.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}<option value="failed">失败</option>{customStages.map(({ id, name }) => <option key={id} value={'custom:' + id}>{name}</option>)}
         </select>
-        <select value={priorityFilter} aria-label="按优先级筛选" onChange={(event) => setPriorityFilter(event.target.value)}>
+        <select className="control-select" value={priorityFilter} aria-label="按优先级筛选" onChange={(event) => setPriorityFilter(event.target.value)}>
           <option value="">所有优先级</option>{Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select>
-        {!!assigneeOptions.length && <select value={assigneeFilter} aria-label="按智能体筛选" onChange={(event) => setAssigneeFilter(event.target.value)}>
+        {!!assigneeOptions.length && <select className="control-select" value={assigneeFilter} aria-label="按智能体筛选" onChange={(event) => setAssigneeFilter(event.target.value)}>
           <option value="">所有执行者</option>{assigneeOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>}
-        {!!labels.length && <select value={labelFilter} aria-label="按标签筛选" onChange={(event) => setLabelFilter(event.target.value)}>
+        {!!labels.length && <select className="control-select" value={labelFilter} aria-label="按标签筛选" onChange={(event) => setLabelFilter(event.target.value)}>
           <option value="">所有标签</option>{labels.map((label) => <option key={label}>{label}</option>)}
         </select>}
-        <select value={dueFilter} aria-label="按截止日期筛选" onChange={(event) => setDueFilter(event.target.value)}>
+        <select className="control-select" value={dueFilter} aria-label="按截止日期筛选" onChange={(event) => setDueFilter(event.target.value)}>
           <option value="">所有截止日期</option>{dueOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
         </select>
-        <select value={sort} aria-label="任务排序" onChange={(event) => setSort(event.target.value as WorkFilters['sort'])}>
+        <select className="control-select" value={sort} aria-label="任务排序" onChange={(event) => setSort(event.target.value as WorkFilters['sort'])}>
           <option value="manual">手动顺序</option><option value="recent">最近更新</option><option value="priority">按优先级</option><option value="due">按截止日期</option>
         </select>
-        {!!fields.length && <select aria-label="按自定义字段筛选" value={fieldFilter} onChange={(event) => setFieldFilter(event.target.value)}>
+        {!!fields.length && <select className="control-select" aria-label="按自定义字段筛选" value={fieldFilter} onChange={(event) => setFieldFilter(event.target.value)}>
           <option value="">所有自定义字段</option>{fields.map((key) => { const [name, value] = JSON.parse(key); return <option key={key} value={key}>{name} · {String(value)}</option> })}
         </select>}
-        {format === 'board' && <details className="work-board-display"><summary>看板显示</summary>
-          <label>分组<select value={display.group || ''} onChange={(event) => setDisplay({ ...display, group: (event.target.value || undefined) as BoardDisplay['group'] })}>
-            <option value="">按状态</option><option value="agent">按 Agent</option><option value="parent">按父任务</option>
-          </select></label>
-          <label><input type="checkbox" checked={display.includeChildren !== false} onChange={(event) => setDisplay({ ...display, includeChildren: event.target.checked })} />显示子任务</label>
-          <fieldset><legend>卡片字段</legend>{Object.entries(cardFields).map(([key, label]) => {
-            const id = key as keyof typeof cardFields
-            const selected = display.fields || Object.keys(cardFields) as (keyof typeof cardFields)[]
-            return <label key={key}><input type="checkbox" checked={selected.includes(id)} onChange={(event) => setDisplay({ ...display, fields: event.target.checked ? [...selected, id] : selected.filter((field) => field !== id) })} />{label}</label>
-          })}</fieldset>
-          {!display.group && <fieldset><legend>显示列</legend>{[...columns, ...customColumns].map(({ id, label }) => <label key={id}><input type="checkbox" checked={!display.hidden?.includes(id)} onChange={(event) => setDisplay({ ...display, hidden: event.target.checked ? display.hidden?.filter((value) => value !== id) : [...(display.hidden || []), id] })} />{label}</label>)}</fieldset>}
-        </details>}
+
         {(activeFilters.length > 0 || query) && <button type="button" className="button secondary compact"
           onClick={clearFilters}><X size={13} />清除筛选</button>}
-        {sidebarHidden && !!savedViews.length && <select aria-label="已保存视图" value={activeSavedView} onChange={(event) => {
+        {sidebarHidden && !!savedViews.length && <select className="control-select" aria-label="已保存视图" value={activeSavedView} onChange={(event) => {
           const chosen = savedViews.find(({ id }) => id === event.target.value)
           if (chosen) applySaved(chosen)
           else setActiveSavedView('')
@@ -1382,16 +1390,16 @@ export function WorkHub({
         <p className="work-board-empty" role="status">没有匹配的任务 <button className="button secondary compact" type="button" onClick={clearFilters}>清除当前搜索与筛选</button></p>}
       {showingTasks && bulkMode && <div className="work-bulk" aria-label="批量编辑">
         <label><input type="checkbox" aria-label="选择所有可见任务" checked={!!selectionRows.length && selectionRows.every(({ id }) => bulk.has(id))} onChange={(event) => setBulk(event.target.checked ? new Set(selectionRows.map(({ id }) => id)) : new Set())} />已选 {selectedIds.length} 项</label>
-        <select aria-label="批量编辑项目" value={bulkAction} onChange={(event) => { setBulkAction(event.target.value); setBulkValue(''); setBulkMoveStage('') }}>
+        <select className="control-select" aria-label="批量编辑项目" value={bulkAction} onChange={(event) => { setBulkAction(event.target.value); setBulkValue(''); setBulkMoveStage('') }}>
           <option value="">选择操作</option>{!shelf && <><option value="status">改状态</option><option value="priority">改优先级</option><option value="assignee">改执行者</option><option value="projectId">移动项目</option><option value="dueAt">改截止日期</option><option value="addLabels">添加标签</option><option value="removeLabels">移除标签</option><option value="labels">替换标签</option><option value="archive">归档任务</option></>}
           {shelf && <option value="restore">恢复任务</option>}
           <option value="purge">永久删除…</option>
         </select>
-        {bulkAction === 'status' && <select aria-label="目标状态" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">选择状态</option>{editableStates.filter(({ id }) => id !== 'running').map(({ id, label }) => <option key={id} value={id}>{label}</option>)}</select>}
-        {bulkAction === 'priority' && <select aria-label="目标优先级" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">选择优先级</option>{Object.entries(priorities).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>}
-        {bulkAction === 'assignee' && <select aria-label="目标执行者" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">默认 Codex</option>{assigneeOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>}
-        {bulkAction === 'projectId' && <select aria-label="目标项目" value={bulkValue} onChange={(event) => { setBulkValue(event.target.value); setBulkMoveStage('') }}><option value="">无项目</option>{projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>}
-        {bulkAction === 'projectId' && <select aria-label="移动到目标阶段" value={bulkMoveStage} onChange={(event) => setBulkMoveStage(event.target.value)}>
+        {bulkAction === 'status' && <select className="control-select" aria-label="目标状态" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">选择状态</option>{editableStates.filter(({ id }) => id !== 'running').map(({ id, label }) => <option key={id} value={id}>{label}</option>)}</select>}
+        {bulkAction === 'priority' && <select className="control-select" aria-label="目标优先级" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">选择优先级</option>{Object.entries(priorities).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>}
+        {bulkAction === 'assignee' && <select className="control-select" aria-label="目标执行者" value={bulkValue} onChange={(event) => setBulkValue(event.target.value)}><option value="">默认 Codex</option>{assigneeOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>}
+        {bulkAction === 'projectId' && <select className="control-select" aria-label="目标项目" value={bulkValue} onChange={(event) => { setBulkValue(event.target.value); setBulkMoveStage('') }}><option value="">无项目</option>{projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>}
+        {bulkAction === 'projectId' && <select className="control-select" aria-label="移动到目标阶段" value={bulkMoveStage} onChange={(event) => setBulkMoveStage(event.target.value)}>
           <option value="">按当前状态映射</option>{editableStates.filter(({ id }) => id !== 'running').map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
           {projectMap.get(bulkValue)?.customStages?.map(({ id, name }) => <option key={id} value={'custom:' + id}>{name}</option>)}
         </select>}

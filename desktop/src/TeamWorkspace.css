@@ -84,18 +84,11 @@
 .team-search input { min-width: 0; width: 100%; padding: 5px 0; outline: none; border: 0; color: var(--text); background: transparent; font-size: var(--text-label, .93rem); }
 .team-search input::placeholder { color: var(--subtle); }
 .team-field-pair select, .team-inline-field select {
-  min-width: 0;
-  max-width: 100%;
-  min-height: 34px;
-  padding: 4px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control, 6px);
-  background: var(--panel);
-  color: var(--text);
+  --control-height: 34px;
+  max-width: min(100%, 190px);
 }
 
 .team-field-pair label, .team-inline-field { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--text-caption, .86rem); }
-.team-field-pair select, .team-inline-field select { max-width: 190px; }
 
 .team-workbench { container-type: inline-size; }
 .team-workbench-layout {

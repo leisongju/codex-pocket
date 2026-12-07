@@ -1,7 +1,7 @@
 {
   "name": "codex-pocket-desktop",
   "productName": "Codex Pocket",
-  "version": "0.1.55",
+  "version": "0.1.56",
   "description": "Codex Pocket desktop workspace",
   "private": true,
   "main": "electron/main.cjs",

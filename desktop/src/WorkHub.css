@@ -75,6 +75,49 @@
 .work-format button { display: grid; width: 27px; min-height: 24px; place-items: center; border-radius: 4px; color: var(--muted); }
 .work-format button:hover { color: var(--text); }
 .work-format button[aria-pressed="true"] { background: var(--selected); color: var(--text); }
+.work-view-switch > button { padding-inline: 7px; }
+.work-board-display-button:has(+ .work-board-display:popover-open) {
+  background: var(--selected);
+  border-color: var(--field-border);
+}
+.work-board-display:popover-open {
+  position: fixed;
+  inset: auto;
+  position-area: bottom span-left;
+  position-try-fallbacks: flip-inline, flip-block;
+  justify-self: end;
+  display: grid;
+  gap: 10px;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(460px, 72vh);
+  overflow: auto;
+  margin: 5px 0 0;
+  padding: 12px;
+  border: 1px solid var(--frame-border);
+  border-radius: var(--radius-panel);
+  color: var(--text);
+  background: var(--raised);
+  box-shadow: var(--floating-shadow);
+  font-size: var(--text-label);
+}
+.work-board-display label { display: flex; min-width: 0; align-items: center; gap: 6px; cursor: pointer; }
+.work-board-display label input { flex: none; accent-color: var(--accent); }
+.work-board-display .work-board-display-group { justify-content: space-between; }
+.work-board-display-group select { width: 153px; }
+.work-board-display fieldset {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.work-board-display legend { color: var(--muted); font-weight: 580; padding: 0 6px 0 0; }
+@media (max-width: 1040px) {
+  .work-view-switch > button > span { display: none; }
+}
 .work-board {
   display: flex; flex: 1;
   min-width: 0; min-height: 0; gap: 10px; padding: 11px 12px 13px;
@@ -188,8 +231,11 @@
 .work-filters, .work-project-defaults { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 7px 18px; border-bottom: 1px solid var(--border); }
 .work-filters > svg { color: var(--subtle); }
 .work-filter-count { margin-left: auto; color: var(--muted); font-size: var(--text-micro, .79rem); font-variant-numeric: tabular-nums; }
-.work-filters select, .work-inbox-toolbar > select { max-width: 155px; min-height: 28px; padding: 3px 6px; border: 1px solid var(--border); border-radius: var(--radius-control, 6px);
-  background: var(--panel); color: var(--muted); font: inherit; font-size: var(--text-caption, .86rem); }
+.work-filters select, .work-bulk select, .work-inbox-toolbar > select {
+  --control-height: 28px;
+  max-width: 180px;
+  font-size: var(--text-caption, .86rem);
+}
 .work-project-defaults span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted);
   font-size: calc(12px * var(--font-scale, 1)); padding: 3px 6px; border: 1px solid var(--border); border-radius: 5px; }
 .work-project-defaults svg { vertical-align: -2px; margin-right: 5px; }
@@ -249,7 +295,8 @@
 .work-inspector .session-message-body { min-width: 0; }
 .work-inspector .work-detail > .work-detail-actions { position: static; }
 .work-quick-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.work-quick-actions select, .work-overview-filter select, .work-bulk select, .work-bulk input:is([type='date'], [type='text']) {
+.work-quick-actions select, .work-overview-filter select { --control-height: 28px; max-width: 170px; font-size: var(--text-caption); }
+.work-bulk input:is([type='date'], [type='text']) {
   max-width: 170px; min-height: 28px; padding: 3px 5px; border: 1px solid var(--border); border-radius: 5px;
   background: var(--panel); color: var(--muted); font: inherit; font-size: calc(12px * var(--font-scale, 1));
 }
@@ -357,16 +404,11 @@
 .work-project-list { overflow: auto; }
 .work-project-list section { margin: 0 12px 14px; }
 .work-project-list h3, .work-project-group-title { padding: 3px 8px; }
-.work-board-display summary { cursor: pointer; }
-.work-board-display fieldset { display: flex; flex-wrap: wrap; gap: 7px; }
-
 .work-page .work-inspector-full { min-width: 0; width: 100%; position: relative; inset: auto; }
 .work-page .work-inspector-full .work-detail { max-width: 1000px; margin: 0 auto; }
-.work-board-display > fieldset { margin: 4px 0; }
 .work-inbox li[data-cursor=true] { outline: 1px solid currentColor; outline-offset: -1px; }
 .work-inbox li:has(.work-reminder-form) { flex-wrap: wrap; }
 .work-inbox-undo, .work-reminder-form { padding: 5px 8px; display: flex; align-items: center; gap: 8px; }
-.work-format button[title='表格'], .work-format button[title='甘特'] { width: auto; padding-inline: 6px; white-space: nowrap; }
 .work-sidebar nav details button { width: 100%; }
 .work-project-group-title { cursor: pointer; font-size: var(--text-caption, .86rem); color: var(--muted); }
 .work-stage-directory-row { display: grid; grid-template-columns: minmax(105px, 1fr) minmax(50px, auto) minmax(125px, 1fr) repeat(3, 26px); gap: 5px; align-items: end; }

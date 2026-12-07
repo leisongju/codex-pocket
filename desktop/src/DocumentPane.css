@@ -240,25 +240,19 @@
 .artifact-diff-rendered article + article { border-left: 1px solid var(--border); }
 .artifact-diff-rendered [data-document-changed] { border-radius: 3px; }
 
-.artifact-appearance {
+.markdown-theme-control {
   display: inline-flex;
   align-items: center;
-  min-height: 26px;
   gap: 5px;
-  padding-inline: 6px 2px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control, 7px);
+  position: relative;
   color: var(--muted);
-  background: var(--panel);
+}
+.markdown-theme-control > svg { position: absolute; left: 8px; pointer-events: none; }
+.markdown-theme-control > .control-select {
+  --control-height: 28px;
+  padding-inline-start: 28px;
   font-size: var(--text-caption, 12px);
 }
-.artifact-appearance select {
-  min-height: 24px;
-  border: 0;
-  background: none;
-  color: var(--text);
-}
-.artifact-appearance option { background: var(--panel); }
 
 .artifact-document[data-markdown-appearance] .artifact-content {
   background: var(--background);

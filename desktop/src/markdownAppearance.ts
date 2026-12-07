@@ -7,6 +7,14 @@ export const markdownAppearances = {
   light: '清爽浅色',
   paper: '暖纸',
   dark: '墨夜',
+  'vscode-light': 'VS Code Light',
+  'vscode-dark': 'VS Code Dark',
+  'typora-github': 'Typora GitHub',
+  'typora-gothic': 'Typora Gothic',
+  'typora-newsprint': 'Typora Newsprint',
+  'typora-night': 'Typora Night',
+  'typora-pixyll': 'Typora Pixyll',
+  'typora-whitey': 'Typora Whitey',
 } as const
 
 type MarkdownAppearance = keyof typeof markdownAppearances

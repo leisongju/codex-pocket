@@ -65,8 +65,7 @@
 
 .automation-filters { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
 
-.automation-search,
-.automation-filters select {
+.automation-search {
   min-height: 28px;
   padding-inline: 7px;
   border: 1px solid var(--border);
@@ -75,6 +74,7 @@
   color: var(--muted);
   font-size: var(--text-caption, .86rem);
 }
+.automation-filters select { --control-height: 28px; font-size: var(--text-caption); }
 
 .automation-search { gap: 6px; min-width: 60px; }
 .automation-search input {

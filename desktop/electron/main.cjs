@@ -9,6 +9,7 @@ const { createCache } = require('./cache.cjs')
 const { artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference } = require('./artifact-store.cjs')
 const { createVoiceController } = require('./voice.cjs')
 const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
+const { assistantWindowBounds, minWidth: assistantMinWidth, minHeight: assistantMinHeight } = require('./assistant-window-bounds.cjs')
 const { createWorkspace } = require('./workspace.cjs')
 const { cronTimes, createAutomationScheduler } = require('./automation.cjs')
 const { createRemoteBoard } = require('./remote-board.cjs')
@@ -381,22 +382,13 @@ function openAssistantWindow({ workspaceId, location, previousPanel } = {}, sour
   }
 
   const parent = source.window.getContentBounds()
-  const isRectangle = bounds => bounds && ['x', 'y', 'width', 'height'].every(key => Number.isFinite(bounds[key]))
-  const last = windowSettings.read().assistantBounds[workspaceId]
-  const previous = isRectangle(previousPanel) && previousPanel.x >= 0 && previousPanel.y >= 0 &&
-    previousPanel.x + previousPanel.width <= parent.width && previousPanel.y + previousPanel.height <= parent.height
-    ? { ...previousPanel, x: parent.x + previousPanel.x, y: parent.y + previousPanel.y } : null
-  const preferred = isRectangle(last) ? last : previous
-  const area = screen.getDisplayMatching(preferred || parent).workArea
-  const width = Math.max(360, Math.min(Math.round(preferred?.width || 560), area.width))
-  const height = Math.max(340, Math.min(Math.round(preferred?.height || 760), area.height))
   const window = new BrowserWindow({
-    x: Math.max(area.x + 120 - width, Math.min(Math.round(preferred?.x ?? parent.x + parent.width - width - 32), area.x + area.width - 120)),
-    y: Math.max(area.y, Math.min(Math.round(preferred?.y ?? parent.y + 64), area.y + area.height - 40)),
-    width, height, minWidth: 360, minHeight: 340,
+    ...assistantWindowBounds({ saved: windowSettings.read().assistantBounds[workspaceId], previousPanel, parent, screen }),
+    minWidth: assistantMinWidth, minHeight: assistantMinHeight,
     show: false, title: assistantName, autoHideMenuBar: true,
     backgroundColor: appearanceBackground(windowSettings.read().theme),
     ...(onWindows ? { icon: windowsIcon } : {}),
+    ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 13 } } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false,
@@ -419,7 +411,7 @@ function openAssistantWindow({ workspaceId, location, previousPanel } = {}, sour
   })
   window.on('close', () => {
     if (!record.ready) return
-    const bounds = window.isFullScreen() || window.isMaximized() || window.isMinimized() ? window.getNormalBounds() : window.getBounds()
+    const bounds = window.isFullScreen() || window.isMinimized() ? window.getNormalBounds() : window.getBounds()
     try { windowSettings.update({ assistantBounds: { ...windowSettings.read().assistantBounds, [workspaceId]: bounds } }) }
     catch (error) { console.warn('Could not save the assistant window placement:', error.message) }
   })
@@ -440,6 +432,22 @@ function updateAssistantLocation({ workspaceId, location } = {}, source) {
   if (!record || record.assistant.sourceId !== source.window.id) return
   record.assistant.location = location || {}
   send(record, 'window:changed', windowContext(record))
+}
+
+function adjustAssistantWindow({ kind, phase, dx, dy } = {}, record) {
+  if (process.platform !== 'darwin' || !record.assistant || record.window.isFullScreen()) return
+  const window = record.window
+  if (phase === 'start' && (kind === 'move' || kind === 'resize')) {
+    record.adjustment = { kind, bounds: window.getBounds() }
+    return
+  }
+  const adjustment = record.adjustment
+  if (!adjustment || adjustment.kind !== kind) return
+  if (phase === 'end') record.adjustment = undefined
+  if (![dx, dy].every(value => Number.isInteger(value) && Math.abs(value) <= 24000)) return
+  const { x, y, width, height } = adjustment.bounds
+  if (kind === 'move') window.setPosition(x + dx, y + dy)
+  else window.setBounds({ x, y, width: Math.max(assistantMinWidth, width + dx), height: Math.max(assistantMinHeight, height + dy) })
 }
 
 function installTray() {
@@ -865,6 +873,7 @@ function registerHandlers() {
     'workspace-assistant:chat': assistantTarget,
     'workspace-assistant:open-window': openAssistantWindow,
     'workspace-assistant:location': updateAssistantLocation,
+    'workspace-assistant:adjust-window': adjustAssistantWindow,
     'workspace-assistant:requests': (_options, record) => {
       if (!record.assistant) return []
       const chat = assistantTarget({ workspaceId: record.assistant.workspaceId, hostId: record.assistant.location.hostId })

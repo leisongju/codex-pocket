@@ -352,11 +352,12 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
     const request = {
       connection, rpcId: value.id, runId: run?.id ?? null, threadId: value.params?.threadId ?? run?.sessionId ?? null, host,
     };
-    pendingRequests.set(id, request);
-    publish({
+    request.event = {
       type: 'request', id, requestId: id, runId: request.runId, sessionId: request.threadId,
       host, method: value.method, params: value.params,
-    }, run);
+    };
+    pendingRequests.set(id, request);
+    publish(request.event, run);
   }
 
   function saveDelegationOutput(run, turnId) {
@@ -1833,6 +1834,9 @@ function createCodexRuntime({ getConfig = () => ({}), onEvent = () => {}, onUser
   }
 
   return {
+    pendingApprovals: (host, threadId) => [...pendingRequests.values()]
+      .filter(request => request.host === normalizeHost(host) && request.threadId === threadId)
+      .map(request => request.event),
     status,
     listThreads,
     listSkills,

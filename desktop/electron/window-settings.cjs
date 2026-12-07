@@ -4,7 +4,7 @@ const { randomUUID } = require('node:crypto');
 const { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 
-const defaults = { theme: 'dark', fontSize: 14, chatFontSize: 14, chineseFont: 'system', density: 'roomy', palette: null, color: null, name: null, projectName: null, windows: [] };
+const defaults = { theme: 'dark', fontSize: 14, chatFontSize: 14, chineseFont: 'system', density: 'roomy', palette: null, color: null, name: null, projectName: null, windows: [], assistantBounds: {} };
 const themes = new Set(['dark', 'light', 'system']);
 const validFontSize = (size) => Number.isInteger(size) && size >= 11 && size <= 24;
 const validColor = (color) => color === null || typeof color === 'string' && /^#[a-f0-9]{6}$/i.test(color);
@@ -87,6 +87,8 @@ function readPreferences(filename) {
       name: storedName(value?.name),
       projectName: storedName(value?.projectName),
       windows: Array.isArray(value?.windows) ? value.windows.filter((window) => window && typeof window.key === 'string').slice(0, 16) : [],
+      assistantBounds: value?.assistantBounds && typeof value.assistantBounds === 'object' && !Array.isArray(value.assistantBounds)
+        ? value.assistantBounds : {},
     };
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;

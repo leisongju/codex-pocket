@@ -49,6 +49,7 @@ if (process.env.CODEX_POCKET_DESKTOP_DATA) {
 }
 
 const windows = new Map()
+const assistantWindows = new Map()
 const reportFrames = new Map()
 
 function stageReportFrame(markup) {
@@ -146,13 +147,16 @@ function secureHandle(channel, handler) {
 }
 
 function windowContext(record) {
-  const { color, name, projectName, windows: _savedWindows, ...appearance } = windowSettings.read()
+  const { color, name, projectName, windows: _savedWindows, assistantBounds: _savedAssistantBounds, ...appearance } = windowSettings.read()
   return {
     id: record.window.id, key: record.key, primary: record.primary, ...appearance, platform: process.platform, appVersion: app.getVersion(),
     color: record.primary ? color : record.color,
     name: record.primary ? name : record.name,
     projectName: record.primary ? projectName : record.projectName,
     ...(record.launch ? { launch: record.launch } : {}),
+    ...(record.assistant ? { assistant: { workspaceId: record.assistant.workspaceId,
+      workspaceName: record.assistant.workspaceName, location: record.assistant.location } } : {}),
+    ...(record.initialKnowledge ? { initialKnowledge: record.initialKnowledge } : {}),
   }
 }
 
@@ -183,7 +187,7 @@ function windowsOverlay(theme, tint) {
 function refreshWindowTheme(record) {
   const { theme, color } = windowContext(record)
   record.window.setBackgroundColor(appearanceBackground(theme))
-  if (onWindows) record.window.setTitleBarOverlay(windowsOverlay(theme, color))
+  if (onWindows && !record.assistant) record.window.setTitleBarOverlay(windowsOverlay(theme, color))
 }
 
 function updateWindowSettings(input, record) {
@@ -239,13 +243,18 @@ function normalizeLaunch(value) {
 }
 
 function activeWindow() {
-  return windows.get(BrowserWindow.getFocusedWindow()?.id) ?? windows.get(lastFocusedId) ??
-    [...windows.values()].at(-1)
+  const focused = windows.get(BrowserWindow.getFocusedWindow()?.id)
+  return (focused?.assistant ? windows.get(focused.assistant.sourceId) : focused) ?? windows.get(lastFocusedId) ??
+    [...windows.values()].findLast(record => !record.assistant)
+}
+
+function hasWorkbenchWindows() {
+  return [...windows.values()].some(record => !record.assistant)
 }
 
 function saveOpenWindows(include) {
   const records = include || [...windows.values()]
-  windowSettings.update({ windows: records.filter(({ window }) => !window.isDestroyed()).map((record) => ({
+  windowSettings.update({ windows: records.filter(({ window, assistant }) => !assistant && !window.isDestroyed()).map((record) => ({
     key: record.key, primary: record.primary, color: record.color, name: record.name, projectName: record.projectName,
     launch: record.launch, bounds: record.window.getNormalBounds(),
     maximized: record.window.isMaximized(), fullScreen: record.window.isFullScreen(),
@@ -265,8 +274,17 @@ function restoreBounds(saved) {
   }
 }
 
-function createWindow(launch, saved) {
-  const primary = saved?.primary ?? windows.size === 0
+function secureWindow(window) {
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame && !/^(?:about:srcdoc$|data:|pocket-artifact:|chrome-extension:\/\/mhjfbmdgcfjbbpaeojofohoefgiehjai\/)/.test(event.url)) event.preventDefault()
+  })
+  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+}
+
+function createWindow(launch, saved, initialKnowledge) {
+  const primary = saved?.primary ?? !hasWorkbenchWindows()
   const preferences = windowSettings.read()
   const titlebar = onWindows ? {
     titleBarStyle: 'hidden',
@@ -295,7 +313,8 @@ function createWindow(launch, saved) {
   })
   const id = window.id
   const record = { window, primary, key: saved?.key || (primary ? 'primary' : randomUUID()),
-    color: saved?.color || null, name: saved?.name || null, projectName: saved?.projectName || null, launch: launch || saved?.launch }
+    color: saved?.color || null, name: saved?.name || null, projectName: saved?.projectName || null, launch: launch || saved?.launch,
+    initialKnowledge }
   let layoutTimer
   const scheduleSave = () => {
     if (quitting) return
@@ -312,12 +331,7 @@ function createWindow(launch, saved) {
     event.preventDefault()
     if (!input.isAutoRepeat) send(record, 'window:action', 'close-tab')
   })
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  window.webContents.on('will-navigate', (event) => event.preventDefault())
-  window.webContents.on('will-frame-navigate', (event) => {
-    if (!event.isMainFrame && !/^(?:about:srcdoc$|data:|pocket-artifact:|chrome-extension:\/\/mhjfbmdgcfjbbpaeojofohoefgiehjai\/)/.test(event.url)) event.preventDefault()
-  })
-  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  secureWindow(window)
   window.once('ready-to-show', () => {
     if (saved?.fullScreen) window.setFullScreen(true)
     else if (saved?.maximized) window.maximize()
@@ -330,11 +344,17 @@ function createWindow(launch, saved) {
     imageWindows?.closeOwner(record)
     windows.delete(id)
     clearTimeout(layoutTimer)
-    if (!quitting && windows.size) saveOpenWindows()
+    if (!quitting && hasWorkbenchWindows()) saveOpenWindows()
     if (lastFocusedId === id) lastFocusedId = undefined
   })
   void window.loadFile(indexFile)
   return record
+}
+
+function showWindow(window) {
+  if (window.isMinimized()) window.restore()
+  window.show()
+  window.focus()
 }
 
 function focusOrCreateWindow() {
@@ -344,9 +364,82 @@ function focusOrCreateWindow() {
     createWindow()
     return
   }
-  if (record.window.isMinimized()) record.window.restore()
-  record.window.show()
-  record.window.focus()
+  showWindow(record.window)
+}
+
+function openAssistantWindow({ workspaceId, location, previousPanel } = {}, source) {
+  if (quitting || source.assistant) return
+  const scope = team.load().workspaces.find(row => row.id === workspaceId)
+  if (!scope) throw new Error('请选择工作区。')
+  const current = assistantWindows.get(workspaceId)
+  if (current) {
+    current.assistant.sourceId = source.window.id
+    current.assistant.workspaceName = scope.name
+    updateAssistantLocation({ workspaceId, location }, source)
+    if (current.ready) showWindow(current.window)
+    return
+  }
+
+  const parent = source.window.getContentBounds()
+  const isRectangle = bounds => bounds && ['x', 'y', 'width', 'height'].every(key => Number.isFinite(bounds[key]))
+  const last = windowSettings.read().assistantBounds[workspaceId]
+  const previous = isRectangle(previousPanel) && previousPanel.x >= 0 && previousPanel.y >= 0 &&
+    previousPanel.x + previousPanel.width <= parent.width && previousPanel.y + previousPanel.height <= parent.height
+    ? { ...previousPanel, x: parent.x + previousPanel.x, y: parent.y + previousPanel.y } : null
+  const preferred = isRectangle(last) ? last : previous
+  const area = screen.getDisplayMatching(preferred || parent).workArea
+  const width = Math.max(360, Math.min(Math.round(preferred?.width || 560), area.width))
+  const height = Math.max(340, Math.min(Math.round(preferred?.height || 760), area.height))
+  const window = new BrowserWindow({
+    x: Math.max(area.x + 120 - width, Math.min(Math.round(preferred?.x ?? parent.x + parent.width - width - 32), area.x + area.width - 120)),
+    y: Math.max(area.y, Math.min(Math.round(preferred?.y ?? parent.y + 64), area.y + area.height - 40)),
+    width, height, minWidth: 360, minHeight: 340,
+    show: false, title: assistantName, autoHideMenuBar: true,
+    backgroundColor: appearanceBackground(windowSettings.read().theme),
+    ...(onWindows ? { icon: windowsIcon } : {}),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false,
+    },
+  })
+  const record = { window, key: 'assistant:' + workspaceId, primary: false, color: null, name: null, projectName: null,
+    assistant: { workspaceId, workspaceName: scope.name, location: location || {}, sourceId: source.window.id } }
+  const id = window.id
+  windows.set(id, record)
+  assistantWindows.set(workspaceId, record)
+  secureWindow(window)
+  window.once('ready-to-show', () => {
+    record.ready = true
+    showWindow(window)
+  })
+  if (onWindows) window.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.key?.toLowerCase() !== 'w' || !input.control || input.meta || input.shift || input.alt) return
+    event.preventDefault()
+    if (!input.isAutoRepeat) window.close()
+  })
+  window.on('close', () => {
+    if (!record.ready) return
+    const bounds = window.isFullScreen() || window.isMaximized() || window.isMinimized() ? window.getNormalBounds() : window.getBounds()
+    try { windowSettings.update({ assistantBounds: { ...windowSettings.read().assistantBounds, [workspaceId]: bounds } }) }
+    catch (error) { console.warn('Could not save the assistant window placement:', error.message) }
+  })
+  window.on('closed', () => {
+    if (voiceOwnerId === id) voice.cancel()
+    imageWindows?.closeOwner(record)
+    assistantWindows.delete(workspaceId)
+    windows.delete(id)
+  })
+  void window.loadFile(indexFile, { query: { 'workspace-assistant': '1' } }).catch(error => {
+    console.error('Could not load the assistant window:', error.message)
+    if (!window.isDestroyed()) window.close()
+  })
+}
+
+function updateAssistantLocation({ workspaceId, location } = {}, source) {
+  const record = assistantWindows.get(workspaceId)
+  if (!record || record.assistant.sourceId !== source.window.id) return
+  record.assistant.location = location || {}
+  send(record, 'window:changed', windowContext(record))
 }
 
 function installTray() {
@@ -363,8 +456,14 @@ function installTray() {
 
 function performWindowAction(action, target) {
   if (quitting) return
-  if (action === 'close-tab' && imageWindows?.closeFocused(target || BrowserWindow.getFocusedWindow())) return
-  const record = windows.get(target?.id) || activeWindow()
+  const focused = target || BrowserWindow.getFocusedWindow()
+  const auxiliary = windows.get(focused?.id)?.assistant
+  if (action === 'close-tab') {
+    if (imageWindows?.closeFocused(focused)) return
+    if (auxiliary) { focused.close(); return }
+  }
+  const record = (auxiliary ? windows.get(auxiliary.sourceId) : windows.get(focused?.id)) || activeWindow()
+  if (record && auxiliary) showWindow(record.window)
   if (record) send(record, 'window:action', action)
   else if (action === 'new-window' && workspace) createWindow()
 }
@@ -764,6 +863,24 @@ function registerHandlers() {
   }
   const handlers = {
     'workspace-assistant:chat': assistantTarget,
+    'workspace-assistant:open-window': openAssistantWindow,
+    'workspace-assistant:location': updateAssistantLocation,
+    'workspace-assistant:requests': (_options, record) => {
+      if (!record.assistant) return []
+      const chat = assistantTarget({ workspaceId: record.assistant.workspaceId, hostId: record.assistant.location.hostId })
+      const host = workspace.load().hosts.find(row => row.id === chat.hostId)
+      return chat.sessionId ? codex.pendingApprovals(host?.alias, chat.sessionId) : []
+    },
+    'workspace-assistant:open-knowledge': (document, record) => {
+      if (!record.assistant || !team.load().projects.some(row => row.id === document?.projectId && row.workspaceId === record.assistant.workspaceId)) return
+      const source = windows.get(record.assistant.sourceId) || activeWindow()
+      if (!source) {
+        createWindow(undefined, undefined, document)
+        return
+      }
+      showWindow(source.window)
+      send(source, 'window:open-knowledge', document)
+    },
     'window:context': (_options, record) => windowContext(record),
     'window:settings': updateWindowSettings,
     'window:remember-project': rememberWindowProject,
@@ -1090,7 +1207,9 @@ function installMenu() {
       menuAction('关闭标签页', 'CommandOrControl+W', 'close-tab'),
       { label: '关闭窗口', accelerator: process.platform === 'darwin' ? 'Command+Shift+W' : 'Alt+F4',
         click: (_item, window) => {
-          if (!imageWindows?.closeFocused(window || BrowserWindow.getFocusedWindow())) activeWindow()?.window.close()
+          const focused = window || BrowserWindow.getFocusedWindow()
+          if (imageWindows?.closeFocused(focused)) return
+          (windows.get(focused?.id) || activeWindow())?.window.close()
         } },
     ] },
     { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' },
@@ -1211,7 +1330,8 @@ if (!app.requestSingleInstanceLock()) {
     assistant = createWorkspaceAssistant({ team, workspace, work, execution, knowledge, automations, startWorkflow: startLinkedWorkflow,
       onKnowledgeChanged: (change) => broadcast('knowledge:changed', change),
       async confirm(kind, name) {
-        const owner = activeWindow()?.window
+        const focused = BrowserWindow.getFocusedWindow()
+        const owner = windows.get(focused?.id)?.window || activeWindow()?.window
         if (!owner || owner.isDestroyed()) throw new Error('打开 Codex Pocket 窗口以确认移除。')
         const result = await dialog.showMessageBox(owner, { type: 'warning', title: '工作台 Agent',
           message: '移除' + kind + '「' + name + '」？', buttons: ['取消', '移除'], defaultId: 0, cancelId: 0 })
@@ -1305,7 +1425,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => {
     if (quitting) return
     quitting = true
-    if (windows.size) saveOpenWindows()
+    if (hasWorkbenchWindows()) saveOpenWindows()
     tray?.destroy()
     voice.cancel()
     downloads?.shutdown()

@@ -177,6 +177,14 @@ interface HostArgs { host?: string | null }
 export interface WorkspaceAssistantLocation {
   hostId?: string; projectId?: string; taskId?: string; workflowId?: string; automationId?: string; document?: KnowledgePath
 }
+export interface WorkspaceAssistantWindow {
+  workspaceId: string
+  workspaceName: string
+  location: WorkspaceAssistantLocation
+}
+export type WorkspaceAssistantWindowRequest = Omit<WorkspaceAssistantWindow, 'workspaceName'> & {
+  previousPanel?: { x: number; y: number; width: number; height: number }
+}
 export interface WorkspaceAssistantChat { hostId: string; sessionId?: string; directory: string }
 export interface ChatWorkContext { workspaceId: string; hostId?: string; continueWorkId?: string; previousThreadId?: string; executionWorkId?: string; assistantLocation?: WorkspaceAssistantLocation }
 interface ThreadArgs extends HostArgs { id: string }
@@ -281,6 +289,8 @@ export interface WindowContext {
   name: string | null
   projectName: string | null
   launch?: WindowLaunch
+  assistant?: WorkspaceAssistantWindow
+  initialKnowledge?: KnowledgePath
 }
 
 export type AppearancePatch = Partial<Pick<WindowContext, 'theme' | 'fontSize' | 'chatFontSize' | 'chineseFont' | 'density' | 'palette' | 'color' | 'name'>>
@@ -618,6 +628,10 @@ export interface PocketAPI {
   configureWorkMcp(args: { workspaceId: string; action: WorkMcpAction }): Promise<WorkMcpStatus>
   workMcpCommands(args: { workspaceId: string; hostId?: string; remotePort?: number }): Promise<{ local?: string; remote?: string; tunnel?: string }>
   workspaceAssistantChat(args: { workspaceId: string; hostId?: string }): Promise<WorkspaceAssistantChat>
+  openWorkspaceAssistant(args: WorkspaceAssistantWindowRequest): Promise<void>
+  syncWorkspaceAssistantLocation(args: WorkspaceAssistantWindowRequest): Promise<void>
+  workspaceAssistantRequests(): Promise<CodexEvent[]>
+  openWorkspaceAssistantKnowledge(document: KnowledgePath): Promise<void>
   onWorkspaceAssistant(listener: (value: { workspaceId: string; chat: WorkspaceAssistantChat }) => void): () => void
   onKnowledgeChanged(listener: (value: KnowledgePath & { target?: string }) => void): () => void
 
@@ -702,6 +716,7 @@ export interface PocketAPI {
   updateAppearance(patch: AppearancePatch): Promise<WindowContext>
   rememberWindowProject(project: string): Promise<WindowContext>
   onWindowChanged(listener: (context: WindowContext) => void): () => void
+  onWindowOpenKnowledge(listener: (document: KnowledgePath) => void): () => void
   onWindowAction(listener: (action: WindowAction) => void): () => void
   loadWorkspace(): Promise<Workspace>
   saveWorkflow(workflow: WorkspaceWorkflow): Promise<Workspace>

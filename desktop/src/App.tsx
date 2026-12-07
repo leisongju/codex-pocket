@@ -33,7 +33,10 @@ import { usePaletteSearch } from './usePaletteSearch'
 import { shortcutAction, useShortcutLabel } from './Shortcuts'
 import { SessionWakes } from './SessionWakes'
 import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
-import { assistantName, WorkspaceAssistant } from './WorkspaceAssistant'
+import { useWindowAppearance } from './useWindowAppearance'
+import type { WorkspaceAssistantWindowRequest } from './desktop'
+
+const assistantName = '工作台 Agent'
 
 const FlowScreen = lazy(() => import('./FlowScreen').then(({ FlowScreen }) => ({ default: FlowScreen })))
 const WorkHub = lazy(() => import('./WorkHub').then(({ WorkHub }) => ({ default: WorkHub })))
@@ -127,14 +130,13 @@ export default function App() {
   const [managementError, setManagementError] = useState('')
   const [wakeWorkId, setWakeWorkId] = useState<string>()
   const [automationRun, setAutomationRun] = useState<string>()
-  const [assistantOpen, setAssistantOpen] = useState(false)
   const assistantShortcut = useShortcutLabel('workspace-assistant')
+  const workbenchFrame = useRef<HTMLDivElement>(null)
   const [selectedAutomation, setSelectedAutomation] = useState<string>()
   const [selectedKnowledge, setSelectedKnowledge] = useState<KnowledgePath>()
   const [view, setView] = useState<View>('sessions')
   const [windowContext, setWindowContext] = useState<WindowContext>()
   const rememberingProject = useRef(false)
-  const [systemLight, setSystemLight] = useState(() => matchMedia('(prefers-color-scheme: light)').matches)
   const [sidebarHidden, setSidebarHidden] = useState<boolean>()
   const editor = useEditorWorkspace<WorkspaceTab>(starterChat)
   const agentChatEditor = useRef(editor)
@@ -163,19 +165,23 @@ export default function App() {
   useEffect(() => { if (view === 'tasks') setWorkVisited(true) }, [view])
   const [workSelectionRevision, setWorkSelectionRevision] = useState(0)
   const [knowledgeTarget, setKnowledgeTarget] = useState<KnowledgePath & {key: number}>()
+  const [pendingKnowledge, setPendingKnowledge] = useState<KnowledgePath>()
   useEffect(() => {
-    const open = (event: Event) => {
-      const doc = (event as CustomEvent<KnowledgePath>).detail
-      const project = team?.projects.find(p => p.id === doc?.projectId)
-      if (!project) return
-      setScopeId(project.workspaceId)
-      setKnowledgeProject(project.id)
-      setKnowledgeTarget({ ...doc, key: Date.now() })
-      setView('knowledge')
-    }
+    const open = (event: Event) => setPendingKnowledge((event as CustomEvent<KnowledgePath>).detail)
     window.addEventListener(openKnowledgeEvent, open)
-    return () => window.removeEventListener(openKnowledgeEvent, open)
-  }, [team])
+    const stop = pocket?.onWindowOpenKnowledge(setPendingKnowledge)
+    return () => { window.removeEventListener(openKnowledgeEvent, open); stop?.() }
+  }, [])
+  useEffect(() => {
+    if (!team || !pendingKnowledge) return
+    const project = team.projects.find(item => item.id === pendingKnowledge.projectId)
+    setPendingKnowledge(undefined)
+    if (!project) return
+    setScopeId(project.workspaceId)
+    setKnowledgeProject(project.id)
+    setKnowledgeTarget({ ...pendingKnowledge, key: Date.now() })
+    setView('knowledge')
+  }, [team, pendingKnowledge])
   const [knowledgeProject, setKnowledgeProject] = useState<string>()
   const [automationState, setAutomationState] = useState<AutomationState>()
   const [wakeEdit, setWakeEdit] = useState<AutomationDefinition>()
@@ -350,6 +356,7 @@ export default function App() {
       setKnowledgeProject(saved?.knowledgeProject)
       setSidebarHidden(saved?.sidebarHidden)
       setWindowContext(context)
+      if (context.initialKnowledge) setPendingKnowledge(context.initialKnowledge)
     }).catch((error) => setFatal(errorText(error)))
     const stopListening = pocket.onCodexEvent((event) => {
       trackChatEvent(event)
@@ -421,26 +428,7 @@ export default function App() {
     document.title = name ? 'Codex Pocket — ' + name : 'Codex Pocket'
   }, [windowName, activeHost?.name])
 
-  const effectiveTheme = windowContext?.theme === 'system' ? (systemLight ? 'light' : 'dark') : windowContext?.theme ?? 'dark'
-  useEffect(() => {
-    const preference = matchMedia('(prefers-color-scheme: light)')
-    const changed = (event: MediaQueryListEvent) => setSystemLight(event.matches)
-    preference.addEventListener('change', changed)
-    return () => preference.removeEventListener('change', changed)
-  }, [])
-  useEffect(() => {
-    const size = windowContext?.fontSize ?? 14
-    const root = document.documentElement
-    root.dataset.theme = effectiveTheme
-    root.dataset.density = windowContext?.density || 'roomy'
-    root.dataset.chineseFont = windowContext?.chineseFont || 'system'
-    root.style.setProperty('--chat-font-size', (windowContext?.chatFontSize ?? 14) + 'px')
-    const colors = Object.entries(windowContext?.palette || {})
-    for (const [key, color] of colors) root.style.setProperty('--' + key, color)
-    document.documentElement.style.fontSize = size + 'px'
-    document.documentElement.style.setProperty('--font-scale', String(size / 14))
-    return () => { for (const [key] of colors) root.style.removeProperty('--' + key) }
-  }, [effectiveTheme, windowContext?.fontSize, windowContext?.chatFontSize, windowContext?.density, windowContext?.chineseFont, windowContext?.palette])
+  const effectiveTheme = useWindowAppearance(windowContext)
 
   const activeChat = editor.activeTab?.kind === 'chat' ? editor.activeTab : undefined
   const openWindow = useCallback((selection?: SessionSelection, selectedHostId?: string) => {
@@ -497,31 +485,6 @@ export default function App() {
     })
   }, [windowContext?.projectName, activeHost?.id])
 
-
-  useEffect(() => {
-    const shortcuts = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-      if (navigator.platform.startsWith('Mac') && event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'w') {
-        event.preventDefault()
-        if (!event.repeat) closeActiveTab()
-      }
-      const action = shortcutAction(event)
-      if (!action) return
-      event.preventDefault()
-      if (action === 'search') setModal('search')
-      if (action === 'workspace-assistant') setAssistantOpen(value => !value)
-      if (action === 'new-chat') {
-        editor.openTab(newChat(undefined, activeHost?.id))
-        setView('sessions')
-      }
-      if (action === 'quick-chat') {
-        setView('tasks')
-        setQuickChat((value) => !value)
-      }
-    }
-    window.addEventListener('keydown', shortcuts)
-    return () => window.removeEventListener('keydown', shortcuts)
-  }, [activeHost?.id, closeActiveTab, editor.openTab])
 
   useEffect(() => {
     if (!hint) return
@@ -700,14 +663,65 @@ export default function App() {
     return pocket.onArtifactCitation(({ text, target, image }) => draftInChat(text, target, image))
   })
 
+  const workspaceFlows = workspace?.workflows.filter(item => (item.workspaceId || 'personal') === workspaceId) || []
+  const scopedWorkflows = workspaceFlows.filter(item => !item.template)
+  const flow = scopedWorkflows.find(item => item.id === flowId) ?? scopedWorkflows[0]
+  const assistantRequest = useMemo<WorkspaceAssistantWindowRequest | undefined>(() => scope && activeHost ? ({
+    workspaceId,
+    location: {
+      hostId: activeHost.id,
+      projectId: view === 'knowledge' ? selectedKnowledge?.projectId || knowledgeProject || paletteProjects[0]?.id
+        : view === 'tasks' && workLocation.view.startsWith('project:') ? workLocation.view.slice('project:'.length) : undefined,
+      taskId: view === 'tasks' ? workLocation.detailId : view === 'sessions' ? activeChat?.executionWorkId : undefined,
+      workflowId: view === 'flows' ? flow?.id : undefined,
+      automationId: view === 'automations' ? selectedAutomation : undefined,
+      document: view === 'knowledge' ? selectedKnowledge : undefined,
+    },
+  }) : undefined, [scope?.id, activeHost?.id, workspaceId, view, selectedKnowledge, knowledgeProject, paletteProjects[0]?.id,
+    workLocation.view, workLocation.detailId, activeChat?.executionWorkId, flow?.id, selectedAutomation])
+
+  useEffect(() => {
+    if (assistantRequest) void pocket.syncWorkspaceAssistantLocation(assistantRequest).catch(() => {})
+  }, [assistantRequest])
+
+  const openAssistant = useCallback(() => {
+    if (!assistantRequest) return
+    const stored = loadLocalWork<WorkspaceAssistantWindowRequest['previousPanel']>('pocket.workspace-assistant.layout:' + windowContext?.key, undefined)
+    const frame = workbenchFrame.current?.getBoundingClientRect()
+    const previousPanel = stored && frame ? { ...stored, x: frame.x + stored.x, y: frame.y + stored.y } : undefined
+    void pocket.openWorkspaceAssistant({ ...assistantRequest, previousPanel }).catch(error => notify(errorText(error)))
+  }, [assistantRequest, windowContext?.key, notify])
+
+  useEffect(() => {
+    const shortcuts = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (navigator.platform.startsWith('Mac') && event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'w') {
+        event.preventDefault()
+        if (!event.repeat) closeActiveTab()
+      }
+      const action = shortcutAction(event)
+      if (!action) return
+      event.preventDefault()
+      if (action === 'search') setModal('search')
+      if (action === 'workspace-assistant' && !event.repeat) openAssistant()
+      if (action === 'new-chat') {
+        editor.openTab(newChat(undefined, activeHost?.id))
+        setView('sessions')
+      }
+      if (action === 'quick-chat') {
+        setView('tasks')
+        setQuickChat((value) => !value)
+      }
+    }
+    window.addEventListener('keydown', shortcuts)
+    return () => window.removeEventListener('keydown', shortcuts)
+  }, [activeHost?.id, closeActiveTab, editor.openTab, openAssistant])
+
   if (!workspace || !windowContext) return <div className="initial-view"><Logo /><strong>Codex Pocket</strong><span>{fatal || '正在打开工作台…'}</span></div>
 
-  const workspaceFlows = workspace.workflows.filter((item) => (item.workspaceId || 'personal') === workspaceId)
-  const scopedWorkflows = workspaceFlows.filter((item) => !item.template)
   const workflowTemplates = workspaceFlows.filter((item) => item.template)
   const scopedWorkspace = { ...workspace, workflows: scopedWorkflows,
     runs: workspace.runs.filter((run) => scopedWorkflows.some((item) => item.id === run.workflowId)) }
-  const flow = scopedWorkflows.find((item) => item.id === flowId) ?? scopedWorkflows[0]
   const host = activeHost ?? workspace.hosts[0]
   const runs = workspace.runs.filter((run) => run.status === 'running')
   const unsavedSsh = sshHosts.filter(({ alias }) => !workspace.hosts.some((item) => item.alias.toLowerCase() === alias.toLowerCase()))
@@ -1166,9 +1180,8 @@ export default function App() {
     <div className="app-body">
       <aside className="rail" aria-label="主导航">
         <button className="rail-home" onClick={() => navigate('sessions')} aria-label="Codex Pocket 工作台"><Logo /></button>
-        <button type="button" className={assistantOpen ? 'rail-button workspace-assistant-button active' : 'rail-button workspace-assistant-button'}
-          disabled={!scope} onClick={() => setAssistantOpen(value => !value)} aria-label={assistantName}
-          aria-expanded={assistantOpen} aria-controls={assistantOpen ? 'workspace-assistant-panel' : undefined}
+        <button type="button" className="rail-button workspace-assistant-button"
+          disabled={!scope} onClick={openAssistant} aria-label={assistantName}
           title={assistantName + ' · ' + assistantShortcut}><Compass size={19} strokeWidth={1.8} /></button>
         <button className="icon-button rail-create" onClick={() => { void openWorkComposer() }} aria-label="快速新建任务" title="快速新建任务"><Plus size={18} strokeWidth={1.8} /></button>
         <div className="rail-group">
@@ -1185,7 +1198,7 @@ export default function App() {
         </div>
       </aside>
 
-      <div className="workbench-frame" style={{ '--sidebar-width': workflowSidebar.width + 'px' } as CSSProperties}>
+      <div ref={workbenchFrame} className="workbench-frame" style={{ '--sidebar-width': workflowSidebar.width + 'px' } as CSSProperties}>
         {view === 'flows' && !sidebarHidden && <><aside className="workspace-nav">
           <div className="workspace-header"><h2>工作流</h2><button className="icon-button" aria-label="新建工作流" title="新建工作流" onClick={() => setModal('new-flow')}><Plus size={17} /></button></div>
           <nav className="flow-navigation" aria-label="工作流列表">
@@ -1389,14 +1402,6 @@ export default function App() {
           sshHosts={sshHosts} unsavedSsh={unsavedSsh} loading={sshLoading} sshError={sshError}
           connecting={connecting} onConnect={(alias) => void connectSsh(alias)} onReload={() => void refreshSsh()} />}
         </main>
-        {assistantOpen && scope && <WorkspaceAssistant key={workspaceId} workspaceId={workspaceId} windowKey={windowContext.key || 'primary'} hosts={workspace.hosts} activeHostId={host.id}
-          location={{ hostId: host.id, projectId: view === 'knowledge' ? selectedKnowledge?.projectId || knowledgeProject || projects[0]?.id
-            : view === 'tasks' && workLocation.view.startsWith('project:') ? workLocation.view.slice('project:'.length) : undefined,
-            taskId: view === 'tasks' ? workLocation.detailId : view === 'sessions' ? activeChat?.executionWorkId : undefined,
-            workflowId: view === 'flows' ? flow?.id : undefined, automationId: view === 'automations' ? selectedAutomation : undefined,
-            document: view === 'knowledge' ? selectedKnowledge : undefined }}
-          requests={nativeRequests} onClose={() => setAssistantOpen(false)}
-          onOpenArtifact={(source, gallery, options) => openArtifact(source, gallery, { ...options, independent: true })} />}
       </div>
     </div>
 
@@ -1479,7 +1484,7 @@ export default function App() {
       <div className="search-results" ref={searchList} id={searchListId} role="listbox" aria-label="搜索结果">
         {!search.trim() || search.startsWith('>') ? <>
           <div className="search-section-label">操作</div>
-          {searchOption('action:workspace-assistant', () => { closeModal(); setAssistantOpen(true) },
+          {searchOption('action:workspace-assistant', () => { closeModal(); openAssistant() },
             <><Compass size={16} /><span>{assistantName}</span></>)}
           {searchOption('action:new-chat', () => {
             closeModal(); editor.openTab(newChat(undefined, host.id)); setView('sessions')

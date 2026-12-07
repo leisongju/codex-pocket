@@ -3,6 +3,10 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron')
 const requests = {
   loadWorkspace: 'workspace:load',
   workspaceAssistantChat: 'workspace-assistant:chat',
+  openWorkspaceAssistant: 'workspace-assistant:open-window',
+  syncWorkspaceAssistantLocation: 'workspace-assistant:location',
+  workspaceAssistantRequests: 'workspace-assistant:requests',
+  openWorkspaceAssistantKnowledge: 'workspace-assistant:open-knowledge',
   loadTeam: 'team:load',
   saveTeamRecord: 'team:save',
   removeTeamRecord: 'team:remove',
@@ -171,6 +175,7 @@ contextBridge.exposeInMainWorld('pocket', {
     (value) => ipcRenderer.invoke(channel, value),
   ])),
   onWindowChanged: (listener) => listen('window:changed', listener),
+  onWindowOpenKnowledge: (listener) => listen('window:open-knowledge', listener),
   onWindowAction: (listener) => listen('window:action', listener),
   onImageWindowRequest: (listener) => listen('image-window:request', listener),
   onArtifactCitation: (listener) => listen('artifact:citation', listener),

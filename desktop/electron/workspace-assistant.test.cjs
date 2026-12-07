@@ -33,6 +33,11 @@ test('workspace operations persist into the actual board, scheduler, workflow an
   context.after(async () => { automations.shutdown(); work.shutdown(); workspace.shutdown(); team.shutdown(); await fs.rm(root, { recursive: true, force: true }) })
   const base = { workspaceId: 'personal', home }
   const access = assistant.forChat(base)
+  const dedicated = assistant.forChat({ ...base, dedicated: true })
+  assert.equal(access.requireNativeTool, false)
+  assert.doesNotMatch(access.instructions, /你是 Pocket 内置的工作台 Agent/)
+  assert.equal(dedicated.requireNativeTool, true)
+  assert.match(dedicated.instructions, /^你是 Pocket 内置的工作台 Agent/)
   const call = (area, action, data = {}, id) => access.handle({ area, action, id, data })
   const project = await call('projects', 'create', { name: '渲染组', goal: '对比两个基线' })
   const developer = await call('agents', 'create', { name: '开发工程师', projectId: project.id, role: '修复' })

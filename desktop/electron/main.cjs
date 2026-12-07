@@ -725,7 +725,7 @@ function registerHandlers() {
     if (host?.id !== target.hostId || thread && thread !== target.sessionId || !thread && target.sessionId) {
       throw new Error('工作台 Agent 的会话已更新，请重新打开工作台 Agent。')
     }
-    const workDelegation = assistant.forChat({ workspaceId: selected, home: host, location: scope.assistantLocation })
+    const workDelegation = assistant.forChat({ workspaceId: selected, home: host, location: scope.assistantLocation, dedicated: true })
     const { prompt, cwd, model, effort, tier, images, skills, mode, expectedTurnId } = options
     return { workspaceId: selected, host, input: { id: thread, sessionId: thread, host: host.alias || undefined,
       cwd: target.directory || cwd, prompt, model, effort, tier, images, skills, mode, expectedTurnId, workDelegation, planning: true,

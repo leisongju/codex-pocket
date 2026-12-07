@@ -284,7 +284,7 @@ function publicRun({ pendingWork, workDispatch, ...run }) {
 function registeredScript(record, hostId) {
   if (!record || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/.test(record.id) ||
       !Number.isSafeInteger(record.revision) || record.revision < 0) throw new Error('远端脚本登记无效。');
-  const observer = ['json', 'nnpd'].includes(record.observer) ? record.observer : undefined;
+  const observer = ['json', 'nnpd', 'systemd'].includes(record.observer) ? record.observer : undefined;
   return {
     id: record.id, name: requiredString(record.name, '脚本名称'), schedule: normalizeSchedule(record.schedule),
     enabled: record.enabled !== false, updatedAt: record.revision, observer,
@@ -579,6 +579,32 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     return failures.filter(Boolean);
   }
 
+  function attachScript(script, host, workspaceId) {
+    const rule = { ...script, kind: 'automation', runner: 'ssh', execution: 'run', workspaceId,
+      remoteHostAlias: host.alias, remoteHostId: host.id, createdAt: script.updatedAt,
+      nextRunAt: script.enabled ? nextOccurrence(script.schedule, now()) : null };
+    state.automations.push(rule);
+    return rule;
+  }
+
+  async function observeService({ workspaceId, host, service }) {
+    const registered = state.automations.find(rule => rule.observer === 'systemd' &&
+      rule.remoteHostId === host.id && rule.action.entry === service?.unit);
+    if (registered && registered.workspaceId !== workspaceId) throw new Error('此服务已经登记在其他工作区。');
+    const snapshot = await remoteScheduler.observeService(host.id, service, registered?.id);
+    if (closed) return load();
+    const script = registeredScript(snapshot.registration, host.id);
+    const existing = state.automations.find(rule => rule.id === script.id);
+    if (existing && (existing.workspaceId !== workspaceId || existing.remoteHostId !== host.id || existing.observer !== 'systemd')) {
+      throw new Error('此服务已经登记在其他工作区。');
+    }
+    const rule = existing || attachScript(script, host, workspaceId);
+    const changed = remoteSnapshot(rule, snapshot);
+    if (!existing || changed) publish();
+    armRemote();
+    return load();
+  }
+
   async function syncScripts({ workspaceId, hosts, refresh = false }) {
     if (closed || !remoteScheduler?.listScripts) return load();
     let changed = false;
@@ -591,9 +617,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
           let script;
           try { script = registeredScript(record, host.id); } catch { continue; }
           if (state.automations.some(rule => rule.id === script.id)) continue;
-          state.automations.push({ ...script, kind: 'automation', runner: 'ssh', execution: 'run', workspaceId,
-            remoteHostAlias: host.alias, remoteHostId: host.id, createdAt: script.updatedAt,
-            nextRunAt: script.enabled ? nextOccurrence(script.schedule, now()) : null });
+          attachScript(script, host, workspaceId);
           changed = true;
         }
       } catch (error) {
@@ -1098,7 +1122,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   interrupt('应用重启时发现未完成的运行。');
   armTimer();
   armRemote();
-  return { load, observeWork, observeWorkspace, refresh, refreshRemote, syncScripts, remove, runNow, save, shutdown, triggerWebhook, replayWebhook };
+  return { load, observeWork, observeWorkspace, refresh, refreshRemote, syncScripts, observeService, remove, runNow, save, shutdown, triggerWebhook, replayWebhook };
 }
 
 module.exports = { cronTimes, createAutomationScheduler, nextOccurrence, normalizeSchedule };

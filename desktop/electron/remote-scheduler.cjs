@@ -98,6 +98,14 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, runSsh = runSshSc
     async run(rule, runId) { return request(rule, 'manual', { runId }); },
     async remove(rule) { return request(rule, 'remove'); },
     async listScripts(hostId) { return requestHost(sshHost(hostId).alias, 'list-scripts', 'catalog'); },
+    async observeService(hostId, { name, unit, cwd, reportPath, sessionId }, registeredId) {
+      const host = sshHost(hostId).alias;
+      if (typeof unit !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]{0,239}\.service$/.test(unit)) {
+        throw new Error('请输入完整的 systemd 用户服务名。');
+      }
+      const id = registeredId || 'service-' + createHash('sha256').update(host + '\0' + unit).digest('hex').slice(0, 24);
+      return requestHost(host, 'script-put', id, { id, name, cwd, entry: unit, reportPath, wakeSessionId: sessionId, observer: 'systemd' });
+    },
     async installScriptCLI(hostId) { return requestHost(sshHost(hostId).alias, 'install-cli', 'catalog'); },
   };
 }

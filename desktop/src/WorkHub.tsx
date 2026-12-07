@@ -7,7 +7,7 @@ import { WorkInspectorPanel } from './WorkInspectorPanel'
 import { useResizableSidebar } from './ResizableSidebar'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChartGantt, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Network, PanelTop, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Table2, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChartGantt, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Maximize2, Network, PanelRight, PanelTop, Pencil, Plus, Quote, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Table2, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkExecutionSettings, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
@@ -207,7 +207,7 @@ interface Props {
   onSchedule: (id: string) => void
 }
 
-type DetailLanding = 'dependencies' | 'summary'
+type DetailLanding = 'dependencies' | 'summary' | 'acceptance'
 
 function WorkSidebarSection({ label, expanded, onExpanded, action, children }: PropsWithChildren<{
   label: string; expanded: boolean; onExpanded: (value: boolean) => void; action?: PropsWithChildren['children']
@@ -1476,84 +1476,98 @@ export function WorkHub({
     {detail && <WorkInspectorPanel full={fullDetail} storageKey={inspectorWidthKey}>
       {artifact ? <DocumentPane key={artifactKey(artifact)} source={artifact} onClose={() => setArtifact(undefined)} onOpenArtifact={openDelivery} /> : <>
       <header className="work-inspector-heading">
-        <button type="button" className="button secondary compact work-copy-task" title="复制任务编号" aria-label={'复制任务编号 ' + taskNumber(detail)}
-          onClick={() => void pocket.copyText(taskNumber(detail)).catch((error) => notify(errorText(error)))}>
-          <Copy size={13} />{taskNumber(detail)}
-        </button>
-        {menuButton(detail)}
         {detailHistory.length > 0 && <button type="button" className="icon-button" aria-label={'返回任务 ' + detailHistory.at(-1)?.title}
           title={'返回任务 ' + detailHistory.at(-1)?.title} onClick={backToRelated}><ChevronLeft size={16} /></button>}
-        <button className="button secondary compact" aria-pressed={!!fullDetail} onClick={() => onLocationChange((current) => ({ ...current, fullDetail: !current.fullDetail }))}>{fullDetail ? '侧栏详情' : '整页详情'}</button>
-        <button className="icon-button" aria-label="上一任务" title="上一任务" disabled={detailIndex < 1} onClick={() => showDetail(rows[detailIndex - 1].id)}><ChevronLeft size={15} /></button>
-        <button className="icon-button" aria-label="下一任务" title="下一任务" disabled={detailIndex < 0 || detailIndex >= rows.length - 1} onClick={() => showDetail(rows[detailIndex + 1].id)}><ChevronRight size={15} /></button>
+        <button type="button" className="work-copy-task" title="复制任务编号" aria-label={'复制任务编号 ' + taskNumber(detail)}
+          onClick={() => void pocket.copyText(taskNumber(detail)).catch((error) => notify(errorText(error)))}>
+          {taskNumber(detail)}<Copy size={13} />
+        </button>
+        <div className="work-detail-navigation" role="group" aria-label="相邻任务">
+          <button className="icon-button" aria-label="上一任务" title="上一任务" disabled={detailIndex < 1} onClick={() => showDetail(rows[detailIndex - 1].id)}><ChevronLeft size={15} /></button>
+          <button className="icon-button" aria-label="下一任务" title="下一任务" disabled={detailIndex < 0 || detailIndex >= rows.length - 1} onClick={() => showDetail(rows[detailIndex + 1].id)}><ChevronRight size={15} /></button>
+        </div>
+        <button className="icon-button" type="button" aria-pressed={!!fullDetail} aria-label={fullDetail ? '侧栏详情' : '整页详情'}
+          title={fullDetail ? '侧栏详情' : '整页详情'} onClick={() => onLocationChange((current) => ({ ...current, fullDetail: !current.fullDetail }))}>
+          {fullDetail ? <PanelRight size={16} /> : <Maximize2 size={15} />}
+        </button>
+        {menuButton(detail)}
         <button className="icon-button" aria-label="关闭任务详情" title="关闭任务详情" onClick={closeDetail}><X size={17} /></button>
       </header>
       <div className="work-inspector-scroll" key={detail.id} ref={detailScroll}><div className="work-detail">
-        <div className="work-detail-title"><h2 ref={detailHeading} tabIndex={-1}>{detail.title}</h2><WorkState item={detail} waitingInput={waitingInput(detail)} blocked={blocked(detail)} /></div>
-        <div className="work-detail-meta">
-          {detail.legacyTaskCode && <span>原编号 {detail.legacyTaskCode}</span>}
-          {detailProject && <button type="button" className="button secondary compact" title="打开项目看板"
-            onClick={() => { drillProject(detailProject.id, ''); setFormat('board') }}><Folder size={14} />{detailProject.name}</button>}
-          {(detail.assignee || detail.workerRole) && <span>{assigneeIcon(detail, 17)}
-            {detail.assignee ? ownerMap.get(detail.assignee.id) : detail.workerRole}
-          </span>}
-          <span><WorkPriorityIcon priority={detail.priority} />{priorities[detail.priority]}</span>
-          {detail.dueAt && <span><CalendarDays size={14} />{workDate(detail.dueAt)} 截止</span>}
-          {detail.isolate && <span><GitBranch size={14} />独立 Git 工作树</span>}
-          {detail.continueAgentChat && <span><GitBranch size={14} />从 Agent 会话分支</span>}
-          {detail.labels.map((label) => <span key={label}>{label}</span>)}
-        </div>
-        {detail.error && <p role="alert" className="check-error">{detail.error}</p>}
-        {detail.queueReason && <p className="work-detail-note">{detail.queueReason}</p>}
-        {detail.tracking && detail.runId && !detail.remoteBoard && <div className="work-detail-actions">
-          <button className="button secondary compact" disabled={!!launching} onClick={() => void perform(detail, () =>
-            pocket.reconcileWorkExecution({ id: detail.id, runId: detail.runId! }))}><RefreshCw size={14} />核对原执行</button>
-          {detail.tracking === 'unverified' && <button className="button secondary compact" disabled={!!launching}
-            onClick={() => setConfirmInterrupted(true)}>确认原执行已中断</button>}
-        </div>}
-        <div className="work-quick-actions" aria-label="任务快捷操作">
-          {detailExecution ? <button className="button primary compact" onClick={() => detail.tracking === 'unverified'
-            ? onOpenThread(detailExecution.id, detailExecution.hostId, detailExecution.directory) : openTaskThread(detail)}
-            title={!detailRunning ? '在原会话里发送补充要求，Codex 开始后任务进入进行中' : undefined}><ArrowUpRight size={14} />
-            {waitingInput(detail) ? '在会话中处理' : detailRunning ? '打开执行会话' : '在会话中继续'}</button>
-            : !detailRunning && !detailPending && !detail.remoteBoard && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
-              <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined}
-                onClick={() => {
-                  if (detail.workflowId || dispatchAssignee?.kind === 'squad' || dispatchAssignee?.kind === 'member') void dispatch(detail)
-                  else setDispatchDraft({ id: detail.id, settings: detail.executionSettings })
-                }}><Terminal size={14} />交给 {executionScope({ ...detail, assignee: dispatchAssignee }).agent?.name || 'Codex'}</button>}
-          {detailPlan && <button className="button secondary compact" type="button" disabled={!!launching || !!editing}
-            title={'查看「' + detailPlan.title + '」的卡片、负责人和依赖'} onClick={() => {
-              setPlanDispatchSummary(undefined)
-              setPlanPreview({ workspaceId: detail.workspaceId, requestId: detailPlan.id })
-            }}><ListChecks size={14} />预览整组计划</button>}
-          <button className="button secondary compact" onClick={() => { draftBase.current = detail; setMoveWhileRunning(false); setEditing(detail) }}>编辑</button>
-          {!detailRunning && !detailPending && !detail.remoteBoard && (!detailExecution || detail.status === 'blocked') &&
-            <button className="button secondary compact" onClick={() => setBindChat(true)}>绑定已有会话</button>}
-          {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
-            <button className="button secondary compact" onClick={() => transition(detail, { status: detail.status === 'blocked' ? 'queued' : 'blocked' })}><CircleAlert size={14} />{detail.status === 'blocked' ? '恢复待办' : '标记阻塞'}</button>}
-          {onDraftPrompt && <WorkPromptActions notify={notify} workspaceId={scope.id} canRun={!!detailExecution} onRun={(prompt) => onDraftPrompt(detail, prompt)} />}
-          {(detail.serviceUrl || detailProject?.serviceUrl) && <button className="button secondary compact" onClick={() => openService((detail.serviceUrl || detailProject?.serviceUrl)!)}><ArrowUpRight size={14} />打开服务</button>}
+        <div className="work-detail-hero">
+          <div className="work-detail-title"><h2 ref={detailHeading} tabIndex={-1}>{detail.title}</h2><WorkState item={detail} waitingInput={waitingInput(detail)} blocked={blocked(detail)} /></div>
+          <div className="work-detail-meta">
+            {detail.legacyTaskCode && <span>原编号 {detail.legacyTaskCode}</span>}
+            {detailProject && <button type="button" className="button secondary compact" title="打开项目看板"
+              onClick={() => { drillProject(detailProject.id, ''); setFormat('board') }}><Folder size={14} />{detailProject.name}</button>}
+            {(detail.assignee || detail.workerRole) && <span>{assigneeIcon(detail, 17)}
+              {detail.assignee ? ownerMap.get(detail.assignee.id) : detail.workerRole}
+            </span>}
+            <span><WorkPriorityIcon priority={detail.priority} />{priorities[detail.priority]}</span>
+            {detail.dueAt && <span><CalendarDays size={14} />{workDate(detail.dueAt)} 截止</span>}
+            {detail.isolate && <span><GitBranch size={14} />独立 Git 工作树</span>}
+            {detail.continueAgentChat && <span><GitBranch size={14} />从 Agent 会话分支</span>}
+            {detail.labels.map((label) => <span key={label}>{label}</span>)}
+          </div>
+          {detail.error && <p role="alert" className="check-error">{detail.error}</p>}
+          {detail.queueReason && <p className="work-detail-note">{detail.queueReason}</p>}
+          {detail.tracking && detail.runId && !detail.remoteBoard && <div className="work-detail-actions">
+            <button className="button secondary compact" disabled={!!launching} onClick={() => void perform(detail, () =>
+              pocket.reconcileWorkExecution({ id: detail.id, runId: detail.runId! }))}><RefreshCw size={14} />核对原执行</button>
+            {detail.tracking === 'unverified' && <button className="button secondary compact" disabled={!!launching}
+              onClick={() => setConfirmInterrupted(true)}>确认原执行已中断</button>}
+          </div>}
+          <div className="work-quick-actions" role="group" aria-label="任务快捷操作">
+            {detailExecution ? <button className="button primary compact" onClick={() => detail.tracking === 'unverified'
+              ? onOpenThread(detailExecution.id, detailExecution.hostId, detailExecution.directory) : openTaskThread(detail)}
+              title={!detailRunning ? '在原会话里发送补充要求，Codex 开始后任务进入进行中' : undefined}><ArrowUpRight size={14} />
+              {waitingInput(detail) ? '在会话中处理' : detailRunning ? '打开执行会话' : '在会话中继续'}</button>
+              : !detailRunning && !detailPending && !detail.remoteBoard && detail.status !== 'review' && detail.status !== 'done' && detail.status !== 'canceled' &&
+                <button className="button primary compact" disabled={!!launching || blocked(detail)} title={blocked(detail) ? '前置任务完成后可派发' : undefined}
+                  onClick={() => {
+                    if (detail.workflowId || dispatchAssignee?.kind === 'squad' || dispatchAssignee?.kind === 'member') void dispatch(detail)
+                    else setDispatchDraft({ id: detail.id, settings: detail.executionSettings })
+                  }}><Terminal size={14} />交给 {executionScope({ ...detail, assignee: dispatchAssignee }).agent?.name || 'Codex'}</button>}
+            {detailPlan && <button className="button secondary compact" type="button" disabled={!!launching || !!editing}
+              title={'查看「' + detailPlan.title + '」的卡片、负责人和依赖'} onClick={() => {
+                setPlanDispatchSummary(undefined)
+                setPlanPreview({ workspaceId: detail.workspaceId, requestId: detailPlan.id })
+              }}><ListChecks size={14} />预览整组计划</button>}
+            <button className="button secondary compact" onClick={() => { draftBase.current = detail; setMoveWhileRunning(false); setEditing(detail) }}><Pencil size={14} />编辑</button>
+            {detail.status === 'review' && <button className={'button compact ' + (detailExecution ? 'secondary' : 'primary')}
+              onClick={() => setDetailLanding({ id: detail.id, section: 'acceptance' })}><ClipboardCheck size={14} />去验收</button>}
+          </div>
+          <div className="work-detail-utilities">
+            {!detailRunning && !detailPending && !detail.remoteBoard && (!detailExecution || detail.status === 'blocked') &&
+              <button className="button secondary compact" onClick={() => setBindChat(true)}>绑定已有会话</button>}
+            {!detailRunning && !detailPending && detail.status !== 'done' && detail.status !== 'canceled' &&
+              <button className="button secondary compact" onClick={() => transition(detail, { status: detail.status === 'blocked' ? 'queued' : 'blocked' })}><CircleAlert size={14} />{detail.status === 'blocked' ? '恢复待办' : '标记阻塞'}</button>}
+            {onDraftPrompt && <WorkPromptActions notify={notify} workspaceId={scope.id} canRun={!!detailExecution} onRun={(prompt) => onDraftPrompt(detail, prompt)} />}
+            {(detail.serviceUrl || detailProject?.serviceUrl) && <button className="button secondary compact" onClick={() => openService((detail.serviceUrl || detailProject?.serviceUrl)!)}><ArrowUpRight size={14} />打开服务</button>}
+          </div>
         </div>
         {planDispatchSummary && planDispatchSummary.workspaceId === detail.workspaceId && planDispatchSummary.requestId === detailPlan?.id &&
           <p className="work-detail-note" role="status">{planDispatchSummary.message}</p>}
-        <WorkExecutionPrompt key={detail.id + '-execution-prompt'} item={detail} hidden={hidden} hostId={needsActiveHost(detail) ? activeHost?.id : undefined} notify={notify} />
         {!!Object.keys(detail.customFields || {}).length && <dl className="work-detail-meta">{Object.entries(detail.customFields || {}).map(([name, value]) =>
           <div key={name}><dt>{name}</dt><dd>{String(value)}</dd></div>)}</dl>}
-        {detail.description && <><div className="session-message-body" ref={descriptionRef}><Markdown text={detail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
-          <button type="button" className="button secondary compact" onMouseDown={(event) => event.preventDefault()} onClick={() => {
+        {detail.description && <section className="work-detail-section">
+          <div className="work-section-head"><h3><FileText size={16} />任务说明</h3>
+          <button type="button" className="icon-button" aria-label="引用选中的任务说明" title="引用选中的任务说明"
+            onMouseDown={(event) => event.preventDefault()} onClick={() => {
             const selected = window.getSelection()
             if (!selected?.anchorNode || !selected.focusNode || !descriptionRef.current?.contains(selected.anchorNode) || !descriptionRef.current.contains(selected.focusNode) || !selected.toString().trim()) {
               notify('请先选中任务说明中的段落。'); return
             }
             setQuotedPassage({ text: selected.toString().trim().slice(0, 12000) })
-          }}>引用选中的任务说明</button></>}
-        {(detail.acceptance || detail.reviewRequired || detail.status === 'review') && <section className="work-detail-section">
+          }}><Quote size={15} /></button></div>
+          <div className="session-message-body" ref={descriptionRef}><Markdown text={detail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
+        </section>}
+        {(detail.acceptance || detail.reviewRequired || detail.status === 'review') && <section className="work-detail-section" data-work-section="acceptance" tabIndex={-1}>
           <h3><ClipboardCheck size={15} /> 验收标准</h3>
           {detail.acceptance ? <div className="session-message-body"><Markdown text={detail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div> : <p>完成后由你验收。</p>}
           {detail.status === 'review' && <>
-            {detail.summary && <button type="button" className="button secondary compact"
-              onClick={() => setDetailLanding({ id: detail.id, section: 'summary' })}>查看交付摘要</button>}
+            {detail.summary && <button type="button" className="button text-button compact work-source-link"
+              onClick={() => setDetailLanding({ id: detail.id, section: 'summary' })}><FileText size={14} />查看交付摘要</button>}
             {queuedAfterReview.length > 0 && <div className="work-link-group">
               <small>验收通过后，以下已排队任务会在前置齐全时自动执行。</small>
               {queuedAfterReview.map((item) => linkedTask(item.id, dependenciesFor(item).some((id) => id !== detail.id) ? '还有其他前置' : undefined))}
@@ -1569,6 +1583,11 @@ export function WorkHub({
             </div>
           </>}
         </section>}
+        {!!detail.summary && <section className="work-detail-section" data-work-section="summary" tabIndex={-1}>
+          <h3><FileText size={15} /> 交付摘要</h3>
+          <div className="session-message-body"><Markdown text={detail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
+        </section>}
+        <WorkExecutionPrompt key={detail.id + '-execution-prompt'} item={detail} hidden={hidden} hostId={needsActiveHost(detail) ? activeHost?.id : undefined} notify={notify} />
         <WorkCollaboration key={detail.id + '-collaboration'} item={detail} team={team} hosts={hosts} onOpenThread={onOpenThread} />
         <WorkDiscussion key={detail.id} item={detail} notify={notify} draft={discussionDrafts.current.get(detail.id)}
           onDraftChange={(draft) => {
@@ -1583,10 +1602,6 @@ export function WorkHub({
             sourceSessionId: detail.sessionId, sourceHostId: detail.sessionHostId || detail.hostId,
           }).then((item) => showDetail(item.id)).catch((error) => notify(errorText(error)))
         }} />
-        {!!detail.summary && <section className="work-detail-section" data-work-section="summary" tabIndex={-1}>
-          <h3><FileText size={15} /> 交付摘要</h3>
-          <div className="session-message-body"><Markdown text={detail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
-        </section>}
         {detail.stageHandoff && <section className="work-detail-section">
           <h3><Network size={15} /> 项目阶段 · {statuses[detail.stageHandoff.stage]}</h3>
           {detail.stageHandoff.assignee && <p>阶段执行者 · {ownerMap.get(detail.stageHandoff.assignee.id) || 'Codex'}</p>}
@@ -1758,9 +1773,12 @@ export function WorkHub({
           <button type="button" className="button danger compact" disabled={bulkRunning} onClick={() => requestAction('purge', [storedDetail.id])}>
             <Trash2 size={14} />永久删除…</button>
         </div>
-        {storedDetail.description && <div className="session-message-body"><Markdown text={storedDetail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>}
-        {storedDetail.acceptance && <section className="work-detail-section"><h3>验收标准</h3><Markdown text={storedDetail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></section>}
-        {storedDetail.summary && <section className="work-detail-section"><h3>结论与交付</h3><Markdown text={storedDetail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></section>}
+        {storedDetail.description && <section className="work-detail-section"><h3><FileText size={15} />任务说明</h3>
+          <div className="session-message-body"><Markdown text={storedDetail.description} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div></section>}
+        {storedDetail.acceptance && <section className="work-detail-section"><h3><ClipboardCheck size={15} />验收标准</h3>
+          <div className="session-message-body"><Markdown text={storedDetail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div></section>}
+        {storedDetail.summary && <section className="work-detail-section"><h3><FileText size={15} />交付摘要</h3>
+          <div className="session-message-body"><Markdown text={storedDetail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div></section>}
         {storedDetail.mergedInto && <section className="work-detail-section"><h3>合并到</h3>{linkedTask(storedDetail.mergedInto)}</section>}
         {storedDetail.parentId && <section className="work-detail-section"><h3>父任务</h3>{linkedTask(storedDetail.parentId)}</section>}
         {!!storedDetail.dependencies?.length && <section className="work-detail-section"><h3>前置任务</h3>{storedDetail.dependencies.map((id) => linkedTask(id))}</section>}

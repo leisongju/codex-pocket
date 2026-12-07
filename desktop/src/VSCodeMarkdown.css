@@ -1,0 +1,131 @@
+/* VS Code's Markdown preview, adapted to Pocket's document and code-block markup.
+ * Layout and syntax: vscode/extensions/markdown-language-features/media/{markdown,highlight}.css
+ * Color tokens: vscode/extensions/theme-defaults/themes/{light,dark}_modern.json */
+.artifact-document[data-markdown-appearance="vscode-light"] .artifact-content { color-scheme: light; }
+.artifact-document[data-markdown-appearance="vscode-dark"] .artifact-content { color-scheme: dark; }
+
+.artifact-document[data-markdown-appearance^="vscode-"] .artifact-content {
+  --background: light-dark(#fff, #1f1f1f);
+  --text: light-dark(#3b3b3b, #ccc);
+  --body-text: var(--text);
+  --accent: light-dark(#005fb8, #4daafc);
+  --muted: light-dark(#616161, #a0a0a0);
+  --panel: light-dark(#f8f8f8, #2b2b2b);
+  --raised: var(--panel);
+  --surface: var(--panel);
+  --border: light-dark(#0000002e, #ffffff2e);
+  --field-border: light-dark(#e5e5e5, #313131);
+  --selection-fill: light-dark(#add6ff, #264f78);
+  --scroll-thumb: #80808066;
+  --markdown-font: -apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", system-ui, "Ubuntu", "Droid Sans", sans-serif;
+  --markdown-leading: 1.6;
+  --preview-mono: Menlo, Monaco, "Courier New", monospace;
+}
+
+.artifact-document[data-markdown-appearance^="vscode-"] .artifact-markdown {
+  padding: 1em clamp(12px, 5cqw, 26px) 16px;
+}
+
+.artifact-document[data-markdown-appearance^="vscode-"] :is(.artifact-markdown, .artifact-diff-rendered > article) {
+  font-size: calc(14px * var(--font-scale, 1));
+  overflow-wrap: break-word;
+
+  & :is(h1, h2, h3, h4, h5, h6) {
+    margin: 24px 0 16px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: normal;
+  }
+  & h1 { margin-block-start: 0; font-size: 2em; }
+  & :is(h1, h2) {
+    border-block-end: 1px solid var(--border);
+    padding-block-end: .3em;
+  }
+  & h2 { font-size: 1.5em; }
+  & h3 { font-size: 1.25em; }
+  & h4 { font-size: 1em; }
+  & h5 { font-size: .875em; }
+  & h6 { font-size: .85em; }
+  & p { margin: 0 0 16px; }
+  & :is(ul, ol) { margin: 0 0 .7em; }
+  & li + li { margin-block-start: 0; }
+  & li > p { margin: 0 0 .7em; }
+  & li > :is(ul, ol) { margin: 0 0 .7em; }
+  & li > :is(ul, ol):first-child { margin-block-end: 0; }
+  & li::marker { color: inherit; }
+  & strong { font-weight: bolder; }
+  & a { text-decoration: none; }
+  & a:hover { text-decoration: underline; text-decoration-thickness: auto; }
+  & img { max-height: none; border-radius: 0; }
+  & :is(sub, sup) { line-height: 0; }
+
+  & blockquote {
+    margin: 0;
+    padding: 0 16px 0 10px;
+    border-inline-start: 5px solid light-dark(#e5e5e5, #616161);
+    border-radius: 2px;
+    background: var(--panel);
+    color: inherit;
+  }
+  & blockquote > :first-child { margin-block-start: 0; }
+  & blockquote > :last-child { margin-block-end: 16px; }
+
+  & .session-table-scroll { margin: 0 0 .7em; }
+  & table { width: auto; font-size: inherit; }
+  & .session-table-scroll :is(th, td) {
+    min-width: 0;
+    padding: 5px 10px;
+    border: 0;
+    vertical-align: middle;
+  }
+  & .session-table-scroll th {
+    border-block-end: 1px solid light-dark(#000000b0, #ffffffb0);
+    color: inherit;
+    white-space: nowrap;
+  }
+  & .session-table-scroll tbody > tr + tr > td { border-block-start: 1px solid var(--border); }
+
+  & :not(pre) > code {
+    padding: 1px 3px;
+    background: light-dark(#0000001f, #3c3c3c);
+    color: light-dark(#3b3b3b, #d0d0d0);
+    font: 1em/1.357 var(--preview-mono);
+  }
+  & a code { text-decoration: underline; }
+  & .session-code {
+    margin: 0 0 1em;
+    border-color: var(--field-border);
+    border-radius: 3px;
+  }
+  & .session-code-label {
+    min-height: 28px;
+    padding-inline-start: 16px;
+    border: 0;
+    background: var(--panel);
+    letter-spacing: normal;
+    text-transform: none;
+  }
+  & .session-code pre {
+    padding: 8px 16px 16px;
+    font: 1em/1.357 var(--preview-mono);
+    tab-size: 4;
+  }
+  & .session-code code {
+    :is(.hljs-keyword, .hljs-name, .hljs-tag) { color: light-dark(#00f, #569cd6); }
+    .hljs-literal { color: light-dark(#a31515, #569cd6); }
+    .hljs-selector-tag { color: light-dark(#00f, #d7ba7d); }
+    :is(.hljs-comment, .hljs-quote) { color: light-dark(#008000, #57a64a); }
+    :is(.hljs-number, .hljs-class) { color: light-dark(#008000, #b8d7a3); }
+    .hljs-built_in { color: light-dark(#007acc, #4ec9b0); }
+    .hljs-type { color: light-dark(#a31515, #4ec9b0); }
+    .hljs-title { color: light-dark(#808080, #dcdcdc); }
+    .hljs-string { color: light-dark(#a31515, #d69d85); }
+    .hljs-regexp { color: #9a5334; }
+    .hljs-meta { color: light-dark(#2b91af, #9b9b9b); }
+    .hljs-attr { color: light-dark(#f00, #9cdcfe); }
+    .hljs-variable { color: light-dark(#008000, #bd63c5); }
+    .hljs-symbol { color: light-dark(#00b0e8, #569cd6); }
+  }
+}
+
+.artifact-document[data-markdown-appearance="vscode-light"] .session-code code .hljs-addition { color: #008000; }

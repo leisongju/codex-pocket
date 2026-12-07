@@ -192,15 +192,26 @@ def register_script(data, source, expected_key=None):
     if previous and (not previous.get("registration") or previous.get("observer") != observer):
         raise ValueError("此 ID 已由其他自动化使用，请另选 ID。")
     if observer:
-        if observer not in ("nnpd", "json") or schedule["type"] != "manual":
+        if observer not in ("nnpd", "json", "systemd") or schedule["type"] != "manual":
             raise ValueError("现有后台任务只能注册为只读观察。")
         if observer == "json" and not absolute(entry):
             raise ValueError("状态 JSON 必须使用远端绝对路径。")
         if observer == "nnpd" and not (Path(cwd) / "agent/manage.py").is_file():
             raise ValueError("未找到 NNPD 实验调度入口 agent/manage.py。")
+        if observer == "systemd":
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,239}\.service", entry):
+                raise ValueError("请输入完整的 systemd 用户服务名，例如 blender-monitor.service。")
+            if data.get("reportPath") and not absolute(data["reportPath"]):
+                raise ValueError("状态文件必须使用远端绝对路径。")
+            report_path = data.get("reportPath")
+            if report_path:
+                registration["reportPath"] = report_path
+            runs = observe_systemd(registration)
         registration["observer"] = observer
         runner.folder.mkdir(parents=True, exist_ok=True)
         write_json(runner.config, dict(cwd=cwd, observer=observer, registration=registration, revision=revision))
+        if observer == "systemd":
+            return dict(installed=True, revision=revision, registration=registration, runs=runs)
         return runner.status()
     if not entry.startswith("-m ") and not (Path(cwd) / entry).is_file():
         raise ValueError("远端目录中找不到 Python 脚本。")
@@ -286,9 +297,41 @@ def observe_nnpd(config):
     return rows
 
 
+def observe_systemd(registration):
+    unit = registration["entry"]
+    fields = "LoadState,ActiveState,SubState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp,ExecMainStatus"
+    output = systemctl("--timestamp=unix", "show", "--property=" + fields, "--", unit)
+    state = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    if state.get("LoadState") != "loaded":
+        raise RuntimeError("找不到 systemd 用户服务 " + unit + "。")
+    start = state.get("ExecMainStartTimestamp", "")
+    if not re.fullmatch(r"@\d+", start):
+        return []
+    finish = state.get("ExecMainExitTimestamp", "")
+    active, substate, result = (state.get(key) for key in ("ActiveState", "SubState", "Result"))
+    if active in ("activating", "reloading", "deactivating") or (active == "active" and substate != "exited"):
+        status, summary = ("queued", "等待服务启动") if active == "activating" else ("running", "后台服务正在运行")
+    elif active == "failed" or (result and result != "success"):
+        status, summary = "failed", "后台服务异常退出" + (" · " + result if result else "")
+    else:
+        status, summary = "succeeded", "后台服务已正常退出"
+    row = dict(id="service", status=status, startedAt=int(start[1:]) * 1000, triggerDetail=unit, resultSummary=summary)
+    if status in ("failed", "succeeded") and re.fullmatch(r"@\d+", finish):
+        row["finishedAt"] = int(finish[1:]) * 1000
+        exit_status = state.get("ExecMainStatus", "")
+        if exit_status.isdecimal():
+            row["exitCode"] = int(exit_status)
+    for src, dest in (("wakeSessionId", "sessionId"), ("reportPath", "reportPath")):
+        if registration.get(src):
+            row[dest] = registration[src]
+    return [row]
+
+
 def observe_script(config):
     if config["observer"] == "nnpd":
         return observe_nnpd(config)
+    if config["observer"] == "systemd":
+        return observe_systemd(config["registration"])
     report = read_small_json(Path(config["registration"]["entry"]), None)
     if report is None and not Path(config["registration"]["entry"]).exists():
         return []

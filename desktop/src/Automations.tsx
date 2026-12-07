@@ -264,6 +264,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
     ? 'ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:' + webhookAddress.port + ':127.0.0.1:' + webhookAddress.port + ' -- ' + "'" + selectedSsh.alias.replaceAll("'", "'\\''") + "'"
     : ''
   const latest = selected ? runs.filter((run) => run.automationId === selected.id).slice(0, 4) : []
+  const observedRun = selected?.observer === 'systemd' ? latest[0] : undefined
   const [selectedDelivery, setSelectedDelivery] = useState<string>()
   const deliveries = (state.deliveries || []).filter(({ workspaceId, event, action, automationId }) =>
     workspaceId === inputs.workspaceId && (!term || [event, action, state.automations.find(({ id }) => id === automationId)?.name]
@@ -381,13 +382,13 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
             <div className="automation-detail-title"><h2>{selected.name}</h2>{!selected.observer && <button type="button" className="icon-button" aria-label="编辑规则"
               title="编辑规则" onClick={() => setEditor({ definition: selected })}><Pencil size={15} /></button>}</div>
             <dl className="automation-details">
-              <div><dt>触发方式</dt><dd>{selected.observer ? '由原脚本触发' : selected.triggers?.map((t, i) => <div key={i}>{scheduleText(t.schedule, inputs)}{!t.enabled && ' · 已暂停'}</div>) ?? scheduleText(selected.schedule, inputs)}</dd></div>
+              <div><dt>触发方式</dt><dd>{selected.observer === 'systemd' ? '原 systemd 用户服务' : selected.observer ? '由原脚本触发' : selected.triggers?.map((t, i) => <div key={i}>{scheduleText(t.schedule, inputs)}{!t.enabled && ' · 已暂停'}</div>) ?? scheduleText(selected.schedule, inputs)}</dd></div>
               {'timezone' in selected.schedule && selected.schedule.timezone && <div><dt>时区</dt><dd>{selected.schedule.timezone}</dd></div>}
               {isRepeatable(selected.schedule.type) && <div><dt>重复</dt><dd>{(selected.repeatEvents ?? selected.kind !== 'wake') ? '每次状态变化均触发' : '首次匹配后关闭规则'}</dd></div>}
               <div><dt>执行目标</dt><dd>{actionText(selected.action, inputs)}</dd></div>
               <div><dt>调度位置</dt><dd>{selected.observer ? 'SSH 主机 · 只读观察' : selected.runner === 'ssh' ? 'SSH 主机 · 常驻' : '桌面应用'}</dd></div>
               {selected.action.type === 'script' && <>
-                <div><dt>入口</dt><dd><code>{selected.action.entry}</code></dd></div>
+                <div><dt>{selected.observer === 'systemd' ? '服务' : '入口'}</dt><dd><code>{selected.action.entry}</code></dd></div>
                 <div><dt>目录</dt><dd><code>{selected.action.cwd}</code></dd></div>
                 {!!selected.action.args.length && <div><dt>参数</dt><dd><code>{JSON.stringify(selected.action.args)}</code></dd></div>}
                 {selected.action.wakeSessionId && <div><dt>唤醒会话</dt><dd><code>{selected.action.wakeSessionId}</code></dd></div>}
@@ -414,6 +415,11 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
             </dl>
             {selected.remoteError && <p className="automation-error" role="status">{selected.remoteError}</p>}
             <div className="automation-actions">
+              {observedRun?.hostId && observedRun.sessionId && onOpenThread && <button type="button" className="button primary compact"
+                onClick={() => onOpenThread(observedRun.sessionId!, observedRun.hostId!, observedRun.directory || '')}>
+                <ArrowUpRight size={14} />打开来源会话</button>}
+              {observedRun?.hostId && observedRun.reportPath && onOpenReport && <button type="button" className="button secondary compact"
+                onClick={() => onOpenReport(observedRun.reportPath!, observedRun.hostId!, observedRun.directory || '')}>查看状态文件</button>}
               {!selected.observer && <>
               <button type="button" className="button secondary compact" disabled={busy}
                 onClick={() => setEditor({ definition: selected, duplicate: true })}><Copy size={13} />复制规则</button>
@@ -446,7 +452,17 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
       <AutomationEditor kind={editor.definition?.kind || kind} definition={editor.definition} workId={editor.workId} duplicate={editor.duplicate} inputs={inputs}
         save={save} cancel={() => setEditor(null)} />
     </Dialog>}
-    {scriptSetup && <ScriptSetup hosts={sshHosts} workspaceId={inputs.workspaceId} onClose={() => setScriptSetup(false)} />}
+    {scriptSetup && <ScriptSetup hosts={sshHosts} workspaceId={inputs.workspaceId} onClose={() => setScriptSetup(false)}
+      onObserved={(data, id) => {
+        setState(data)
+        setMode('all')
+        setScreen('definitions')
+        setQuery('')
+        setFilter('all')
+        setTriggerFilter('')
+        setSelectedId(id)
+        setScriptSetup(false)
+      }} />}
     {removing && <Dialog title="移除此规则？" onClose={() => setRemoving(undefined)}>
       <div className="form-stack"><p>{removing.observer ? '这条观察记录会从看板移除。原脚本继续按原方式运行。' : `「${removing.name}」将停止触发新的运行。`}</p><div className="form-actions">
         <button type="button" className="button secondary" onClick={() => setRemoving(undefined)}>取消</button>
@@ -459,8 +475,9 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   </div>
 }
 
-function ScriptSetup({ hosts, workspaceId, onClose }: {
+function ScriptSetup({ hosts, workspaceId, onClose, onObserved }: {
   hosts: Workspace['hosts']; workspaceId: string; onClose: () => void
+  onObserved: (data: AutomationState, id: string) => void
 }) {
   const [hostId, setHostId] = useState(hosts[0]?.id || '')
   const [busy, setBusy] = useState(false)
@@ -481,12 +498,43 @@ function ScriptSetup({ hosts, workspaceId, onClose }: {
     finally { setBusy(false) }
   }
 
+  async function observe(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const value = (field: string) => String(form.get(field) || '').trim()
+    const unit = value('unit')
+    setBusy(true)
+    setStatus('')
+    setFailure('')
+    try {
+      const data = await pocket.observeAutomationService({ workspaceId, hostId, service: {
+        name: value('name'), unit, cwd: value('cwd'), sessionId: value('sessionId') || undefined,
+        reportPath: value('reportPath') || undefined,
+      } })
+      const rule = data.automations.find(rule => rule.workspaceId === workspaceId && rule.observer === 'systemd' &&
+        rule.action.type === 'script' && rule.action.hostId === hostId && rule.action.entry === unit)
+      if (!rule) throw new Error('服务已登记，当前工作区尚未同步。')
+      onObserved(data, rule.id)
+    } catch (error) { setFailure(errorText(error)) }
+    finally { setBusy(false) }
+  }
+
   return <Dialog title="接入 Python 自动化" onClose={onClose}>
     <div className="form-stack">
       <label>SSH 主机<select value={hostId} onChange={event => { setHostId(event.target.value); setStatus(''); setFailure('') }}>
         {hosts.map(host => <option key={host.id} value={host.id}>{host.name}</option>)}
       </select></label>
-      <p>Agent 可以在主机上保存规则文件，再用下方命令注册。已有调度也可发布状态 JSON，Pocket 会在同一列表显示运行记录。</p>
+      <details className="automation-observe-service"><summary>观察已有 systemd 用户服务</summary>
+        <form className="form-stack" onSubmit={event => void observe(event)}>
+          <label>显示名称<input name="name" required maxLength={200} placeholder="Blender 生产监控" /></label>
+          <label>服务名<input name="unit" required maxLength={248} placeholder="blender-monitor.service" /></label>
+          <label>项目目录<input name="cwd" required placeholder="/path/to/project" /></label>
+          <label>关联会话 ID（可选）<input name="sessionId" maxLength={128} /></label>
+          <label>远端状态文件（可选）<input name="reportPath" placeholder="/path/to/status.json" /></label>
+          <button type="submit" className="button primary" disabled={busy || !hostId}>添加观察</button>
+        </form>
+      </details>
+      <p>Agent 可以用下面的命令登记调度，或将已运行的服务作为只读观察登记到同一列表。</p>
       <code>python3 ~/.local/state/codex-pocket/automation.py register rule.json</code>
       <details><summary>规则文件示例</summary><pre>{JSON.stringify({
         id: 'training-watch', name: '训练巡检', cwd: '/path/to/project', entry: 'monitor.py', args: [],

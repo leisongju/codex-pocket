@@ -259,6 +259,38 @@ test('work-backed automations keep one queued task and reconnect to its exact ru
   assert.equal(scheduler.load().runs[0].sessionId, 'codex-thread');
 });
 
+test('an observed user service reports its status and original chat without dispatching work', async (context) => {
+  const directory = await directoryFor(context);
+  const host = { id: 'server', alias: 'server' };
+  const registration = { id: 'observer', name: 'Python monitor', observer: 'systemd', cwd: '/repo',
+    entry: 'monitor.service', schedule: { type: 'manual' }, revision: 1, wakeSessionId: 'existing-chat' };
+  const running = { id: 'service', status: 'running', startedAt: 1_000, sessionId: 'existing-chat', reportPath: '/repo/status.json' };
+  const snapshot = { installed: true, revision: 1, registration, runs: [running] };
+  const scheduler = createAutomationScheduler({
+    filename: path.join(directory, 'automation.json'),
+    remoteScheduler: {
+      observeService: async () => snapshot,
+      listScripts: async () => [registration],
+      status: async () => snapshot,
+      run: async () => assert.fail('An observation must not start the monitored service'),
+    },
+    launch: async () => assert.fail('An observation must not start Codex'),
+  });
+  context.after(() => scheduler.shutdown());
+  await scheduler.observeService({ workspaceId: 'personal', host, service: { unit: registration.entry } });
+  await scheduler.syncScripts({ workspaceId: 'personal', hosts: [host], refresh: true });
+  assert.equal(scheduler.load().automations.length, 1);
+  assert.equal(scheduler.load().automations[0].observer, 'systemd');
+  assert.deepEqual(scheduler.load().runs.map(({ status, sessionId, reportPath }) => ({ status, sessionId, reportPath })), [
+    { status: 'running', sessionId: 'existing-chat', reportPath: '/repo/status.json' },
+  ]);
+  await assert.rejects(async () => scheduler.runNow(registration.id), /只读取/);
+  snapshot.runs = [{ ...running, status: 'succeeded', finishedAt: 2_000 }];
+  await scheduler.refreshRemote();
+  assert.equal(scheduler.load().runs.length, 1);
+  assert.equal(scheduler.load().runs[0].status, 'succeeded');
+});
+
 test('field, descendant closure, and due-date rules observe distinct work transitions', async (context) => {
   const directory = await directoryFor(context);
   let clock = 600_000;

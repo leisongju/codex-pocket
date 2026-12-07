@@ -16,6 +16,7 @@ import { readMarkdownFolds, restoreMarkdownFolds, type MarkdownFoldState } from 
 import { captureMarkdownTablePositions, captureReadingPosition, restoreReadingPosition, type ReadingPosition } from './markdownReadingPosition'
 import './DocumentPane.css'
 import './MarkdownThemes.css'
+import './VSCodeMarkdown.css'
 
 function htmlPreview(input: string, interactive: boolean, positionKey: string) {
   const nonce = crypto.randomUUID()

@@ -167,12 +167,16 @@ export function WorkDiscussion({ item, notify, onConvert, quotedPassage, draft, 
         }} />
       <KnowledgeMention key={JSON.stringify([item.id, editing?.id])} value={text} change={setText}
         projectId={item.projectId} workspaceId={item.workspaceId} hostId={item.hostId} directory={item.directory} />
-      <VoiceInput label="听写任务留言" onAppend={(value) => setText((previous) => [previous, value].filter(Boolean).join(' ').slice(0, 12000))} />
       {!editing && activeTurn && <small className="quiet">留言写入任务讨论。引导会发送给 {activeAgentName || 'Codex'} 的当前执行轮次。</small>}
-      <div className="work-detail-actions"><button type="submit" className="button secondary compact" disabled={busy || !text.trim()}>{editing ? '保存修改' : '发表留言'}</button>
-        {editing && <button type="button" className="button secondary compact" disabled={busy} onClick={reset}>取消</button>}
-        {!editing && activeTurn && <button type="button" className="button secondary compact" disabled={busy || !text.trim()}
-          onClick={() => void steer(request.current ??= crypto.randomUUID(), text)}>引导当前执行</button>}</div>
+      <div className="work-comment-toolbar">
+        <VoiceInput label="听写任务留言" onAppend={(value) => setText((previous) => [previous, value].filter(Boolean).join(' ').slice(0, 12000))} />
+        <div className="work-detail-actions">
+          {editing && <button type="button" className="button secondary compact" disabled={busy} onClick={reset}>取消</button>}
+          {!editing && activeTurn && <button type="button" className="button secondary compact" disabled={busy || !text.trim()}
+            onClick={() => void steer(request.current ??= crypto.randomUUID(), text)}>引导当前执行</button>}
+          <button type="submit" className="button primary compact" disabled={busy || !text.trim()}>{editing ? '保存修改' : '发表留言'}</button>
+        </div>
+      </div>
     </form>}
   </section>
 }

@@ -1,8 +1,16 @@
 .work-comment-form { display: grid; gap: 8px; flex: 1 0 100%; min-width: 0; }
 .work-comment-form label { display: grid; gap: 6px; }
-.work-comment-form textarea { box-sizing: border-box; width: 100%; resize: vertical; font: inherit; }
+.work-comment-form textarea {
+  box-sizing: border-box; width: 100%; min-height: 66px; padding: 9px 11px; resize: vertical;
+  border: 1px solid var(--border); border-radius: var(--radius-control);
+  background: var(--background); color: var(--body-text); font: inherit; line-height: 1.5;
+}
+.work-comment-form textarea:focus { border-color: var(--accent); outline: 1px solid var(--accent); }
+.work-comment-form textarea::placeholder { color: var(--muted); }
+.work-comment-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.work-comment-toolbar > .work-detail-actions { margin-inline-start: auto; }
 .work-discussion article { padding: 8px 0; }
 .work-discussion article header { display: flex; align-items: center; gap: 8px; }
 .work-discussion article time { color: var(--muted); font-size: .85em; }
 .work-discussion article header span { margin-left: auto; display: flex; }
-.work-discussion article p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.work-discussion article > p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }

@@ -1,5 +1,5 @@
 /* Document-only palettes. Keep the preview controls and window in Pocket's theme. */
-.artifact-document:is([data-markdown-appearance^="vscode-"], [data-markdown-appearance^="typora-"]) .artifact-content {
+.artifact-document[data-markdown-appearance^="typora-"] .artifact-content {
   --background: var(--preview-page, #fff);
   --text: var(--preview-heading, var(--preview-ink, #24292f));
   --body-text: var(--preview-ink, #24292f);
@@ -14,53 +14,30 @@
   --scroll-thumb: color-mix(in srgb, var(--muted) 32%, transparent);
   color-scheme: var(--preview-scheme, light);
 }
-.artifact-document:is([data-markdown-appearance^="vscode-"], [data-markdown-appearance^="typora-"]) .artifact-markdown {
+.artifact-document[data-markdown-appearance^="typora-"] .artifact-markdown {
   font-size: calc(var(--preview-size, 16px) * var(--font-scale, 1));
 }
-.artifact-document:is([data-markdown-appearance^="vscode-"], [data-markdown-appearance^="typora-"]) .artifact-markdown :is(h1, h2, h3) {
+.artifact-document[data-markdown-appearance^="typora-"] .artifact-markdown :is(h1, h2, h3) {
   font-family: var(--preview-heading-font, inherit);
   text-align: var(--preview-heading-alignment, start);
   text-transform: var(--preview-heading-case, none);
 }
-.artifact-document:is([data-markdown-appearance^="vscode-"], [data-markdown-appearance^="typora-"]) .artifact-markdown blockquote {
+.artifact-document[data-markdown-appearance^="typora-"] .artifact-markdown blockquote {
   border-inline-start-width: var(--preview-quote-width, 4px);
   background: var(--preview-quote-fill, transparent);
   font-style: var(--preview-quote-style, normal);
 }
-.artifact-document:is([data-markdown-appearance="vscode-light"], [data-markdown-appearance="vscode-dark"], [data-markdown-appearance="typora-github"]) .artifact-markdown h2 {
+.artifact-document[data-markdown-appearance="typora-github"] .artifact-markdown h2 {
   padding-block-end: .3em;
   border-block-end: 1px solid var(--border);
 }
 
-.artifact-document[data-markdown-appearance^="vscode-"] .artifact-content {
-  --markdown-font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --markdown-leading: 1.57;
-  --preview-size: 14px;
-  --preview-quote-width: 5px;
-  --preview-quote-fill: var(--panel);
+.artifact-document[data-markdown-appearance^="typora-"]:not([data-markdown-appearance="typora-night"]) .session-code {
+  :is(.hljs-keyword, .hljs-meta, .hljs-selector-tag) { color: #704099; }
+  :is(.hljs-title, .hljs-built_in, .hljs-attr, .hljs-type) { color: #254e85; }
+  :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: #1b6147; }
+  :is(.hljs-number, .hljs-literal, .hljs-symbol) { color: #824829; }
 }
-.artifact-document:is([data-markdown-appearance="vscode-light"], [data-markdown-appearance^="typora-"]:not([data-markdown-appearance="typora-night"])) .session-code :is(.hljs-keyword, .hljs-meta, .hljs-selector-tag) { color: #704099; }
-.artifact-document:is([data-markdown-appearance="vscode-light"], [data-markdown-appearance^="typora-"]:not([data-markdown-appearance="typora-night"])) .session-code :is(.hljs-title, .hljs-built_in, .hljs-attr, .hljs-type) { color: #254e85; }
-.artifact-document:is([data-markdown-appearance="vscode-light"], [data-markdown-appearance^="typora-"]:not([data-markdown-appearance="typora-night"])) .session-code :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: #1b6147; }
-.artifact-document:is([data-markdown-appearance="vscode-light"], [data-markdown-appearance^="typora-"]:not([data-markdown-appearance="typora-night"])) .session-code :is(.hljs-number, .hljs-literal, .hljs-symbol) { color: #824829; }
-.artifact-document[data-markdown-appearance="vscode-light"] .artifact-content {
-  --preview-ink: #333;
-  --preview-link: #006ab1;
-  --preview-fill: #f3f3f3;
-  --preview-rule: #d6d6d6;
-}
-.artifact-document[data-markdown-appearance="vscode-dark"] .artifact-content {
-  --preview-scheme: dark;
-  --preview-page: #1e1e1e;
-  --preview-ink: #d4d4d4;
-  --preview-muted: #acacac;
-  --preview-link: #4daafc;
-  --preview-fill: #252526;
-  --preview-rule: #424242;
-}
-.artifact-document[data-markdown-appearance="vscode-dark"] .artifact-markdown .session-code :is(.hljs-keyword, .hljs-meta) { color: #569cd6; }
-.artifact-document[data-markdown-appearance="vscode-dark"] .artifact-markdown .session-code :is(.hljs-string, .hljs-regexp) { color: #ce9178; }
-.artifact-document[data-markdown-appearance="vscode-dark"] .artifact-markdown .session-code :is(.hljs-comment, .hljs-quote) { color: #80a86e; }
 
 .artifact-document[data-markdown-appearance="typora-github"] .artifact-content {
   --markdown-font: "Open Sans", "Helvetica Neue", Arial, sans-serif;

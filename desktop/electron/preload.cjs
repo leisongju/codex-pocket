@@ -70,6 +70,7 @@ const requests = {
   previewCron: 'automation:cron-preview',
   syncScriptAutomations: 'automation:sync-scripts',
   installScriptAutomationCLI: 'automation:install-script-cli',
+  observeAutomationService: 'automation:observe-service',
   listAutomations: 'automation:list',
   saveAutomation: 'automation:save',
   removeAutomation: 'automation:remove',

@@ -296,3 +296,10 @@ button.automation-row.selected { box-shadow: inset 2px 0 var(--accent); backgrou
   max-height: 16rem;
   overflow: auto;
 }
+.automation-observe-service {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+.automation-observe-service > summary { cursor: pointer; font-weight: 550; }
+.automation-observe-service > form { margin-block-start: 12px; }

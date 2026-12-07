@@ -983,6 +983,12 @@ function registerHandlers() {
       return webhook.snapshot(await automations.syncScripts({ workspaceId, hosts, refresh: !!hostId }))
     },
     'automation:install-script-cli': ({ hostId } = {}) => remoteScheduler.installScriptCLI(hostId),
+    'automation:observe-service': async ({ workspaceId, hostId, service } = {}) => {
+      if (!team.load().workspaces.some(scope => scope.id === workspaceId)) throw new Error('工作区已移除。')
+      const host = workspace.load().hosts.find(host => host.alias && host.id === hostId)
+      if (!host) throw new Error('找不到这个 SSH 环境。')
+      return webhook.snapshot(await automations.observeService({ workspaceId, host, service }))
+    },
     'automation:save': async (draft) => webhook.snapshot(await automations.save(draft)),
     'automation:remove': async (id) => webhook.snapshot(await automations.remove(id)),
     'automation:run': automations.runNow,

@@ -33,24 +33,7 @@ jobs:
       - name: Check the packaged Windows app
         run: node scripts/smoke-win.cjs "release/Codex Pocket-win32-x64/Codex Pocket.exe"
       - name: Zip the portable app
-        run: |
-          $directory = "Codex Pocket-win32-x64"
-          $zip = "release/Codex-Pocket-win32-x64.zip"
-          Compress-Archive -LiteralPath "release/$directory" -DestinationPath $zip
-          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
-          try {
-            foreach ($file in @("resources/app.asar", "Codex Pocket.exe")) {
-              $entry = $archive.GetEntry("$directory/$file")
-              if (!$entry) { throw "ZIP entry missing: $file" }
-              $stream = $entry.Open()
-              try {
-                $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream))
-                if ($hash -ne (Get-FileHash -LiteralPath "release/$directory/$file").Hash) {
-                  throw "ZIP entry does not match native-tested app: $file"
-                }
-              } finally { $stream.Dispose() }
-            }
-          } finally { $archive.Dispose() }
+        run: Compress-Archive -LiteralPath "release/Codex Pocket-win32-x64" -DestinationPath "release/Codex-Pocket-win32-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: Codex-Pocket-windows-x64

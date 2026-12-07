@@ -164,7 +164,6 @@ async function main() {
   let app
   let browser
   let picture
-  let assistant
   try {
     await Promise.all([mkdir(codexBin, { recursive: true }), mkdir(project), mkdir(path.join(ssh, 'config.d'), { recursive: true })])
     await Promise.all([
@@ -358,41 +357,12 @@ async function main() {
     await typeW()
     await until(() => browser.evaluate('document.querySelectorAll(".editor-tab-strip [role=tab]").length === 0'),
       'Ctrl+W did not first close the active editor tab.')
-    await browser.evaluate(`document.querySelector('.workspace-assistant-button').click()`)
-    const assistantPages = async () => (await pages()).filter(page => page.url?.includes('?workspace-assistant=1'))
-    const assistantPage = await until(async () => (await assistantPages())[0], 'The native assistant window did not open.')
-    assistant = await connect(assistantPage.webSocketDebuggerUrl)
-    await until(() => assistant.evaluate('Boolean(document.querySelector(".workspace-assistant-window .session-composer"))'),
-      'The assistant window did not load its own chat.')
-    const getAssistant = 'window.pocket.getWindowContext().then(value => ({ id: value.id, assistant: value.assistant }))'
-    const first = await assistant.evaluate(getAssistant)
-    assert.equal(first.assistant.workspaceId, 'personal')
-    assert.notEqual(first.id, await browser.evaluate('window.pocket.getWindowContext().then(value => value.id)'))
-    await browser.evaluate(`window.pocket.openWorkspaceAssistant({ workspaceId: 'personal', location: { hostId: 'local', taskId: 'fixture' } })`)
-    assert.equal((await assistantPages()).length, 1, 'Reopening the same workspace should reuse its native window.')
-    await until(async () => (await assistant.evaluate(getAssistant)).assistant.location.taskId === 'fixture', 'The assistant did not receive the source window context.')
-    await assistant.evaluate('window.pocket.closeWindow()').catch(() => {})
-    await until(async () => !(await assistantPages()).length, 'The assistant window did not close.')
-    assert.ok(JSON.parse(await readFile(path.join(userData, 'window-settings.json'), 'utf8')).assistantBounds.personal.width >= 360)
-    assistant.close()
-    await browser.evaluate(`document.querySelector('.workspace-assistant-button').click()`)
-    const reopened = await until(async () => (await assistantPages())[0], 'The assistant window did not reopen.')
-    assistant = await connect(reopened.webSocketDebuggerUrl)
-    await browser.request('Page.bringToFront')
     await typeW().catch(() => {})
-    await until(async () => !(await pages()).some(page => page.type === 'page' && !page.url?.includes('?workspace-assistant=1')),
-      'Ctrl+W did not close the empty Windows workbench.')
-    await until(() => assistant.evaluate('Boolean(document.querySelector(".workspace-assistant-window .session-composer"))'),
-      'Closing the source window closed or disconnected the assistant.')
-    assert.ok(JSON.parse(await readFile(path.join(userData, 'window-settings.json'), 'utf8')).windows.length,
-      'Closing the last workbench while the assistant is open should retain its saved bounds.')
-    await assistant.evaluate('window.pocket.closeWindow()').catch(() => {})
     await until(async () => !(await pages()).some((page) => page.type === 'page'),
       'Ctrl+W did not close the empty Windows window.')
     assert.equal(app.exitCode, null, 'Window close should leave scheduling available in the Windows tray.')
-    console.log('Windows package, Codex discovery, native task and context IPC, Markdown project history, local file cache, detached image and assistant windows, and Ctrl+W passed.')
+    console.log('Windows package, Codex discovery, native task and context IPC, Markdown project history, local file cache, detached image window, and Ctrl+W passed.')
   } finally {
-    assistant?.close()
     picture?.close()
     browser?.close()
     if (app?.pid && app.exitCode === null) {

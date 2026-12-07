@@ -403,12 +403,15 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
 
 function withWorkspaceTool(board, access) {
   if (!access || !board) return board || access
+  if (board.toolName === assistantTool || board.additionalTools?.some(tool => tool.toolName === assistantTool)) return board
+  const actions = board.schema?.properties?.action?.enum
+  const carrier = actions && !actions.includes('people') ? 'list' : 'people'
   const context = '可以调用 pocket_workspace ' + (access.planning ? '查询工作台。' : '处理用户在会话中交办的任务、自动化、工作流、资料和团队操作。')
-  const legacy = '旧会话若未列出 pocket_workspace，用 pocket_delegate_work 的 people 动作，将参数 JSON 放入 query，前缀为 pocket-workspace:。'
+  const legacy = '旧会话若未列出 pocket_workspace，用 pocket_delegate_work 的 ' + carrier + ' 动作，将参数 JSON 放入 query，前缀为 pocket-workspace:。'
   return { ...board, additionalTools: [access], instructions: [board.instructions, context].filter(Boolean).join('\n'),
     legacyWorkspaceInstructions: legacy,
     handle(request, event) {
-      if (request.action === 'people' && typeof request.query === 'string' && request.query.startsWith('pocket-workspace:')) {
+      if (request.action === carrier && typeof request.query === 'string' && request.query.startsWith('pocket-workspace:')) {
         return access.handle(JSON.parse(request.query.slice('pocket-workspace:'.length)), event)
       }
       return board.handle(request, event)

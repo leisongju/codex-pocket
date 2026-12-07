@@ -4,12 +4,14 @@ import Sessions from './Sessions'
 import { pocket } from './desktop'
 import type { ArtifactOpenOptions, ArtifactSource, CodexEvent, HostProfile, TeamAgent, WorkspaceAssistantChat, WorkspaceAssistantLocation } from './desktop'
 import { errorText } from './components'
+import { assistantResizeEdges, useWorkspaceAssistantLayout } from './workspaceAssistantLayout'
 
 export const assistantId = 'pocket-workspace-agent'
 export const assistantName = '工作台 Agent'
 
-export function WorkspaceAssistant({ workspaceId, hosts, activeHostId, location, requests, onClose, onOpenArtifact }: {
+export function WorkspaceAssistant({ workspaceId, windowKey, hosts, activeHostId, location, requests, onClose, onOpenArtifact }: {
   workspaceId: string
+  windowKey: string
   hosts: HostProfile[]
   activeHostId: string
   location: WorkspaceAssistantLocation
@@ -17,6 +19,7 @@ export function WorkspaceAssistant({ workspaceId, hosts, activeHostId, location,
   onClose: () => void
   onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
 }) {
+  const layoutRef = useWorkspaceAssistantLayout(windowKey)
   const [chat, setChat] = useState<WorkspaceAssistantChat>()
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
@@ -37,8 +40,8 @@ export function WorkspaceAssistant({ workspaceId, hosts, activeHostId, location,
   const host = hosts.find(row => row.id === chat?.hostId)
   const agent: TeamAgent | undefined = host && { id: assistantId, workspaceId, name: assistantName, role: '', description: '',
     instructions: '', hostId: host.id, directory: chat?.directory || host.cwd }
-  return <aside className="workspace-assistant-panel" id="workspace-assistant-panel" aria-label={assistantName}>
-    <header><Compass size={17} /><strong>{assistantName}</strong>{host && <small>{host.name}</small>}
+  return <aside ref={layoutRef} className="workspace-assistant-panel" id="workspace-assistant-panel" aria-label={assistantName}>
+    <header data-assistant-handle="move" title="拖动标题栏移动面板"><Compass size={17} /><strong>{assistantName}</strong>{host && <small>{host.name}</small>}
       <button type="button" className="icon-button" aria-label="关闭工作台 Agent" onClick={onClose}><X size={16} /></button></header>
     {error ? <div className="center-state"><p role="alert">{error}</p><button type="button" className="button secondary" onClick={() => setRetry(value => value + 1)}>重试</button></div>
       : host && agent && chat ? <Sessions key={host.id} host={host} agent={agent} compact sidebarHidden catalogTarget={null}
@@ -46,5 +49,7 @@ export function WorkspaceAssistant({ workspaceId, hosts, activeHostId, location,
           workContext={{ workspaceId, assistantLocation: location }} nativeRequests={requests} onOpenArtifact={onOpenArtifact}
           workspaceAssistant />
         : <div className="center-state">正在打开会话…</div>}
+    {assistantResizeEdges.map(edge => <div key={edge} className="workspace-assistant-resize"
+      data-assistant-handle={edge} aria-hidden="true" title="拖动调整大小" />)}
   </aside>
 }

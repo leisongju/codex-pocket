@@ -1,5 +1,5 @@
 # 桌面版发布
 
-- 桌面小版本默认只交付 macOS。交付时在 `desktop/` 更新版本号，提交代码、`package.json` 和 `package-lock.json`，并推送。
-- 更新 macOS 时正常退出旧版并启动新版，沿用原应用数据目录，保留 SSH 配置、聊天和本地缓存。切换前无需检查本地任务和 `wgc` 的运行状态，启动后核对实际运行的版本。
-- 仅在用户当次明确要求构建或更新 Windows 版时，从指定版本的源码构建 Windows x64 便携版，手动运行 Windows 工作流，并核对版本号、原生测试和 ZIP。构建产物保存在 `desktop/release/` 或 CI 中。
+- 每次交付桌面小版本时，在 `desktop/` 更新共享的版本号，并提交 `package.json` 和 `package-lock.json`。macOS 和 Windows 使用同一个版本号。
+- 用同一份源码构建 macOS 应用和 Windows x64 便携版，确认两个包显示相同的版本号，再提交本次代码和版本变更并推送。
+- 推送到 `main` 后，核对 Windows 工作流的原生测试及该版本的 ZIP。构建产物保存在 `desktop/release/` 或 CI 中。

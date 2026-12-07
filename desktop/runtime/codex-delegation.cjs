@@ -15,7 +15,7 @@ function createDelegation(options, prompt) {
 }
 
 function boardWriteKey(request) {
-  const legacyWorkspace = request.action === 'people' && typeof request.query === 'string' && request.query.startsWith('pocket-workspace:');
+  const legacyWorkspace = ['people', 'list'].includes(request.action) && typeof request.query === 'string' && request.query.startsWith('pocket-workspace:');
   if (legacyWorkspace) {
     try {
       const call = JSON.parse(request.query.slice('pocket-workspace:'.length));

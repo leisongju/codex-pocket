@@ -112,7 +112,7 @@ function atomicWrite(filename, contents) {
 }
 
 function createWorkspace({ directory, filename, codex, events, contextFor = () => '', resolveAgent = () => undefined,
-  resolveProject = () => undefined, remoteOwnsHost = () => false }) {
+  resolveProject = () => undefined, remoteOwnsHost = () => false, workspaceAccess }) {
   const active = new Map()
   const completions = new Map()
   const confirmations = new Map()
@@ -483,12 +483,15 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         handoffs && '前置任务交付（来源主机可能与当前主机不同）：\n' + handoffs,
         task.deliverables?.length && '本任务预期交付路径：\n' + task.deliverables.join('\n'),
       ].filter(Boolean).join('\n\n')
+      const planning = readOnly === true || task.readOnly === true
+      const workDelegation = workspaceAccess?.({ workspaceId: workflow.workspaceId || 'personal', home: target, planning,
+        location: { workflowId: workflow.id, projectId: workflow.projectId, taskId: workId, hostId: target.id } })
       const instance = codex.startRun({
         cwd: targetDirectory,
         host: target.alias || undefined,
         prompt,
         instructions: agent?.instructions,
-        planning: readOnly === true || task.readOnly === true,
+        planning, ...(workDelegation && { workDelegation }),
         titleText: task.title,
         sessionId: onSameTarget ? task.sessionId : undefined,
         model: task.model || agent?.model,

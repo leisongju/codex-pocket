@@ -1389,7 +1389,7 @@ export default function App() {
           sshHosts={sshHosts} unsavedSsh={unsavedSsh} loading={sshLoading} sshError={sshError}
           connecting={connecting} onConnect={(alias) => void connectSsh(alias)} onReload={() => void refreshSsh()} />}
         </main>
-        {assistantOpen && scope && <WorkspaceAssistant key={workspaceId} workspaceId={workspaceId} hosts={workspace.hosts} activeHostId={host.id}
+        {assistantOpen && scope && <WorkspaceAssistant key={workspaceId} workspaceId={workspaceId} windowKey={windowContext.key || 'primary'} hosts={workspace.hosts} activeHostId={host.id}
           location={{ hostId: host.id, projectId: view === 'knowledge' ? selectedKnowledge?.projectId || knowledgeProject || projects[0]?.id
             : view === 'tasks' && workLocation.view.startsWith('project:') ? workLocation.view.slice('project:'.length) : undefined,
             taskId: view === 'tasks' ? workLocation.detailId : view === 'sessions' ? activeChat?.executionWorkId : undefined,

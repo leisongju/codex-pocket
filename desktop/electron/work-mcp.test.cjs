@@ -54,7 +54,7 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     assert.equal((await rpc('tools/list', {}, {}, '')).status, 401);
     assert.equal((await rpc('tools/list', {}, { Host: 'other.test:' + port })).status, 403);
     assert.equal((await rpc('tools/list', {}, { Origin: 'https://other.test' })).status, 403);
-    assert.equal((await rpc('tools/list', {}, { Host: '127.0.0.1:22001' })).body.result.tools.length, 5);
+    assert.equal((await rpc('tools/list', {}, { Host: '127.0.0.1:22001' })).body.result.tools.length, 6);
     assert.equal((await rpc('initialize', { protocolVersion: '2025-06-18' })).body.result.protocolVersion, '2025-06-18');
     assert.equal((await rpc('notifications/initialized', {}, {}, token, false)).status, 202);
     assert.match(connector.commands({ workspaceId: 'personal' }).local, /--bearer-token-env-var CODEX_POCKET_/);
@@ -80,8 +80,6 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     assert.equal(record.commentCount, 1);
     assert.equal(record.deliverables[0].path, 'report.md');
     const query = { area: 'tasks', action: 'describe' };
-    assert.match((await call('pocket_workspace', query)).error, /授权管理/);
-    assert.equal((await configure('manage')).management, true);
     assert.match((await call('pocket_workspace', query)).update, /修改/);
     assert((await rpc('tools/list')).body.result.tools.some(tool => tool.name === 'pocket_workspace'));
     const patch = { area: 'tasks', action: 'update', id: created.task.id, requestKey: 'priority-update', data: { priority: 'high' } };
@@ -94,13 +92,11 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     token = (await readConfig()).token;
     assert.equal((await rpc('tools/list')).status, 200);
     connector.shutdown();
+    await fs.writeFile(config.filename, JSON.stringify({ ...await readConfig(), management: false }));
     connector = createWorkMcp(config);
     await connector.start();
     assert.equal(connector.status({ workspaceId: 'personal' }).port, port);
-    assert.equal((await rpc('tools/list')).status, 200);
-    assert.equal(connector.status({ workspaceId: 'personal' }).management, true);
-    assert.equal((await configure('unmanage')).management, false);
-    assert.match((await call('pocket_workspace', query)).error, /授权管理/);
+    assert.match((await call('pocket_workspace', query)).update, /修改/);
     assert.equal((await call('read_task', { task: created.task.id })).task.id, created.task.id);
     await configure('disable');
     await assert.rejects(rpc('tools/list'), /ECONNREFUSED/);

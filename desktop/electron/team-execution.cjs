@@ -606,7 +606,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel,
-    workId, projectId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened, onTurnStarted, forkAgentChat }) {
+    workId, projectId, workspaceId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened, onTurnStarted, forkAgentChat }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
@@ -619,6 +619,10 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const priorEnvironment = agent && sessionId && team.load().runs.find((entry) => entry.agentId === agent.id && entry.hostId === host.id &&
       entry.sessionId === sessionId && (entry.sessionOpened || entry.status === 'succeeded' || entry.turnId))?.environmentRevision
     const forkEnvironment = !!(!linkedChat && agent && sessionId && priorEnvironment !== agent.environmentRevision)
+    const scope = workspaceId || (workId && work.get(workId)?.workspaceId) || agent?.workspaceId
+    if (scope && workspaceAccess) workDelegation = withWorkspaceTool(workDelegation, workspaceAccess({
+      workspaceId: scope, home: host, planning: !!planning, location: { hostId: host.id, projectId, taskId: workId },
+    }))
     const run = codex.startRun({
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, planning,
       workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, resumeColdThread: !!chat,
@@ -1961,7 +1965,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     }
     const host = hostById(action.hostId)
     return track(execute({ host, directory: action.cwd || host.cwd, sessionId: action.sessionId,
-      prompt: contextPrompt(workspaceId, null, prompt) }))
+      workspaceId, projectId: rule?.projectId, prompt: contextPrompt(workspaceId, null, prompt) }))
   }
 
   return { launchAgent, launchAgentChat, planWork, previewWorkPlan, executeWorkPlan, getPlanningChat, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,

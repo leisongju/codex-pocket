@@ -11,7 +11,7 @@ export function CodexConnectionPanel({ workspaceId, hosts, close }: { workspaceI
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [confirm, setConfirm] = useState<'disable' | 'rotate' | 'manage'>()
+  const [confirm, setConfirm] = useState<'disable' | 'rotate'>()
 
   useEffect(() => {
     let mounted = true
@@ -49,14 +49,9 @@ export function CodexConnectionPanel({ workspaceId, hosts, close }: { workspaceI
 
   return <Dialog title="Codex CLI 接入" onClose={() => { if (!busy) close() }}>
     <div className="form-stack">
-      <p>基础接入支持查找和创建任务、留言、登记交付。开启管理后，可通过 MCP 管理任务、自动化、工作流、资料和团队。接入需要运行中的 Codex Pocket。</p>
+      <p>供独立启动的 Codex CLI 接入当前工作区。接入后可管理任务、自动化、工作流、资料和团队。Pocket 内的 Agent 已默认可用。</p>
       {status?.occupied ? <p role="status">接口已授权给另一个工作区。可在该工作区关闭后重新授权。</p> : status?.enabled ? <>
         <p role="status">接口已启用 · 127.0.0.1:{status.port}</p>
-        <div className="form-actions">
-          <button type="button" className="button secondary compact" disabled={busy} onClick={() => status.management ? void configure('unmanage') : setConfirm('manage')}>
-            {status.management ? '收回工作台管理权限' : '允许管理工作台'}
-          </button>
-        </div>
         <button type="button" className="button secondary" onClick={() => void copy('local')}><Copy size={15} />复制本机接入命令</button>
         {sshHosts.length > 0 && <>
           <label>SSH 别名<select value={hostId} onChange={(event) => setHostId(event.target.value)}>
@@ -78,11 +73,10 @@ export function CodexConnectionPanel({ workspaceId, hosts, close }: { workspaceI
         <button type="button" className="button primary" disabled={busy} onClick={() => void configure('enable')}>启用当前工作区接入</button>
       </div>}
       {confirm && <div className="form-stack">
-        <p>{confirm === 'manage' ? '启用后，使用当前凭据的本机和 SSH 会话可以修改工作区、派发任务及运行自动化和工作流。'
-          : confirm === 'rotate' ? '轮换后，旧凭据会立即失效。' : '关闭后，现有本机和 SSH 接入都会失效。'}</p>
+        <p>{confirm === 'rotate' ? '轮换后，旧凭据会立即失效。' : '关闭后，现有本机和 SSH 接入都会失效。'}</p>
         <div className="form-actions"><button type="button" className="button secondary compact" disabled={busy} onClick={() => setConfirm(undefined)}>取消</button>
           <button type="button" className="button primary compact" disabled={busy} onClick={() => void configure(confirm)}>
-            {confirm === 'manage' ? '授权管理' : confirm === 'rotate' ? '确认轮换' : '确认关闭'}
+            {confirm === 'rotate' ? '确认轮换' : '确认关闭'}
           </button></div>
       </div>}
       {(error || status?.error) && <p role="alert">{error || status?.error}</p>}

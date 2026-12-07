@@ -153,13 +153,12 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
   const status = (workspaceId) => ({
     enabled: server?.listening === true && state?.workspaceId === workspaceId,
     occupied: !!state && !!workspaceFor(state.workspaceId) && state.workspaceId !== workspaceId,
-    management: state?.workspaceId === workspaceId && state?.management === true,
     port: state?.workspaceId === workspaceId ? state.port : undefined,
     error: startupError,
   });
 
   function manageRequest(active, input) {
-    if (!workspaceAccess || !active.management) throw new Error('请在 Codex CLI 接入中授权管理工作台。');
+    if (!workspaceAccess) throw new Error('工作台操作暂不可用。');
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
         Object.keys(input).some(key => !Object.hasOwn(managementTool.inputSchema.properties, key))) throw new Error('工作台操作参数无效。');
     const { requestKey, ...args } = input;
@@ -208,10 +207,10 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     if (packet.method === 'initialize') return reply({
       protocolVersion: supportedVersions.has(packet.params?.protocolVersion) ? packet.params.protocolVersion : transportVersion,
       capabilities: { tools: {} }, serverInfo: { name: 'codex-pocket-workspace', version: appVersion },
-      instructions: 'Access is limited to one Pocket workspace. Call describe on pocket_workspace to discover management operations when authorized.',
+      instructions: 'Access is limited to one Pocket workspace. Call describe on pocket_workspace to discover management operations.',
     });
     if (packet.method === 'ping') return reply({});
-    if (packet.method === 'tools/list') return reply({ tools: active.management && workspaceAccess ? [...tools, managementTool] : tools });
+    if (packet.method === 'tools/list') return reply({ tools: workspaceAccess ? [...tools, managementTool] : tools });
     if (packet.method === 'tools/call') {
       try {
         const { name, arguments: args } = packet.params || {};
@@ -276,12 +275,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
       }
       if (state && state.workspaceId !== workspaceId) throw new Error('请先前往当前接入所在工作区关闭接口。');
       const previous = state;
-      if (action === 'manage' || action === 'unmanage') {
-        if (!server?.listening || !previous || !workspaceAccess) throw new Error('请先启用 Codex 接口。');
-        const next = { ...previous, management: action === 'manage' };
-        await persist(next);
-        state = next;
-      } else if (action === 'disable') {
+      if (action === 'disable') {
         await fs.rm(filename, { force: true });
         state = undefined;
         startupError = undefined;
@@ -291,7 +285,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
         if (action === 'enable' && server?.listening) return status(workspaceId);
         const existingListener = !!server?.listening;
         const port = existingListener ? server.address().port : await listen(0);
-        const next = { workspaceId, port, token: randomBytes(32).toString('base64url'), management: previous?.management === true };
+        const next = { workspaceId, port, token: randomBytes(32).toString('base64url') };
         try { await persist(next); }
         catch (error) { if (!existingListener) await close(); throw error; }
         state = next;

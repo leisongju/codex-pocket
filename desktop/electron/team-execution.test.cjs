@@ -9,6 +9,7 @@ const { createTeamExecution } = require('./team-execution.cjs')
 const { createWorkItems } = require('./work-items.cjs')
 const { createCodexRuntime } = require('../runtime/codex.cjs')
 const { acceptanceCriteria } = require('./work-acceptance.cjs')
+const { createWorkspaceAssistant } = require('./workspace-assistant.cjs')
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-team-attempt-'))
@@ -68,6 +69,34 @@ test('saving an Agent from a chat preserves the original thread and avatar', (co
     assert.deepEqual(reopen.save({ kind: 'agent', record: { ...record, name: '渲染开发工程师' } }).agents
       .find(({ id }) => id === record.id).chat, saved.chat)
   } finally { reopen.shutdown() }
+})
+
+test('saved Agents and task workers receive workspace tools without a setting', async context => {
+  const { openWork, team, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const workspace = { load: () => ({ hosts: [host], workflows: [] }) }
+  const assistant = createWorkspaceAssistant({ team, workspace, work, automations: { load: () => ({ automations: [] }) } })
+  const runs = []
+  const codex = { startRun(options, notify) {
+    const id = 'fixture-run-' + (runs.length + 1)
+    runs.push(options.workDelegation)
+    return { id, completion: Promise.resolve().then(() => {
+      notify({ type: 'thread', runId: id, sessionId: id + '-session' })
+      return { status: 'succeeded', sessionId: id + '-session', turnId: id + '-turn', output: '测试完成' }
+    }) }
+  } }
+  const execution = createTeamExecution({ codex, team, work, workspace, workspaceAccess: assistant.forChat })
+  await execution.launchAgent({ agentId: 'author', prompt: '查询工作台' }).completion
+  assert.equal(runs[0].toolName, 'pocket_workspace')
+  assert.equal(runs[0].handle({ area: 'tasks', action: 'create', data: { title: '执行 Agent 的任务' } }).status, 'backlog')
+  const item = work.save({ workspaceId: 'personal', title: '只读核查', hostId: host.id, readOnly: true, directory: host.cwd })
+  await execution.launchWork(item.id).completion
+  const tool = runs[1].additionalTools.find(entry => entry.toolName === 'pocket_workspace')
+  assert.equal(tool.handle({ area: 'tasks', action: 'read' }).id, item.id)
+  assert.throws(() => tool.handle({ area: 'tasks', action: 'create', data: { title: '越过只读' } }), /纯规划轮次/)
+  const legacy = { action: 'list', query: 'pocket-workspace:{"area":"tasks","action":"read"}' }
+  assert.equal(runs[1].handle(legacy).id, item.id)
 })
 
 for (const toolReceived of [true, false]) {

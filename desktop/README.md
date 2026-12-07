@@ -21,7 +21,7 @@ npm run package:mac
 
 应用生成在 `desktop/release/Codex Pocket-darwin-<arch>/Codex Pocket.app`，采用本机调试签名。
 
-在 Windows 上使用 Node.js 22.12+ 和 OpenSSH Client。打包命令为 `npm run package:win`，默认生成 x64 便携目录。保留目录里的全部文件，运行 `Codex Pocket.exe`。可传 `-- --arch arm64` 生成 ARM64 版本。明确要求发布 Windows 版后，手动运行 GitHub 的 Windows 工作流。工作流会在 Windows 运行打包烟测并上传 x64 ZIP。
+在 Windows 上使用 Node.js 22.12+ 和 OpenSSH Client。打包命令为 `npm run package:win`，默认生成 x64 便携目录。保留目录里的全部文件，运行 `Codex Pocket.exe`。可传 `-- --arch arm64` 生成 ARM64 版本。桌面版本推送到 `main` 后，手动运行 GitHub 的 Windows 工作流。工作流会在 Windows 运行打包烟测并上传 x64 ZIP。
 
 ## 连接和使用
 
@@ -56,9 +56,11 @@ npm run package:mac
 
 ## 工作台 Agent 与 MCP
 
-从左侧指南针或 `⌘⇧J`（Windows 为 `Ctrl+Shift+J`）打开工作台 Agent。每个工作区继续使用原 Codex 会话，发送时会带上当前选中的任务、规则、工作流或资料。可以直接交办修改、派发和验收，改动会出现在对应页面。已保存的规划 Agent 在普通会话里也能接收操作指令，从「规划」入口发起的规划轮可查阅工作台，并沿用原有建卡与执行模式。
+从左侧指南针或 `⌘⇧J`（Windows 为 `Ctrl+Shift+J`）打开工作台 Agent。拖动标题栏移动面板，拖动边缘或角落缩放。各窗口会记住关闭前的位置和大小。每个工作区继续使用原 Codex 会话，发送时会带上当前选中的任务、规则、工作流或资料。
 
-外部 Codex CLI 在「工作区设置 → Codex CLI 接入」启用接入后，可选择「允许管理工作台」。MCP 会列出 `pocket_workspace`，用 `{"area":"tasks","action":"describe"}` 查看参数。其他区域为 `automations`、`workflows`、`knowledge`、`projects`、`agents`、`squads` 和 `environment`。重试同一个写操作时沿用原 `requestKey`。
+Pocket 发起的聊天、任务、工作流和自动化默认可调用工作台工具。规划或只读轮次可查阅工作台，按规划模式提交方案。独立启动的 Codex CLI 在「工作区设置 → Codex CLI 接入」完成连接后，默认获得当前工作区的 `pocket_workspace` 工具。
+
+用 `{"area":"tasks","action":"describe"}` 查看操作参数。其他区域为 `automations`、`workflows`、`knowledge`、`projects`、`agents`、`squads` 和 `environment`。重试同一个写操作时沿用原 `requestKey`。
 
 ## Python 自动化
 

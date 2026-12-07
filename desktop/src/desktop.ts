@@ -610,8 +610,8 @@ export interface AutomationState {
   scriptSyncErrors?: { hostId: string; error: string }[]
 }
 
-export interface WorkMcpStatus { enabled: boolean; occupied: boolean; management?: boolean; port?: number; error?: string }
-export type WorkMcpAction = 'enable' | 'disable' | 'rotate' | 'manage' | 'unmanage'
+export interface WorkMcpStatus { enabled: boolean; occupied: boolean; port?: number; error?: string }
+export type WorkMcpAction = 'enable' | 'disable' | 'rotate'
 
 export interface PocketAPI {
   workMcpStatus(args: { workspaceId: string }): Promise<WorkMcpStatus>

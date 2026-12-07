@@ -18,7 +18,7 @@ const { createLocalTeam, publicTeamSnapshot } = require('./local-team.cjs')
 const { createKnowledge } = require('./knowledge.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createProjectMemory } = require('./work-collaboration.cjs')
-const { createChatDelegation } = require('./chat-delegation.cjs')
+const { createChatDelegation, projectAt } = require('./chat-delegation.cjs')
 const { assistantId, assistantName, assistantChats, createWorkspaceAssistant, withWorkspaceTool } = require('./workspace-assistant.cjs')
 const { createWorkItems, workStatusLabels, finishLinkedWorkflow } = require('./work-items.cjs')
 const { taskCode } = require('./task-code.cjs')
@@ -752,9 +752,14 @@ function registerHandlers() {
       if (context) workDelegation.instructions += '\n\n' + context
       if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
     }
-    if (workDelegation && saved) workDelegation = withWorkspaceTool(workDelegation, assistant.forChat({
-      workspaceId: saved.workspaceId, home: profile, location: { projectId: saved.projectId, hostId: profile.id },
-    }))
+    if (workDelegation && profile) {
+      const scope = linkedChat?.scope.workspaceId || saved?.workspaceId || workContext.workspaceId
+      workDelegation = withWorkspaceTool(workDelegation, assistant.forChat({
+        workspaceId: scope, home: profile, planning: !!linkedChat?.readOnly,
+        location: { projectId: linkedChat?.scope.projectId || saved?.projectId || projectAt(state.projects, scope, profile, cwd)?.id,
+          taskId: linkedChat?.scope.parentId, hostId: profile.id },
+      }))
+    }
     return { ...input, workDelegation, ...(linkedChat?.readOnly && { planning: true }) }
   }
   const handlers = {
@@ -1125,6 +1130,7 @@ if (!app.requestSingleInstanceLock()) {
       contextFor: (id) => team?.load().workspaces.find((item) => item.id === id)?.context || '',
       resolveAgent: (id) => team?.load().agents.find((agent) => agent.id === id),
       resolveProject: (id) => team?.load().projects.find((project) => project.id === id),
+      workspaceAccess: (context) => assistant?.forChat(context),
     })
     team = createLocalTeam({
       filename: path.join(userData, 'team.json'),

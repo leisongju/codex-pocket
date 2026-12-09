@@ -27,7 +27,7 @@ test('context adds legacy format instructions only when the native board tool is
   assert.deepEqual(contextFor({ fallback: false }, { toolAvailable: false }), {});
 });
 
-function fixture(context, handle) {
+function fixture(context, handle, agentAccess) {
   const requests = [];
   const messages = [];
   const events = [];
@@ -65,6 +65,7 @@ function fixture(context, handle) {
   };
   const runtime = createCodexRuntime({
     onEvent: (event) => events.push(event),
+    agentAccess,
     connect: async (_host, listener) => { notify = listener; return connection; },
   });
   context.after(() => runtime.shutdown());
@@ -81,6 +82,38 @@ function fixture(context, handle) {
   };
   return { runtime, start, started, requests, messages, events, publish, userToolCall, reply };
 }
+
+test('attached Agent uses one MCP entry and its on-demand board call keeps turn-scoped deduplication', async (context) => {
+  let call;
+  const writes = [];
+  const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
+  const f = fixture(context, undefined, async (target, handler) => {
+    assert.equal(target, host);
+    call = handler;
+    return { config, isConnected: () => true, dispose() {} };
+  });
+  const run = f.start(undefined, { workDelegation: {
+    schema, workspaceId: 'personal', singleWorkspaceTool: true, fallback: false,
+    handle(plan, turn) { writes.push({ plan, turn }); return output; },
+    additionalTools: [{ toolName: 'pocket_workspace', schema: { type: 'object', properties: {} },
+      handle: request => ({ described: request.area }) }],
+  } });
+  const { turn, params } = await f.started;
+  const start = f.requests.find(request => request.method === 'thread/start').params;
+  assert.deepEqual(start.config, config);
+  assert.equal(start.dynamicTools, undefined);
+  assert.equal(start.sandbox, 'danger-full-access');
+  assert.equal(params.additionalContext, undefined);
+  assert.deepEqual(await call({ area: 'board', action: 'describe' }), { described: 'board' });
+  const payload = { area: 'board', action: 'create', data: args };
+  assert.equal(await call(payload), output);
+  assert.equal(await call(payload), output);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].turn.turnId, turn.id);
+  f.publish('turn/completed', { threadId: 'fresh', turn: { ...turn, status: 'completed' } });
+  await run.completion;
+  await assert.rejects(call({ area: 'tasks', action: 'list' }), /权限/);
+});
 
 test('fresh native chat exposes its board tool, correlates the turn and only writes one batch on retries', async (context) => {
   const writes = [];

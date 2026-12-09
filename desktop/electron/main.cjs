@@ -112,6 +112,7 @@ const publishCodex = (event) => {
   broadcast('codex:event', windowKey ? { ...event, unreadWindowKey: windowKey } : event)
 }
 const codex = createCodexRuntime({
+  agentAccess: (host, call) => workMcp.agentAccess(host, call),
   onEvent: publishCodex,
   onUserTurn: event => execution?.chatWork.acceptedUser(event),
   onQueueDiscarded: event => execution?.chatWork.discardedSubmission(event),
@@ -777,7 +778,7 @@ async function suggestWorkflow({ hostId, directory, description } = {}) {
   const run = codex.startRun({
     host: host.alias || undefined, cwd: directory || host.cwd, prompt: description.trim().slice(0, 24000),
     instructions: '仅设计工作流。只保留必要节点和真实依赖。按用户要求设置只读或人工验收。',
-    outputSchema: workflowDraftSchema, planning: true, ephemeral: true,
+    outputSchema: workflowDraftSchema, planning: true, readOnly: true, ephemeral: true,
   })
   const result = await run.completion
   if (result.status !== 'succeeded' || !result.output?.trim()) throw new Error(result.error || 'Codex 没有返回工作流草稿。')
@@ -836,7 +837,7 @@ function registerHandlers() {
     const { prompt, cwd, model, effort, tier, images, skills, mode, expectedTurnId } = options
     return { workspaceId: selected, host, input: { id: thread, sessionId: thread, host: host.alias || undefined,
       cwd: target.directory || cwd, prompt, model, effort, tier, images, skills, mode, expectedTurnId, workDelegation, planning: true,
-      instructions: workDelegation.instructions.split('\n', 1)[0], resumeColdThread: true, replaceMissingWorkThread: true,
+      instructions: '你是 Pocket 内置的工作台 Agent。', resumeColdThread: true, replaceMissingWorkThread: true,
       titleText: assistantName } }
   }
   function withChatDelegation(options, record, linkedChat) {
@@ -848,28 +849,32 @@ function registerHandlers() {
     const saved = !linkedChat && workContext && state.agents.find(entry => !entry.archivedAt &&
       entry.workspaceId === workContext.workspaceId && entry.hostId === profile?.id &&
       (agentId ? entry.id === agentId : threadId && (entry.chat?.sessionId === threadId || Object.values(entry.planningSessions || {}).includes(threadId))))
-    let workDelegation = runtimeFor(input) === codex && workContext
-      ? createChatDelegation({ options: saved ? { ...options, agentId: saved.id } : options, team, workspace, execution, bindingScope: linkedChat?.scope, submitReport: linkedChat?.submitReport,
+    const scopeId = linkedChat?.scope.workspaceId || saved?.workspaceId || workContext?.workspaceId ||
+      state.agents.find(entry => entry.id === agentId && entry.hostId === profile?.id && !entry.archivedAt)?.workspaceId ||
+      state.workspaces[0]?.id
+    let workDelegation = runtimeFor(input) === codex && profile
+      ? createChatDelegation({ options: { ...options, workContext: { ...workContext, workspaceId: scopeId }, ...(saved && { agentId: saved.id }) }, team, workspace, execution, bindingScope: linkedChat?.scope, submitReport: linkedChat?.submitReport,
         publish: (event) => send(record, 'codex:event', event) })
       : undefined
     if (workDelegation && threadId) {
-      const scope = linkedChat?.scope.workspaceId || saved?.workspaceId || workContext.workspaceId
-      const context = profile && require('../dist/chat-work-context.cjs').followUpContext(
-        work.load(), state, scope, profile.id, threadId, linkedChat?.scope.parentId, !!linkedChat?.reportInstructions)
+      const context = require('../dist/chat-work-context.cjs').followUpContext(
+        work.load(), state, scopeId, profile.id, threadId, linkedChat?.scope.parentId, !!linkedChat?.reportInstructions)
       if (context) workDelegation.instructions += '\n\n' + context
       if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
     }
     if (workDelegation && profile) {
-      const scope = linkedChat?.scope.workspaceId || saved?.workspaceId || workContext.workspaceId
       workDelegation = withWorkspaceTool(workDelegation, assistant.forChat({
-        workspaceId: scope, home: profile, planning: !!linkedChat?.readOnly,
-        location: { projectId: linkedChat?.scope.projectId || saved?.projectId || projectAt(state.projects, scope, profile, cwd)?.id,
+        workspaceId: scopeId, home: profile, readOnly: !!linkedChat?.readOnly,
+        location: { projectId: linkedChat?.scope.projectId || saved?.projectId || projectAt(state.projects, scopeId, profile, cwd)?.id,
           taskId: linkedChat?.scope.parentId, hostId: profile.id },
       }))
     }
-    return { ...input, workDelegation, ...(linkedChat?.readOnly && { planning: true }) }
+    return { ...input, workDelegation, ...(linkedChat?.readOnly && { readOnly: true }) }
   }
   const handlers = {
+    'codex:start-goal': (options, record) => runtimeFor(options).startGoal({
+      ...options, workDelegation: withChatDelegation(options, record).workDelegation,
+    }),
     'workspace-assistant:chat': assistantTarget,
     'workspace-assistant:open-window': openAssistantWindow,
     'workspace-assistant:location': updateAssistantLocation,
@@ -909,6 +914,7 @@ function registerHandlers() {
       return publicTeamSnapshot(team.remove(options))
     },
     'team:archive-agent': (options) => publicTeamSnapshot(team.archiveAgent(options)),
+    'team:reorder-agents': (options) => publicTeamSnapshot(team.reorderAgents(options)),
     'team:agent-environment': team.readAgentEnvironment,
     'team:launch': (options) => opened(execution.launchAgent(options)),
     'work:ssh-list': ({ workspaceId }) => remoteBoard.list(workspaceId),
@@ -963,6 +969,21 @@ function registerHandlers() {
     'knowledge:update-note': knowledge.updateNote,
     'knowledge:manage': knowledge.manage,
     'knowledge:locate': knowledge.locate,
+    'knowledge:ranges': ({ projectId, location }) => knowledge.ranges({ projectId, location }),
+    'knowledge:change-range': async (args) => {
+      const result = await knowledge.ranges(args)
+      broadcast('knowledge:changed', { projectId: args.projectId, location: args.location })
+      return result
+    },
+    'knowledge:file': knowledge.file,
+    'knowledge:pick-range-path': async ({ kind }, record) => {
+      const folder = kind === 'directory'
+      const result = await dialog.showOpenDialog(record.window, {
+        title: folder ? '选择资料文件夹' : '选择资料文件',
+        properties: [folder ? 'openDirectory' : 'openFile'],
+      })
+      return result.filePaths[0]
+    },
     'knowledge:list': knowledge.list,
     'knowledge:read': knowledge.read,
     'knowledge:save': knowledge.save,
@@ -1134,7 +1155,6 @@ function registerHandlers() {
     'codex:list-skills': 'listSkills',
     'codex:update-thread-settings': 'updateThreadSettings',
     'codex:respond': 'respondToRequest',
-    'codex:start-goal': 'startGoal',
     'codex:set-goal': 'setGoal',
     'codex:get-goal': 'getGoal',
     'codex:clear-goal': 'clearGoal',
@@ -1318,7 +1338,13 @@ if (!app.requestSingleInstanceLock()) {
       remoteOwnsHost: (id) => remoteBoard?.ownsHost(id, workspace.load().hosts.find((host) => host.id === id)?.alias),
       remoteOwnsCard: (id) => remoteBoard?.owned(id),
       onAvailable: () => workDispatcher?.schedule() })
-    remoteBoard = createRemoteBoard({ root: path.join(userData, 'remote-board'), work, plan: execution.planRemoteBoard, apply: execution.applyRemoteBoard })
+    async function prepareBackgroundAgent(workspaceId, hostId) {
+      const host = workspace.load().hosts.find(entry => entry.id === hostId)
+      if (!workMcp || !host?.alias) return
+      await Promise.allSettled([workMcp.syncBackgroundAgent(workspaceId, host), workMcp.syncBackgroundAgent(workspaceId, host, true)])
+    }
+    remoteBoard = createRemoteBoard({ root: path.join(userData, 'remote-board'), work, plan: execution.planRemoteBoard,
+      apply: execution.applyRemoteBoard, prepareAgent: prepareBackgroundAgent })
     workDispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock })
     workDispatcher.schedule()
     workTrackingTimer = setInterval(execution.refreshTracking, 12_000)
@@ -1332,6 +1358,7 @@ if (!app.requestSingleInstanceLock()) {
     remoteScheduler = createRemoteScheduler({
       resolveHost: (id) => workspace.load().hosts.find((host) => host.id === id),
       resolveWorkflow: (rule) => workspace.remotePlan(rule.action.workflowId, rule.action.taskId, rule.workspaceId),
+      prepareAgent: prepareBackgroundAgent,
     })
     automations = createAutomationScheduler({
       filename: path.join(userData, 'automations.json'),
@@ -1354,7 +1381,9 @@ if (!app.requestSingleInstanceLock()) {
       } })
     workMcp = createWorkMcp({ filename: path.join(userData, 'work-mcp.json'), work, getTeam: team.load,
       getHosts: () => workspace.load().hosts, appVersion: app.getVersion(),
-      workspaceAccess: (workspaceId) => assistant.forChat({ workspaceId, home: workspace.load().hosts.find(host => host.id === 'local') }) })
+      workspaceAccess: (workspaceId, host, readOnly) => assistant.forChat({
+        workspaceId, home: host || workspace.load().hosts.find(entry => entry.id === 'local'), readOnly,
+      }) })
     await workMcp.start()
     automations.observeWork(work.load())
     automations.observeWorkspace(workspace.load())

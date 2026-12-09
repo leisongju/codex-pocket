@@ -385,7 +385,20 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
     return id
   }
 
-  return { load: () => data, save, remove, archiveAgent, readAgentEnvironment, recordRun, readPlanningSession, savePlanningSession, projectForDirectory, projectPath, projectMarkdown,
+  function reorderAgents({ workspaceId, sourceId, targetId, after = false } = {}) {
+    const source = data.agents.find(agent => agent.id === sourceId)
+    const target = data.agents.find(agent => agent.id === targetId)
+    if (!source || !target || source.workspaceId !== workspaceId || target.workspaceId !== workspaceId ||
+        !!source.archivedAt !== !!target.archivedAt) throw new Error('只能调整当前工作区同一列表的 Agent。')
+    if (source === target) return data
+    const agents = data.agents.filter(agent => agent !== source)
+    agents.splice(agents.indexOf(target) + Number(after === true), 0, source)
+    data.agents = agents
+    publish()
+    return data
+  }
+
+  return { load: () => data, save, remove, archiveAgent, reorderAgents, readAgentEnvironment, recordRun, readPlanningSession, savePlanningSession, projectForDirectory, projectPath, projectMarkdown,
     shutdown() { clearTimeout(reloadTimer); watcher.close() } }
 }
 

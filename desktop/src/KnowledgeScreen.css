@@ -11,7 +11,14 @@
 .knowledge-header { background: var(--sidebar-fill, var(--panel)); }
 .knowledge-header h2, .knowledge-title h3 { color: var(--text); font-size: var(--text-label, 13px); font-weight: 600; margin: 0; }
 .knowledge-header :is(h2, svg), .knowledge-title > svg { flex-shrink: 0; }
-.knowledge-header select { min-width: 0; max-width: min(37%, 320px); text-overflow: ellipsis; }
+.knowledge-header > svg { color: var(--accent); }
+.knowledge-select { display: grid; align-items: center; min-width: 0; max-width: min(34%, 280px); }
+.knowledge-select > * { grid-area: 1 / 1; }
+.knowledge-select select { appearance: none; width: 100%; min-width: 0; min-height: 29px; padding: 4px 28px 4px 9px; border-radius: 7px; text-overflow: ellipsis; color: var(--text); background: var(--raised, var(--panel)); }
+.knowledge-select svg { justify-self: end; margin-right: 8px; pointer-events: none; }
+.knowledge-header .knowledge-range-button { margin-left: auto; white-space: nowrap; flex-shrink: 0; }
+.knowledge-range-button small:empty { display: none; }
+.knowledge-range-button small { border-radius: 6px; padding: 1px 5px; background: var(--selected); color: var(--accent); }
 .knowledge-content { display: flex; min-height: 0; flex: 1; }
 .knowledge-nav {
   width: clamp(180px, 25%, 270px);
@@ -82,3 +89,22 @@
 .knowledge-thread-actions, .knowledge-thread form { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .knowledge-thread form input { flex: 1; min-width: 100px; }
 .knowledge-reply { margin-left: 12px; padding-left: 8px; border-left: 1px solid var(--border); }
+.knowledge-generic { flex: 1; }
+.knowledge-range { display: grid; gap: 14px; }
+.knowledge-range-location { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; background: var(--hover); }
+.knowledge-range-location > svg { color: var(--accent); flex-shrink: 0; }
+.knowledge-range-location > div { min-width: 0; flex: 1; }
+.knowledge-range-location strong, .knowledge-range-location code { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.knowledge-range-location code { margin-top: 3px; color: var(--muted); font-size: var(--text-caption, 12px); }
+.knowledge-range-location button { flex-shrink: 0; }
+.knowledge-range-toggle { display: flex; align-items: center; gap: 8px; font-size: var(--text-label, 13px); }
+.knowledge-rule-form { display: grid; gap: 10px; }
+.knowledge-rule-fields { display: grid; grid-template-columns: auto auto minmax(110px, 1fr); gap: 8px; }
+.knowledge-rule-fields label { display: grid; gap: 5px; min-width: 0; font-size: var(--text-caption, 12px); color: var(--muted); }
+.knowledge-rule-fields :is(input, select) { width: 100%; min-width: 0; height: 32px; }
+.knowledge-range-form-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.knowledge-range-rules { display: grid; align-content: start; gap: 3px; padding: 0; margin: 0; max-height: 210px; overflow: auto; list-style: none; }
+.knowledge-range-rules li { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; background: var(--hover); }
+.knowledge-range-rules li > span { padding: 2px 6px; border-radius: 5px; color: var(--muted); background: var(--selected); font-size: var(--text-micro, 11px); }
+.knowledge-range-rules li > .included { color: var(--success); background: color-mix(in srgb, var(--success) 11%, transparent); }
+.knowledge-range-rules code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

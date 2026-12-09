@@ -1,13 +1,16 @@
 'use strict';
 
 const { createHash, randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
+const { spawn } = require('node:child_process');
 const { createServer } = require('node:http');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const { taskCode, taskMatchesCode } = require('./task-code.cjs');
-const { assistantTool, assistantSchema } = require('./workspace-assistant.cjs');
+const { assistantTool, assistantSchema, assistantDescription } = require('./workspace-assistant.cjs');
 const { createBoardQueues } = require('../runtime/codex-board-queue.cjs');
 const { boardWriteKey } = require('../runtime/codex-delegation.cjs');
+const { runSshScript } = require('../runtime/codex-transport.cjs');
 
 const loopback = '127.0.0.1';
 const supportedVersions = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
@@ -16,6 +19,7 @@ const authRealm = 'Bearer realm="Codex Pocket"';
 const idPattern = /^[a-zA-Z0-9_-]{1,128}$/;
 const tokenPattern = /^[a-zA-Z0-9_-]{43}$/;
 const maxRequest = 64 * 1024;
+const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const itemId = { type: 'string', description: 'Task ID or its visible number, such as CP-42.' };
 const string = (description) => ({ type: 'string', description });
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -27,7 +31,7 @@ const tools = [
   { name: 'add_delivery', description: 'Link a file from the task working directory as a delivery.', inputSchema: schema({ task: itemId, path: string('Path relative to the task working directory.'), label: string('Optional display label.') }, ['task', 'path']) },
 ];
 const managementTool = { name: assistantTool,
-  description: 'Manage tasks, automations, workflows, knowledge, projects and agents in the authorized Pocket workspace. Use describe for operations and arguments.',
+  description: assistantDescription,
   inputSchema: { ...assistantSchema, properties: { ...assistantSchema.properties, requestKey: string('Reuse this key when retrying the same write.') } } };
 
 const summarize = (task, prefix) => ({ id: task.id, number: taskCode(task, prefix), title: task.title, status: task.status,
@@ -149,6 +153,11 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
   let startupError;
   const requests = createBoardQueues();
   const receipts = new Map();
+  const agentLeases = new Map();
+  const tunnels = new Map();
+  const backgroundAgents = new Map();
+  let agentServer;
+  let startingAgents;
   const workspaceFor = (id) => getTeam().workspaces.find((entry) => entry.id === id);
   const status = (workspaceId) => ({
     enabled: server?.listening === true && state?.workspaceId === workspaceId,
@@ -162,7 +171,8 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
         Object.keys(input).some(key => !Object.hasOwn(managementTool.inputSchema.properties, key))) throw new Error('工作台操作参数无效。');
     const { requestKey, ...args } = input;
-    const key = bounded(requestKey, 128, '请求编号');
+    const requestedKey = bounded(requestKey, 128, '请求编号');
+    const key = requestedKey && active.workspaceId + ':' + requestedKey;
     const hash = key && boardWriteKey(args);
     const receipt = hash && receipts.get(key);
     if (receipt) {
@@ -170,8 +180,8 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
       return receipt.result;
     }
     const result = requests.add(active, false, () => {
-      if (state !== active) throw new Error('连接授权已变更。');
-      return workspaceAccess(active.workspaceId).handle(args);
+      if (active.agent ? !workspaceFor(active.workspaceId) : state !== active) throw new Error('连接授权已变更。');
+      return workspaceAccess(active.workspaceId, active.host, active.readOnly).handle(args);
     });
     if (hash) {
       receipts.set(key, { hash, result });
@@ -189,8 +199,11 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
         request.headers.origin && request.headers.origin !== 'http://' + requestedHost) {
       return send(response, 403, { error: 'Application endpoint only accepts its own loopback origin.' });
     }
-    if (request.url !== '/mcp') return send(response, 404);
-    if (!authorized(request, state)) return send(response, 401, { error: 'Bearer token required.' });
+    const agentRoute = request.url === '/agent';
+    if (request.url !== '/mcp' && !agentRoute) return send(response, 404);
+    const token = agentRoute && request.headers.authorization?.match(/^Bearer ([a-zA-Z0-9_-]{43})$/)?.[1];
+    const lease = token && agentLeases.get(token);
+    if (agentRoute ? !lease : !authorized(request, state)) return send(response, 401, { error: 'Bearer token required.' });
     if (request.method !== 'POST') return send(response, 405);
     if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) return send(response, 415);
     let packet;
@@ -198,7 +211,9 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     catch (error) { if (!response.destroyed) send(response, error.tooLarge ? 413 : 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: error.tooLarge ? error.message : 'Invalid JSON.' } }); return; }
     const active = state;
     const workspace = active && workspaceFor(active.workspaceId);
-    if (!workspace || !authorized(request, active)) return send(response, 401, { error: 'Connection authorization changed.' });
+    if (agentRoute ? agentLeases.get(token) !== lease : !workspace || !authorized(request, active)) {
+      return send(response, 401, { error: 'Connection authorization changed.' });
+    }
     if (!packet || packet.jsonrpc !== '2.0' || typeof packet.method !== 'string') {
       return send(response, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } });
     }
@@ -207,21 +222,23 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     if (packet.method === 'initialize') return reply({
       protocolVersion: supportedVersions.has(packet.params?.protocolVersion) ? packet.params.protocolVersion : transportVersion,
       capabilities: { tools: {} }, serverInfo: { name: 'codex-pocket-workspace', version: appVersion },
-      instructions: 'Access is limited to one Pocket workspace. Call describe on pocket_workspace to discover management operations.',
     });
     if (packet.method === 'ping') return reply({});
-    if (packet.method === 'tools/list') return reply({ tools: workspaceAccess ? [...tools, managementTool] : tools });
+    if (packet.method === 'tools/list') return reply({ tools: lease ? [{ ...managementTool, inputSchema: assistantSchema }]
+      : workspaceAccess ? [managementTool] : tools });
     if (packet.method === 'tools/call') {
       try {
         const { name, arguments: args } = packet.params || {};
-        const result = name === assistantTool ? await manageRequest(active, args) : callTool({ workspace, work, getTeam }, name, args);
+        if (lease && name !== assistantTool) throw new Error('未知的 Pocket 工作台工具。');
+        const result = lease ? await lease.call(args || {})
+          : name === assistantTool ? await manageRequest(active, args) : callTool({ workspace, work, getTeam }, name, args);
         return reply({ content: [{ type: 'text', text: JSON.stringify(result) }] });
       } catch (error) { return reply({ content: [{ type: 'text', text: error.message }], isError: true }); }
     }
     return send(response, 200, { jsonrpc: '2.0', id: packet.id, error: { code: -32601, message: 'Method not found.' } });
   }
 
-  async function listen(port) {
+  async function createListener(port) {
     const candidate = createServer({ maxHeaderSize: 8192, requestTimeout: 10000, headersTimeout: 10000 }, (request, response) => {
       void handle(request, response).catch(() => { if (!response.headersSent && !response.destroyed) send(response, 500); });
     });
@@ -234,8 +251,119 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
         resolve();
       });
     });
-    server = candidate;
-    return candidate.address().port;
+    return candidate;
+  }
+
+  async function listen(port) {
+    server = await createListener(port);
+    return server.address().port;
+  }
+
+  function remotePort(host, localPort) {
+    const existing = tunnels.get(host);
+    if (existing) return existing.port;
+    if (typeof host !== 'string' || !/^[A-Za-z0-9_.][A-Za-z0-9_.@:-]*$/.test(host)) throw new Error('SSH 主机名无效。');
+    const child = spawn(process.platform === 'darwin' ? '/usr/bin/ssh' : 'ssh', [
+      '-v', '-N', '-o', 'BatchMode=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+      '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=5',
+      '-o', 'ServerAliveInterval=20', '-o', 'ServerAliveCountMax=2',
+      '-R', loopback + ':0:' + loopback + ':' + localPort, '--', host,
+    ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    const tunnel = { child };
+    tunnel.port = new Promise((resolve, reject) => {
+      let last = '';
+      const fail = () => {
+        if (tunnels.get(host) === tunnel) tunnels.delete(host);
+        reject(new Error('无法为 Agent 接入 Pocket 的 SSH 转发。'));
+      };
+      const timeout = setTimeout(() => { fail(); child.kill(); }, 8_000);
+      child.on('error', () => { clearTimeout(timeout); fail(); });
+      child.on('close', () => { clearTimeout(timeout); fail(); });
+      child.stderr.on('data', chunk => {
+        last = (last + chunk).slice(-2048);
+        const match = /Allocated port (\d+) for remote forward/.exec(last);
+        if (match) { clearTimeout(timeout); resolve(Number(match[1])); }
+      });
+    });
+    tunnels.set(host, tunnel);
+    return tunnel.port;
+  }
+
+  async function agentAccess(host, call) {
+    startingAgents ||= createListener(0).then(listener => (agentServer = listener)).catch(error => {
+      startingAgents = undefined;
+      throw error;
+    });
+    const localPort = (await startingAgents).address().port;
+    const port = host ? await remotePort(host, localPort) : localPort;
+    const tunnel = host && tunnels.get(host);
+    const token = randomBytes(32).toString('base64url');
+    const url = 'http://' + loopback + ':' + port + '/agent';
+    agentLeases.set(token, { call });
+    let command;
+    async function compatibilityCommand() {
+      const code = [
+        'import json,sys,urllib.request',
+        'url = ' + JSON.stringify(url),
+        'token = ' + JSON.stringify(token),
+        'packet = dict(jsonrpc="2.0",id=1,method="tools/call",params={"name":"pocket_workspace","arguments":json.loads(sys.argv[1])})',
+        'request = urllib.request.Request(url, json.dumps(packet).encode(), {"Authorization":"Bearer "+token,"Content-Type":"application/json"})',
+        'with urllib.request.urlopen(request, timeout=240) as response:',
+        '    for item in json.load(response)["result"]["content"]: print(item["text"])',
+      ].join('\n');
+      if (host) {
+        const file = (await runSshScript(host, 'umask 077; f=$(mktemp /tmp/pocket_workspace.XXXXXXXX) && cat > "$f" && printf "%s\\n" "$f"', [], { input: code })).trim();
+        if (!/^\/tmp\/pocket_workspace\.[a-zA-Z0-9]+$/.test(file)) throw new Error('无法安装兼容的 Pocket 工具。');
+        return { command: 'python3 ' + shellQuote(file), remove: () => runSshScript(host, 'rm -f -- "$1"', [file]) };
+      }
+      const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-tool-'));
+      const file = path.join(directory, 'pocket_workspace.py');
+      await fs.writeFile(file, code, { mode: 0o600 });
+      return { command: 'python3 ' + shellQuote(file), remove: () => fs.rm(directory, { recursive: true, force: true }) };
+    }
+    return {
+      config: { 'mcp_servers.pocket': {
+        url,
+        http_headers: { Authorization: 'Bearer ' + token },
+        startup_timeout_sec: 5, tool_timeout_sec: 240,
+      } },
+      async compatibility() { return (await (command ||= compatibilityCommand())).command; },
+      isConnected: () => agentServer?.listening === true && (!host || tunnels.get(host) === tunnel),
+      dispose() {
+        agentLeases.delete(token);
+        if (command) void command.then(({ remove }) => remove()).catch(() => {});
+      },
+    };
+  }
+
+  async function syncBackgroundAgent(workspaceId, host, readOnly = false) {
+    if (!workspaceAccess || !host?.alias || !workspaceFor(workspaceId)) return;
+    const key = createHash('sha256').update(workspaceId + (readOnly ? ':read-only' : '')).digest('hex').slice(0, 32);
+    const slot = host.alias + ':' + key;
+    const previous = backgroundAgents.get(slot);
+    if (previous) {
+      const lease = await previous;
+      if (lease.isConnected()) return;
+      lease.dispose();
+      if (backgroundAgents.get(slot) !== previous) return;
+    }
+    const pending = (async () => {
+      const access = { workspaceId, host, readOnly, agent: true };
+      const lease = await agentAccess(host.alias, (args) => manageRequest(access, args));
+      const { url, http_headers: headers } = lease.config['mcp_servers.pocket'];
+      try {
+        await runSshScript(host.alias, 'umask 077; dir="$HOME/.local/state/codex-pocket/agent-access"; mkdir -p -- "$dir" && tmp=$(mktemp "$dir/.lease.XXXXXXXX") && cat > "$tmp" && mv -- "$tmp" "$dir/$1.json"', [key], {
+          input: JSON.stringify({ url, token: headers.Authorization.slice(7) }),
+        });
+      } catch (error) { lease.dispose(); throw error; }
+      return lease;
+    })();
+    backgroundAgents.set(slot, pending);
+    try { await pending; }
+    catch (error) {
+      if (backgroundAgents.get(slot) === pending) backgroundAgents.delete(slot);
+      throw error;
+    }
   }
 
   function close() {
@@ -319,8 +447,19 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
 
   return {
     start() { transition = start(); return transition; },
-    status: ({ workspaceId } = {}) => status(workspaceId), configure, commands,
-    shutdown() { state = undefined; requests.cancel(); receipts.clear(); void close(); },
+    status: ({ workspaceId } = {}) => status(workspaceId), configure, commands, agentAccess, syncBackgroundAgent,
+    shutdown() {
+      state = undefined;
+      requests.cancel();
+      receipts.clear();
+      agentLeases.clear();
+      backgroundAgents.clear();
+      for (const { child } of tunnels.values()) child.kill();
+      tunnels.clear();
+      agentServer?.close();
+      agentServer?.closeAllConnections();
+      void close();
+    },
   };
 }
 

@@ -12,7 +12,7 @@ async function fixture(t, config = {}) {
   const root = path.join(directory, 'repo')
   await fs.mkdir(root)
   const knowledge = createKnowledge({ directory: path.join(directory, 'store'),
-    getTeam: () => ({ projects: [{ id: 'demo', hostId: 'engine', directory: root }] }),
+    getTeam: () => ({ projects: ['demo', 'other'].map(id => ({ id, hostId: 'engine', directory: root })) }),
     getHosts: () => [{ id: 'engine', alias: config.remote ? 'test-ssh' : '' }], ssh: config.ssh })
   return { directory, root, knowledge, args: { projectId: 'demo', location: 'main', relative: '说明/交接.md' } }
 }
@@ -95,4 +95,45 @@ test('moving a document updates links, retains discussion and resolves previous 
   await assert.rejects(knowledge.manage({...moved, action:'delete',revision:first.revision}),/修改/)
   await knowledge.manage({...moved, action:'delete',revision:(await knowledge.read(moved)).revision})
   await assert.rejects(knowledge.read(moved),/不存在/)
+})
+
+test('knowledge range rules and attached sources stay within their own project on local and SSH storage', async t => {
+  for (const remote of [false, true]) await t.test(remote ? 'SSH adapter' : 'local', async context => {
+    if (remote && (process.platform === 'win32' || spawnSync('python3', ['--version']).status !== 0)) return context.skip('needs Python 3')
+    const { knowledge, directory, root, args } = await fixture(context, { remote, ssh: async (_host, _shell, [script], { input }) => {
+      const result = spawnSync('python3', ['-c', script], { input, encoding: 'utf8' })
+      assert.equal(result.status, 0, result.stderr)
+      return result.stdout
+    } })
+    const relative = 'docs/kept.md'
+    await fs.mkdir(path.join(root, 'docs'))
+    await fs.writeFile(path.join(root, relative), '保留正文')
+    const hidden = path.join(root, 'docs', 'private.md')
+    await fs.writeFile(hidden, 'private')
+    const list = async scope => (await knowledge.list(scope)).files.map(file => file.relative).sort()
+    const change = (type, path, kind) => knowledge.ranges({ ...args, change: { type, path, kind } })
+    await change('exclude', 'docs', 'directory')
+    await change('include', relative, 'file')
+    assert.deepEqual(await list(args), [relative])
+    assert.deepEqual(await list({ ...args, projectId: 'other' }), [relative, 'docs/private.md'])
+    await assert.rejects(knowledge.read({ ...args, relative: 'docs/private.md' }), /纳入范围/)
+    assert.equal(await fs.readFile(hidden, 'utf8'), 'private')
+    await knowledge.ranges({ ...args, change: { type: 'only', value: true } })
+    await fs.writeFile(path.join(root, 'outside-allowlist.md'), 'hidden')
+    assert.deepEqual(await list(args), [relative])
+    const external = path.join(directory, 'images')
+    await fs.mkdir(external)
+    const file = path.join(external, 'render.png')
+    await fs.writeFile(file, 'fixture')
+    const { location } = await change('include', external, 'directory')
+    assert.deepEqual(await list({ ...args, location }), ['render.png'])
+    assert.equal((await knowledge.file({ ...args, location, relative: 'render.png' })).absolute, file)
+    assert.equal((await knowledge.ranges({ ...args, projectId: 'other' })).sources.length, 0)
+    const single = await change('include', file, 'file')
+    await fs.writeFile(path.join(external, 'sibling.md'), 'sibling')
+    assert.deepEqual(await list({ ...args, ...single }), ['render.png'])
+    await assert.rejects(knowledge.file({ ...args, ...single, relative: 'sibling.md' }), /纳入范围/)
+    await knowledge.ranges({ ...args, ...single, change: { type: 'remove-source' } })
+    assert.equal(await fs.readFile(file, 'utf8'), 'fixture')
+  })
 })

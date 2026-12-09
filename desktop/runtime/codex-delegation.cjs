@@ -38,7 +38,7 @@ function toolDefinition(delegation) {
     name: delegation.toolName || toolName,
     description: delegation.description || description,
     inputSchema: delegation.schema,
-    deferLoading: false,
+    deferLoading: delegation.deferLoading === true,
   };
 }
 
@@ -48,6 +48,21 @@ function delegationTools(delegation) {
 
 function delegationFor(delegation, name) {
   return delegationTools(delegation).find(tool => (tool.toolName || toolName) === name);
+}
+
+function exposedTools(delegation) {
+  return delegation?.singleWorkspaceTool ? [delegationFor(delegation, 'pocket_workspace')] : delegationTools(delegation);
+}
+
+function routedDelegation(root, name, args) {
+  const route = delegationFor(root, name);
+  if (route && root.singleWorkspaceTool && name === 'pocket_workspace' && args?.area === 'board' &&
+      args.action && args.action !== 'describe') {
+    const { data = {}, id, query, action } = args;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('看板操作的 data 必须是对象。');
+    return { delegation: root, args: { ...data, ...(id && { cardId: id }), ...(query && { query }), action } };
+  }
+  return { delegation: route, args };
 }
 
 function contextFor(delegation, { toolAvailable = true } = {}) {
@@ -118,4 +133,4 @@ function visibleDelegationText(text, nonce, streaming = false) {
   return text;
 }
 
-module.exports = { toolName, createDelegation, boardWriteKey, toolDefinition, delegationTools, delegationFor, contextFor, structuredTrailer, visibleDelegationText, recordedPlanCall };
+module.exports = { toolName, createDelegation, boardWriteKey, toolDefinition, exposedTools, delegationFor, routedDelegation, contextFor, structuredTrailer, visibleDelegationText, recordedPlanCall };

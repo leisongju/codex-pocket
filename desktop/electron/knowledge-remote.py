@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -30,10 +31,18 @@ def read_document(filename):
     return {"text": data.decode("utf-8", errors="replace"), "revision": hashlib.sha256(data).hexdigest()}
 
 
-def resolve_file(root, relative, create=False):
+def valid_relative(relative):
     parts = relative.split("/")
-    if any(not part or part.startswith(".") for part in parts) or not relative.lower().endswith((".md", ".markdown")):
+    return len(relative) <= 768 and not re.search(r'[\\:\x00-\x1f<>|?*"]', relative) and not any(
+        not part or part.startswith(".") or part.endswith((".", " ")) or part in IGNORED
+        or re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", part, re.I) for part in parts
+    )
+
+
+def resolve_file(root, relative, create=False):
+    if not valid_relative(relative):
         raise ValueError("资料路径无效。")
+    parts = relative.split("/")
     current = root
     for part in parts[:-1]:
         current = os.path.join(current, part)
@@ -47,25 +56,39 @@ def resolve_file(root, relative, create=False):
     return os.path.join(current, parts[-1])
 
 
-def list_documents(root, query):
+def list_documents(root, query, rules, only, only_file, browse_all):
     files = []
     visited = 0
     body_bytes = 0
-    for folder, dirs, names in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in IGNORED)
-        visited += len(names) + 1
+
+    def included(relative, default):
+        for rule in rules:
+            if relative == rule["path"] or (rule["kind"] == "directory" and relative.startswith(rule["path"] + "/")):
+                return rule["include"]
+        return default
+
+    folders = [(root, [], [only_file])] if only_file else os.walk(root)
+    for folder, dirs, names in folders:
+        dirs[:] = sorted(d for d in dirs if valid_relative(d) and (
+            included(os.path.relpath(os.path.join(folder, d), root), not only)
+            or any(rule["include"] and rule["path"].startswith(os.path.relpath(os.path.join(folder, d), root) + "/") for rule in rules)
+        ))
+        visited += len(names) + len(dirs) + 1
         if visited > 20000:
             return {"files": files, "truncated": True}
         for name in sorted(names):
-            if name.startswith(".") or not name.lower().endswith((".md", ".markdown")):
-                continue
             filename = os.path.join(folder, name)
             relative = os.path.relpath(filename, root)
-            if os.path.islink(filename) or any(c in relative for c in '\\:\r\n<>|?*"'):
+            markdown = name.lower().endswith((".md", ".markdown"))
+            if not valid_relative(relative) or not included(relative, not only):
+                continue
+            if not (markdown or only_file or browse_all or included(relative, False)):
+                continue
+            if os.path.islink(filename) or not os.path.isfile(filename):
                 continue
             if not query or query in fold(relative):
                 files.append({"relative": relative})
-            elif body_bytes < 64 * MAX_BYTES:
+            elif markdown and body_bytes < 64 * MAX_BYTES:
                 try:
                     document = read_document(filename)
                     line = next((line for line in document["text"].splitlines() if query in fold(line)), None) if document else None
@@ -90,8 +113,19 @@ def run(request):
         raise ValueError("找不到项目资料目录。")
     action = request["operation"]
     if action == "list":
-        return list_documents(root, request.get("query", ""))
+        return list_documents(root, request.get("query", ""), request.get("rules", []),
+                              request.get("only", False), request.get("filename"), request.get("browseAll", False))
     relative = request["relative"]
+    if action == "inspect":
+        filename = resolve_file(root, relative)
+        entry = os.lstat(filename)
+        if stat.S_ISDIR(entry.st_mode):
+            return "directory"
+        if stat.S_ISREG(entry.st_mode):
+            return "file"
+        raise ValueError("找不到普通文件或目录。")
+    if not relative.lower().endswith((".md", ".markdown")) or not valid_relative(relative):
+        raise ValueError("请输入 Markdown 相对路径。")
     if action == "git-list":
         try:
             history = git(root, "log", "-n", "30", "--format=%H%x09%ct%x09%s", "--", relative)

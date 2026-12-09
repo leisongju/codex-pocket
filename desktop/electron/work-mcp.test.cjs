@@ -54,7 +54,7 @@ test('standalone Codex uses workspace-scoped tools with idempotent writes and re
     assert.equal((await rpc('tools/list', {}, {}, '')).status, 401);
     assert.equal((await rpc('tools/list', {}, { Host: 'other.test:' + port })).status, 403);
     assert.equal((await rpc('tools/list', {}, { Origin: 'https://other.test' })).status, 403);
-    assert.equal((await rpc('tools/list', {}, { Host: '127.0.0.1:22001' })).body.result.tools.length, 6);
+    assert.deepEqual((await rpc('tools/list', {}, { Host: '127.0.0.1:22001' })).body.result.tools.map(({ name }) => name), ['pocket_workspace']);
     assert.equal((await rpc('initialize', { protocolVersion: '2025-06-18' })).body.result.protocolVersion, '2025-06-18');
     assert.equal((await rpc('notifications/initialized', {}, {}, token, false)).status, 202);
     assert.match(connector.commands({ workspaceId: 'personal' }).local, /--bearer-token-env-var CODEX_POCKET_/);

@@ -94,7 +94,7 @@ test('saved Agents and task workers receive workspace tools without a setting', 
   await execution.launchWork(item.id).completion
   const tool = runs[1].additionalTools.find(entry => entry.toolName === 'pocket_workspace')
   assert.equal(tool.handle({ area: 'tasks', action: 'read' }).id, item.id)
-  assert.throws(() => tool.handle({ area: 'tasks', action: 'create', data: { title: '越过只读' } }), /纯规划轮次/)
+  assert.throws(() => tool.handle({ area: 'tasks', action: 'create', data: { title: '越过只读' } }), /明确设为只读/)
   const legacy = { action: 'list', query: 'pocket-workspace:{"area":"tasks","action":"read"}' }
   assert.equal(runs[1].handle(legacy).id, item.id)
 })
@@ -911,7 +911,7 @@ test('one required acceptance check also needs its own matching evidence', async
   assert.equal(requests[0].prompt.split(acceptance).length, 2)
   assert.equal(requests[0].instructions?.includes(criterion.id) || false, false)
   assert.equal(work.get(task.id).readOnly, true)
-  assert.ok(requests.every(({ planning }) => planning === true))
+  assert.ok(requests.every(({ readOnly }) => readOnly === true))
   assert.match(work.get(task.id).summary, /证据位置 · shasum/)
 })
 

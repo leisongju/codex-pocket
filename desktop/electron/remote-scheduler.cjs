@@ -29,7 +29,7 @@ function calendarFor(schedule) {
   return weekdays + '*-*-* ' + schedule.time + ':00 ' + zone;
 }
 
-function createRemoteScheduler({ resolveHost, resolveWorkflow, runSsh = runSshScript }) {
+function createRemoteScheduler({ resolveHost, resolveWorkflow, prepareAgent, runSsh = runSshScript }) {
   function sshHost(id) {
     const host = resolveHost(id);
     if (!host?.alias) throw new Error('请选择可连接的 Linux SSH 执行环境。');
@@ -80,21 +80,25 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, runSsh = runSshSc
 
   return {
     target,
-    save(rule) {
+    async save(rule) {
       if (rule.action.type === 'script') {
         const { cwd, entry, args, python, wakeSessionId } = rule.action;
         return request(rule, 'script-put', { id: rule.id, name: rule.name, enabled: rule.enabled, schedule: rule.schedule,
           cwd, entry, args, python, wakeSessionId, revision: rule.updatedAt });
       }
       const { cwd, plan } = target(rule);
+      await prepareAgent?.(rule.workspaceId, rule.remoteHostId || rule.action.hostId || plan?.hostId);
       return request(rule, 'put', {
         enabled: rule.enabled, calendar: calendarFor(rule.schedule), once: rule.schedule.type === 'once',
         cwd, prompt: rule.action.prompt, sessionId: rule.action.sessionId, model: rule.action.model,
-        revision: rule.updatedAt, workflow: plan,
+        revision: rule.updatedAt, workflow: plan, workspaceId: rule.workspaceId,
       });
     },
     async pause(rule) { return request(rule, 'pause', { revision: rule.updatedAt }); },
-    async status(rule) { return request(rule, 'status'); },
+    async status(rule) {
+      if (rule.action.type !== 'script') void prepareAgent?.(rule.workspaceId, rule.remoteHostId || rule.action.hostId);
+      return request(rule, 'status');
+    },
     async run(rule, runId) { return request(rule, 'manual', { runId }); },
     async remove(rule) { return request(rule, 'remove'); },
     async listScripts(hostId) { return requestHost(sshHost(hostId).alias, 'list-scripts', 'catalog'); },

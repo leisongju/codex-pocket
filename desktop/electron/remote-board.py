@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from scheduler_support import codex_exec_arguments, handoff_context, locate_codex, read_json, systemctl, timestamp, verify_background, write_json, write_text
+from scheduler_support import codex_exec_arguments, pocket_mcp_arguments, handoff_context, locate_codex, read_json, systemctl, timestamp, verify_background, write_json, write_text
 
 
 REVIEW_PROTOCOL = 2
@@ -179,7 +179,7 @@ class BoardRun:
             if previous and previous["digest"] != digest:
                 raise ValueError("SSH 队列标识已被使用。")
             if not previous:
-                config = {"codex": executable, "path": path, "codexHome": os.environ.get("CODEX_HOME"),
+                config = {"codex": executable, "path": path, "codexHome": os.environ.get("CODEX_HOME"), "workspaceId": batch.get("workspaceId"),
                           "digest": digest, "cards": cards, "version": version}
                 write_json(self.directory / "batch.json", config)
             if not self.state.exists():
@@ -326,6 +326,7 @@ def execute_card(batch, card, prereqs, state, execution_found):
             raise ValueError("原 Codex 会话标识无效，请核对会话后重新派发。")
         argv.append("resume")
     argv += ["--json", "--skip-git-repo-check"]
+    argv += pocket_mcp_arguments(batch.get("workspaceId"), read_only, env)
     if card.get("model"):
         argv += ["--model", card["model"]]
     if card.get("effort"):

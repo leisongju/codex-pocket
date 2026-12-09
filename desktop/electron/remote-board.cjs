@@ -25,7 +25,7 @@ const terminal = new Set(['done', 'review', 'blocked', 'failed', 'canceled'])
 const validBatch = /^[a-f0-9]{32}$/
 const reviewProtocol = 2
 
-function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
+function createRemoteBoard({ root, work, plan, apply, prepareAgent, runSsh = runSshScript }) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 })
   const records = new Map(fs.readdirSync(root).filter((file) => validBatch.test(path.basename(file, '.json')) && file.endsWith('.json'))
     .flatMap((file) => {
@@ -63,7 +63,7 @@ function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
 
   async function call(record, operation, approvals) {
     try {
-      const batch = record.version ? { version: record.version, cards: record.cards } : { cards: record.cards }
+      const batch = { ...(record.version && { version: record.version }), cards: record.cards, workspaceId: record.workspaceId }
       const result = await runSsh(record.alias, sh, [loader, ...bundled, operation, record.key], {
         input: operation === 'put' ? JSON.stringify({ batch, source, support }) : approvals ? JSON.stringify(approvals) : '',
       })
@@ -105,9 +105,13 @@ function createRemoteBoard({ root, work, plan, apply, runSsh = runSshScript }) {
       }
       let status = await call(record, 'status')
       if (record.status === 'canceling') status = await call(record, 'cancel')
-      else if (!status.installed && record.status === 'sending') status = await call(record, 'put')
+      else if (!status.installed && record.status === 'sending') {
+        await prepareAgent?.(record.workspaceId, record.hostId)
+        status = await call(record, 'put')
+      }
       else if (!status.installed) throw new Error('远端队列登记已消失。请检查主机后手动撤回。')
       if (closed) return
+      if (status.installed) void prepareAgent?.(record.workspaceId, record.hostId)
       if (!status.installed && record.status !== 'canceling') throw new Error('远端看板服务尚未确认安装。')
       if (record.version === reviewProtocol && record.status !== 'canceling') {
         const approvals = reviewedDependencies(record, status)

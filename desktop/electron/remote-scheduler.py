@@ -77,6 +77,25 @@ def codex_exec_arguments(executable, read_only):
     return [executable, "exec", "--dangerously-bypass-approvals-and-sandbox"]
 
 
+def pocket_mcp_arguments(workspace_id, read_only, env):
+    key = script_key((workspace_id or "personal") + (":read-only" if read_only else ""))
+    try:
+        access = read_json(ROOT / "agent-access" / (key + ".json"), {})
+    except (OSError, ValueError):
+        return []
+    if not isinstance(access, dict):
+        return []
+    url, token = access.get("url"), access.get("token")
+    if not isinstance(url, str) or not re.fullmatch(r"http://127\.0\.0\.1:\d{4,5}/agent", url):
+        return []
+    if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", token):
+        return []
+    env["CODEX_POCKET_WORKSPACE_BEARER"] = token
+    return ["-c", "mcp_servers.pocket.url=" + json.dumps(url),
+            "-c", 'mcp_servers.pocket.bearer_token_env_var="CODEX_POCKET_WORKSPACE_BEARER"',
+            "-c", "mcp_servers.pocket.startup_timeout_sec=3", "-c", "mcp_servers.pocket.tool_timeout_sec=240"]
+
+
 def handoff_context(heading, records, budget=18000):
     if not records:
         return ""
@@ -597,6 +616,7 @@ def run_codex(config, task, session_found):
     if task.get("sessionId"):
         argv.append("resume")
     argv += ["--json", "--skip-git-repo-check"]
+    argv += pocket_mcp_arguments(config.get("workspaceId"), task.get("readOnly") is True, env)
     if task.get("model"):
         argv += ["--model", task["model"]]
     if task.get("effort"):

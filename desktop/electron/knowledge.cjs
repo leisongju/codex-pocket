@@ -15,13 +15,26 @@ const digest = (value) => createHash('sha256').update(value).digest('hex')
 const fold = (value) => value.normalize('NFKC').toLowerCase()
 const missing = (error) => { if (error.code !== 'ENOENT') throw error }
 
-function safeRelative(value) {
-  if (typeof value !== 'string' || value.length > 768 || !markdown.test(value) || /[\\:\u0000-\u001f<>|?*"]/.test(value) ||
+function relativePath(value) {
+  if (typeof value !== 'string' || value.length > 768 || /[\\:\u0000-\u001f<>|?*"]/.test(value) ||
       value.split('/').some((part) => !part || part.startsWith('.') || /[. ]$/.test(part) ||
         /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part) || ignored.has(part))) {
-    throw new Error('请输入资料目录下的 Markdown 相对路径。')
+    throw new Error('请输入资料目录下的有效相对路径。')
   }
   return value
+}
+
+function safeRelative(value) {
+  if (!markdown.test(relativePath(value))) throw new Error('请输入 Markdown 相对路径。')
+  return value
+}
+
+function matchingRule(relative, rules) {
+  return rules?.find(rule => relative === rule.path || rule.kind === 'directory' && relative.startsWith(rule.path + '/'))
+}
+
+function rangeAllows(relative, rules, only) {
+  return matchingRule(relative, rules)?.include ?? !only
 }
 
 async function atomicWrite(filename, body, mode = 0o600) {
@@ -60,7 +73,12 @@ async function readMarkdown(filename) {
   return { text: bytes.toString('utf8'), revision: digest(bytes) }
 }
 
-async function localOperation(root, operation, { relative, query, text, revision, commit, target } = {}) {
+async function localOperation(root, operation, { relative, query, text, revision, commit, target, rules = [], only = false, filename: onlyFile, browseAll } = {}) {
+  if (operation === 'inspect') {
+    const stat = await fs.lstat(relative ? await ensureParent(root, relative, false) : root).catch(missing)
+    if (!stat || stat.isSymbolicLink() || !(stat.isFile() || stat.isDirectory())) throw new Error('找不到普通文件或目录。')
+    return stat.isDirectory() ? 'directory' : 'file'
+  }
   if (operation === 'list') {
     const results = []
     let visited = 0
@@ -72,18 +90,32 @@ async function localOperation(root, operation, { relative, query, text, revision
         if (entry.name.startsWith('.') || ignored.has(entry.name)) continue
         const filename = path.join(current, entry.name)
         const relative = prefix + entry.name
-        if (entry.isDirectory()) await walk(filename, relative + '/')
-        if (!entry.isFile() || !markdown.test(relative)) continue
-        try { safeRelative(relative) } catch { continue }
+        if (entry.isDirectory() && (rangeAllows(relative, rules, only) || rules.some(rule => rule.include && rule.path.startsWith(relative + '/')))) {
+          await walk(filename, relative + '/')
+        }
+        if (!entry.isFile() || !rangeAllows(relative, rules, only)) continue
+        try { relativePath(relative) } catch { continue }
+        const isMarkdown = markdown.test(relative)
+        if (!isMarkdown && !browseAll && !matchingRule(relative, rules)?.include) continue
         if (!query || fold(relative).includes(query)) { results.push({ relative }); continue }
-        if (bodyBytes >= 64 * maxBytes) continue
+        if (!isMarkdown || bodyBytes >= 64 * maxBytes) continue
         const doc = await readMarkdown(filename).catch(() => null)
         if (doc) bodyBytes += Buffer.byteLength(doc.text)
         const line = doc?.text.split('\n').find((line) => fold(line).includes(query))
         if (line) results.push({ relative, snippet: line.trim().slice(0, 220) })
       }
     }
-    await walk(root)
+    if (onlyFile) {
+      const stat = await fs.lstat(path.join(root, onlyFile)).catch(missing)
+      if (stat?.isFile() && rangeAllows(onlyFile, rules, only)) {
+        if (!query || fold(onlyFile).includes(query)) results.push({ relative: onlyFile })
+        else if (markdown.test(onlyFile)) {
+          const doc = await readMarkdown(path.join(root, onlyFile)).catch(() => null)
+          const line = doc?.text.split('\n').find((line) => fold(line).includes(query))
+          if (line) results.push({ relative: onlyFile, snippet: line.trim().slice(0, 220) })
+        }
+      }
+    } else await walk(root)
     return { files: results, truncated: results.length >= maxFiles || visited > 20_000 || bodyBytes >= 64 * maxBytes }
   }
   if (operation === 'git-list' || operation === 'git-read') {
@@ -129,19 +161,35 @@ async function localOperation(root, operation, { relative, query, text, revision
 function createKnowledge({ directory, getTeam, getHosts, assignNote, renameReferences = () => {}, ssh = runSshScript }) {
   let script
   const queued = new Map()
-  async function resolve(scope) {
-    const project = getTeam().projects.find((candidate) => candidate.id === scope?.projectId)
+  const rangeFiles = new Map()
+  function projectFor(id) {
+    const project = getTeam().projects.find(candidate => candidate.id === id)
     if (!project || !/^[\w-]{1,128}$/.test(project.id)) throw new Error('请选择有效项目。')
+    return project
+  }
+  function rangeFile(id) { return path.join(directory, 'ranges', id + '.json') }
+  async function projectRange(id) {
+    return await fs.readFile(rangeFile(id), 'utf8').then(JSON.parse).catch(error => {
+      missing(error)
+      return { sources: [], ranges: {} }
+    })
+  }
+  function rangeKey(source) { return source.ref || digest(JSON.stringify([source.hostId, source.host, source.root])) }
+  async function resolve(scope) {
+    const project = projectFor(scope?.projectId)
     if (scope.location === 'library') {
       const root = path.join(directory, 'library', project.id)
       await fs.mkdir(root, { recursive: true, mode: 0o700 })
       return { root, hostId: 'local', projectId: project.id }
     }
+    const saved = scope.location?.startsWith('ref:') ? (await projectRange(project.id)).sources.find(row => 'ref:' + row.id === scope.location) : undefined
     const env = scope.location === 'main' ? project
-      : /^alt:\d+$/.test(scope.location) ? project.environments?.[Number(scope.location.slice(4))] : undefined
+      : /^alt:\d+$/.test(scope.location) ? project.environments?.[Number(scope.location.slice(4))] : saved
     const host = getHosts().find((candidate) => candidate.id === env?.hostId)
     if (!host || !env?.directory || !(host.alias ? path.posix : path).isAbsolute(env.directory)) throw new Error('此项目未配置资料目录。')
-    return { root: env.directory, host: host.alias, hostId: host.id, projectId: project.id }
+    if (saved && saved.hostAlias !== (host.alias || '')) throw new Error('资料来源的执行环境已变更。')
+    return { root: env.directory, host: host.alias, hostId: host.id, projectId: project.id,
+      ref: saved?.id, filename: saved?.filename, browseAll: !!saved && !saved.filename }
   }
   async function operation(source, action, args) {
     if (!source.host) return localOperation(source.root, action, args)
@@ -166,7 +214,76 @@ function createKnowledge({ directory, getTeam, getHosts, assignNote, renameRefer
       .catch((error) => { if (error.code !== 'EEXIST') throw error })
   }
   async function documentOperation(args, action) {
-    return action(await resolve(args), safeRelative(args.relative))
+    const source = await resolve(args)
+    const relative = safeRelative(args.relative)
+    const range = (await projectRange(source.projectId)).ranges[rangeKey(source)]
+    if (source.filename && relative !== source.filename || !rangeAllows(relative, range?.rules, range?.only)) throw new Error('该资料不在当前项目的纳入范围内。')
+    return action(source, relative, range)
+  }
+
+  async function ranges(args) {
+    const project = projectFor(args.projectId)
+    if (!args.change) {
+      const config = await projectRange(project.id)
+      const source = await resolve(args)
+      return { sources: config.sources, ...(config.ranges[rangeKey(source)] || { rules: [], only: false }),
+        directory: source.root, hostId: source.hostId, remote: !!source.host, filename: source.filename }
+    }
+    const previous = rangeFiles.get(project.id) || Promise.resolve()
+    const job = previous.catch(() => {}).then(async () => {
+      const config = await projectRange(project.id)
+      const source = await resolve(args)
+      const paths = source.host ? path.posix : path
+      const key = rangeKey(source)
+      const range = config.ranges[key] || { only: false, rules: [] }
+      const { change } = args
+      let selected = args.location
+      if (change.type === 'remove-source') {
+        if (!args.location?.startsWith('ref:')) throw new Error('只能移除手动加入的来源。')
+        config.sources = config.sources.filter(record => 'ref:' + record.id !== args.location)
+        delete config.ranges[key]
+        selected = 'library'
+      } else if (change.type === 'only') {
+        range.only = change.value === true
+      } else if (['include', 'exclude', 'remove'].includes(change.type)) {
+        const input = typeof change.path === 'string' ? change.path.trim() : ''
+        if (!input || input.length > 4096 || /[\u0000-\u001f]/.test(input)) throw new Error('请输入有效路径。')
+        const relative = paths.isAbsolute(input) ? paths.relative(source.root, input).split(paths.sep).join('/') : input.replace(/\/$/, '')
+        const isOutside = paths.isAbsolute(input) && (!relative || relative === '..' || relative.startsWith('../') || paths.isAbsolute(relative))
+        if (change.type === 'include' && (isOutside || source.filename && relative !== source.filename)) {
+          if (!paths.isAbsolute(input)) throw new Error('加入其他位置时请输入绝对路径。')
+          const full = paths.resolve(input)
+          const name = relativePath(paths.basename(full))
+          const parent = paths.dirname(full)
+          const kind = await operation({ ...source, root: parent }, 'inspect', { relative: name })
+          const root = kind === 'file' ? parent : full
+          const filename = kind === 'file' ? name : undefined
+          const entry = { id: randomUUID(), name, directory: root, filename, hostId: source.hostId, hostAlias: source.host || '' }
+          const existing = config.sources.find(row => row.hostId === entry.hostId && row.hostAlias === entry.hostAlias &&
+            row.directory === entry.directory && row.filename === entry.filename)
+          if (!existing) {
+            if (config.sources.length >= 128) throw new Error('此项目最多可加入 128 个资料来源。')
+            config.sources.push(entry)
+          }
+          selected = 'ref:' + (existing || entry).id
+        } else {
+          const value = relativePath(relative)
+          const kind = change.kind === 'directory' ? 'directory' : 'file'
+          range.rules = range.rules.filter(rule => !(rule.path === value && rule.kind === kind))
+          if (change.type !== 'remove') {
+            if (range.rules.length >= 128) throw new Error('此资料位置最多支持 128 条范围规则。')
+            range.rules.push({ path: value, kind, include: change.type === 'include' })
+            range.rules.sort((a, b) => b.path.length - a.path.length)
+          }
+        }
+      } else throw new Error('未知的资料范围操作。')
+      if (change.type !== 'remove-source') config.ranges[key] = range
+      await fs.mkdir(path.dirname(rangeFile(project.id)), { recursive: true, mode: 0o700 })
+      await atomicWrite(rangeFile(project.id), JSON.stringify(config))
+      return { location: selected }
+    })
+    rangeFiles.set(project.id, job)
+    try { return await job } finally { if (rangeFiles.get(project.id) === job) rangeFiles.delete(project.id) }
   }
   async function notes(folder) {
     const files = await fs.readdir(folder).catch(missing) || []
@@ -177,6 +294,15 @@ function createKnowledge({ directory, getTeam, getHosts, assignNote, renameRefer
     }))
   }
   return {
+    ranges,
+    file: async (args) => {
+      const source = await resolve(args)
+      const relative = relativePath(args.relative)
+      const range = (await projectRange(source.projectId)).ranges[rangeKey(source)]
+      if (source.filename && relative !== source.filename || !rangeAllows(relative, range?.rules, range?.only) ||
+          await operation(source, 'inspect', { relative }) !== 'file') throw new Error('该资料不在当前项目的纳入范围内。')
+      return describe(source, relative, {})
+    },
     locate: (args) => documentOperation(args, async (source, original) => {
       let relative = original
       const visited = new Set()
@@ -188,7 +314,8 @@ function createKnowledge({ directory, getTeam, getHosts, assignNote, renameRefer
       }
       return { ...args, relative }
     }),
-    manage: (args) => documentOperation(args, async (source, relative) => {
+    manage: (args) => documentOperation(args, async (source, relative, range) => {
+      if (source.filename) throw new Error('请在原目录中移动或删除此文件。')
       const current = await operation(source, 'read', { relative })
       if (!current || args.revision !== current.revision) throw new Error('资料已在其他位置修改，请刷新后重试。')
       const folder = historyDirectory(source, relative)
@@ -200,6 +327,7 @@ function createKnowledge({ directory, getTeam, getHosts, assignNote, renameRefer
       if (args.action !== 'move') throw new Error('资料操作无效。')
       const target = safeRelative(args.target)
       if (target === relative) return { warnings: [] }
+      if (!rangeAllows(target, range?.rules, range?.only)) throw new Error('目标路径不在当前纳入范围内。')
       const base = path.posix.basename(relative)
       const queries = [...new Set([fold(base),fold(encodeURIComponent(base))])]
       const indexes = await Promise.all(queries.map(query => operation(source, 'list', { query })))
@@ -255,7 +383,12 @@ function createKnowledge({ directory, getTeam, getHosts, assignNote, renameRefer
       queued.set(file,job)
       try { return await job } finally { if (queued.get(file) === job) queued.delete(file) }
     }),
-    list: async (args) => operation(await resolve(args), 'list', { query: fold(String(args.query || '').slice(0, 160).trim()) }),
+    list: async (args) => {
+      const source = await resolve(args)
+      const range = (await projectRange(source.projectId)).ranges[rangeKey(source)]
+      return operation(source, 'list', { ...range, filename: source.filename, browseAll: source.browseAll,
+        query: fold(String(args.query || '').slice(0, 160).trim()) })
+    },
     read: (args) => documentOperation(args, async (source, relative) => {
       const result = await operation(source, 'read', { relative })
       if (!result) throw new Error('资料文件不存在。')

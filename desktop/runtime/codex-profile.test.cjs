@@ -235,7 +235,7 @@ test('activities retain native command and agent metadata for short timeline sum
   assert.doesNotMatch(handoff.text, /Raw private instruction/);
 });
 
-test('native planning requests a read-only structured response and only named resumption updates instructions', async (context) => {
+test('native planning defaults to YOLO and only named resumption updates instructions', async (context) => {
   const reads = [];
   let notify;
   const host = 'fixture';
@@ -264,14 +264,15 @@ test('native planning requests a read-only structured response and only named re
   const outputSchema = { type: 'object', required: ['title'], properties: { title: { type: 'string' } }, additionalProperties: false };
   await runtime.startRun({ host, cwd, prompt: 'Make a plan', planning: true, instructions: 'Planning role.', outputSchema }).completion;
   await runtime.startRun({ host, cwd, prompt: 'Continue', sessionId: 'named-thread', instructions: 'Updated role.' }).completion;
-  await runtime.startRun({ host, cwd, prompt: 'Continue', sessionId: 'ordinary-thread' }).completion;
+  await runtime.startRun({ host, cwd, prompt: 'Only audit', sessionId: 'ordinary-thread', readOnly: true }).completion;
   const start = reads.find(({ method }) => method === 'thread/start').params;
-  assert.equal(start.sandbox, 'read-only');
+  assert.equal(start.sandbox, 'danger-full-access');
+  assert.equal(start.approvalPolicy, 'never');
   assert.equal(start.developerInstructions, 'Planning role.');
   assert.deepEqual(reads.find(({ method }) => method === 'turn/start').params.outputSchema, outputSchema);
   assert.deepEqual(reads.filter(({ method }) => method === 'thread/resume').map(({ params }) => params), [
     { threadId: 'named-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access', developerInstructions: 'Updated role.' },
-    { threadId: 'ordinary-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access' },
+    { threadId: 'ordinary-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'read-only' },
   ]);
 });
 

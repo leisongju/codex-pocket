@@ -109,8 +109,8 @@ test('chat tool documents natural-language modes and finds an Agent by its skill
     options: { agentId: 'planner', host: 'fixture', cwd: '/repo/product', prompt: '让 QA Agent 核对安装文档' },
     team, workspace, execution, publish: (event) => events.push(event),
   })
-  assert.match(delegation.instructions, /使用看板工具/)
-  assert.match(delegation.instructions, /owner/)
+  assert.match(delegation.instructions, /people 查负责人/)
+  assert.doesNotMatch(delegation.instructions, /owner|文档检查/)
   assert.doesNotMatch(delegation.instructions, /三级编号|正常 Markdown/)
   assert.match(delegation.legacyInstructions, /看板任务计划/)
   const turn = { host: 'fixture', cwd: '/repo/product', sessionId: 'chat', turnId: 'turn' }
@@ -216,7 +216,7 @@ test('the planner excludes an explicitly chosen source linked to another registe
     source: { hostId: scope.hostId, directory: '/repo/product', sessionId: 'source-session' } })
   assert.equal(options[0].prompt, '规划产品资料')
   assert.doesNotMatch(options[0].workDelegation.instructions, /其他项目的专用资料/)
-  assert.match(options[0].workDelegation.instructions, /文档检查/)
+  assert.doesNotMatch(options[0].workDelegation.instructions, /文档检查/)
   assert.equal(result.sourceContext, 'different-project')
   assert.equal(result.items[0].sourceSessionId, undefined)
 })

@@ -124,7 +124,8 @@ test('squad runs its leader, distinct dependent members and the same leader for 
   const planning = turns[0]
   assert.deepEqual([planning.params.model, planning.params.effort, planning.params.serviceTier], ['leader-model', 'high', 'priority'])
   assert.equal(planning.params.outputSchema, undefined)
-  assert.deepEqual(planning.params.sandboxPolicy, { type: 'readOnly', networkAccess: false })
+  assert.deepEqual(planning.params.sandboxPolicy, { type: 'dangerFullAccess' })
+  assert.equal(planning.params.approvalPolicy, 'never')
   assert.match(planning.instructions, /Private instructions for lead/)
   assert.doesNotMatch(planning.instructions, /Private instructions for builder|outsider/)
   assert.equal((await planning.submit('create', { plan })).success, true)

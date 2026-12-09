@@ -124,6 +124,12 @@
 }
 
 .team-agent-card header > div:nth-child(2), .team-row-title { flex: 1; min-width: 0; }
+.team-agent-grip { cursor: grab; opacity: .75; touch-action: none; }
+.team-agent-grip:active { cursor: grabbing; }
+.team-agent-card[data-dragging='true'] { opacity: .48; }
+.team-agent-card[data-drop] { border-color: var(--accent); }
+.team-agent-card[data-drop='before'] { box-shadow: inset 3px 0 var(--accent); }
+.team-agent-card[data-drop='after'] { box-shadow: inset -3px 0 var(--accent); }
 .team-agent-card header h2, .team-row-title strong {
   display: block;
   overflow: hidden;

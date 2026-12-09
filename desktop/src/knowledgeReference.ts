@@ -12,6 +12,6 @@ export function resolveKnowledgeHref(href?: string): KnowledgePath | undefined {
   const projectId = search.get('project')
   const location = search.get('location')
   const relative = search.get('path')
-  if (!projectId || !location || !relative || !/^(library|main|alt:\d+)$/.test(location)) return
+  if (!projectId || !location || !relative || !/^(library|main|alt:\d+|ref:[0-9a-f-]{36})$/.test(location)) return
   return {projectId, location, relative}
 }

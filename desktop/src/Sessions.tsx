@@ -2428,7 +2428,7 @@ function HostSessions({
         if (selection.current === selectedId && goalVersion.current === version) setGoal(result)
       } else {
         const result = await pocket.startGoal({ cwd: directory, host: alias, objective, tokenBudget,
-          model: model || undefined, effort: effort || undefined, tier: tier || undefined })
+          workContext, model: model || undefined, effort: effort || undefined, tier: tier || undefined })
         setCatalogVersion(value => value + 1)
         if (!selection.current) {
           selectDirectory(directory)

@@ -1032,7 +1032,13 @@ export default function App() {
   }
 
   function openKnowledge(projectId?: string) {
-    setKnowledgeProject(projectId || (activeChat?.directory && chatProject(team?.projects || [], workspaceId, activeChat.hostId || host.id, activeChat.directory)?.id) || undefined)
+    const previous = projects.find(item => item.id === knowledgeProject)?.id
+    let saved: string | null | undefined
+    try { saved = localStorage.getItem('pocket.knowledge.project.' + workspaceId) } catch { /* Storage may be unavailable. */ }
+    const remembered = projects.find(item => item.id === saved)?.id
+    const chat = activeChat?.directory && chatProject(team?.projects || [], workspaceId, activeChat.hostId || host.id, activeChat.directory)?.id
+    setKnowledgeTarget(undefined)
+    setKnowledgeProject(projectId || previous || remembered || chat || projects[0]?.id)
     setView('knowledge')
   }
 
@@ -1301,7 +1307,9 @@ export default function App() {
               onPlanWork={(agent) => openTaskPlanner(agentPlanningScope(agent))}
               onLaunchAgent={launchAgent} onOpenAgentChat={openAgentChat} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
           : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
-        {view === 'knowledge' && <KnowledgeScreen target={knowledgeTarget} key={workspaceId} agents={team?.agents || []} onWork={openWork} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork} onProject={setKnowledgeProject} onSelection={setSelectedKnowledge}
+        {view === 'knowledge' && <KnowledgeScreen target={knowledgeTarget} key={workspaceId + ':' + (knowledgeProject || projects[0]?.id || '')}
+          workspaceId={workspaceId} agents={team?.agents || []} onWork={openWork} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork}
+          onProject={(id) => { setKnowledgeTarget(undefined); setKnowledgeProject(id) }} onSelection={setSelectedKnowledge}
           onUseInChat={(doc, path) => draftInChat(knowledgeReference(doc, path, activeChat?.hostId || host.id))}
           onUseInTask={(doc, path, project) => { void openWorkComposer({ project, text: knowledgeReference(doc, path, project.hostId), deliverables: [
             { path: doc.absolute, label: doc.relative, hostId: doc.hostId, directory: doc.directory },

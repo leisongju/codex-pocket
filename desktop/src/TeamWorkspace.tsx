@@ -3,9 +3,9 @@ import { AgentAvatarPicker } from './AgentAvatarPicker'
 import { CodexConnectionPanel } from './CodexConnectionPanel'
 import {
   Activity, ArrowUpRight, Bot, ChevronRight, CircleAlert, FolderOpen,
-  GitBranch, Layers3, ListTodo, LoaderCircle, MessageSquare, Pencil, Play, Plus, RefreshCw, Search, Server, Settings2,
+  GitBranch, GripVertical, Layers3, ListTodo, LoaderCircle, MessageSquare, Pencil, Play, Plus, RefreshCw, Search, Server, Settings2,
 } from 'lucide-react'
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type {
@@ -97,7 +97,7 @@ function runLink(run: TeamRun, agents: TeamAgent[], items: WorkItem[]): RunLink 
     usage: attempt?.usage || run.usage, error: attempt?.error || run.error }
 }
 
-function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, onCopy, onArchive, launch, onAdd, onInspect, onOpenSession, onOpenWork, onOpenAgentChat, onPlanWork }: {
+function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, onCopy, onArchive, launch, onAdd, onInspect, onOpenSession, onOpenWork, onOpenAgentChat, onPlanWork, onReorder }: {
   agents: TeamAgent[]
   projects: LocalProject[]
   squads: TeamSquad[]
@@ -114,10 +114,15 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, o
   onOpenWork: (id: string) => void
   onOpenAgentChat: (agent: TeamAgent) => void
   onPlanWork: (agent: TeamAgent) => void
+  onReorder: (sourceId: string, targetId: string, after: boolean) => void
 }) {
   const [projectId, setProjectId] = useState('')
   const [query, setQuery] = useState('')
   const [showArchived, setShowArchived] = useState(false)
+  const [dragging, setDragging] = useState<string>()
+  const [destination, setDestination] = useState<{ id: string; after: boolean }>()
+  const dragListeners = useRef<AbortController>(undefined)
+  useEffect(() => () => dragListeners.current?.abort(), [])
   const q = query.trim().toLocaleLowerCase()
   const filtered = agents.map((agent) => {
     const host = workspace.hosts.find((profile) => profile.id === agent.hostId)
@@ -126,6 +131,42 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, o
     && (!q || [agent.name, agent.role, agent.description, host?.name, project?.name].some((value) => value?.toLocaleLowerCase().includes(q))))
   const orderedRuns = [...runs].sort((a, b) => b.startedAt - a.startedAt)
   const pending = items.filter((item) => item.status === 'queued' || item.status === 'claimed')
+  function dropTarget(event: PointerEvent, source: string) {
+    const card = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.team-agent-card')
+    const id = card?.dataset.agentId
+    if (!card || !id || id === source) return
+    const bounds = card.getBoundingClientRect()
+    const fraction = (event.clientY - bounds.top) / bounds.height
+    return { id, after: fraction > .75 || fraction >= .25 && event.clientX > bounds.left + bounds.width / 2 }
+  }
+  function beginDrag(event: ReactPointerEvent<HTMLButtonElement>, source: string) {
+    if (event.button !== 0 || !event.isPrimary) return
+    dragListeners.current?.abort()
+    const listeners = new AbortController()
+    dragListeners.current = listeners
+    const options = { signal: listeners.signal, capture: true }
+    const { pointerId } = event
+    const stop = () => {
+      listeners.abort()
+      setDragging(undefined)
+      setDestination(undefined)
+    }
+    event.currentTarget.setPointerCapture(pointerId)
+    window.addEventListener('pointermove', move => {
+      if (move.pointerId !== pointerId) return
+      const next = dropTarget(move, source)
+      if (next) setDragging(source)
+      setDestination(current => current?.id === next?.id && current?.after === next?.after ? current : next)
+    }, options)
+    window.addEventListener('pointerup', release => {
+      if (release.pointerId !== pointerId) return
+      const target = dropTarget(release, source)
+      stop()
+      if (target) onReorder(source, target.id, target.after)
+    }, options)
+    window.addEventListener('pointercancel', stop, options)
+    window.addEventListener('blur', stop, options)
+  }
   return <section className="team-workbench">
     <div className="team-toolbar">
       <label className="team-inline-field">项目<select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
@@ -140,15 +181,25 @@ function AgentList({ agents, projects, squads, runs, items, workspace, onEdit, o
     <div className="team-workbench-layout">
       <section aria-label="智能体配置">
         {filtered.length ? <div className="team-agent-grid">
-          {filtered.map(({ agent, host, project }) => {
+          {filtered.map(({ agent, host, project }, index) => {
             const agentRuns = orderedRuns.filter((run) => run.agentId === agent.id)
             const activeCount = agentRuns.filter((run) => run.status === 'running').length
             const pendingCount = pending.filter((item) => workAgent(item, squads) === agent.id).length
             const recent = agentRuns.find((run) => run.sessionId)
             const link = recent ? runLink(recent, agents, items) : null
             const location = agent.directory || host?.cwd
-            return <article className="team-agent-card" key={agent.id}>
+            return <article className="team-agent-card" key={agent.id} data-agent-id={agent.id} data-dragging={dragging === agent.id}
+              data-drop={destination?.id === agent.id ? destination.after ? 'after' : 'before' : undefined}>
               <header><AgentAvatar identity={agent.id} icon={agent.icon} size={32} /><div><h2>{agent.name}</h2>{agent.role && <p>{agent.role}</p>}</div>
+                {filtered.length > 1 && <button className="icon-button team-agent-grip" type="button"
+                  aria-label={'调整 ' + agent.name + ' 顺序'} title="拖动排序，或使用方向键"
+                  onPointerDown={event => beginDrag(event, agent.id)} onKeyDown={event => {
+                    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
+                    event.preventDefault()
+                    const after = event.key === 'ArrowRight' || event.key === 'ArrowDown'
+                    const target = filtered[index + (after ? 1 : -1)]?.agent
+                    if (target) onReorder(agent.id, target.id, after)
+                  }}><GripVertical size={16} /></button>}
                 <EditButton label={'编辑 ' + agent.name} onClick={() => onEdit(agent)} />
               </header>
               {agent.description && <p className="team-agent-description">{agent.description}</p>}
@@ -753,7 +804,10 @@ export function TeamWorkspace({
         onClick={() => setTab(value)}>{label}</button>)}
     </nav>}
     <div className="team-content" key={id}>
-      {view === 'team' && tab === 'agents' && <AgentList {...lists} workspace={workspace}
+      {view === 'team' && tab === 'agents' && <AgentList key={id} {...lists} workspace={workspace}
+        onReorder={(sourceId, targetId, after) => {
+          void pocket.reorderAgents({ workspaceId: id, sourceId, targetId, after }).then(onTeamChange).catch(error => notify?.(errorText(error)))
+        }}
         onEdit={(record) => begin({ type: 'edit', kind: 'agent', record })}
         onCopy={(agent) => begin({ type: 'edit', kind: 'agent', draft: true, record: { ...agent, name: agent.name + ' 副本', environmentNames: undefined, environmentRevision: undefined } })}
         onArchive={(agent) => void pocket.archiveAgent({ id: agent.id, archived: !agent.archivedAt })

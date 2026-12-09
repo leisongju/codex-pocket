@@ -484,14 +484,14 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         task.deliverables?.length && '本任务预期交付路径：\n' + task.deliverables.join('\n'),
       ].filter(Boolean).join('\n\n')
       const planning = readOnly === true || task.readOnly === true
-      const workDelegation = workspaceAccess?.({ workspaceId: workflow.workspaceId || 'personal', home: target, planning,
+      const workDelegation = workspaceAccess?.({ workspaceId: workflow.workspaceId || 'personal', home: target, readOnly: planning,
         location: { workflowId: workflow.id, projectId: workflow.projectId, taskId: workId, hostId: target.id } })
       const instance = codex.startRun({
         cwd: targetDirectory,
         host: target.alias || undefined,
         prompt,
         instructions: agent?.instructions,
-        planning, ...(workDelegation && { workDelegation }),
+        planning, readOnly: planning, ...(workDelegation && { workDelegation }),
         titleText: task.title,
         sessionId: onSameTarget ? task.sessionId : undefined,
         model: task.model || agent?.model,

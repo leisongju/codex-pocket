@@ -525,6 +525,15 @@ export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'd
 
 export interface KnowledgeScope { projectId: string; location: string }
 export interface KnowledgePath extends KnowledgeScope { relative: string }
+export interface KnowledgeRule { path: string; kind: 'file' | 'directory'; include: boolean }
+export interface KnowledgeRange {
+  rules: KnowledgeRule[]; only: boolean; directory: string; hostId: string; remote: boolean; filename?: string
+  sources: { id: string; name: string; directory: string; filename?: string; hostId: string; hostAlias: string }[]
+}
+export type KnowledgeRangeChange =
+  | { type: 'include' | 'exclude' | 'remove'; path: string; kind: KnowledgeRule['kind'] }
+  | { type: 'only'; value: boolean }
+  | { type: 'remove-source' }
 export interface KnowledgeDoc { relative: string; absolute: string; directory: string; hostId: string; host?: string; text: string; revision: string }
 export interface KnowledgeVersion { id: string; kind: 'app' | 'git'; at: number; label?: string }
 export interface KnowledgeNote { assignment?: {workId: string; number: number}; resolved?: boolean; replies?: {id: string; at: number; text: string}[]; id: string; at: number; revision: string; quote: string; text: string }
@@ -640,6 +649,7 @@ export interface PocketAPI {
   readAgentEnvironment(args: { id: string; workspaceId: string }): Promise<{ revision?: string; entries: { name: string; value: string }[] }>
   archiveAgent(args: { id: string; archived: boolean }): Promise<TeamData>
   saveTeamRecord(args: { kind: TeamRecordKind; record: TeamRecord & { environment?: { name: string; value: string }[] }; sourceChat?: AgentSourceChat }): Promise<TeamData>
+  reorderAgents(options: { workspaceId: string; sourceId: string; targetId: string; after?: boolean }): Promise<TeamData>
   removeTeamRecord(args: { kind: TeamRecordKind; id: string }): Promise<TeamData>
   onTeam(listener: (state: TeamData) => void): () => void
   listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>
@@ -684,6 +694,10 @@ export interface PocketAPI {
   exportProject(id: string): Promise<boolean>
   onWork(listener: (state: WorkData) => void): () => void
   locateKnowledge(args: KnowledgePath): Promise<KnowledgePath>
+  getKnowledgeRange(args: KnowledgeScope): Promise<KnowledgeRange>
+  changeKnowledgeRange(args: KnowledgeScope & { change: KnowledgeRangeChange }): Promise<{location: string}>
+  getKnowledgeFile(args: KnowledgePath): Promise<Pick<KnowledgeDoc, 'relative' | 'absolute' | 'directory' | 'hostId' | 'host'>>
+  pickKnowledgeRangePath(args: { kind: KnowledgeRule['kind'] }): Promise<string | undefined>
   listKnowledge(args: KnowledgeScope & { query?: string }): Promise<KnowledgeCatalog>
   readKnowledge(args: KnowledgePath): Promise<KnowledgeDoc>
   saveKnowledge(args: KnowledgePath & { text: string; revision: string | null }): Promise<KnowledgeDoc>
@@ -775,7 +789,7 @@ export interface PocketAPI {
   startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string }>
   cancelRun(id: string): Promise<boolean>
   respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>
-  startGoal(args: HostArgs & { cwd: string; objective: string; tokenBudget?: number | null; model?: string; effort?: string; tier?: string }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
+  startGoal(args: HostArgs & { cwd: string; objective: string; tokenBudget?: number | null; model?: string; effort?: string; tier?: string; workContext?: ChatWorkContext }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
   setGoal(args: ThreadArgs & { objective?: string; status?: string; tokenBudget?: number | null }): Promise<CodexGoal | null>
   getGoal(args: ThreadArgs): Promise<CodexGoal | null>
   clearGoal(args: ThreadArgs): Promise<unknown>

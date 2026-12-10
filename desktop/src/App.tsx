@@ -234,7 +234,8 @@ export default function App() {
   const updateUnread = useCallback((change: (previous: UnreadChat[]) => UnreadChat[]) => {
     const previous = loadLocalWork<UnreadChat[]>(unreadKey, [])
     const next = change(previous)
-    if (next !== previous) saveLocalWork(unreadKey, next)
+    if (next === previous) return
+    saveLocalWork(unreadKey, next)
     setUnread(next)
   }, [])
   useEffect(() => {
@@ -267,6 +268,8 @@ export default function App() {
         directory: entry.directory, title: entry.title }).catch(() => {})
     }
   }, [updateUnread, workspace?.hosts, windowContext?.primary, team?.workspaces, team?.projects, scopeId])
+  const announceUnreadForEvent = useRef(announceUnread)
+  useLayoutEffect(() => { announceUnreadForEvent.current = announceUnread }, [announceUnread])
   useEffect(() => pocket.onInboxNotificationOpen(target => notificationOpen.current?.(target)), [])
   useEffect(() => {
     const readVisible = () => {
@@ -308,16 +311,21 @@ export default function App() {
   const [connecting, setConnecting] = useState<string>()
   const [nativeRequests, setNativeRequests] = useState<(CodexEvent & { receivedAt: number })[]>([])
   const { activity: nativeChatActivity, observe: observeChatActivity, onEvent: trackChatEvent } = useChatActivity()
-  const chatActivity = useMemo(() => {
+  const { chatActivity, runningTaskTitles } = useMemo(() => {
     const activity = new Map(nativeChatActivity)
+    const titles = new Map<string, string>()
     for (const item of work?.items || []) {
       if (item.status !== 'running' || item.tracking === 'unverified') continue
       const attempt = item.attempts?.find(entry => entry.id === item.runId)
       const id = attempt?.sessionId || item.sessionId
       const host = workspace?.hosts.find(entry => entry.id === (attempt?.hostId || item.sessionHostId || item.hostId))
-      if (id && host) activity.set(chatActivityKey(host.alias, id), true)
+      if (id && host) {
+        const key = chatActivityKey(host.alias, id)
+        activity.set(key, true)
+        titles.set(key, item.title)
+      }
     }
-    return activity
+    return { chatActivity: activity, runningTaskTitles: titles }
   }, [nativeChatActivity, work?.items, workspace?.hosts])
   const previouslyRunning = useRef(new Set(loadLocalWork<string[]>(runningWorkKey, [])))
   useEffect(() => {
@@ -443,7 +451,7 @@ export default function App() {
       if (completed && event.sessionId) {
         if (event.unreadWindowKey && event.unreadWindowKey !== eventWindow.current) return
         const title = event.thread?.title || event.output?.trim().split('\n')[0].slice(0, 70) || '会话有新结果'
-        announceUnread({ id: event.sessionId, host: event.host || '', title, directory: event.thread?.cwd })
+        announceUnreadForEvent.current({ id: event.sessionId, host: event.host || '', title, directory: event.thread?.cwd })
       }
       if (event.type === 'workDelegated' && event.workspaceId && event.items?.length) {
         const failures = event.items.filter(item => item.dispatchError)
@@ -466,7 +474,7 @@ export default function App() {
     void pocket.loadWork().then(setWork).catch((error) => setManagementError(errorText(error)))
     void pocket.listAutomations().then(setAutomationState).catch(() => {})
     return () => { unsubscribe(); unsubscribeWindow(); stopListening(); stopTeam(); stopWork(); stopAutomations() }
-  }, [observeChatActivity, trackChatEvent, announceUnread])
+  }, [observeChatActivity, trackChatEvent])
 
   useEffect(() => {
     if (!windowContext?.key) return
@@ -826,6 +834,11 @@ export default function App() {
   const scopedWorkspace = { ...workspace, workflows: scopedWorkflows,
     runs: workspace.runs.filter((run) => scopedWorkflows.some((item) => item.id === run.workflowId)) }
   const host = activeHost ?? workspace.hosts[0]
+  const editorTabTitle = (tab: WorkspaceTab) => {
+    if (tab.kind !== 'chat' || !tab.threadId || tab.title !== starterChat.title) return tab.title
+    const profile = workspace.hosts.find(item => item.id === (tab.hostId || host.id))
+    return (profile && runningTaskTitles.get(chatActivityKey(profile.alias, tab.threadId))) || tab.title
+  }
   const runs = workspace.runs.filter((run) => run.status === 'running')
   const unsavedSsh = sshHosts.filter(({ alias }) => !workspace.hosts.some((item) => item.alias.toLowerCase() === alias.toLowerCase()))
   const projects = team?.projects.filter((item) => item.workspaceId === workspaceId) || []
@@ -1585,7 +1598,7 @@ export default function App() {
             onOpenInSplit={(id, directory, source = host.id) => editor.openTab(newChat({ id, directory }, source), { split: 'right' })}
             onOpenInWindow={(id, directory, source = host.id) => openWindow({ id, directory }, source)}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
-          <EditorWorkspace workspace={editor} onPin={pinEditorTab} prepareTransfer={prepareTabTransfer} receiveTransfer={key => {
+          <EditorWorkspace workspace={editor} tabTitle={editorTabTitle} onPin={pinEditorTab} prepareTransfer={prepareTabTransfer} receiveTransfer={key => {
             const transfer = readTabTransfer(key)
             return transfer?.workspaceId === workspaceId ? transfer.tab : undefined
           }} detachTab={detachTab} extraTabActions={(tab, close) => {
@@ -1598,7 +1611,7 @@ export default function App() {
             return !!profile && chatActivity.get(chatActivityKey(profile.alias, tab.threadId)) === true
           }} describeTab={(tab) => {
               const place = tab.kind === 'chat' ? (workspace.hosts.find((h) => h.id === (tab.hostId || host.id)) || host) : undefined
-              return [tab.title, tab.kind === 'chat' ? place?.name : tab.source.host || '本机', tab.kind === 'chat' ? tab.directory || place?.cwd : tab.source.path].filter(Boolean).join(' · ')
+              return [editorTabTitle(tab), tab.kind === 'chat' ? place?.name : tab.source.host || '本机', tab.kind === 'chat' ? tab.directory || place?.cwd : tab.source.path].filter(Boolean).join(' · ')
             }} createTab={() => newChat(undefined, activeChat?.hostId || host.id)} resolveDroppedTab={droppedChat}
             renderTab={(tab, { groupId, active, groupActive }) => {
               if (tab.kind === 'document') {

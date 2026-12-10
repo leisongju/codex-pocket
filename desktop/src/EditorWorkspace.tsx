@@ -346,6 +346,7 @@ export interface EditorTabContext {
 interface EditorWorkspaceProps<T extends EditorTab> {
   workspace: ReturnType<typeof useEditorWorkspace<T>>
   renderTab: (tab: T, context: EditorTabContext) => ReactNode
+  tabTitle?: (tab: T) => string
   describeTab?: (tab: T) => string
   isTabRunning?: (tab: T) => boolean
   createTab?: (groupId: string) => T | undefined
@@ -379,7 +380,7 @@ function insertionIndex(event: DragEvent, count: number) {
   return Number(tab.dataset.editorTabIndex) + Number(event.clientX >= left + width / 2)
 }
 
-export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab, isTabRunning, extraTabActions, prepareTransfer, receiveTransfer, detachTab, onPin }: EditorWorkspaceProps<T>) {
+export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, tabTitle = tab => tab.title, describeTab, resolveDroppedTab, isTabRunning, extraTabActions, prepareTransfer, receiveTransfer, detachTab, onPin }: EditorWorkspaceProps<T>) {
   const surface = useRef<HTMLDivElement>(null)
   const dragDivider = useDividerDrag()
   const bounds = useRef<Rectangle>({ left: 0, top: 0, width: 0, height: 0 })
@@ -406,8 +407,8 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
     }
     return order(left) - order(right)
   }) : availableTabs).filter(({ group, tab }) => (!tabPicker?.groupId || group.id === tabPicker.groupId) &&
-    (!tabPicker?.query.trim() || (describeTab?.(tab) || tab.title).toLowerCase().includes(tabPicker.query.trim().toLowerCase())))
-  const collisionNames = new Set(availableTabs.map(({ tab }) => tab.title).filter((title, index, titles) => titles.indexOf(title) !== index))
+    (!tabPicker?.query.trim() || (describeTab?.(tab) || tabTitle(tab)).toLowerCase().includes(tabPicker.query.trim().toLowerCase())))
+  const collisionNames = new Set(availableTabs.map(({ tab }) => tabTitle(tab)).filter((title, index, titles) => titles.indexOf(title) !== index))
 
   useEffect(() => {
     if (!receiveTransfer) return
@@ -688,7 +689,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
           onChange={event => setTabPicker({ ...tabPicker, query: event.target.value, index: 0 })} /></label>}
         <div role="listbox" aria-label="打开的标签">{matchingTabs.map(({ group, tab }, index) => <button type="button" role="option"
           key={group.id + ':' + tab.id} aria-selected={index === tabPicker.index} onClick={() => pickTab(index)}>
-          <strong>{tab.title}</strong><small>{describeTab?.(tab)?.split(' · ').slice(1).join(' · ') || '分栏 ' + (workspace.groups.indexOf(group) + 1)}</small>
+          <strong>{tabTitle(tab)}</strong><small>{describeTab?.(tab)?.split(' · ').slice(1).join(' · ') || '分栏 ' + (workspace.groups.indexOf(group) + 1)}</small>
         </button>)}</div>
       </div>}
       {workspace.groups.map((group) => {
@@ -758,7 +759,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                     }}
                   >
                     <button type="button" className="editor-tab-select" role="tab" aria-selected={tab.id === group.activeTabId}
-                      title={describeTab?.(tab) || tab.title} tabIndex={tab.id === group.activeTabId ? 0 : -1} onClick={() => workspace.activateTab(group.id, tab.id)}
+                      title={describeTab?.(tab) || tabTitle(tab)} tabIndex={tab.id === group.activeTabId ? 0 : -1} onClick={() => workspace.activateTab(group.id, tab.id)}
                       onKeyDown={(event) => { if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') {
                         event.preventDefault()
                         showTabMenu(tab, group, event.currentTarget)
@@ -769,14 +770,14 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                           (index + (event.key === 'ArrowRight' ? 1 : count - 1)) % count
                         workspace.activateTab(group.id, group.tabs[next].id)
                         event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus({ preventScroll: true })
-                      } }}>{isTabRunning?.(tab) && <ChatActivitySpinner />}{tab.pinned && <Pin size={11} />}{tab.title}
-                      {collisionNames.has(tab.title) && <small className="editor-tab-origin">{(() => {
+                      } }}>{isTabRunning?.(tab) && <ChatActivitySpinner />}{tab.pinned && <Pin size={11} />}{tabTitle(tab)}
+                      {collisionNames.has(tabTitle(tab)) && <small className="editor-tab-origin">{(() => {
                         const [, host, location] = describeTab?.(tab)?.split(' · ') || []
                         const folders = location?.split(/[\\/]/).filter(Boolean) || []
                         if (folders.at(-1) === tab.title) folders.pop()
                         return [host, folders.slice(-2).join('/')].filter(Boolean).join(' · ')
                       })()}</small>}</button>
-                    {!tab.pinned && <button type="button" className="editor-tab-close" tabIndex={tab.id === group.activeTabId ? 0 : -1} aria-label={'关闭 ' + tab.title}
+                    {!tab.pinned && <button type="button" className="editor-tab-close" tabIndex={tab.id === group.activeTabId ? 0 : -1} aria-label={'关闭 ' + tabTitle(tab)}
                       onClick={() => workspace.closeTab(tab.id, group.id)}><X size={13} /></button>}
                   </div>
                 ))}

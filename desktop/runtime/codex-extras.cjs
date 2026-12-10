@@ -56,7 +56,7 @@ function queueDraft(entry) {
 }
 
 function connectionFailure(error) {
-  return ['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ECONNREFUSED', 'ENETUNREACH', 'ENOTFOUND'].includes(error?.code) ||
+  return ['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ECONNREFUSED', 'ENETUNREACH', 'ENOTFOUND', 'POCKET_CONNECTION_UNAVAILABLE'].includes(error?.code) ||
     /connection (?:timed out|refused|reset|closed)|operation timed out|no route to host|network is unreachable|could not resolve hostname|broken pipe|codex (?:app-server|daemon) disconnected/i.test(error?.message || '');
 }
 

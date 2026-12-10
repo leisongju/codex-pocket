@@ -153,7 +153,8 @@ async function confirmDaemonUnavailable(target, proxyError) {
     throw new Error(details);
   }
   if (['stopped', 'notRunning', 'not_running', 'unavailable'].includes(status)) return;
-  if (status === 'running') throw new Error('共享 Codex 服务正在运行，但无法连接代理。请检查远端 Codex 版本后重新连接。');
+  if (status === 'running') throw Object.assign(new Error('[POCKET_CONNECTION_UNAVAILABLE] 暂时无法连接共享 Codex 服务。'),
+    { code: 'POCKET_CONNECTION_UNAVAILABLE', cause: new Error(proxyError) });
   throw new Error(proxyError || '无法确认共享 Codex 服务的状态。');
 }
 
@@ -820,16 +821,16 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     });
   }
 
-  async function readThread({ id, host: rawHost, cursor, limit = 120 } = {}) {
+  async function readThread({ id, host: rawHost, cursor, limit = 120, deferProfile = false } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
     const size = pageSize(limit, 120, 300);
     const profile = threadProfile(connection, threadId);
     const pages = profile.historyPages ??= new Map();
-    const key = JSON.stringify([cursor || '', size, profile.historyRevision || 0]);
+    const key = JSON.stringify([cursor || '', size, deferProfile, profile.historyRevision || 0]);
     if (!pages.has(key)) {
-      pages.set(key, readHistoryPage(connection, host, threadId, cursor, size).finally(() => {
+      pages.set(key, readHistoryPage(connection, host, threadId, cursor, size, deferProfile).finally(() => {
         pages.delete(key);
         if (!pages.size) delete profile.historyPages;
       }));
@@ -837,7 +838,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     return pages.get(key);
   }
 
-  async function readHistoryPage(connection, host, threadId, cursor, size) {
+  async function readHistoryPage(connection, host, threadId, cursor, size, deferProfile) {
     let metadata;
     const readMetadata = () => metadata ??= connection.request('thread/read', {
       threadId, includeTurns: false,
@@ -852,7 +853,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         const messages = [...data].reverse().map((entry) => describeItem(entry.item, entry)).filter(Boolean);
         const [timed] = await Promise.all([
           addTurnTimes(connection, thread, fillRolloutTimes(connection, threadId, messages), cursor),
-          loadHistoryProfile(thread, host, connection, cursor),
+          loadHistoryProfile(thread, host, connection, cursor, deferProfile),
         ]);
         return {
           thread: describeConnectionThread(thread, host, connection),
@@ -888,7 +889,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const offset = Number(String(cursor ?? '').replace(/^legacy:/, '')) || 0;
     const end = Math.max(0, messages.length - offset);
     const start = Math.max(0, end - size);
-    await loadHistoryProfile(thread, host, connection, cursor);
+    await loadHistoryProfile(thread, host, connection, cursor, deferProfile);
     return {
       thread: describeConnectionThread(thread, host, connection),
       messages: fillRolloutTimes(connection, threadId, messages.slice(start, end)),
@@ -896,7 +897,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     };
   }
 
-  async function loadHistoryProfile(thread, host, connection, cursor) {
+  async function loadHistoryProfile(thread, host, connection, cursor, deferred) {
     if (!cursor && thread.path) {
       const profile = threadProfile(connection, thread.id);
       const signature = thread.path + ':' + thread.updatedAt + ':' + (thread.status?.type || thread.status);
@@ -910,12 +911,22 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
           const history = await lookupRolloutProfile({
             thread, host, codexHome: connection.info?.codexHome, config: await getConfig(),
           });
-          if (history) profile.history = history;
+          if (history) {
+            profile.history = history;
+            if (profile.publishHistoryProfile && !connection.closed) {
+              const { model, effort, tier, contextUsage } = describeConnectionThread(thread, host, connection);
+              publish({ type: 'sessionChanged', method: 'thread/history-profile/updated', host, sessionId: thread.id,
+                settings: { model, effort, tier }, contextUsage });
+            }
+          }
           profile.historySignature = signature;
           profile.historyReadAt = Date.now();
-        }).catch(() => {}).finally(() => { profile.historyRead = null; });
+        }).catch(() => {}).finally(() => { profile.historyRead = null; profile.publishHistoryProfile = false; });
       }
-      if (profile.historyRead) await profile.historyRead;
+      if (profile.historyRead) {
+        if (deferred) profile.publishHistoryProfile = true;
+        else await profile.historyRead;
+      }
     }
   }
 

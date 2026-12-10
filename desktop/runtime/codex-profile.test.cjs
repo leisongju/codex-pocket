@@ -442,6 +442,41 @@ test('native profile uses rollout history on opening, then live units and settin
   await assert.rejects(runtime.updateThreadSettings({ id, effort: 'low' }), /current Codex turn finishes/);
 });
 
+test('an active transcript opens before rollout metadata and receives the profile separately', { timeout: 3000 }, async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-deferred-history-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const sessions = path.join(directory, 'sessions');
+  const filename = path.join(sessions, 'thread.jsonl');
+  await fs.mkdir(sessions);
+  await fs.writeFile(filename, JSON.stringify({ type: 'turn_context', payload: { turn_id: 'active', model: 'from-rollout' } }) + '\n');
+  const thread = { id: 'chat', cwd: directory, path: filename, updatedAt: 1000, status: { type: 'active' } };
+  const connection = {
+    mode: 'shared', info: { codexHome: directory },
+    async request(method) {
+      if (method === 'thread/read') return { thread };
+      if (method === 'thread/items/list') return { data: [{ turnId: 'active', item: { id: 'message', type: 'agentMessage', text: 'Already visible' } }] };
+      if (method === 'thread/turns/list') return { data: [{ id: 'active', status: 'inProgress', startedAt: 1000 }] };
+      throw new Error('Unexpected native method: ' + method);
+    },
+    close() {},
+  };
+  let finishConfig;
+  const configuration = new Promise(resolve => { finishConfig = resolve; });
+  let publishProfile;
+  const profileUpdate = new Promise(resolve => { publishProfile = resolve; });
+  const runtime = createCodexRuntime({ connect: async () => connection, getConfig: () => configuration, onEvent: publishProfile });
+  context.after(() => { finishConfig({}); runtime.shutdown(); });
+  const page = await runtime.readThread({ id: thread.id, deferProfile: true });
+  assert.equal(page.messages[0].text, 'Already visible');
+  assert.equal(page.thread.activeTurnId, 'active');
+  assert.equal(page.thread.model, null);
+  finishConfig({});
+  const event = await profileUpdate;
+  assert.equal(event.method, 'thread/history-profile/updated');
+  assert.equal(event.sessionId, thread.id);
+  assert.equal(event.settings.model, 'from-rollout');
+});
+
 test('settings for a running chat apply to the expected turn and retain future defaults if unsupported', async (context) => {
   const calls = [];
   let updateStatus = 'applied';

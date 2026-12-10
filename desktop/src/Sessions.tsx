@@ -1169,7 +1169,9 @@ function HostSessions({
   const earlyEvents = useRef(new Map<string, Event[]>())
   const selection = useRef(selectedId)
   const historyGeneration = useRef(0)
-  const readGeneration = useRef(0)
+  const latestHistoryRequest = useRef<{ generation: number; followUp: boolean }>(undefined)
+  const activeHistoryCache = useRef<{ id: string; at: number }>(undefined)
+  useEffect(() => () => { historyGeneration.current += 1 }, [])
   const olderLoaded = useRef(false)
   const pagesLoaded = useRef(0)
   const latestHistoryLoaded = useRef(false)
@@ -1452,14 +1454,20 @@ function HostSessions({
     })
   }, [])
 
-  const refreshHistory = useCallback(async (id: string, older?: string) => {
-    if (olderLoading.current) return
+  const refreshHistory = useCallback(async function requestHistory(id: string, older?: string, followUp = false) {
+    if (selection.current !== id || older && olderLoading.current) return
     const readingStarted = performance.now()
     const generation = historyGeneration.current
     const cacheVersion = cacheGeneration.current
-    const read = ++readGeneration.current
+    const pending = latestHistoryRequest.current
+    if (!older && pending?.generation === generation) {
+      pending.followUp ||= followUp
+      return
+    }
+    const latest = older ? undefined : { generation, followUp: false }
+    if (latest) latestHistoryRequest.current = latest
     if (older) { olderLoading.current = true; setHistoryBusy(true) }
-    const currentRead = () => generation === historyGeneration.current && read === readGeneration.current && selection.current === id
+    const currentRead = () => generation === historyGeneration.current && selection.current === id
     const entry: CacheEntry = { host: host.id, id, kind: 'history', ...(older ? { key: older } : {}) }
     let authoritative = false
     let hydrated = false
@@ -1499,7 +1507,7 @@ function HostSessions({
       if (!older) {
         latestHistoryLoaded.current = true
         setHasCachedHistory(fromCache)
-        setCacheDate(fromCache ? result.cachedAt : Date.now())
+        setCacheDate(fromCache ? result.cachedAt : undefined)
       }
       if (!fromCache && !older) {
         activityObserver.current?.(alias, [result.thread], readingStarted)
@@ -1534,7 +1542,7 @@ function HostSessions({
           return retainHistoryRows(current, uniqueMessages([...(overlap < 0 ? current : current.slice(0, overlap)), ...messages]))
         })
       }
-      if (fromCache && !older) setHistoryBusy(false)
+      if (fromCache && !older && !olderLoading.current) setHistoryBusy(false)
       return messages
     }
     // The disk snapshot hydrates a newly opened page. Polling should retain the
@@ -1547,12 +1555,18 @@ function HostSessions({
       apply(snapshot, true)
     }, () => {}) : undefined
     try {
-      const result = await pocket.readThread({ id, host: alias, cursor: older, limit: 70 })
+      const result = await pocket.readThread({ id, host: alias, cursor: older, limit: 70, deferProfile: true })
       authoritative = true
       if (currentRead()) historyReadFailed.current = false
       const messages = apply(result)
-      if (messages && cacheVersion === cacheGeneration.current && (older || !isActive(result.thread.status))) {
-        void disk.cacheWrite?.({ ...entry, value: { ...result, messages, cachedAt: Date.now() } }).catch(() => {})
+      if (messages && cacheVersion === cacheGeneration.current) {
+        const now = Date.now()
+        const active = isActive(result.thread.status)
+        const previous = activeHistoryCache.current
+        const saveActive = active && !older && (previous?.id !== id || now - previous.at >= 20_000) &&
+          messages.some(message => (message.role === 'user' || message.role === 'assistant') && message.text.trim())
+        if (saveActive) activeHistoryCache.current = { id, at: now }
+        if (older || !active || saveActive) void disk.cacheWrite?.({ ...entry, value: { ...result, messages, cachedAt: now } }).catch(() => {})
       }
     } catch (error) {
       await cached
@@ -1562,19 +1576,21 @@ function HostSessions({
         const message = errorText(error)
         const missing = message.includes('[POCKET_THREAD_UNAVAILABLE]')
         if (older) setChatError(message.replace(/\[POCKET_THREAD_UNAVAILABLE\]\s*/, ''))
-        else if (alias && !missing && /connection|network|broken pipe|ssh:|permission denied|timed? out|host key/i.test(message)) {
+        else if (alias && !missing && /connection|network|broken pipe|ssh:|permission denied|timed? out|host key|无法连接共享 Codex/i.test(message)) {
           setHistoryError(undefined)
-          setConnectionError(message)
+          setConnectionError(message.replace(/\[POCKET_CONNECTION_UNAVAILABLE\]\s*/, ''))
         } else {
           setConnectionError('')
           setHistoryError({ missing, message: message.replace(/\[POCKET_THREAD_UNAVAILABLE\]\s*/, '') })
         }
       }
     } finally {
-      if (generation === historyGeneration.current && read === readGeneration.current) {
-        olderLoading.current = false
-        setHistoryBusy(false)
+      if (latest && latestHistoryRequest.current === latest) latestHistoryRequest.current = undefined
+      if (currentRead()) {
+        if (older) olderLoading.current = false
+        if (!olderLoading.current) setHistoryBusy(false)
         if (!older) setHistorySettled(true)
+        if (latest?.followUp && presentation.current.visible) void requestHistory(id)
       }
     }
   }, [alias, host.id])
@@ -1878,7 +1894,7 @@ function HostSessions({
   }, [!!connectionError, refreshHistory, refreshQueue, selectedId, visible])
 
   useEffect(() => {
-    if (!visible || !selectedId || !busy || running && !queue.length) return
+    if (!visible || !selectedId || !busy || connectionError || running && !queue.length) return
     let reading = false
     const timer = window.setInterval(() => {
       if (reading || document.hidden) return
@@ -1886,7 +1902,7 @@ function HostSessions({
       void refreshHistory(selectedId).finally(() => { reading = false })
     }, 1500)
     return () => clearInterval(timer)
-  }, [busy, queue.length, refreshHistory, running?.id, selectedId, visible])
+  }, [busy, !!connectionError, queue.length, refreshHistory, running?.id, selectedId, visible])
 
   useEffect(() => {
     if (!visible || !selectedId || !queueOnly) return
@@ -1940,9 +1956,12 @@ function HostSessions({
       if (incoming.method === 'thread/settings/updated' && incoming.settings) {
         observeThread(incoming.sessionId, { settings: incoming.settings })
       }
+      if (incoming.method === 'thread/history-profile/updated') {
+        observeThread(incoming.sessionId, { settings: incoming.settings, contextUsage: incoming.contextUsage })
+      }
       if (incoming.method === 'thread/queue/changed' || incoming.method === 'thread/status/changed') void refreshQueue(incoming.sessionId)
       if (['thread/status/changed', 'thread/name/updated', 'turn/started', 'turn/completed'].includes(incoming.method || '')) {
-        void refreshHistory(incoming.sessionId)
+        void refreshHistory(incoming.sessionId, undefined, true)
       }
       if (incoming.method === 'thread/goal/updated' || incoming.method === 'thread/goal/cleared') {
         const version = ++goalVersion.current
@@ -1994,7 +2013,7 @@ function HostSessions({
       }
       submitted.current.delete(run.id)
       refreshCatalog()
-      if (visible && run.threadId && selection.current === run.threadId) void refreshHistory(run.threadId)
+      if (visible && run.threadId && selection.current === run.threadId) void refreshHistory(run.threadId, undefined, true)
     }
   }), [alias, observeThread, refreshHistory, refreshQueue, saveRun, select])
 
@@ -3309,8 +3328,8 @@ function HostSessions({
         }}>
         <div className="session-transcript-inner" ref={transcriptInner}>
           {cursor && <button type="button" className="session-earlier" disabled={historyBusy} onClick={() => loadEarlier()}> {historyBusy ? '正在读取…' : '加载更早记录'}</button>}
-          {!allMessages.length && !busy && (historyBusy
-            ? <div className="session-empty"><LoaderCircle size={24} className="session-spin" /><p>正在读取会话</p></div>
+          {!allMessages.length && (historyBusy || !busy || historyError || connectionError) && (historyBusy
+            ? <div className="session-empty" role="status"><LoaderCircle size={24} className="session-spin" /><p>正在读取会话记录</p></div>
             : <div className="session-empty"><div className="session-empty-icon"><Bot size={28} strokeWidth={1.65} /></div>
               <h2>{historyError?.missing ? '原会话记录不可用' : historyError || connectionError ? '暂时无法读取会话' : workspaceAssistant ? '有什么事要交办？' : selectedId ? '这段会话还没有消息' : '开始一段 Codex 会话'}</h2>
               <p>{historyError?.missing ? '当前 Codex 服务找不到这段会话。' : historyError || connectionError ? '草稿会保留，可重试读取。' : workspaceAssistant ? '可以直接修改任务、安排自动化、运行工作流或更新项目资料。' : selectedId ? '输入消息，继续在当前工作目录中处理任务。' : '从一个问题或任务开始。'}</p>
@@ -3332,7 +3351,7 @@ function HostSessions({
                   composer.current?.focus()
                 } else void submit(undefined, sendMode, text)
               }}>{action}</button>)}</div>}
-          {busy && (requests.length > 0 || !transcriptRows.some(row => row.kind === 'process' && row.active)) &&
+          {busy && (!historyBusy || allMessages.length > 0) && !historyError && !connectionError && (requests.length > 0 || !transcriptRows.some(row => row.kind === 'process' && row.active)) &&
             <div className="session-working"><LoaderCircle size={15} className="session-spin" /> {requests.length ? 'Codex 等待你的输入' : 'Codex 正在处理'}</div>}
           {latestRunError && <button className="session-inline-link" type="button" onClick={() => { if (errorRow.current) { errorRow.current.open = true; errorRow.current.scrollIntoView({ block: 'nearest' }) } }}>查看执行错误</button>}
         </div>

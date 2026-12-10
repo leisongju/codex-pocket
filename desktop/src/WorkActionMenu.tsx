@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Archive, ArchiveRestore, ArrowUpRight, Clipboard, Copy, ListChecks, Pencil, Trash2 } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowUpRight, Clipboard, Copy, ListChecks, Pencil, Stethoscope, Trash2 } from 'lucide-react'
 import type { WorkItem, WorkLifecycleAction } from './desktop'
 
 export interface MenuAnchor {
@@ -10,7 +10,7 @@ export interface MenuAnchor {
 }
 export interface WorkMenuAnchor extends MenuAnchor { id: string }
 
-export type WorkMenuAction = WorkLifecycleAction | 'detail' | 'edit' | 'duplicate' | 'identifier' | 'thread'
+export type WorkMenuAction = WorkLifecycleAction | 'detail' | 'edit' | 'duplicate' | 'identifier' | 'thread' | 'diagnose-thread'
 
 export function WorkActionMenu({ anchor, item, canOpenChat, close, choose }: {
   anchor: WorkMenuAnchor
@@ -25,6 +25,7 @@ export function WorkActionMenu({ anchor, item, canOpenChat, close, choose }: {
   return <ActionMenu anchor={anchor} className="work-action-menu" label="任务操作" close={close}>
     {action('detail', '查看任务', ListChecks)}
     {canOpenChat && action('thread', '打开执行会话', ArrowUpRight)}
+    {canOpenChat && action('diagnose-thread', '诊断执行会话', Stethoscope)}
     {!stored && action('edit', '编辑任务', Pencil)}
     {!stored && action('duplicate', '复制为新任务', Copy)}
     {action('identifier', '复制任务编号', Clipboard)}

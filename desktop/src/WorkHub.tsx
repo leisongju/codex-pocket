@@ -323,7 +323,8 @@ export function WorkHub({
   const [rebindAfterRecovery, setRebindAfterRecovery] = useState<string>()
   const [chatRecovery, setChatRecovery] = useState<{ item: WorkItem; kind: 'host' | 'connection' | 'directory' | 'missing' | 'permission' | 'unknown';
     detail?: string; path?: string }>()
-  const openingTaskChat = useRef(false)
+  const diagnosingTaskChat = useRef(false)
+  const cardClickTimer = useRef<number | undefined>(undefined)
   const [confirmInterrupted, setConfirmInterrupted] = useState(false)
   const [replanSquad, setReplanSquad] = useState<{ id: string; note: string }>()
   const [workflowTarget, setWorkflowTarget] = useState<string>()
@@ -413,6 +414,7 @@ export function WorkHub({
   }, [detail?.id, detail?.acceptance, detail?.updatedAt, hidden, notify])
   const menuItem = menu && allById.get(menu.id)
   const viewedItem = detail || storedDetail
+  useEffect(() => () => window.clearTimeout(cardClickTimer.current), [hidden, scope.id, selectedView])
   const detailProject = projectMap.get(viewedItem?.projectId || '')
   const detailHost = hosts.find(({ id }) => id === (viewedItem?.sessionHostId || viewedItem?.hostId || detailProject?.hostId || 'local'))
   const detailExecution = detail && taskExecution(detail)
@@ -568,13 +570,25 @@ export function WorkHub({
     return currentExecutionChat(item, projectMap.get(item.projectId || '')?.hostId)
   }
 
-  async function openTaskThread(item: WorkItem) {
-    if (openingTaskChat.current) return
+  function openTaskThread(item: WorkItem) {
+    window.clearTimeout(cardClickTimer.current)
+    const target = taskExecution(item)
+    if (!target) {
+      if (item.status === 'running') setChatRecovery({ item, kind: 'missing' })
+      return
+    }
+    if (!hosts.some(profile => profile.id === target.hostId)) { setChatRecovery({ item, kind: 'host' }); return }
+    setChatRecovery(undefined)
+    onOpenTaskChat(item)
+  }
+
+  async function diagnoseTaskThread(item: WorkItem) {
+    if (diagnosingTaskChat.current) return
     const target = taskExecution(item)
     if (!target) { setChatRecovery({ item, kind: 'missing' }); return }
     const host = hosts.find(profile => profile.id === target.hostId)
     if (!host) { setChatRecovery({ item, kind: 'host' }); return }
-    openingTaskChat.current = true
+    diagnosingTaskChat.current = true
     setChatRecovery(undefined)
     const normalizePath = (path: string) => path.replace(/[/\\]+$/, '')
     try {
@@ -597,7 +611,7 @@ export function WorkHub({
         else if (kind !== 'permission' && directory) kind = permission.test(directory.error || '') ? 'permission' : 'directory'
       } catch { if (kind === 'unknown' && host.alias) kind = 'connection' }
       setChatRecovery({ item, kind, detail })
-    } finally { openingTaskChat.current = false }
+    } finally { diagnosingTaskChat.current = false }
   }
 
   function latestFollowUpLink(item: WorkItem) {
@@ -633,6 +647,7 @@ export function WorkHub({
   }
 
   function showDetail(id: string) {
+    window.clearTimeout(cardClickTimer.current)
     const target = allById.get(id)
     if (target?.trashedAt) setSelectedView('trash')
     else if (target?.archivedAt) setSelectedView('archive')
@@ -708,11 +723,20 @@ export function WorkHub({
   }
 
   function clickTask(item: WorkItem, event: MouseEvent<HTMLButtonElement>) {
+    window.clearTimeout(cardClickTimer.current)
     if (event.detail > 1) return
-    restoreFocus.current = event.currentTarget
-    setDetailHistory([])
-    showDetail(item.id)
-    if (event.detail === 0) setDetailLanding({ id: item.id })
+    const trigger = event.currentTarget
+    const keyboard = event.detail === 0
+    const show = () => {
+      if (!trigger.isConnected) return
+      restoreFocus.current = trigger
+      setDetailHistory([])
+      showDetail(item.id)
+      if (keyboard) setDetailLanding({ id: item.id })
+    }
+    // Opening the inspector for the first click can cover the card before the second click lands.
+    if (!keyboard && (!viewedItem || fullDetail) && taskExecution(item)) cardClickTimer.current = window.setTimeout(show, 500)
+    else show()
   }
 
   function createProject() {
@@ -1044,6 +1068,7 @@ export function WorkHub({
     switch (action) {
       case 'detail': showDetail(item.id); break
       case 'thread': openTaskThread(item); break
+      case 'diagnose-thread': void diagnoseTaskThread(item); break
       case 'edit': showDetail(item.id); draftBase.current = item; setEditing(item); break
       case 'duplicate': void duplicateTask(item); break
       case 'identifier':
@@ -1198,6 +1223,7 @@ export function WorkHub({
       onContextMenu={(event) => showMenu(item, event, event.currentTarget.querySelector<HTMLButtonElement>('.work-actions-trigger') || event.currentTarget)}
       className="work-card" draggable={!display.group && !bulkMode && inlineTitle?.id !== item.id}
       onDragStart={(event) => {
+        window.clearTimeout(cardClickTimer.current)
         if (event.target instanceof Element && event.target.closest('.work-card-picker, .work-card-dependencies, .work-card-title button')) {
           event.preventDefault()
           return
@@ -1441,7 +1467,10 @@ export function WorkHub({
             {(kind === 'host' || kind === 'connection' || kind === 'permission') && <button type="button" className="button secondary" onClick={() => {
               setChatRecovery(undefined); onOpenHosts()
             }}>管理执行环境</button>}
-            {kind !== 'host' && <button type="button" className="button secondary" onClick={() => void openTaskThread(item)}>重新连接并重试</button>}
+            {kind !== 'host' && <button type="button" className="button secondary" onClick={() => {
+              if (taskExecution(item)) openTaskThread(item)
+              else setChatRecovery(undefined)
+            }}>{target ? '打开会话并重试' : '返回任务'}</button>}
             {kind === 'directory' && target && path && <button type="button" className="button secondary" onClick={() => {
               setChatRecovery(undefined); onOpenThread(target.id, target.hostId, path)
             }}>打开实际目录中的会话</button>}

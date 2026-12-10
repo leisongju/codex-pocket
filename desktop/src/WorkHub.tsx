@@ -5,7 +5,7 @@ import { BoardShare } from './BoardShare'
 import { restoreWorkColumnWidths, WorkBoardColumn } from './WorkBoardColumn'
 import { WorkInspectorPanel } from './WorkInspectorPanel'
 import { useResizableSidebar } from './ResizableSidebar'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, Dispatch, DragEvent, MouseEvent, PointerEvent, PropsWithChildren, SetStateAction } from 'react'
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, Bookmark, Bot, CalendarDays, ChartGantt, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleX, ClipboardCheck, Columns3, Copy, Download, Ellipsis, FileText, Folder, GitBranch, History, Inbox, LayoutGrid, List, ListChecks, LoaderCircle, Maximize2, Network, PanelRight, PanelTop, Pencil, Plus, Quote, RefreshCw, RotateCcw, Search, SlidersHorizontal, Square, Table2, Terminal, Trash2, UserRound, X, UsersRound } from 'lucide-react'
 import { pocket } from './desktop'
@@ -228,7 +228,7 @@ function WorkSidebarSection({ label, expanded, onExpanded, action, children }: P
   </section>
 }
 
-export function WorkHub({
+export const WorkHub = memo(function WorkHub({
   hidden, hosts, scope, team, work, activeHostId, approvalRunIds, waitingRequestLabels, sidebarHidden, notify, onCreateTask, onOpenThread, onOpenTaskChat, onOpenHosts, onSchedule,
   workflowOptions = [], workflowRuns = [], location, onLocationChange, selectionRevision, inbox,
   onOpenWorkflow, onOpenAutomation, onOpenArtifact, onOpenDocuments, onNewProjectChat, onDraftPrompt, onPlanWork,
@@ -338,9 +338,9 @@ export function WorkHub({
   useEffect(() => {
     setMenu(undefined)
     setProjectActivity(false)
-    setPurgeIds([])
+    setPurgeIds(previous => previous.length ? [] : previous)
     setBulkMode(false)
-    setBulk(new Set())
+    setBulk(previous => previous.size ? new Set() : previous)
     setBulkAction('')
     setPlanPreview(undefined)
   }, [scope.id, selectedView])
@@ -2495,4 +2495,4 @@ export function WorkHub({
       </form>
     </Dialog>}
   </div>
-}
+}, (previous, next) => Boolean(previous.hidden && next.hidden))

@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import {
   ArrowDownRight, ArrowUpRight, BellRing, CalendarDays, CircleAlert, CircleCheck, Clock3, Copy,
   GitBranch, History, LoaderCircle, Pencil, Play, Plus, Search, Terminal, Trash2, Webhook,
@@ -359,11 +359,6 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     return () => window.clearInterval(handle)
   }, [inputs.workspaceId])
 
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 5_000)
-    return () => window.clearInterval(timer)
-  }, [])
-
   const routedDefinition = state.automations.find(({ id, workspaceId }) => id === initialRuleId && (workspaceId || 'personal') === inputs.workspaceId)
   useEffect(() => {
     if (!initialRuleId) routedRule.current = undefined
@@ -398,11 +393,19 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     setEditor({ workId: initialWorkId })
   }, [kind, initialWorkId])
 
-  const definitions = state.automations.filter((entry) => (entry.workspaceId || 'personal') === inputs.workspaceId &&
-    (entry.kind || 'automation') === kind)
-  const ruleIds = new Set(definitions.map((entry) => entry.id))
-  const runs = state.runs.filter((run) => ruleIds.has(run.automationId) ||
-    (run.workspaceId === inputs.workspaceId && run.kind === kind))
+  const definitions = useMemo(() => state.automations.filter((entry) => (entry.workspaceId || 'personal') === inputs.workspaceId &&
+    (entry.kind || 'automation') === kind), [state.automations, inputs.workspaceId, kind])
+  const ruleNames = useMemo(() => new Map(definitions.map((rule) => [rule.id, rule.name])), [definitions])
+  const runs = useMemo(() => state.runs.filter((run) => ruleNames.has(run.automationId) ||
+    (run.workspaceId === inputs.workspaceId && run.kind === kind)), [state.runs, ruleNames, inputs.workspaceId, kind])
+  const clockNeeded = !!pauseRule || (screen === 'definitions' && definitions.some(rule =>
+    rule.pauseUntil || (rule.action.type === 'script' && rule.enabled && rule.heartbeatSeconds)))
+  useEffect(() => {
+    if (!clockNeeded) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 5_000)
+    return () => window.clearInterval(timer)
+  }, [clockNeeded])
   const term = query.trim().toLocaleLowerCase()
   const triggerTypes: AutomationSchedule['type'][] | undefined = triggerFilter ? triggerGroups[triggerFilter].types : undefined
   const visible = definitions.filter((rule) => {
@@ -412,18 +415,20 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     return !term || [rule.name, ...schedules.map((schedule) => scheduleText(schedule, inputs)), actionText(rule.action, inputs)]
       .some((value) => value.toLocaleLowerCase().includes(term))
   })
-  const visibleRuns = runs.map((run) => ({ ...run, name: run.name ||
-    definitions.find((rule) => rule.id === run.automationId)?.name || '已移除的规则' }))
+  const runSinceTime = runSince ? Date.parse(runSince + 'T00:00:00') : undefined
+  const runUntilTime = runUntil ? Date.parse(runUntil + 'T23:59:59.999') : undefined
+  const visibleRuns = screen === 'runs' ? runs.map((run) => ({ ...run, name: run.name ||
+    ruleNames.get(run.automationId) || '已移除的规则' }))
     .filter((run) => (!runRule || run.automationId === runRule) && (runFilter === 'all' || run.status === runFilter) &&
       (!runHost || (run.hostId || 'unknown') === runHost) &&
-      (!runSince || (run.startedAt || run.scheduledAt || 0) >= Date.parse(runSince + 'T00:00:00')) &&
-      (!runUntil || (run.startedAt || run.scheduledAt || 0) <= Date.parse(runUntil + 'T23:59:59.999')) &&
-      (!term || [run.name, run.triggerDetail || ''].some((value) => value.toLocaleLowerCase().includes(term))))
+      (runSinceTime === undefined || (run.startedAt || run.scheduledAt || 0) >= runSinceTime) &&
+      (runUntilTime === undefined || (run.startedAt || run.scheduledAt || 0) <= runUntilTime) &&
+      (!term || [run.name, run.triggerDetail || ''].some((value) => value.toLocaleLowerCase().includes(term)))) : []
   const activeRules = new Map<string, number>()
   for (const run of runs) {
     if (run.status === 'running') activeRules.set(run.automationId, (activeRules.get(run.automationId) || 0) + 1)
   }
-  const runRules = new Map(definitions.map((rule) => [rule.id, rule.name]))
+  const runRules = new Map(ruleNames)
   for (const entry of runs) {
     if (!runRules.has(entry.automationId)) runRules.set(entry.automationId, entry.name || '已移除的规则')
   }
@@ -777,13 +782,28 @@ function ScriptSetup({ hosts, workspaceId, onClose, onObserved }: {
   </Dialog>
 }
 
+function AutomationHistoryEntry({ selection, summary, children }: {
+  selection?: string; summary: ReactNode; children: () => ReactNode
+}) {
+  const detail = useRef<HTMLDetailsElement>(null)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (!selection || !detail.current) return
+    detail.current.open = true
+    detail.current.scrollIntoView({ block: 'nearest' })
+    setOpen(true)
+  }, [selection])
+  return <details className="automation-run" ref={detail} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{summary}</summary>
+    {open && children()}
+  </details>
+}
+
 function RunHistory({ runs, selectedRun, hosts, onOpenThread, onOpenWorkflow, onOpenWork, onOpenDelivery, onOpenReport }: {
   runs: AutomationRun[]; selectedRun?: string; hosts: Workspace['hosts']; onOpenThread?: AutomationProps['onOpenThread'];
   onOpenWorkflow?: AutomationProps['onOpenWorkflow']; onOpenWork?: AutomationProps['onOpenWork']; onOpenDelivery: (id: string) => void;
   onOpenReport?: AutomationProps['onOpenReport'];
 }) {
-  const selected = useRef<HTMLDetailsElement>(null)
-  useEffect(() => { if (selected.current) { selected.current.open = true; selected.current.scrollIntoView({ block: 'nearest' }) } }, [selectedRun, runs.some(({ id }) => id === selectedRun)])
   if (!runs.length) return <div className="center-state"><History size={25} /><h2>尚无运行记录</h2></div>
   return <div className="automation-run-list">
     {runs.map((run) => {
@@ -791,10 +811,9 @@ function RunHistory({ runs, selectedRun, hosts, onOpenThread, onOpenWorkflow, on
         : run.workId && onOpenWork ? () => onOpenWork(run.workId!)
           : run.sessionId && run.hostId && onOpenThread ? () => onOpenThread(run.sessionId!, run.hostId!, run.directory || '')
             : undefined
-      return <details className="automation-run" key={run.id} ref={run.id === selectedRun ? selected : undefined}>
-      <summary>
+      return <AutomationHistoryEntry key={run.id} selection={run.id === selectedRun ? selectedRun : undefined} summary={<>
         <ArrowDownRight size={14} /><strong>{run.name}{run.python && run.triggerDetail ? ' · ' + run.triggerDetail : ''}</strong><span>{date(run.startedAt || run.scheduledAt)}</span><Status status={run.status} />
-      </summary>
+      </>}>{() => <>
       <dl className="automation-details">
         <div><dt>触发方式</dt><dd>{run.trigger === 'schedule' ? '定时' : triggerNames[(run.trigger || run.source) as AutomationSchedule['type']] || run.trigger || run.source || '—'}</dd></div>
         {run.triggerDetail && <div><dt>触发来源</dt><dd>{run.triggerDetail}{run.triggerStatus && ' · ' + (outcomeNames[run.triggerStatus] || run.triggerStatus)}</dd></div>}
@@ -822,7 +841,7 @@ function RunHistory({ runs, selectedRun, hosts, onOpenThread, onOpenWorkflow, on
         {run.sourceWorkId && run.sourceWorkId !== run.workId && onOpenWork && <button className="button secondary compact" onClick={() => onOpenWork(run.sourceWorkId!)}>查看来源任务<ArrowUpRight size={13} /></button>}
         {run.deliveryId && <button className="button secondary compact" onClick={() => onOpenDelivery(run.deliveryId!)}>查看投递<ArrowUpRight size={13} /></button>}
       </div>
-    </details>})}
+    </>}</AutomationHistoryEntry>})}
   </div>
 }
 
@@ -830,8 +849,6 @@ function DeliveryHistory({ deliveries, rules, runs, selectedId, onOpenRun, onRep
   deliveries: AutomationDelivery[]; rules: AutomationDefinition[]; runs: AutomationRun[]; selectedId?: string; busy: boolean;
   onOpenRun: (id: string) => void; onReplay: (id: string) => void;
 }) {
-  const selected = useRef<HTMLDetailsElement>(null)
-  useEffect(() => { if (selected.current) { selected.current.open = true; selected.current.scrollIntoView({ block: 'nearest' }) } }, [selectedId, deliveries.some(({ id }) => id === selectedId)])
   if (!deliveries.length) return <div className="center-state"><Webhook size={24} /><h2>尚无投递记录</h2></div>
   const groups = new Map<string, AutomationDelivery[]>()
   for (const delivery of deliveries) {
@@ -847,9 +864,10 @@ function DeliveryHistory({ deliveries, rules, runs, selectedId, onOpenRun, onRep
       const duplicates = entries.filter(({ status }) => status === 'duplicate')
       const rule = rules.find(({ id }) => id === item.automationId)
       const run = runs.find(({ id }) => id === item.runId)
-      return <details key={groupId} className="automation-run" ref={entries.some(({ id }) => id === selectedId) ? selected : undefined}>
-        <summary><ArrowDownRight size={14} /><strong>{rule?.name || '已移除的规则'}</strong><span>{date(item.receivedAt)}</span>
-          <span className="automation-delivery-status">{receiptStatus[item.status]}{duplicates.length ? ' · ' + duplicates.length + ' 次去重' : ''}</span></summary>
+      return <AutomationHistoryEntry key={groupId} selection={entries.some(({ id }) => id === selectedId) ? selectedId : undefined} summary={<>
+        <ArrowDownRight size={14} /><strong>{rule?.name || '已移除的规则'}</strong><span>{date(item.receivedAt)}</span>
+        <span className="automation-delivery-status">{receiptStatus[item.status]}{duplicates.length ? ' · ' + duplicates.length + ' 次去重' : ''}</span>
+      </>}>{() => <>
         <dl className="automation-details">
           {item.event && <div><dt>事件</dt><dd>{item.event}</dd></div>}
           {item.action && <div><dt>操作</dt><dd>{item.action}</dd></div>}
@@ -869,7 +887,7 @@ function DeliveryHistory({ deliveries, rules, runs, selectedId, onOpenRun, onRep
           {run && <button type="button" className="button secondary compact" onClick={() => onOpenRun(run.id)}>查看运行<ArrowUpRight size={13} /></button>}
           {item.status === 'accepted' && rule?.enabled && <button type="button" disabled={busy} className="button secondary compact" onClick={() => onReplay(item.id)}>重放投递</button>}
         </div>
-      </details>
+      </>}</AutomationHistoryEntry>
     })}
   </div>
 }

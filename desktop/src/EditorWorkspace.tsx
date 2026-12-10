@@ -358,6 +358,16 @@ interface EditorWorkspaceProps<T extends EditorTab> {
   extraTabActions?: (tab: T, close: () => void) => ReactNode
 }
 
+function EditorTabContent({ active, render }: { active: boolean; render: () => ReactNode }) {
+  const visited = useRef(active)
+  useLayoutEffect(() => {
+    if (active) visited.current = true
+  }, [active])
+  return <div className="editor-tab-content" hidden={!active} role="tabpanel">
+    {(active || visited.current) && render()}
+  </div>
+}
+
 interface DraggedTab { workspaceId: string; groupId: string; tabId: string; transferKey?: string }
 interface DropTarget { groupId: string; zone: SplitDirection | 'center' | 'tabs'; index?: number }
 
@@ -835,9 +845,8 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
             >
               {group.tabs.map((tab) => {
                 const active = tab.id === group.activeTabId
-                return <div key={tab.id} className="editor-tab-content" hidden={!active} role="tabpanel">
-                  {renderTab(tab, { groupId: group.id, active, groupActive })}
-                </div>
+                return <EditorTabContent key={tab.id} active={active}
+                  render={() => renderTab(tab, { groupId: group.id, active, groupActive })} />
               })}
               {!group.tabs.length && createTab && <button type="button" className="editor-group-empty" onClick={addTab}><Plus size={15} /> 新建标签页</button>}
               {currentDrop && currentDrop.zone !== 'tabs' && (

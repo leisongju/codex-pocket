@@ -6,6 +6,7 @@ const path = require('node:path')
 const { promisify } = require('node:util')
 const { createDownloads } = require('./downloads.cjs')
 const { createCache } = require('./cache.cjs')
+const { createOpenChatHistory } = require('./open-chat-history.cjs')
 const { artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference } = require('./artifact-store.cjs')
 const { createVoiceController } = require('./voice.cjs')
 const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
@@ -84,6 +85,7 @@ let voiceOwnerId
 let windowSettings
 let workspace
 let cache
+let openChatHistory
 let downloads
 let artifacts
 let imagePreview
@@ -109,6 +111,7 @@ let tray
 const inboxNotifications = new Set()
 let quitting = false
 const publishCodex = (event) => {
+  openChatHistory?.observe(event)
   const completion = (event.type === 'status' && event.status !== 'running') ||
     (event.type === 'sessionChanged' && event.method === 'turn/completed')
   const windowKey = completion ? activeWindow()?.key : undefined
@@ -348,6 +351,7 @@ function createWindow(launch, saved, initialKnowledge) {
   window.on('closed', () => {
     if (voiceOwnerId === id) voice.cancel()
     imageWindows?.closeOwner(record)
+    openChatHistory?.watch(id, [])
     windows.delete(id)
     clearTimeout(layoutTimer)
     if (!quitting && hasWorkbenchWindows()) saveOpenWindows()
@@ -1089,6 +1093,7 @@ function registerHandlers() {
       const scope = scopedCacheArgs(args)
       if (scope.id && !scope.host) throw new Error('请选择缓存所属环境。')
       await artifacts.clear(scope)
+      openChatHistory.invalidate(scope)
       return cache.clear(scope)
     },
     'artifact:report-frame': stageReportFrame,
@@ -1215,6 +1220,16 @@ function registerHandlers() {
     },
     'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
     'codex:active-runs': () => [...codex.activeRuns(), ...demo.activeRuns()],
+    'codex:watch-open-chats': (chats, record) => {
+      if (!Array.isArray(chats)) throw new Error('会话列表无效。')
+      const hosts = new Map(workspace.load().hosts.map(host => [host.id, host]))
+      openChatHistory.watch(record.window.id, chats.flatMap(chat => {
+        const profile = hosts.get(chat?.hostId)
+        if (!profile || profile.alias === demoHost || typeof chat.id !== 'string' || !chat.id) return []
+        return [{ id: chat.id, host: profile.alias || undefined, cacheHost: profile.id + ':' + (profile.alias || ''),
+          foreground: chat.foreground === true }]
+      }))
+    },
   }
   const methods = {
     'codex:status': 'status',
@@ -1469,9 +1484,11 @@ if (!app.requestSingleInstanceLock()) {
       automations.refresh()
       void automations.refreshRemote()
       void execution.refreshTracking()
+      openChatHistory?.resume()
       broadcast('window:resume', null)
     })
     cache = createCache(path.join(app.getPath('userData'), 'cache'))
+    openChatHistory = createOpenChatHistory({ read: codex.readThread, write: cache.write })
     downloads = createDownloads({
       codex: {
         fileInfo: (options) => codex.fileInfo({ ...options, referencedFile: true }),
@@ -1553,6 +1570,7 @@ if (!app.requestSingleInstanceLock()) {
     tray?.destroy()
     voice.cancel()
     downloads?.shutdown()
+    openChatHistory?.shutdown()
     artifacts?.shutdown()
     webhook?.shutdown()
     automations?.shutdown()

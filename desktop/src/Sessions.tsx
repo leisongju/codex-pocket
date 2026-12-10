@@ -150,7 +150,7 @@ type SessionsProps = {
 type NativeModel = Awaited<ReturnType<typeof pocket.listModels>>[number]
 type QueueItem = { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }
 type SessionDetails = { id: string; contextUsage?: ContextUsage | null; settings?: ModelSettings }
-type HistorySnapshot = { thread: Thread; messages: Message[]; nextCursor?: string | null; cachedAt?: number }
+type HistorySnapshot = { thread: Thread; messages: Message[]; nextCursor?: string | null; cachedAt?: number; readStartedAt?: number }
 type HistoryAnchor = {
   view: HTMLDivElement
   row?: Element
@@ -1175,6 +1175,7 @@ function HostSessions({
   const olderLoaded = useRef(false)
   const pagesLoaded = useRef(0)
   const latestHistoryLoaded = useRef(false)
+  const latestHistoryAt = useRef(0)
   const pendingPosition = useRef<ScrollPosition | undefined>(readPositions[selectedId])
   const positionWriter = useMemo(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -1454,17 +1455,15 @@ function HostSessions({
     })
   }, [])
 
-  const refreshHistory = useCallback(async function requestHistory(id: string, older?: string, followUp = false) {
+  const refreshHistory = useCallback(async function requestHistory(id: string, older?: string, followUp = false, restoreCached = false) {
     if (selection.current !== id || older && olderLoading.current) return
     const readingStarted = performance.now()
+    const readStartedAt = Date.now()
     const generation = historyGeneration.current
     const cacheVersion = cacheGeneration.current
     const pending = latestHistoryRequest.current
-    if (!older && pending?.generation === generation) {
-      pending.followUp ||= followUp
-      return
-    }
-    const latest = older ? undefined : { generation, followUp: false }
+    const pendingLatest = !older && pending?.generation === generation ? pending : undefined
+    const latest = older || pendingLatest ? undefined : { generation, followUp: false }
     if (latest) latestHistoryRequest.current = latest
     if (older) { olderLoading.current = true; setHistoryBusy(true) }
     const currentRead = () => generation === historyGeneration.current && selection.current === id
@@ -1474,6 +1473,9 @@ function HostSessions({
     let cachedIds = new Set<string>()
     const apply = (result: HistorySnapshot, fromCache = false) => {
       if (!currentRead()) return
+      const observedAt = fromCache ? result.readStartedAt ?? result.cachedAt ?? 0 : readStartedAt
+      if (!older && latestHistoryLoaded.current && (observedAt < latestHistoryAt.current ||
+          fromCache && observedAt === latestHistoryAt.current)) return
       let messages = uniqueMessages(result.messages)
       if (!fromCache) {
         const native = new Map(messages.map(message => [message.id, message]))
@@ -1506,6 +1508,7 @@ function HostSessions({
       setSelectedThread(previous => sameSnapshotValue(previous, result.thread) ? previous : result.thread)
       if (!older) {
         latestHistoryLoaded.current = true
+        latestHistoryAt.current = observedAt
         setHasCachedHistory(fromCache)
         setCacheDate(fromCache ? result.cachedAt : undefined)
       }
@@ -1545,28 +1548,32 @@ function HostSessions({
       if (fromCache && !older && !olderLoading.current) setHistoryBusy(false)
       return messages
     }
-    // The disk snapshot hydrates a newly opened page. Polling should retain the
-    // visible history while Codex reads its latest items.
-    const cached = (older || !latestHistoryLoaded.current) ? disk.cacheRead?.(entry).then(value => {
+    // Background downloads can be newer than the history already in this pane.
+    const cached = (older || restoreCached) ? disk.cacheRead?.(entry).then(value => {
       if (authoritative || cacheVersion !== cacheGeneration.current || !currentRead() || !value) return
       const snapshot = value as HistorySnapshot
       if (snapshot.thread?.id !== id || !Array.isArray(snapshot.messages)) return
       hydrated = true
       apply(snapshot, true)
     }, () => {}) : undefined
+    if (pendingLatest) {
+      pendingLatest.followUp ||= followUp
+      await cached
+      return
+    }
     try {
       const result = await pocket.readThread({ id, host: alias, cursor: older, limit: 70, deferProfile: true })
       authoritative = true
       if (currentRead()) historyReadFailed.current = false
       const messages = apply(result)
-      if (messages && cacheVersion === cacheGeneration.current) {
+      if (messages && cacheVersion === cacheGeneration.current && (older || presentation.current.visible)) {
         const now = Date.now()
         const active = isActive(result.thread.status)
         const previous = activeHistoryCache.current
         const saveActive = active && !older && (previous?.id !== id || now - previous.at >= 20_000) &&
           messages.some(message => (message.role === 'user' || message.role === 'assistant') && message.text.trim())
         if (saveActive) activeHistoryCache.current = { id, at: now }
-        if (older || !active || saveActive) void disk.cacheWrite?.({ ...entry, value: { ...result, messages, cachedAt: now } }).catch(() => {})
+        if (older || !active || saveActive) void disk.cacheWrite?.({ ...entry, value: { ...result, messages, cachedAt: now, readStartedAt } }).catch(() => {})
       }
     } catch (error) {
       await cached
@@ -1605,6 +1612,7 @@ function HostSessions({
     selection.current = id
     historyGeneration.current += 1
     latestHistoryLoaded.current = false
+    latestHistoryAt.current = 0
     olderLoaded.current = false
     pagesLoaded.current = 0
     pendingPosition.current = readPositions[id]
@@ -1666,7 +1674,7 @@ function HostSessions({
     if (!selectedId) { setHistoryBusy(false); return }
     let disposed = false
     if (!latestHistoryLoaded.current) setHistoryBusy(true)
-    void refreshHistory(selectedId)
+    void refreshHistory(selectedId, undefined, false, true)
     const version = goalVersion.current
     void pocket.getGoal({ id: selectedId, host: alias }).then(result => {
       if (!disposed && selection.current === selectedId && goalVersion.current === version) setGoal(result)

@@ -255,6 +255,27 @@ export default function App() {
     ? [JSON.stringify([workspace?.hosts.find(p => p.id === quickSelection.hostId)?.alias || '', quickSelection.id])] : []
   const visibleSnapshot = JSON.stringify(visibleThreadKeys)
   visibleChatKeys.current = new Set(visibleThreadKeys)
+  const watchedChats = useMemo(() => {
+    const hosts = new Map(workspace?.hosts.map(profile => [profile.id, profile]))
+    const visible = new Set<string>(JSON.parse(visibleSnapshot))
+    const defaultHost = hosts.get(hostId) || workspace?.hosts[0]
+    return JSON.stringify(editor.groups.flatMap(group => group.tabs.flatMap(tab => {
+      if (tab.kind !== 'chat' || !tab.threadId || (tab.hostId || hostId) === demoHost.id) return []
+      const profile = tab.hostId ? hosts.get(tab.hostId) : defaultHost
+      return profile ? [{ id: tab.threadId, hostId: profile.id,
+        foreground: visible.has(chatActivityKey(profile.alias, tab.threadId)) }] : []
+    })))
+  }, [editor.groups, hostId, visibleSnapshot, workspace?.hosts])
+  useEffect(() => {
+    if (!windowContext) return
+    const chats: Parameters<typeof pocket.watchOpenChats>[0] = JSON.parse(watchedChats)
+    const update = () => {
+      void pocket.watchOpenChats(document.hidden ? chats.map(chat => ({ ...chat, foreground: false })) : chats).catch(() => {})
+    }
+    update()
+    document.addEventListener('visibilitychange', update)
+    return () => document.removeEventListener('visibilitychange', update)
+  }, [windowContext?.id, watchedChats])
   const unreadChats = useMemo(() => new Set(unread.map(entry => chatActivityKey(entry.host, entry.id))), [unread])
   const announceUnread = useCallback((entry: UnreadChat) => {
     if (document.hasFocus() && !document.hidden && visibleChatKeys.current.has(chatActivityKey(entry.host, entry.id))) return

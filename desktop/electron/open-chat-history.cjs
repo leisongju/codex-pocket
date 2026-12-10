@@ -1,0 +1,125 @@
+const { createHash } = require('node:crypto')
+
+const activeInterval = 8_000
+const idleInterval = 30_000
+const eventDelay = 600
+const requestSpacing = 200
+const readLimit = 2
+
+const chatKey = (host, id) => JSON.stringify([host || '', id])
+const isActive = (status) => status === 'active' || status?.type === 'active'
+
+function createOpenChatHistory({ read, write, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  const windows = new Map()
+  const loading = new Set()
+  let entries = new Map()
+  let timer
+  let nextRequestAt = 0
+  let stopped = false
+
+  function watch(windowId, chats) {
+    if (stopped) return
+    if (chats.length) windows.set(windowId, chats)
+    else windows.delete(windowId)
+    const wanted = new Map()
+    for (const chats of windows.values()) {
+      for (const chat of chats) {
+        const key = chatKey(chat.cacheHost, chat.id)
+        const existing = wanted.get(key)
+        wanted.set(key, { ...chat, foreground: chat.foreground || !!existing?.foreground })
+      }
+    }
+    const next = new Map()
+    for (const [key, chat] of wanted) {
+      const entry = entries.get(key) || { ...chat, nextAt: now() + eventDelay, failures: 0, cacheVersion: 0 }
+      if (entry.foreground && !chat.foreground) entry.nextAt = now() + eventDelay
+      entry.foreground = chat.foreground
+      next.set(key, entry)
+    }
+    entries = next
+    schedule()
+  }
+
+  function schedule() {
+    clearTimer(timer)
+    if (stopped || loading.size >= readLimit) return
+    let best
+    for (const [key, entry] of entries) {
+      if (!entry.foreground && !loading.has(key) && (!best || entry.nextAt < best.nextAt)) best = entry
+    }
+    if (best) timer = setTimer(() => void refresh(best), Math.max(0, Math.max(best.nextAt, nextRequestAt) - now()))
+  }
+
+  async function refresh(entry) {
+    const key = chatKey(entry.cacheHost, entry.id)
+    const readStartedAt = now()
+    const cacheVersion = entry.cacheVersion
+    const canStore = () => entries.get(key) === entry && !entry.foreground && cacheVersion === entry.cacheVersion
+    loading.add(key)
+    entry.nextAt = Infinity
+    nextRequestAt = readStartedAt + requestSpacing
+    schedule()
+    try {
+      const page = await read({ id: entry.id, host: entry.host, limit: 70, deferProfile: true })
+      if (!canStore()) return
+      entry.active = isActive(page.thread?.status)
+      entry.failures = 0
+      if (page.thread?.id !== entry.id || !page.messages?.length) return
+      const digest = createHash('sha256').update(JSON.stringify(page)).digest('hex')
+      if (digest !== entry.digest) {
+        write({ host: entry.cacheHost, id: entry.id, kind: 'history', value: { ...page, readStartedAt, cachedAt: now() } })
+        entry.digest = digest
+      }
+    } catch {
+      entry.failures += 1
+    } finally {
+      loading.delete(key)
+      const interval = entry.failures ? Math.min(idleInterval * 2, activeInterval * 2 ** entry.failures)
+        : entry.active ? activeInterval : idleInterval
+      entry.nextAt = Math.min(entry.nextAt, now() + interval)
+      schedule()
+    }
+  }
+
+  function observe(event) {
+    if (!event.sessionId) return
+    let active
+    if (event.type === 'status' && !event.connectionLost && event.turnId) active = event.status === 'running'
+    else if (event.type === 'sessionChanged') {
+      if (event.method === 'turn/started') active = true
+      if (event.method === 'turn/completed') active = false
+      if (event.method === 'thread/status/changed') active = isActive(event.params?.status)
+      if (active === undefined && !['thread/name/updated', 'thread/compacted'].includes(event.method)) return
+    } else return
+    for (const entry of entries.values()) {
+      if (entry.id !== event.sessionId || (entry.host || '') !== (event.host || '')) continue
+      if (active !== undefined) entry.active = active
+      entry.nextAt = Math.min(entry.nextAt, now() + eventDelay)
+    }
+    schedule()
+  }
+
+  function invalidate({ host, id }) {
+    for (const entry of entries.values()) {
+      if (host && entry.cacheHost !== host || id && entry.id !== id) continue
+      entry.cacheVersion += 1
+      entry.digest = undefined
+    }
+  }
+
+  function resume() {
+    for (const entry of entries.values()) entry.nextAt = Math.min(entry.nextAt, now() + eventDelay)
+    schedule()
+  }
+
+  function shutdown() {
+    stopped = true
+    entries.clear()
+    windows.clear()
+    clearTimer(timer)
+  }
+
+  return { watch, observe, invalidate, resume, shutdown }
+}
+
+module.exports = { createOpenChatHistory }

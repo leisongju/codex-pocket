@@ -5,6 +5,7 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const test = require('node:test')
 const { createKnowledge } = require('./knowledge.cjs')
+const { createChatKnowledge } = require('./chat-knowledge.cjs')
 
 async function fixture(t, config = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-knowledge-'))
@@ -38,6 +39,43 @@ test('knowledge edits are revision-checked and prior Markdown and selected notes
     await fs.symlink(first.absolute, path.join(root, 'link.md'))
     await assert.rejects(knowledge.read({ ...args, relative: 'link.md' }), /普通文件/)
   }
+})
+
+test('chat import saves ordered Markdown in its project, links all parts and preserves edits after a move', async t => {
+  const { directory, knowledge } = await fixture(t)
+  const projects = [{ id: 'demo', workspaceId: 'personal' }, { id: 'other', workspaceId: 'private' }]
+  const requests = []
+  const importChat = createChatKnowledge({ directory: path.join(directory, 'chat-index'), getTeam: () => ({ projects }),
+    getHosts: () => [{ id: 'engine', alias: 'fixture' }], knowledge, changed() {},
+    async readThread(args) {
+      assert.equal(args.host, 'fixture')
+      requests.push(args.cursor)
+      const text = '证据\n'.repeat(87_000)
+      return { thread: { title: '验收 / 结论', cwd: '/tmp/项目 空格' }, nextCursor: !args.cursor ? 'prior' : null,
+        messages: args.cursor ? [{ id: 1, role: 'user', text: '最早消息\n' + text }, { id: 2, role: 'activity', text: '内部命令' }] :
+          [{ id: 3, role: 'assistant', text: '最新回复\n' + text }, { id: 4, role: 'user', text: '', images: ['image'] }],
+      }
+    } })
+  const args = { workspaceId: 'personal', projectId: 'demo', hostId: 'engine', id: 'origin' }
+  assert.throws(() => importChat({ ...args, projectId: 'other' }), /当前工作区/)
+  const [first, same] = await Promise.all([importChat(args), importChat(args)])
+  assert.deepEqual(first, same)
+  const original = await knowledge.read(first)
+  assert.match(original.text, /pocket-chat:host=engine&id=origin/)
+  assert.match(original.text, /最早消息/)
+  assert.doesNotMatch(original.text, /内部命令|最新回复/)
+  assert.match(original.text, /pocket-doc:project=demo/)
+  const parts = (await knowledge.list(first)).files.filter(file => file.relative !== first.relative)
+  const last = await knowledge.read({ ...first, relative: parts.at(-1).relative })
+  assert.match(last.text, /最新回复/)
+  assert.match(last.text, /图片附件可在原会话中查看/)
+  const target = '协作笔记.md'
+  await knowledge.manage({ ...first, action: 'move', target, revision: original.revision })
+  const edited = await knowledge.read({ ...first, relative: target })
+  await knowledge.save({ ...first, relative: target, revision: edited.revision, text: '# 人工补充' })
+  assert.equal((await importChat(args)).relative, target)
+  assert.equal((await knowledge.read({ ...first, relative: target })).text, '# 人工补充')
+  assert.deepEqual(requests, [undefined, 'prior'])
 })
 
 test('knowledge reads tracked Git revisions from a project subdirectory', async (t) => {

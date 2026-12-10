@@ -64,6 +64,7 @@ const requests = {
   listKnowledge: 'knowledge:list',
   readKnowledge: 'knowledge:read',
   saveKnowledge: 'knowledge:save',
+  importChatKnowledge: 'knowledge:import-chat',
   listKnowledgeVersions: 'knowledge:history',
   readKnowledgeVersion: 'knowledge:version',
   listKnowledgeNotes: 'knowledge:notes',

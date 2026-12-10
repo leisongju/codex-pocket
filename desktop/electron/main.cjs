@@ -17,6 +17,7 @@ const { createRemoteScheduler } = require('./remote-scheduler.cjs')
 const { createAutomationWebhook } = require('./automation-webhook.cjs')
 const { createLocalTeam, publicTeamSnapshot } = require('./local-team.cjs')
 const { createKnowledge } = require('./knowledge.cjs')
+const { createChatKnowledge } = require('./chat-knowledge.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createProjectMemory } = require('./work-collaboration.cjs')
 const { createChatDelegation, projectAt } = require('./chat-delegation.cjs')
@@ -91,6 +92,7 @@ let viewerActions
 let viewerLibrary
 let team
 let knowledge
+let importChatKnowledge
 let work
 let projectMemory
 let workDispatcher
@@ -991,6 +993,7 @@ function registerHandlers() {
     'knowledge:list': knowledge.list,
     'knowledge:read': knowledge.read,
     'knowledge:save': knowledge.save,
+    'knowledge:import-chat': importChatKnowledge,
     'knowledge:history': knowledge.history,
     'knowledge:version': knowledge.version,
     'knowledge:notes': knowledge.notes,
@@ -1341,6 +1344,10 @@ if (!app.requestSingleInstanceLock()) {
       },
     })
     projectMemory = createProjectMemory(path.join(userData, 'project-memory'))
+    importChatKnowledge = createChatKnowledge({
+      directory: path.join(userData, 'knowledge', 'chat-imports'), getTeam: team.load, getHosts: () => workspace.load().hosts,
+      readThread: codex.readThread, knowledge, changed: (change) => broadcast('knowledge:changed', change),
+    })
     execution = createTeamExecution({ codex, team, work, workspace, projectMemory, prepareWorktree: createTaskWorktree(path.join(userData, 'worktrees')),
       workspaceAccess: (context) => assistant.forChat({ ...context, internal: true }),
       remoteOwnsHost: (id) => remoteBoard?.ownsHost(id, workspace.load().hosts.find((host) => host.id === id)?.alias),

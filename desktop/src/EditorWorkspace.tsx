@@ -307,6 +307,7 @@ interface EditorWorkspaceProps<T extends EditorTab> {
   isTabRunning?: (tab: T) => boolean
   createTab?: (groupId: string) => T | undefined
   resolveDroppedTab?: (serialized: string) => T | undefined
+  extraTabActions?: (tab: T, close: () => void) => ReactNode
 }
 
 interface DraggedTab { workspaceId: string; groupId: string; tabId: string }
@@ -331,7 +332,7 @@ function insertionIndex(event: DragEvent, count: number) {
   return Number(tab.dataset.editorTabIndex) + Number(event.clientX >= left + width / 2)
 }
 
-export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab, isTabRunning }: EditorWorkspaceProps<T>) {
+export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab, isTabRunning, extraTabActions }: EditorWorkspaceProps<T>) {
   const surface = useRef<HTMLDivElement>(null)
   const dragDivider = useDividerDrag()
   const bounds = useRef<Rectangle>({ left: 0, top: 0, width: 0, height: 0 })
@@ -603,6 +604,10 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                 tabMenu.trigger.focus({ preventScroll: true })
                 setTabMenu(undefined)
               }}>{tabMenu.tab.pinned ? '取消固定' : '固定标签页'}</button>
+              {extraTabActions?.(tabMenu.tab, () => {
+                tabMenu.trigger.focus({ preventScroll: true })
+                setTabMenu(undefined)
+              })}
               <button type="button" role="menuitem" onClick={() => {
                 const index = group.tabs.findIndex(({ id }) => id === tabMenu.tab.id)
                 for (const tab of group.tabs.slice(index + 1)) if (!tab.pinned) workspace.closeTab(tab.id, group.id)

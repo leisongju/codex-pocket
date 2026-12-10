@@ -1,7 +1,7 @@
 import { taskCode } from './taskCodes'
 import { AgentAvatar } from './AgentAvatar'
 import { priorities, WorkPriorityIcon } from './WorkPriorityIcon'
-import { useState } from 'react'
+import { useState, type MouseEvent } from 'react'
 import { CalendarDays, ChevronRight, CircleAlert, CircleCheck, ClipboardCheck, Download, FileText, Folder, Plus } from 'lucide-react'
 import type { LocalProject, TeamAgent, WorkItem } from './desktop'
 import { groupedProjects } from './WorkViews'
@@ -13,6 +13,7 @@ interface Props {
   items: WorkItem[]
   prefix: string
   onProject: (id: string) => void
+  onProjectMenu?: (project: LocalProject, event: MouseEvent<HTMLElement>) => void
   onTask: (id: string) => void
   onReveal: (id: string) => void
   onExport: (id: string) => void
@@ -22,7 +23,7 @@ interface Props {
   agents: ReadonlyMap<string, TeamAgent>
 }
 
-export function WorkOverview({ projects, items, prefix, onProject, onTask, onReveal, onExport, onCreateProject, onDrill, owners, agents }: Props) {
+export function WorkOverview({ projects, items, prefix, onProject, onProjectMenu, onTask, onReveal, onExport, onCreateProject, onDrill, owners, agents }: Props) {
   const [status, setStatus] = useState('')
   const [presentation, setPresentation] = useState<'cards' | 'list'>('cards')
   const [includeArchived, setIncludeArchived] = useState(false)
@@ -66,7 +67,7 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
         <h3>{group}</h3><div className="work-data-scroll"><table className="work-data-table"><thead><tr><th>项目</th><th>状态</th><th>完成</th><th>阻塞</th><th>截止日期</th></tr></thead><tbody>
           {members.map((project) => {
             const tasks = items.filter(({ projectId }) => projectId === project.id)
-            return <tr key={project.id}><td><button className="button compact secondary" onClick={() => onProject(project.id)}>{project.name}</button></td>
+            return <tr key={project.id} onContextMenu={event => onProjectMenu?.(project, event)}><td><button className="button compact secondary" onClick={() => onProject(project.id)}>{project.name}</button></td>
               <td>{projectStates[project.status || 'planned']}</td><td>{tasks.filter(({ status }) => status === 'done').length}/{tasks.filter(({ status }) => status !== 'canceled').length}</td>
               <td><button className="button compact secondary" onClick={() => onDrill(project.id, 'blocked')}>{tasks.filter(blocked).length}</button></td>
               <td>{project.dueAt ? workDate(project.dueAt) : '—'}</td></tr>
@@ -80,7 +81,7 @@ export function WorkOverview({ projects, items, prefix, onProject, onTask, onRev
           const blockedCount = tasks.filter(blocked).length
           const activeOwners = [...new Set(tasks.filter(({ status }) => status === 'running').flatMap(({ assignee }) => assignee ? [assignee.id] : []))]
           const projectState: ProjectState = project.status || 'planned'
-          return <article key={project.id} className="work-project-card">
+          return <article key={project.id} className="work-project-card" onContextMenu={event => onProjectMenu?.(project, event)}>
             <button type="button" className="work-project-open" onClick={() => onProject(project.id)}>
             <span className="work-project-card-title">
               <Folder size={16} style={{ color: project.color }} /><strong>{project.name}</strong><ChevronRight size={15} />

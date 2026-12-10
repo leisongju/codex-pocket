@@ -128,6 +128,18 @@
 .session-list-tabs button:hover { color: var(--session-text); }
 .session-list-tabs button.selected { border-bottom-color: var(--session-accent); color: var(--session-text); font-weight: 550; }
 .session-list-scroll { min-height: 0; flex: 1; overflow: auto; padding: 0 9px 12px; }
+.session-open-chats { margin-bottom: 5px; padding-bottom: 5px; border-bottom: 1px solid var(--session-divider); }
+.session-catalog-section {
+  display: flex; width: 100%; align-items: center; gap: 5px; padding: 5px 6px; margin: 0;
+  border: 0; background: none; text-align: left; color: var(--session-muted); font-size: var(--text-caption, 12px); font-weight: 550;
+}
+button.session-catalog-section:hover { color: var(--session-text); background: var(--session-surface); }
+.session-catalog-section small { margin-left: 1px; color: var(--session-muted); font-size: inherit; font-variant-numeric: tabular-nums; }
+.session-recent-heading { padding-left: 8px; }
+.session-open-row .session-inbox-row > svg { flex-shrink: 0; }
+.chat-library-source { display: flex; align-items: center; gap: 8px; color: var(--text); min-width: 0; }
+.chat-library-source svg { color: var(--accent); flex-shrink: 0; }
+.chat-library-source strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-thread {
   display: flex;
   align-items: center;
@@ -272,10 +284,15 @@
   position: fixed;
   z-index: 40;
   right: auto;
-  min-width: 154px;
+  min-width: 188px;
+  max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
   color: var(--session-text);
 }
 .session-context-menu button { width: 100%; }
+.session-context-menu button:focus-visible { background: var(--session-surface); }
+.session-context-menu hr { width: 100%; margin: 3px 0; border: 0; border-top: 1px solid var(--session-divider); }
 .session-menu button.session-danger { color: var(--session-red); }
 .session-dialog .session-primary.session-danger { border-color: var(--danger-border); background: var(--danger-fill); color: var(--danger); }
 .session-dialog .session-primary.session-danger:hover:enabled { background: var(--danger-hover); }

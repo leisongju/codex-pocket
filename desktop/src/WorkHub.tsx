@@ -11,7 +11,7 @@ import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOf
 import { pocket } from './desktop'
 import type { ArtifactOpenOptions, ArtifactSource, HostProfile, ProjectCustomStage, ProjectStageTemplate, LocalProject, LocalWorkspace, ProjectStageRule, TeamData, WorkData, WorkDraft, WorkExecutionSettings, WorkItem, WorkLifecycleAction, WorkPriority, WorkStage, WorkStatus, WorkflowRun, WorkspaceWorkflow } from './desktop'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
-import { WorkActionMenu, type WorkMenuAction, type WorkMenuAnchor } from './WorkActionMenu'
+import { ActionMenu, anchorMenu, WorkActionMenu, type MenuAnchor, type WorkMenuAction, type WorkMenuAnchor } from './WorkActionMenu'
 import { Dialog, errorText } from './components'
 import { DocumentPane } from './DocumentPane'
 import { Markdown } from './Sessions'
@@ -202,6 +202,7 @@ interface Props {
   onOpenAutomation?: (id: string, runId: string) => void
   onOpenArtifact?: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
   onOpenDocuments?: (projectId?: string) => void
+  onNewProjectChat?: (project: LocalProject) => void
   onDraftPrompt?: (item: WorkItem, text: string) => void
   onPlanWork: (project?: LocalProject, parent?: WorkItem) => void
   onSchedule: (id: string) => void
@@ -226,7 +227,7 @@ function WorkSidebarSection({ label, expanded, onExpanded, action, children }: P
 export function WorkHub({
   hidden, hosts, scope, team, work, activeHostId, approvalRunIds, waitingRequestLabels, sidebarHidden, notify, onCreateTask, onOpenThread, onOpenTaskChat, onSchedule,
   workflowOptions = [], workflowRuns = [], location, onLocationChange, selectionRevision, inbox,
-  onOpenWorkflow, onOpenAutomation, onOpenArtifact, onOpenDocuments, onDraftPrompt, onPlanWork,
+  onOpenWorkflow, onOpenAutomation, onOpenArtifact, onOpenDocuments, onNewProjectChat, onDraftPrompt, onPlanWork,
 }: Props) {
   const { view: selectedView, detailId, format, fullDetail } = location
   const setSelectedView = (view: string) => onLocationChange((current) => current.view === view ? current : { ...current, view })
@@ -296,6 +297,7 @@ export function WorkHub({
   }, [scope.id])
   const [moveWhileRunning, setMoveWhileRunning] = useState(false)
   const [projectEditor, setProjectEditor] = useState<LocalProject>()
+  const [projectMenu, setProjectMenu] = useState<{ project: LocalProject; anchor: MenuAnchor }>()
   const [artifact, setArtifact] = useState<ArtifactSource>()
   const [inspectionId, setInspectionId] = useState<string>()
   const [stageConfirm, setStageConfirm] = useState<{ item: WorkItem; patch: Partial<WorkDraft>; after?: (saved: WorkItem) => void }>()
@@ -1261,7 +1263,14 @@ export function WorkHub({
         <nav aria-label="项目列表">
           {projectGroups.map(([group, members]) => <details key={group} open={group !== '已归档' || members.some(({ id }) => id === project?.id)}><summary className="work-project-group-title">{group}</summary>
             {members.map((row) => <div className="work-sidebar-project" key={row.id}>
-              <button type="button" className={project?.id === row.id && !activeSavedView ? 'selected' : ''} onClick={() => changeView('project:' + row.id)}>
+              <button type="button" className={project?.id === row.id && !activeSavedView ? 'selected' : ''}
+                aria-haspopup="menu" onClick={() => changeView('project:' + row.id)}
+                onContextMenu={event => { event.preventDefault(); setProjectMenu({ project: row, anchor: anchorMenu(event.currentTarget, event) }) }}
+                onKeyDown={event => {
+                  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+                  event.preventDefault()
+                  setProjectMenu({ project: row, anchor: anchorMenu(event.currentTarget) })
+                }}>
                 <Folder size={16} style={{ color: row.color }} /><span>{row.name}</span>
               </button>
               {!row.archivedAt && <button type="button" className="icon-button work-sidebar-project-add" title={'在 ' + row.name + ' 新建任务'}
@@ -1318,6 +1327,7 @@ export function WorkHub({
             <div key={project.id} id={projectActionsId} className="work-project-actions-menu" popover="auto"
               onClick={event => { if ((event.target as Element).closest('button')) event.currentTarget.hidePopover() }}>
               <button type="button" aria-pressed={projectActivity} onClick={() => setProjectActivity(!projectActivity)}><History size={15} />项目活动</button>
+              {project.directory && <button type="button" onClick={() => void pocket.copyText(project.directory).catch(error => notify(errorText(error)))}><Copy size={15} />复制项目路径</button>}
               {onOpenDocuments && <button type="button" onClick={() => onOpenDocuments(project.id)}><FileText size={15} />项目文档</button>}
               {project.serviceUrl && <button type="button" onClick={() => openService(project.serviceUrl!)}><ArrowUpRight size={15} />打开服务</button>}
               <button type="button" onClick={() => revealProject(project.id)}><Folder size={15} />定位项目 Markdown</button>
@@ -1414,6 +1424,7 @@ export function WorkHub({
         <button className="button secondary compact" onClick={() => setBulkReceipts(undefined)}>关闭回执</button>
       </details>}
       {showingInbox && inbox ? <WorkInbox key={inboxShowAll ? 'all' : 'unread'} inbox={inbox} all={inboxShowAll} onOpen={openInboxTarget} /> : overview ? <WorkOverview projects={projects} items={items} prefix={scope.taskPrefix}
+        onProjectMenu={(project, event) => { event.preventDefault(); setProjectMenu({ project, anchor: anchorMenu(event.currentTarget, event) }) }}
         onProject={(id) => changeView('project:' + id)} onTask={showDetail} onReveal={revealProject} onExport={exportProject}
         onCreateProject={createProject} onDrill={drillProject} owners={ownerMap} agents={agentMap} /> : activityShowing ? <ProjectActivity items={[...items, ...archived]} projectId={project.id} open={showDetail} statuses={statuses} />
       : !shelf && format === 'table' ? <WorkInspectorTable rows={rows} assignees={[...assigneeOptions, ...team.members.filter(({ workspaceId }) => workspaceId === scope.id).map((row) => ({ ...row, kind: 'member' as const }))]} number={taskNumber} change={change} open={showDetail}
@@ -1788,6 +1799,24 @@ export function WorkHub({
       </div></div></>}
     </WorkInspectorPanel>}
     {menu && menuItem && <WorkActionMenu anchor={menu} item={menuItem} canOpenChat={!!taskExecution(menuItem)} close={() => setMenu(undefined)} choose={chooseAction} />}
+    {!hidden && projectMenu && (() => {
+      const { project: row, anchor } = projectMenu
+      const run = (action: () => void) => { setProjectMenu(undefined); action() }
+      const copy = (directory: string) => run(() => { void pocket.copyText(directory).catch(error => notify(errorText(error))) })
+      return <ActionMenu anchor={anchor} className="work-action-menu" label="项目操作" close={() => setProjectMenu(undefined)}>
+        {row.directory && <button type="button" role="menuitem" title={row.directory} onClick={() => copy(row.directory)}><Copy size={15} />复制项目路径</button>}
+        {row.environments?.map(({ hostId, directory }) => <button key={hostId + ':' + directory} type="button" role="menuitem" title={directory}
+          onClick={() => copy(directory)}><Copy size={15} />复制路径 · {hosts.find(host => host.id === hostId)?.name || hostId} · {directory.split(/[\\/]/).filter(Boolean).at(-1) || directory}</button>)}
+        <hr />
+        {row.directory && onNewProjectChat && <button type="button" role="menuitem" onClick={() => run(() => onNewProjectChat(row))}><Plus size={15} />在项目中开始会话</button>}
+        {onOpenDocuments && <button type="button" role="menuitem" onClick={() => run(() => onOpenDocuments(row.id))}><FileText size={15} />打开项目资料</button>}
+        {!row.archivedAt && <button type="button" role="menuitem" onClick={() => run(() => onCreateTask('queued', row))}><Plus size={15} />新建任务</button>}
+        <button type="button" role="menuitem" onClick={() => run(() => {
+          void pocket.saveTeamRecord({ kind: 'project', record: { ...row, pinned: !row.pinned } }).catch(error => notify(errorText(error)))
+        })}><Bookmark size={15} />{row.pinned ? '取消置顶项目' : '置顶项目'}</button>
+        <button type="button" role="menuitem" onClick={() => run(() => setProjectEditor(row))}><Pencil size={15} />编辑项目</button>
+      </ActionMenu>
+    })()}
     {detail && organize && <WorkOrganize key={detail.id + organize} mode={organize} primary={detail} items={organize === 'batch' ? children : items.filter(({ id }) => id !== detail.id)}
       number={taskNumber} onClose={() => setOrganize(undefined)} notify={notify} />}
     {purgeIds.length > 0 && <Dialog title="永久删除任务" onClose={() => { if (!bulkRunning) setPurgeIds([]) }}>

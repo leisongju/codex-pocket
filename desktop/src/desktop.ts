@@ -699,6 +699,7 @@ export interface PocketAPI {
   listKnowledge(args: KnowledgeScope & { query?: string }): Promise<KnowledgeCatalog>
   readKnowledge(args: KnowledgePath): Promise<KnowledgeDoc>
   saveKnowledge(args: KnowledgePath & { text: string; revision: string | null }): Promise<KnowledgeDoc>
+  importChatKnowledge(args: { workspaceId: string; projectId: string; hostId: string; id: string }): Promise<KnowledgePath>
   listKnowledgeVersions(args: KnowledgePath): Promise<KnowledgeVersion[]>
   readKnowledgeVersion(args: KnowledgePath & Pick<KnowledgeVersion, 'kind' | 'id'>): Promise<string>
   listKnowledgeNotes(args: KnowledgePath): Promise<KnowledgeNote[]>

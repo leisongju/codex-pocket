@@ -1,5 +1,5 @@
 import { taskCode } from './taskCodes'
-import { knowledgeHref, openKnowledgeEvent } from './knowledgeReference'
+import { knowledgeHref, openChatLinkEvent, openKnowledgeEvent, type ChatLinkTarget } from './knowledgeReference'
 import type { KnowledgePath } from './desktop'
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
@@ -11,7 +11,8 @@ import type { AgentSourceChat, AppearancePatch, ArtifactOpenOptions, ArtifactSou
 import type { TaskComposerSeed } from './TaskComposer'
 import type { PlanningChat, TaskPlannerSeed } from './TaskPlanner'
 import type { WorkHubLocation } from './WorkHub'
-import Sessions, { initialCatalogNavigation, type SessionCatalogNavigation, type SessionCatalogPages } from './Sessions'
+import Sessions, { initialCatalogNavigation, type ChatLibrarySource, type OpenChatEntry, type SessionCatalogNavigation, type SessionCatalogPages } from './Sessions'
+import { ChatKnowledgeDialog } from './ChatKnowledgeDialog'
 import { ChatWorkLinks } from './ChatWorkLinks'
 import { chatActivityKey, useChatActivity } from './ChatActivity'
 import { workReportIndex } from './workReportPresentation'
@@ -165,6 +166,8 @@ export default function App() {
   useEffect(() => { if (view === 'tasks') setWorkVisited(true) }, [view])
   const [workSelectionRevision, setWorkSelectionRevision] = useState(0)
   const [knowledgeTarget, setKnowledgeTarget] = useState<KnowledgePath & {key: number}>()
+  const [chatLibrarySource, setChatLibrarySource] = useState<ChatLibrarySource>()
+  const followChatLink = useRef<((target: ChatLinkTarget) => void) | undefined>(undefined)
   const [pendingKnowledge, setPendingKnowledge] = useState<KnowledgePath>()
   useEffect(() => {
     const open = (event: Event) => setPendingKnowledge((event as CustomEvent<KnowledgePath>).detail)
@@ -429,6 +432,12 @@ export default function App() {
   }, [windowName, activeHost?.name])
 
   const effectiveTheme = useWindowAppearance(windowContext)
+
+  useEffect(() => {
+    const follow = (event: Event) => followChatLink.current?.((event as CustomEvent<ChatLinkTarget>).detail)
+    window.addEventListener(openChatLinkEvent, follow)
+    return () => window.removeEventListener(openChatLinkEvent, follow)
+  }, [])
 
   const activeChat = editor.activeTab?.kind === 'chat' ? editor.activeTab : undefined
   const openWindow = useCallback((selection?: SessionSelection, selectedHostId?: string) => {
@@ -919,6 +928,7 @@ export default function App() {
     setHostId(taskHostId)
     setView('sessions')
   }
+  followChatLink.current = ({ id, hostId, directory }) => openThread(id, hostId, directory)
 
   function openTaskChat(item: WorkItem) {
     const target = currentExecutionChat(item, projects.find(project => project.id === item.projectId)?.hostId)
@@ -1110,6 +1120,49 @@ export default function App() {
     editor.openTab({ ...newChat(selection, selectionHostId), evidence, executionWorkId }, { groupId })
   }
 
+  function openCatalogChat(selection: SessionSelection, originHost: string, groupId?: string) {
+    const existing = matchingChatGroup(selection.id, originHost)
+    const tab = existing?.tabs.find(row => row.kind === 'chat' && row.threadId === selection.id && (row.hostId || host.id) === originHost)
+    if (existing && tab) editor.activateTab(existing.id, tab.id)
+    else openChat(selection, groupId, originHost)
+  }
+
+  function newChatAt(directory: string, hostId: string, groupId?: string) {
+    if (hostId !== demoHost.id && !workspace?.hosts.some(candidate => candidate.id === hostId)) {
+      notify('此项目的执行环境已移除。')
+      return
+    }
+    editor.openTab({ ...newChat(undefined, hostId), directory }, { groupId })
+    setHostId(hostId)
+    setView('sessions')
+  }
+
+  const openedChats = new Map<string, OpenChatEntry>()
+  const hostsById = new Map([demoHost, ...workspace.hosts].map(profile => [profile.id, profile]))
+  for (const group of editor.groups) for (const tab of group.tabs) {
+    if (tab.kind !== 'chat' || !tab.threadId) continue
+    const profile = hostsById.get(tab.hostId || host.id)
+    if (!profile) continue
+    const key = profile.id + ':' + tab.threadId
+    const active = editor.activeGroupId === group.id && group.activeTabId === tab.id
+    if (active || !openedChats.has(key)) openedChats.set(key, { id: tab.threadId, tabId: tab.id, groupId: group.id,
+      title: tab.title, host: profile, directory: tab.directory || profile.cwd, pinned: tab.pinned, active })
+  }
+  const catalogChatActions = {
+    openChats: [...openedChats.values()],
+    onOpenChatTab: ({ groupId, tabId }: OpenChatEntry) => editor.activateTab(groupId, tabId),
+    onCloseChatTab: ({ groupId, tabId }: OpenChatEntry) => editor.closeTab(tabId, groupId),
+    onPinChatTab: ({ groupId, tabId, pinned }: OpenChatEntry) => editor.updateTab(tabId, { pinned: !pinned }, groupId),
+    onAddChatToKnowledge: setChatLibrarySource,
+    onChatChanged: ({ hostId, id, title, deleted }: { hostId: string; id: string; title?: string; deleted?: boolean }) => {
+      for (const group of editor.groups) for (const tab of group.tabs) {
+        if (tab.kind !== 'chat' || (tab.hostId || host.id) !== hostId || tab.threadId !== id) continue
+        if (deleted) editor.closeTab(tab.id, group.id)
+        else if (title) editor.updateTab(tab.id, { title }, group.id)
+      }
+    },
+  }
+
   function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions, groupId = editor.activeGroupId) {
     if (source.kind !== 'image' && !options?.independent) {
       const existing = editor.groups.find((group) => group.tabs.some((tab) => tab.kind === 'document'))
@@ -1233,7 +1286,7 @@ export default function App() {
               approvalRunIds={approvalRunIds} waitingRequestLabels={waitingRequests.labelsByRun} inbox={inbox} location={workLocation} onLocationChange={setWorkLocation} selectionRevision={workSelectionRevision}
               workflowOptions={scopedWorkspace.workflows} workflowRuns={scopedWorkspace.runs}
               onOpenWorkflow={(id, runId) => openFlow(id, undefined, runId)}
-              onOpenDocuments={openKnowledge} onDraftPrompt={draftTaskPrompt}
+              onOpenDocuments={openKnowledge} onNewProjectChat={project => newChatAt(project.directory, project.hostId)} onDraftPrompt={draftTaskPrompt}
               onOpenArtifact={(source, gallery, options) => {
                 if (source.kind !== 'image' && !options?.independent) setView('sessions')
                 openArtifact(source, gallery, options)
@@ -1323,10 +1376,18 @@ export default function App() {
           {!sidebarHidden && <><aside ref={setCatalogTarget} className="sessions shared-session-catalog" aria-label="会话侧栏" />{chatSidebar.divider}</>}
           {!catalogOwner && !sidebarHidden && <div hidden><Sessions host={host} visible={false} paneId="catalog-only"
             {...catalogNavigationFor(host)}
+            {...catalogChatActions}
             catalogTarget={catalogTarget} catalogAgents={catalogAgents} chatActivity={chatActivity} unreadChats={unreadChats} onActivityObserved={observeChatActivity}
-            onCatalogOpen={openChat} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
+            onCatalogOpen={selection => openCatalogChat(selection, host.id)} onCatalogNew={() => editor.openTab(newChat(undefined, host.id))}
+            onNewChatAt={directory => newChatAt(directory, host.id)}
+            onOpenInSplit={(id, directory, source = host.id) => editor.openTab(newChat({ id, directory }, source), { split: 'right' })}
+            onOpenInWindow={(id, directory, source = host.id) => openWindow({ id, directory }, source)}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
-          <EditorWorkspace workspace={editor} isTabRunning={tab => {
+          <EditorWorkspace workspace={editor} extraTabActions={(tab, close) => {
+            if (tab.kind !== 'chat' || !tab.threadId || (tab.hostId || host.id) === demoHost.id) return
+            const source = { id: tab.threadId, hostId: tab.hostId || host.id, title: tab.title, directory: tab.directory || '' }
+            return <button type="button" role="menuitem" onClick={() => { close(); setChatLibrarySource(source) }}>添加到资料库…</button>
+          }} isTabRunning={tab => {
             if (tab.kind !== 'chat' || !tab.threadId) return false
             const profile = workspace.hosts.find(item => item.id === (tab.hostId || host.id)) || (tab.hostId === demoHost.id ? demoHost : undefined)
             return !!profile && chatActivity.get(chatActivityKey(profile.alias, tab.threadId)) === true
@@ -1372,7 +1433,9 @@ export default function App() {
                   onExternalDraftApplied={(id) => { if (tab.externalDraft?.id === id) editor.updateTab(tab.id, { externalDraft: undefined }, groupId) }}
                   nativeRequests={nativeRequests} catalogAgents={catalogAgents} catalogTarget={catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogTarget : null}
                   {...catalogNavigationFor(paneHost)}
-                  onCatalogOpen={(selection) => openChat(selection, groupId, paneHost.id)} onCatalogNew={() => editor.openTab(newChat(undefined, paneHost.id), { groupId })}
+                  {...(catalogOwner?.groupId === groupId && catalogOwner?.tabId === tab.id ? catalogChatActions : { onAddChatToKnowledge: setChatLibrarySource })}
+                  onCatalogOpen={(selection) => openCatalogChat(selection, paneHost.id, groupId)} onCatalogNew={() => editor.openTab(newChat(undefined, paneHost.id), { groupId })}
+                  onNewChatAt={directory => newChatAt(directory, paneHost.id, groupId)}
                   onCreateWork={({ text, directory, threadId }) => openWorkComposer({ text, directory, threadId, hostId: paneHost.id })}
                   onPlanWork={({ text, directory, threadId }) => openTaskPlanner({
                     prompt: text, agentId: tab.agentId, directory, hostId: paneHost.id === demoHost.id ? undefined : paneHost.id,
@@ -1400,8 +1463,8 @@ export default function App() {
                         ...(selection?.id && tab.continueWorkId ? { continueWorkId: undefined, previousThreadId: undefined } : {}) }, groupId)
                     }
                   }}
-                  onOpenInSplit={(id, directory) => editor.openTab(newChat({ id, directory }, paneHost.id), { groupId, split: 'right' })}
-                  onOpenInWindow={(id, directory) => openWindow({ id, directory }, paneHost.id)} />
+                  onOpenInSplit={(id, directory, source = paneHost.id) => editor.openTab(newChat({ id, directory }, source), { groupId, split: 'right' })}
+                  onOpenInWindow={(id, directory, source = paneHost.id) => openWindow({ id, directory }, source)} />
             }} />
         </div>}
         {view === 'settings' && <Appearance context={windowContext} update={updateAppearance} />}
@@ -1413,6 +1476,9 @@ export default function App() {
       </div>
     </div>
 
+    {chatLibrarySource && <ChatKnowledgeDialog source={chatLibrarySource} workspaceId={workspaceId} projects={projects.filter(project => !project.archivedAt)}
+      preferred={chatProject(projects.filter(project => !project.archivedAt), workspaceId, chatLibrarySource.hostId, chatLibrarySource.directory)?.id}
+      close={() => setChatLibrarySource(undefined)} open={path => { setChatLibrarySource(undefined); setPendingKnowledge(path) }} />}
     {workComposer && team && <Suspense fallback={null}>
       <TaskComposer seed={workComposer.seed} workspaceId={workComposer.workspaceId} hosts={workspace.hosts} team={team}
         onClose={() => finishWorkComposer(false)} onSubmit={submitWork}

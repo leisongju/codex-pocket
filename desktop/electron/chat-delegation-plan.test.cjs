@@ -112,7 +112,8 @@ test('chat tool documents natural-language modes and finds an Agent by its skill
   assert.match(delegation.instructions, /people 查负责人/)
   assert.doesNotMatch(delegation.instructions, /owner|文档检查/)
   assert.doesNotMatch(delegation.instructions, /三级编号|正常 Markdown/)
-  assert.match(delegation.legacyInstructions, /看板任务计划/)
+  assert.equal(delegation.legacyInstructions, undefined)
+  assert.ok(delegation.schema.properties.action.enum.includes('people'))
   const turn = { host: 'fixture', cwd: '/repo/product', sessionId: 'chat', turnId: 'turn' }
   const people = await delegation.handle({ action: 'people', query: '文档检查' }, turn)
   assert.deepEqual(people.people.map(({ id }) => id), ['owner'])

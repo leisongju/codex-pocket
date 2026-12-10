@@ -45,7 +45,7 @@ test('readable plans preserve scoped card references, numbered dependencies and 
   assert.equal(plan.tasks[1].agentId, 'qa')
   assert.equal(plan.tasks[1].priority, 'high')
   assert.equal(plan.tasks[1].reviewRequired, true)
-  assert.equal(plan.tasks[1].readOnly, true)
+  assert.equal(plan.tasks[1].readOnly, undefined)
   assert.equal(plan.tasks[1].acceptance, '- 核对 SHA-256\n- 标注证据行号')
   assert.match(plan.tasks[1].description, /### 3\. 格式示例/)
   assert.throws(() => readPlanningReply(reply.replaceAll('#42', '#43'), existing, 'CP'), /找不到卡片 #43/)

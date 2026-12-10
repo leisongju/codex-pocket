@@ -19,11 +19,11 @@ const host = 'render-host';
 const cwd = '/remote/blender';
 const prompt = '把这个目标拆一下，分给几个 Agent 做';
 
-test('context adds legacy format instructions only when the native board tool is unavailable', () => {
+test('work context carries task instructions only, without a tool schema or fallback format', () => {
   const delegation = { instructions: 'Delegate when authorized.', legacyInstructions: 'Use the legacy plan heading.', fallback: false };
   const context = (toolAvailable) => contextFor(delegation, { toolAvailable }).additionalContext['codex-pocket-work-board'].value;
   assert.equal(context(true), delegation.instructions);
-  assert.equal(context(false), delegation.instructions + '\n\n' + delegation.legacyInstructions);
+  assert.equal(context(false), delegation.instructions);
   assert.deepEqual(contextFor({ fallback: false }, { toolAvailable: false }), {});
 });
 
@@ -34,6 +34,8 @@ function fixture(context, handle, agentAccess) {
   const replyWaiters = new Map();
   let notify;
   let resolveTurn;
+  let mcpConfig;
+  let unloaded;
   const started = new Promise((resolve) => { resolveTurn = resolve; });
   const thread = (id) => ({ id, cwd, status: { type: 'idle' } });
   const publish = (method, params, id) => notify({ method, params, ...(id != null ? { id } : {}) }, connection);
@@ -43,7 +45,15 @@ function fixture(context, handle, agentAccess) {
       requests.push({ method, params });
       if (method === 'thread/start') return { thread: thread('fresh') };
       if (method === 'thread/fork') return { thread: thread('task-branch') };
-      if (method === 'thread/read' || method === 'thread/resume') return { thread: thread(params.threadId) };
+      if (method === 'thread/read') return { thread: { ...thread(params.threadId), ...(unloaded && { status: { type: 'notLoaded' } }) } };
+      if (method === 'thread/resume') {
+        if (unloaded) mcpConfig = params.config?.['mcp_servers.pocket'];
+        unloaded = false;
+        return { thread: thread(params.threadId) };
+      }
+      if (method === 'thread/unsubscribe') { unloaded = true; return { status: 'unsubscribed' }; }
+      if (method === 'mcpServerStatus/list') return { data: mcpConfig ? [{ httpOrigin: new URL(mcpConfig.url).origin,
+        tools: { pocket_workspace: {} } }] : [] };
       if (method === 'turn/start') {
         const turn = { id: 'first-turn', status: 'inProgress', items: [] };
         setImmediate(() => {
@@ -100,7 +110,7 @@ test('attached Agent uses one MCP entry and its on-demand board call keeps turn-
   } });
   const { turn, params } = await f.started;
   const start = f.requests.find(request => request.method === 'thread/start').params;
-  assert.deepEqual(start.config, config);
+  assert.deepEqual(start.config, { ...config, thread_unload_delay_secs: 1 });
   assert.equal(start.dynamicTools, undefined);
   assert.equal(start.sandbox, 'danger-full-access');
   assert.equal(params.additionalContext, undefined);
@@ -115,13 +125,12 @@ test('attached Agent uses one MCP entry and its on-demand board call keeps turn-
   await assert.rejects(call({ area: 'tasks', action: 'list' }), /权限/);
 });
 
-test('fresh native chat exposes its board tool, correlates the turn and only writes one batch on retries', async (context) => {
+test('already-recorded board tools still correlate calls to their original turns and deduplicate writes', async (context) => {
   const writes = [];
   const f = fixture(context, async (plan, scope) => { writes.push({ plan, scope }); return output; });
   const run = f.start();
   const { turn, params } = await f.started;
-  assert.equal(f.requests.find(({ method }) => method === 'thread/start').params.dynamicTools[0].name, 'pocket_delegate_work');
-  assert.deepEqual(f.requests.find(({ method }) => method === 'thread/start').params.dynamicTools[0].inputSchema, schema);
+  assert.equal(f.requests.find(({ method }) => method === 'thread/start').params.dynamicTools, undefined);
   assert.equal(params.input[0].text, prompt);
   assert.match(params.additionalContext['codex-pocket-work-board'].value, /rendering project/);
   f.userToolCall('wrong-turn', 'fresh', 'external-turn');
@@ -228,24 +237,23 @@ test('interrupting a native turn discards board writes still waiting for admissi
   assert.deepEqual(writes, []);
 });
 
-test('saved Agent chats can use both work planning and named workspace management tools in one turn', async context => {
+test('saved Agent chats can use planning and workspace management through one native MCP tool', async context => {
   const calls = [];
-  const f = fixture(context, () => {});
+  let mcp;
+  const f = fixture(context, () => {}, async (_, call) => {
+    mcp = call;
+    return { config: { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } }, isConnected: () => true, dispose() {} };
+  });
   const run = f.start(undefined, { workDelegation: {
-    schema, handle(input) { calls.push(['plan', input]); return output; },
+    schema, workspaceId: 'personal', singleWorkspaceTool: true, handle(input) { calls.push(['plan', input]); return output; },
     instructions: 'Plan with the board.',
     additionalTools: [{ toolName: 'pocket_workspace', schema: { type: 'object', properties: { area: { type: 'string' } } },
       handle(input) { calls.push(['workspace', input]); return { id: input.data.name }; } }],
   } });
   const { turn } = await f.started;
-  assert.deepEqual(f.requests.find(({ method }) => method === 'thread/start').params.dynamicTools.map(tool => tool.name),
-    ['pocket_delegate_work', 'pocket_workspace']);
-  f.userToolCall('plan-one', 'fresh', turn.id, 'plan-one', args);
-  for (const area of ['automations', 'workflows']) f.publish('item/tool/call', {
-    threadId: 'fresh', turnId: turn.id, tool: 'pocket_workspace', callId: area,
-    arguments: { action: 'create', area, data: { name: area } },
-  }, area);
-  assert((await Promise.all(['plan-one', 'automations', 'workflows'].map(f.reply))).every(reply => reply.success));
+  assert.equal(f.requests.find(({ method }) => method === 'thread/start').params.dynamicTools, undefined);
+  assert.equal(await mcp({ area: 'board', action: 'create', data: args }), output);
+  for (const area of ['automations', 'workflows']) assert.deepEqual(await mcp({ action: 'create', area, data: { name: area } }), { id: area });
   assert.deepEqual(calls.map(([kind, request]) => [kind, request.area]), [['plan', undefined], ['workspace', 'automations'], ['workspace', 'workflows']]);
   f.publish('turn/completed', { threadId: 'fresh', turn: { ...turn, status: 'completed' } });
   assert.equal((await run.completion).status, 'succeeded');
@@ -263,35 +271,34 @@ test('a delegated worker can inherit a saved Agent chat without sending a turn t
   assert.equal((await run.completion).sessionId, 'task-branch');
 });
 
-test('legacy sessions keep their current thread and accept a private final plan without revealing it in chat', async (context) => {
-  const writes = [];
-  const f = fixture(context, async (plan, scope) => { writes.push({ plan, scope }); return output; });
-  const run = f.start('existing');
+test('a loaded legacy thread reconnects with the native tool and without prompt instructions for tools', async (context) => {
+  let mcp;
+  const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
+  const f = fixture(context, undefined, async (_, call) => {
+    mcp = call;
+    return { config, isConnected: () => true, dispose() {} };
+  });
+  const run = f.start('existing', { workDelegation: { toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output } });
   const { turn, params } = await f.started;
-  assert.deepEqual(f.requests.find(({ method }) => method === 'thread/resume').params, { threadId: 'existing', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access' });
+  assert.deepEqual(f.requests.filter(({ method }) => method === 'thread/resume').map(({ params }) => params),
+    Array(2).fill({ threadId: 'existing', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access',
+      config: { ...config, thread_unload_delay_secs: 1 } }));
   assert.equal(f.requests.some(({ method }) => method === 'thread/start'), false);
   assert.equal(params.input[0].text, prompt);
-  const contextText = params.additionalContext['codex-pocket-work-board'].value;
-  const header = /\[\[codex-pocket-delegation:[a-f0-9-]+\]\]/.exec(contextText)[0];
+  assert.equal(params.additionalContext, undefined);
+  assert.equal(await mcp({ area: 'tasks', action: 'update' }), output);
   const plain = '我会安排这两项。';
-  const privateTail = '\n' + header + '\n' + JSON.stringify(args) + '\n[[/codex-pocket-delegation]]';
   const itemId = 'reply';
-  for (const delta of [plain, privateTail.slice(0, 6), privateTail.slice(6, 40), privateTail.slice(40)]) {
-    f.publish('item/agentMessage/delta', { threadId: 'existing', turnId: turn.id, itemId, delta });
-  }
-  const item = { id: itemId, type: 'agentMessage', phase: 'final_answer', text: plain + privateTail };
+  const item = { id: itemId, type: 'agentMessage', phase: 'final_answer', text: plain };
   f.publish('item/completed', { threadId: 'existing', turnId: turn.id, item });
-  assert.equal(writes.length, 0);
   const finished = { threadId: 'existing', turn: { ...turn, status: 'completed', items: [item] } };
   f.publish('turn/completed', finished);
   f.publish('turn/completed', finished);
   const result = await run.completion;
   assert.equal(result.status, 'succeeded');
   assert.equal(result.output, plain);
-  assert.deepEqual(writes, [{ plan: args, scope: { host, cwd, sessionId: 'existing', turnId: turn.id, rootTurnId: turn.id, callId: run.id, prompt } }]);
-  assert.ok(f.events.filter(({ type }) => type === 'message').every(({ text }) => !text.includes('codex-pocket-delegation')));
+  assert.equal(result.sessionId, 'existing');
   assert.equal(describeItem(item).text, plain);
-  assert.match(f.events.find(({ type, item: eventItem }) => type === 'activity' && eventItem.label === 'Codex Pocket 任务看板').item.text, /已创建 1 张任务卡/);
 });
 
 test('a trailer copied from an earlier turn or emitted by an interrupted turn creates no work', async (context) => {

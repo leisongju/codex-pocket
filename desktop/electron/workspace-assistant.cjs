@@ -12,36 +12,45 @@ const object = (value) => value && typeof value === 'object' && !Array.isArray(v
 const pick = (source, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]))
 const shared = ['name', 'description', 'hostId', 'directory']
 const taskFields = ['title', 'description', 'status', 'priority', 'projectId', 'hostId', 'directory', 'assignee',
-  'parentId', 'dependencies', 'acceptance', 'reviewRequired', 'readOnly', 'labels', 'dueAt', 'plannedStartAt', 'workerRole',
-  'executionSettings', 'continueAgentChat', 'customStageId']
+  'parentId', 'dependencies', 'acceptance', 'reviewRequired', 'labels', 'dueAt', 'plannedStartAt', 'workerRole',
+  'executionSettings', 'continueAgentChat', 'customStageId', 'workflowId', 'isolate', 'allowCanceledDependencies']
 const automationFields = ['name', 'description', 'kind', 'enabled', 'schedule', 'triggers', 'action', 'runner', 'execution',
   'projectId', 'agentId', 'squadId', 'repeatEvents', 'webhookFilter']
 const stepFields = ['id', 'title', 'prompt', 'dependencies', 'position', 'agentId', 'hostId', 'directory', 'model',
-  'handoff', 'deliverables', 'execution', 'readOnly']
+  'handoff', 'deliverables', 'execution']
 
 const commands = {
   tasks: {
     list: 'query 可匹配任务编号、标题或状态', read: 'id 用卡号或 UUID，省略时读取当前任务',
-    create: 'data: title, description, status, priority, projectId, hostId, directory, assignee {kind,id}, parentId, dependencies, acceptance, reviewRequired, readOnly, labels, dueAt, plannedStartAt, executionSettings {model,effort,tier}。任务关系可用卡号。默认待规划',
+    create: 'data: title, description, status, priority, projectId, hostId, directory, assignee {kind,id}, parentId, dependencies, acceptance, reviewRequired, labels, dueAt, plannedStartAt, workflowId, executionSettings {model,effort,tier}。默认待规划。任务关系可用卡号',
     update: '只传需要修改的字段，同 create。用 queue 派发，不要手动伪造运行状态',
     queue: '入队执行，data 可同时修改负责人和执行设置', stop: '停止运行', withdraw: '撤回待派发任务',
-    plan_preview: '查看任务所属整组计划、负责人和依赖', plan_queue: '将任务所在整组计划入队',
+    plan_preview: '查看任务所属整组计划、负责人和依赖', plan_queue: '将整组计划入队。可传预览的 data.revision、assignments 和 executionSettings',
     approve: '通过审核；已入队且具备依赖的下游任务随后自动执行',
     return: 'data.body 说明退回原因，将任务交还执行方', comment: 'data.body 留言',
-    archive: '归档', trash: '移入回收站', restore: '从归档或回收站恢复',
+    archive: '归档', trash: '移入回收站', restore: '恢复', purge: '永久删除回收站中的任务',
+    retry: 'data.attemptId 重跑指定尝试，省略时重新入队',
+    handoff: 'data.agentId、note、destination {hostId,directory}（跨主机必填），交接并排队',
+    binding_options: '列出可绑定的 Codex 会话', bind: 'data.hostId 和 sessionId 绑定执行会话',
+    reorder: 'data.ids 为同列任务的新顺序，可用卡号',
+    update_many: 'data.ids、patch、addLabels、removeLabels，批量更新任务',
+    merge: '以 id 为主卡，data.ids 为要合并的其他卡，executionCardId 指定保留的执行会话',
+    edit_comment: 'data.entryId、body、expectedBody，编辑留言', remove_comment: 'data.entryId 和 expectedBody，移除留言',
   },
   automations: {
     list: '查规则和启用状态', read: '查看触发条件、动作和近期运行',
     create: 'data: name, description, kind (automation/wake), enabled, projectId, runner (desktop/ssh), execution (run/task), schedule, action。定时类型 manual、interval {minutes}、daily {time,timezone}、weekly {days,time,timezone}、cron {expression,timezone}、once {at:毫秒时间戳}。事件触发可用 work-item-completion {workId,status}、work-field {workId,field,value}、work-due {workId,offsetMinutes}、subtasks-completion {workId}、workflow-completion {workflowId,status}、task-completion {workflowId,taskId,status}。多触发器用 triggers [{schedule,enabled}]。动作可用 codex {hostId,prompt,cwd,sessionId?}、workflow {workflowId,taskId?}、work {workId,prompt?} 或 SSH Python script {hostId,cwd,entry,args}。需要启用时显式 enabled:true',
     update: '只传修改字段；schedule 和 action 作为完整对象提供',
-    enable: '启用规则', pause: '暂停规则', run: '运行一次', remove: '移除规则',
+    enable: '启用规则', pause: '暂停规则', run: '运行一次', remove: '移除规则', replay_webhook: '重放上次处理的 Webhook',
+    sync_scripts: 'data.hostId 可选，从 SSH 同步已经注册的脚本',
+    observe_service: 'data.hostId 和 service，注册监控 SSH 服务',
   },
   workflows: {
     list: '查看工作流', read: '查看步骤、依赖和近期运行',
-    create: 'data: name, description, projectId, hostId, directory, concurrency (1–8), tasks。每个步骤有 id、title、prompt、dependencies [步骤 id]，可指定 agentId、hostId、directory、execution (codex/manual)、readOnly、handoff (none/outputs)',
+    create: 'data: name, description, projectId, hostId, directory, concurrency (1–8), tasks。每步有 id、title、prompt、dependencies [步骤 id]，可指定 agentId、hostId、directory、execution (codex/manual)、handoff (none/outputs)',
     update: '只传要修改的字段。传 tasks 时使用 read 返回的完整步骤列表并保留步骤 id',
     run: 'data.taskId 可选；data.workId 可关联到任务卡；data.repeat 可重跑', stop: '停止工作流',
-    approve: 'data.taskId 指定当前待审核步骤', remove: '移除工作流',
+    approve: 'data.taskId 指定当前待审核步骤', retry: 'data.taskId 重跑步骤，可传 workId 和 resumeDownstream', remove: '移除工作流', export: '读取工作流的 Markdown 进度',
   },
   knowledge: {
     list: 'data.projectId 和 location，可按 query 搜索。用 ranges 查看手动纳入的来源。',
@@ -62,13 +71,22 @@ const commands = {
   agents: {
     list: '查询已保存的 Agent', read: '查看角色和配置',
     create: 'data: name, role, description, instructions, hostId, directory, projectId, model, effort, tier',
-    update: '只传要修改的字段', archive: '停用 Agent', restore: '恢复 Agent',
+    update: '只传要修改的字段', archive: '停用 Agent', restore: '恢复 Agent', remove: '移除未被引用的 Agent',
+    reorder: 'data.targetId 和可选 after，把 id 移到另一位 Agent 前后',
+    launch: 'data.prompt，按 Agent 配置开始一轮。可选 sessionId、directory、hostId',
   },
   squads: {
     list: '查询小队', read: '查看小队和成员', create: 'data: name, description, leadId, agentIds, memberRoles, instructions, directHandoff',
-    update: '只传要修改的字段',
+    update: '只传要修改的字段', remove: '移除未被引用的小队',
   },
-  environment: { list: '查看已有本机和 SSH 执行环境以选择 hostId', context: '查看发起对话时打开的项目、任务或工作流' },
+  environment: { list: '查看本机和 SSH 主机', context: '查看当前项目、任务或工作流',
+    create: 'data.name、alias（SSH 配置别名）、cwd（默认绝对目录）',
+    update: 'id 为主机 ID，只传要修改的 name、alias、cwd', remove: '移除配置中的 SSH 环境' },
+  chats: { list: 'data.hostId、directory、cursor 和 query 搜索会话', read: 'id 为 Codex 会话 ID，data.hostId 和 cursor 可选',
+    rename: 'data.name 修改会话名称', archive: '归档会话', restore: '恢复归档', delete: '删除会话', interrupt: '中止这一轮' },
+  workspaces: { list: '列出允许管理的工作区', read: 'id 可省略，读取名称、项目背景和编号前缀',
+    create: 'data.name、slug、description、context、taskPrefix',
+    update: '只传要修改的字段' },
 }
 
 const schema = {
@@ -90,8 +108,8 @@ function clipped(value, offset = 0) {
   return { text: value.slice(start, end), ...(end < value.length && { nextOffset: end }) }
 }
 
-function createWorkspaceAssistant({ team, workspace, work, execution, automations, knowledge, startWorkflow, confirm, onKnowledgeChanged = () => {} }) {
-  function forChat({ workspaceId, location = {}, home, readOnly = false, dedicated = false }) {
+function createWorkspaceAssistant({ team, workspace, work, execution, automations, knowledge, codex, startWorkflow, onKnowledgeChanged = () => {} }) {
+  function forChat({ workspaceId, location = {}, home, internal = false, dedicated = false }) {
     const scope = team.load().workspaces.find(row => row.id === workspaceId)
     if (!scope) throw new Error('找不到当前工作区。')
     const belongs = row => (row.workspaceId || 'personal') === scope.id
@@ -126,6 +144,11 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
     const contextProject = rows('projects').find(({ id }) =>
       id === (location.projectId || context.task?.projectId || context.flow?.projectId || context.rule?.projectId))
     const defaultHost = workspace.load().hosts.find(row => row.id === location.hostId) || home
+    const available = internal ? commands : {
+      ...Object.fromEntries(Object.entries(commands).filter(([area]) => area !== 'chats')),
+      environment: pick(commands.environment, ['list', 'context']),
+      workspaces: pick(commands.workspaces, ['list', 'read', 'update']),
+    }
     function executionPlace(data, current) {
       const configured = project(Object.hasOwn(data, 'projectId') ? data.projectId : current ? current.projectId : contextProject?.id)
       const environment = host(data.hostId ?? current?.hostId ?? configured?.hostId ?? defaultHost.id)
@@ -149,7 +172,9 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
     const taskDetail = (item) => ({ ...taskLabel(item), ...pick(item, taskFields.filter(key => key !== 'dependencies')),
       description: item.description?.slice(0, 24000), dependencies: (item.dependencies || []).map(id => {
         try { return taskLabel(card(id, true)) } catch { return { id } }
-      }), summary: item.summary?.slice(0, 10000), comments: item.comments?.slice(-4).map(({ body }) => body.slice(0, 4000)),
+      }), summary: item.summary?.slice(0, 10000), comments: item.comments?.slice(-8).map(comment => ({
+        ...pick(comment, ['id', 'kind', 'author', 'at', 'replyTo']), body: comment.body.slice(0, 12000),
+      })), attempts: item.attempts?.slice(-8).map(attempt => pick(attempt, ['id', 'status', 'startedAt', 'finishedAt', 'sessionId', 'hostId', 'error'])),
       queueReason: item.queueReason, planId: item.planRequest?.id })
     const flowLabel = ({ id, name, projectId, hostId, tasks, template }) => ({ id, name, projectId, hostId, steps: tasks.length, template })
     const ruleLabel = ({ id, name, kind, enabled, nextRunAt, runner, observer, schedule }) => ({ id, name, kind, enabled, nextRunAt, runner, observer, schedule })
@@ -161,6 +186,7 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
       if (['running', 'claimed'].includes(patch.status)) throw new Error('请用 queue 请求真实执行。')
       if (patch.projectId) project(patch.projectId)
       if (patch.hostId) host(patch.hostId)
+      if (patch.workflowId) flow(patch.workflowId)
       if (patch.assignee?.kind === 'agent') get(rows('agents'), patch.assignee.id, 'Agent')
       if (patch.assignee?.kind === 'squad') get(rows('squads'), patch.assignee.id, '小队')
       if (patch.parentId) patch.parentId = card(patch.parentId).id
@@ -186,16 +212,47 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
         const patch = taskPatch(data)
         return taskLabel(work.save({ status: 'backlog', ...patch, ...executionPlace(patch), workspaceId }))
       }
+      if (['reorder', 'update_many'].includes(action)) {
+        if (!Array.isArray(data.ids)) throw new Error('请提供任务列表。')
+        const ids = data.ids.map(value => card(value).id)
+        if (action === 'reorder') work.reorder({ ids })
+        else work.updateMany({ workspaceId, ids, patch: taskPatch(data.patch || {}), addLabels: data.addLabels, removeLabels: data.removeLabels })
+        return { items: ids.map(value => taskLabel(card(value))) }
+      }
       const item = card(id || context.task?.id, true)
       if (action === 'read') return taskDetail(item)
       if (action === 'plan_preview' || action === 'plan_queue') {
         if (!item.planRequest?.id) throw new Error('此任务没有关联整组计划。')
         const args = { workspaceId, requestId: item.planRequest.id }
-        return action === 'plan_preview' ? execution.previewWorkPlan(args) : execution.executeWorkPlan(args)
+        return action === 'plan_preview' ? execution.previewWorkPlan(args)
+          : execution.executeWorkPlan({ ...args, ...pick(data, ['revision', 'assignments', 'executionSettings']) })
       }
       if (['archive', 'trash', 'restore'].includes(action)) {
         work.manage({ workspaceId, ids: [item.id], action })
         return taskLabel(card(item.id, true))
+      }
+      if (action === 'purge') {
+        work.manage({ workspaceId, ids: [item.id], action })
+        return { id: item.id, removed: true }
+      }
+      if (action === 'binding_options') return execution.workBindingOptions(item.id)
+      if (action === 'bind') return execution.bindWorkChat({ id: item.id, ...pick(data, ['hostId', 'sessionId']) }).then(taskLabel)
+      if (action === 'handoff') {
+        get(rows('agents'), data.agentId, 'Agent')
+        return taskLabel(execution.handoffWork({ id: item.id, ...pick(data, ['agentId', 'note', 'destination']) }))
+      }
+      if (action === 'retry') return taskLabel(data.attemptId
+        ? execution.retryAttempt({ id: item.id, attemptId: data.attemptId }) : execution.enqueueWork({ id: item.id }))
+      if (action === 'merge') {
+        if (!Array.isArray(data.ids)) throw new Error('请提供要合并的任务。')
+        work.organize({ workspaceId, primaryId: item.id, mergeIds: data.ids.map(value => card(value).id),
+          executionCardId: data.executionCardId && card(data.executionCardId).id })
+        return taskLabel(card(item.id))
+      }
+      if (action === 'edit_comment' || action === 'remove_comment') {
+        work.discuss({ id: item.id, workspaceId, action: action === 'edit_comment' ? 'edit' : 'remove',
+          ...pick(data, ['entryId', 'body', 'expectedBody']) })
+        return { id: item.id, saved: true }
       }
       if (action === 'queue') {
         if (item.status === 'running') throw new Error('此任务正在执行。')
@@ -231,16 +288,26 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
         const results = search(rules(), query, row => [row.id, row.name, row.description])
         return { ...results, matches: results.matches.map(ruleLabel) }
       }
+      if (action === 'sync_scripts' || action === 'observe_service') {
+        const hosts = (data.hostId ? [host(data.hostId)] : workspace.load().hosts).filter(entry => entry.alias)
+        if (data.hostId && !hosts.length) throw new Error('请选择 SSH 环境。')
+        if (action === 'sync_scripts') await automations.syncScripts({ workspaceId, hosts, refresh: !!data.hostId })
+        else {
+          if (!data.hostId) throw new Error('请选择 SSH 环境。')
+          await automations.observeService({ workspaceId, host: hosts[0], service: data.service })
+        }
+        return rules().filter(entry => entry.observer).slice(0, 40).map(ruleLabel)
+      }
       const current = action === 'create' ? undefined : rule(id || context.rule?.id)
       if (action === 'read') return { ...ruleLabel(current), ...pick(current, automationFields),
         runs: automations.load().runs.filter(run => run.automationId === current.id).slice(0, 5).map(run =>
           pick(run, ['id', 'status', 'startedAt', 'finishedAt', 'error', 'summary'])) }
       if (action === 'remove') {
-        await confirm('自动化', current.name)
         await automations.remove(current.id)
         return { id: current.id, removed: true }
       }
       if (action === 'run') return automations.runNow(current.id)
+      if (action === 'replay_webhook') return automations.replayWebhook(current.id)
       const patch = pick(data, automationFields)
       const clean = { ...current, ...patch, ...(action === 'enable' && { enabled: true }), ...(action === 'pause' && { enabled: false }) }
       const draft = { ...clean, id: current?.id || randomUUID(), workspaceId, enabled: clean.enabled === true,
@@ -269,14 +336,15 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
         runs: workspace.load().runs.filter(run => run.workflowId === current.id).slice(0, 4).map(run =>
           ({ id: run.id, status: run.status, startedAt: run.startedAt })) }
       if (action === 'remove') {
-        await confirm('工作流', current.name)
         workspace.removeWorkflow(current.id)
         return { id: current.id, removed: true }
       }
       if (action === 'stop') return { id: current.id, stopped: !!workspace.stop(current.id) }
       if (action === 'approve') return { id: current.id, approved: !!workspace.approve({ id: current.id, taskId: data.taskId }) }
-      if (action === 'run') {
-        const run = startWorkflow({ id: current.id, taskId: data.taskId, workId: data.workId ? card(data.workId).id : undefined, repeat: data.repeat === true })
+      if (action === 'export') return workspace.markdownExport(current.id)
+      if (action === 'run' || action === 'retry') {
+        const run = startWorkflow({ id: current.id, taskId: data.taskId, workId: data.workId ? card(data.workId).id : undefined,
+          repeat: data.repeat === true, retry: action === 'retry', resumeDownstream: data.resumeDownstream === true })
         return { id: current.id, runId: run.id, status: run.status }
       }
       const patch = pick(data, ['name', 'description', 'concurrency', 'template'])
@@ -335,7 +403,6 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
       }
       if (action === 'move' || action === 'delete') {
         if (!args.relative || !/^[a-f0-9]{64}$/.test(data.revision || '')) throw new Error('请先读取当前资料的版本。')
-        if (action === 'delete') await confirm('资料', args.relative)
         const target = action === 'move' ? data.target : undefined
         const result = await knowledge.manage({ ...args, action, target, revision: data.revision })
         onKnowledgeChanged({ ...args, target })
@@ -363,9 +430,20 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
         return recordLabel(get(rows(area), current.id, 'Agent'))
       }
       if (action === 'remove') {
-        await confirm('项目', current.name)
         team.remove({ kind, id: current.id })
         return { id: current.id, removed: true }
+      }
+      if (action === 'reorder') {
+        const target = get(rows('agents'), data.targetId, 'Agent')
+        team.reorderAgents({ workspaceId, sourceId: current.id, targetId: target.id, after: data.after })
+        return rows('agents').map(recordLabel)
+      }
+      if (action === 'launch') {
+        if (typeof data.prompt !== 'string' || !data.prompt.trim()) throw new Error('请输入交给 Agent 的内容。')
+        if (data.hostId) host(data.hostId)
+        const result = await execution.launchAgent({ agentId: current.id, ...pick(data, ['prompt', 'directory', 'hostId', 'sessionId']) }).opened
+        if (result.error) throw new Error(result.error)
+        return result
       }
       const patch = pick(data, fields)
       const place = kind === 'squad' ? {} : executionPlace(patch, current)
@@ -375,30 +453,66 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
       return recordLabel(get(rows(area), record.id, '团队记录'))
     }
 
+    async function chatOperation(action, id, query, data) {
+      const selected = host(data.hostId || defaultHost.id)
+      const args = { id, host: selected.alias || undefined }
+      if (action === 'list') return codex.listThreads({ ...args, cwd: data.directory, query, cursor: data.cursor, archived: data.archived, limit: 25 })
+      if (action === 'read') return codex.readThread({ ...args, cursor: data.cursor, limit: 20 })
+      if (action === 'rename') return codex.renameThread({ ...args, name: data.name })
+      const method = { archive: 'archiveThread', restore: 'unarchiveThread', delete: 'deleteThread', interrupt: 'cancelThread' }[action]
+      return codex[method](args)
+    }
+
+    function environmentOperation(action, id, data) {
+      const fields = ['id', 'name', 'alias', 'cwd']
+      if (action === 'list') return workspace.load().hosts.map(row => pick(row, fields))
+      if (action === 'context') return { workspaceId, projectId: contextProject?.id, task: context.task && taskLabel(context.task),
+        workflowId: context.flow?.id, automationId: context.rule?.id, hostId: defaultHost.id,
+        document: location.document?.projectId === contextProject?.id ? location.document : undefined }
+      const current = action !== 'create' && host(id)
+      if (action === 'remove') { workspace.removeHost(current.id); return { id: current.id, removed: true } }
+      const record = { id: randomUUID(), alias: '', ...current, ...pick(data, fields.filter(key => key !== 'id')) }
+      workspace.saveHost(record)
+      return pick(host(record.id), fields)
+    }
+
+    function workspaceOperation(action, id, data) {
+      const scopes = internal ? team.load().workspaces : [scope]
+      const fields = ['name', 'slug', 'description', 'context', 'taskPrefix']
+      if (action === 'list') return scopes.map(row => ({ id: row.id, name: row.name, taskPrefix: row.taskPrefix }))
+      const current = action === 'create' ? undefined : get(scopes, id || workspaceId, '工作区')
+      if (action === 'read') return { id: current.id, ...pick(current, fields) }
+      const record = { id: randomUUID(), ...current, ...pick(data, fields) }
+      team.save({ kind: 'workspace', record })
+      const saved = get(team.load().workspaces, record.id, '工作区')
+      return { id: saved.id, ...pick(saved, fields) }
+    }
+
     return {
-      toolName: assistantTool, workspaceId, schema, description: assistantDescription, deferLoading: true, fallback: false, requireNativeTool: dedicated,
+      toolName: assistantTool, workspaceId, schema, description: assistantDescription, fallback: false, requireNativeTool: dedicated,
       requiredToolFields: ['area', 'action'],
       handle({ area, action = 'describe', id, query, data = {} } = {}) {
-        if (!area && action === 'describe') return { areas: Object.keys(commands), context: { workspaceId, hostId: defaultHost.id } }
-        if (!Object.hasOwn(commands, area) || !object(data)) throw new Error('请选择有效的工作台区域。')
+        if (!area && action === 'describe') return { areas: Object.keys(available), context: { workspaceId, hostId: defaultHost.id },
+          ...(internal && { workspace: '传 data.workspaceId 可选择其他工作区' }) }
+        if (!Object.hasOwn(available, area) || !object(data)) throw new Error('请选择有效的工作台区域。')
         if (action === 'describe') {
-          if (!data.operation) return commands[area]
-          if (!Object.hasOwn(commands[area], data.operation)) throw new Error('该区域没有此操作。')
-          return { [data.operation]: commands[area][data.operation] }
+          if (!data.operation) return available[area]
+          if (!Object.hasOwn(available[area], data.operation)) throw new Error('该区域没有此操作。')
+          return { [data.operation]: available[area][data.operation] }
         }
-        if (!Object.hasOwn(commands[area], action)) throw new Error('该区域没有此操作，请先调用 describe。')
-        if (readOnly && !['list', 'read', 'context', 'plan_preview', 'notes', 'history', 'version', 'ranges'].includes(action)) {
-          throw new Error('当前任务明确设为只读，可以查询工作台资料。')
+        if (!Object.hasOwn(available[area], action)) throw new Error('该区域没有此操作，请先调用 describe。')
+        if (internal && data.workspaceId && data.workspaceId !== workspaceId) {
+          const { workspaceId: target, ...args } = data
+          return forChat({ workspaceId: target, home, internal }).handle({ area, action, id, query, data: args })
         }
         switch (area) {
           case 'tasks': return taskOperation(action, id, query, data)
           case 'automations': return automationOperation(action, id, query, data)
           case 'workflows': return workflowOperation(action, id, query, data)
           case 'knowledge': return knowledgeOperation(action, query, data)
-          case 'environment': return action === 'context' ? { workspaceId, projectId: contextProject?.id, task: context.task && taskLabel(context.task),
-            workflowId: context.flow?.id, automationId: context.rule?.id, hostId: defaultHost.id,
-            document: location.document?.projectId === contextProject?.id ? location.document : undefined }
-            : workspace.load().hosts.map(row => pick(row, ['id', 'name', 'alias', 'cwd']))
+          case 'environment': return environmentOperation(action, id, data)
+          case 'chats': return chatOperation(action, id, query, data)
+          case 'workspaces': return workspaceOperation(action, id, data)
           default: return teamOperation(area, action, id, query, data)
         }
       },
@@ -412,7 +526,6 @@ function withWorkspaceTool(board, access) {
   if (board.toolName === assistantTool || board.additionalTools?.some(tool => tool.toolName === assistantTool)) return board
   const actions = board.schema?.properties?.action?.enum
   const carrier = actions && !actions.includes('people') ? 'list' : 'people'
-  const legacy = '旧会话若未列出 pocket_workspace，用 pocket_delegate_work 的 ' + carrier + ' 动作，将参数 JSON 放入 query，前缀为 pocket-workspace:。'
   const workspaceTool = { ...access, handle(request, event) {
     if (!request.area && (request.action == null || request.action === 'describe')) {
       const result = access.handle(request, event)
@@ -434,7 +547,6 @@ function withWorkspaceTool(board, access) {
     return access.handle(request, event)
   } }
   return { ...board, workspaceId: access.workspaceId, additionalTools: [...(board.additionalTools || []), workspaceTool], singleWorkspaceTool: true,
-    legacyWorkspaceInstructions: legacy,
     handle(request, event) {
       if (request.action === carrier && typeof request.query === 'string' && request.query.startsWith('pocket-workspace:')) {
         return access.handle(JSON.parse(request.query.slice('pocket-workspace:'.length)), event)

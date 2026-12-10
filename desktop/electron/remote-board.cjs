@@ -17,7 +17,7 @@ const loader = [
   'exec(compile(decode(sys.argv[2]),"<pocket-scheduler>","exec"),support.__dict__)',
   'sys.modules["scheduler_support"]=support',
   'source=decode(sys.argv[1])',
-  'sys.argv=[sys.argv[0],sys.argv[3],sys.argv[4]]',
+  'sys.argv=[sys.argv[0],sys.argv[3],sys.argv[4],source,decode(sys.argv[2])]',
   'exec(compile(source,"<pocket-board>","exec"))',
 ].join('\n')
 const sh = 'exec python3 -c "$1" "$2" "$3" "$4" "$5"'

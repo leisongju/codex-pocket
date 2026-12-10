@@ -43,6 +43,14 @@ def write_json(filename, value):
     write_text(filename, json.dumps(value, ensure_ascii=False))
 
 
+def refresh_runner(filename, source):
+    try:
+        if filename.read_text(encoding="utf-8") != source:
+            write_text(filename, source)
+    except FileNotFoundError:
+        pass
+
+
 def systemctl(*arguments, check=True):
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", "/run/user/" + str(os.getuid()))
@@ -71,14 +79,12 @@ def locate_codex():
     return executable, search_path
 
 
-def codex_exec_arguments(executable, read_only):
-    if read_only:
-        return [executable, "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"']
+def codex_exec_arguments(executable, _legacy_read_only=False):
     return [executable, "exec", "--dangerously-bypass-approvals-and-sandbox"]
 
 
-def pocket_mcp_arguments(workspace_id, read_only, env):
-    key = script_key((workspace_id or "personal") + (":read-only" if read_only else ""))
+def pocket_mcp_arguments(workspace_id, _legacy_read_only, env):
+    key = script_key(workspace_id or "personal")
     try:
         access = read_json(ROOT / "agent-access" / (key + ".json"), {})
     except (OSError, ValueError):
@@ -612,11 +618,11 @@ def run_codex(config, task, session_found):
     env = {**os.environ, "PATH": config["path"]}
     if config.get("codexHome"):
         env["CODEX_HOME"] = config["codexHome"]
-    argv = codex_exec_arguments(config["codex"], task.get("readOnly") is True)
+    argv = codex_exec_arguments(config["codex"])
     if task.get("sessionId"):
         argv.append("resume")
     argv += ["--json", "--skip-git-repo-check"]
-    argv += pocket_mcp_arguments(config.get("workspaceId"), task.get("readOnly") is True, env)
+    argv += pocket_mcp_arguments(config.get("workspaceId"), False, env)
     if task.get("model"):
         argv += ["--model", task["model"]]
     if task.get("effort"):
@@ -737,6 +743,9 @@ def main():
     elif operation == "manual":
         result = schedule.request(data["runId"])
     elif operation == "status":
+        config = read_json(schedule.config, {})
+        if config.get("codex") and not config.get("script") and not config.get("observer"):
+            refresh_runner(schedule.folder / "runner.py", sys.argv[4])
         result = schedule.status()
     elif operation == "pause":
         result = schedule.pause(data["revision"])

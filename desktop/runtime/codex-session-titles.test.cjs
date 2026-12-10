@@ -72,7 +72,7 @@ test('a new Codex session gets a native title from an ephemeral structured turn'
     assert.ok(events.every(({ sessionId }) => sessionId !== 'title-helper'));
     const helper = calls.find(({ method, params }) => method === 'thread/start' && params.ephemeral)?.params;
     assert.deepEqual(helper.config.mcp_servers, { example: { enabled: false } });
-    assert.equal(helper.sandbox, 'read-only');
+    assert.equal(helper.sandbox, 'danger-full-access');
     const titleTurn = calls.find(({ method, params }) => method === 'turn/start' && params.threadId === 'title-helper');
     assert.equal(titleTurn.params.outputSchema.type, 'object');
     assert.equal(titleTurn.params.input[0].text, prompt);

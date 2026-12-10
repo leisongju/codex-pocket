@@ -2424,7 +2424,7 @@ function HostSessions({
     const version = ++goalVersion.current
     try {
       if (selectedId) {
-        const result = await pocket.setGoal({ id: selectedId, host: alias, objective, tokenBudget })
+        const result = await pocket.setGoal({ id: selectedId, host: alias, objective, tokenBudget, workContext, cwd: directory })
         if (selection.current === selectedId && goalVersion.current === version) setGoal(result)
       } else {
         const result = await pocket.startGoal({ cwd: directory, host: alias, objective, tokenBudget,
@@ -2589,7 +2589,7 @@ function HostSessions({
     const version = ++goalVersion.current
     try {
       let result = null
-      if (status) result = await pocket.setGoal({ id: selectedId, host: alias, status })
+      if (status) result = await pocket.setGoal({ id: selectedId, host: alias, status, workContext, cwd })
       else await pocket.clearGoal({ id: selectedId, host: alias })
       if (selection.current === selectedId && goalVersion.current === version) setGoal(result)
       return true

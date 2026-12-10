@@ -7,7 +7,7 @@ const maxTasks = 12;
 const keyFormat = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const cardReference = /^card:([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})$/;
 const workPlanScopeRules = [
-  '一个可验收结果默认一张卡，定位、实施和验证在同一会话完成。只读任务以审计或方案为交付，设置 readOnly。',
+  '一个可验收结果默认一张卡，定位、实施和验证在同一会话完成。',
   '按用户分工或独立交付拆卡，一次排齐获准的后续步骤。沿用已有卡，依赖等待真实交付。',
   '写清范围、交付和可复核的验收依据。仅在用户要求时设置人工审核。',
 ];
@@ -26,7 +26,6 @@ const taskFields = {
   continueAgentChat: { type: ['boolean', 'null'], description: 'Only for a named Agent with relevant prior context. Forks their chat into a new task session.' },
   workerRole: { type: ['string', 'null'] },
   reviewRequired: { type: 'boolean' },
-  readOnly: { type: 'boolean', description: 'True for observation, audit or advice without project changes.' },
   priority: { type: 'string', enum: priorityNames },
 };
 
@@ -156,14 +155,13 @@ function parseWorkPlan(output, assignees, plannerId, existingCards = []) {
     const role = !target && planText(item.workerRole, 120, '执行角色名称', false);
     if (role && /[\r\n]/.test(role)) throw new Error('执行角色名称必须是一行。');
     if (item.reviewRequired !== undefined && typeof item.reviewRequired !== 'boolean') throw new Error('人工审核标志无效。');
-    if (item.readOnly !== undefined && typeof item.readOnly !== 'boolean') throw new Error('任务只读标志无效。');
     definitions.set(item.id, {
       title: labelText(item.title, '任务名称'), description: planText(item.description, 20000, '任务说明'),
       acceptance: planText(item.acceptance, 6000, '验收要求', false),
       priority: priorityNames.includes(item.priority) ? item.priority : 'normal',
       agentId, squadId, workerRole: target ? undefined : role || '执行 Agent',
       ...(item.continueAgentChat && { continueAgentChat: true }),
-      reviewRequired: item.reviewRequired === true, readOnly: item.readOnly === true, dependencies: [...new Set(item.dependencies)],
+      reviewRequired: item.reviewRequired === true, dependencies: [...new Set(item.dependencies)],
     });
   }
   const ordered = [];
@@ -192,10 +190,10 @@ function parseWorkPlan(output, assignees, plannerId, existingCards = []) {
 
 function plannedDrafts(plan, fields, metadata) {
   const ids = new Map(plan.tasks.map(({ id, existingCardId }) => [id, existingCardId || randomUUID()]));
-  return plan.tasks.map(({ id, existingCardId, agentId, squadId, workerRole, reviewRequired, readOnly, dependencies, title, description, acceptance, priority, continueAgentChat }, index) => ({
+  return plan.tasks.map(({ id, existingCardId, agentId, squadId, workerRole, reviewRequired, dependencies, title, description, acceptance, priority, continueAgentChat }, index) => ({
     ...fields, id: ids.get(id), existingCardId, title, description, acceptance, priority,
     assignee: squadId ? { kind: 'squad', id: squadId } : agentId ? { kind: 'agent', id: agentId } : undefined,
-    workerRole, reviewRequired, ...(readOnly && { readOnly: true }), ...(continueAgentChat && { continueAgentChat }),
+    workerRole, reviewRequired, ...(continueAgentChat && { continueAgentChat }),
     dependencies: [...new Set(dependencies.map((key) => cardReference.exec(key)?.[1] || ids.get(key)))],
     planRequest: { ...metadata, separateWorkers: true, ...(squadId && acceptance && { autoAcceptSynthesis: true }),
       title: plan.title, summary: plan.summary, index, count: plan.tasks.length },

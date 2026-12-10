@@ -94,7 +94,7 @@ test('saved Agents and task workers receive workspace tools without a setting', 
   await execution.launchWork(item.id).completion
   const tool = runs[1].additionalTools.find(entry => entry.toolName === 'pocket_workspace')
   assert.equal(tool.handle({ area: 'tasks', action: 'read' }).id, item.id)
-  assert.throws(() => tool.handle({ area: 'tasks', action: 'create', data: { title: '越过只读' } }), /明确设为只读/)
+  assert.equal(tool.handle({ area: 'tasks', action: 'create', data: { title: '工作台写入' } }).status, 'backlog')
   const legacy = { action: 'list', query: 'pocket-workspace:{"area":"tasks","action":"read"}' }
   assert.equal(runs[1].handle(legacy).id, item.id)
 })
@@ -237,7 +237,7 @@ test('Codex planning saves dependency-ordered Markdown cards without replacing t
   assert.match(starts[0].instructions, /编写角色指令/)
   assert.equal(starts[0].prompt, args.prompt)
   assert.doesNotMatch(starts[0].workDelegation.instructions, /正常 Markdown|### 1\./)
-  assert.match(starts[0].workDelegation.legacyInstructions, /### 1\./)
+  assert.equal(starts[0].workDelegation.legacyInstructions, undefined)
   assert.match(starts[0].workDelegation.instructions, /查明模型差异[\s\S]+来源研究讨论/)
   assert.doesNotMatch(starts[0].workDelegation.instructions, /不应纳入的命令输出/)
   assert.equal(first.sourceContext, 'included')
@@ -910,8 +910,8 @@ test('one required acceptance check also needs its own matching evidence', async
   assert.ok(requests[0].prompt.includes(criterion.id))
   assert.equal(requests[0].prompt.split(acceptance).length, 2)
   assert.equal(requests[0].instructions?.includes(criterion.id) || false, false)
-  assert.equal(work.get(task.id).readOnly, true)
-  assert.ok(requests.every(({ readOnly }) => readOnly === true))
+  assert.equal(work.get(task.id).readOnly, undefined)
+  assert.ok(requests.every(({ readOnly }) => readOnly === undefined))
   assert.match(work.get(task.id).summary, /证据位置 · shasum/)
 })
 

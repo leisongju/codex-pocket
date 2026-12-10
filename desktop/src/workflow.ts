@@ -40,7 +40,6 @@ export interface WorkflowTask extends TaskRun {
   handoff?: 'none' | 'outputs'
   deliverables?: string[]
   execution?: 'codex' | 'manual'
-  readOnly?: boolean
 }
 
 export interface WorkflowSource {
@@ -79,7 +78,6 @@ const workflowDraftFields = {
   dependencies: { type: 'array', items: { type: 'string' } },
   deliverables: { type: 'array', items: { type: 'string' } },
   execution: { type: 'string', enum: ['codex', 'manual'] },
-  readOnly: { type: 'boolean' },
 }
 
 export const workflowDraftSchema = {
@@ -113,8 +111,8 @@ function draftTasksFromJson(text: string, generated = false): WorkflowTask[] | u
     }
     if (generated && (!Array.isArray(entry.dependencies) || !Array.isArray(entry.deliverables) ||
       entry.deliverables.length > 20 || entry.deliverables.some((value) => typeof value !== 'string' || !value.trim() || /[\r\n\0]/.test(value)) ||
-      !['codex', 'manual'].includes(entry.execution || '') || typeof entry.readOnly !== 'boolean')) {
-      throw new Error('工作流草稿的执行方式、权限或交付路径无效。')
+      !['codex', 'manual'].includes(entry.execution || ''))) {
+      throw new Error('工作流草稿的执行方式或交付路径无效。')
     }
     const dependencies = [...new Set(entry.dependencies || [])]
     const deliverables = Array.isArray(entry.deliverables) ? entry.deliverables
@@ -125,7 +123,6 @@ function draftTasksFromJson(text: string, generated = false): WorkflowTask[] | u
       status: dependencies.length ? 'backlog' : 'ready', handoff: 'outputs',
       ...(deliverables?.length ? { deliverables } : {}),
       ...(entry.execution === 'manual' ? { execution: 'manual' as const } : {}),
-      ...(entry.readOnly === true && entry.execution !== 'manual' ? { readOnly: true } : {}),
     }
   })
   const [issue] = validateWorkflow(tasks)

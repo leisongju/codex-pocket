@@ -58,11 +58,11 @@ npm run package:mac
 
 在 macOS 上，从左侧指南针或 `⌘⇧J` 打开工作台 Agent 的独立系统窗口。窗口可以移到主窗口外或另一块屏幕，拖动边缘或角落调整大小。每个工作区记住关闭前的位置和尺寸，并继续使用原 Codex 会话。发送时会带上启动它的工作台当前选中的任务、规则、工作流或资料。
 
-Pocket 发起的聊天、任务、规划、工作流和自动化默认以 Codex YOLO 权限运行，并通过 `pocket_workspace` 查询所需的工作台操作和参数。任务或工作流明确设为只读时，文件操作与工作台写入均受只读设置约束。SSH 后台任务可以在 Mac 退出后继续运行，调用 Pocket 工作台时需要 Mac 应用与 SSH 连接在线。
+Pocket 发起的聊天、任务、规划、工作流和自动化统一以 Codex YOLO 权限运行。沿用历史聊天与任务时，下一轮采用相同权限。Codex 通过原生 MCP 协议发现并调用唯一的 `pocket_workspace` 工具，具体操作的参数可以按需读取。SSH 后台任务可以在 Mac 退出后继续运行，调用 Pocket 工作台时需要 Mac 应用与 SSH 连接在线。
 
 独立启动的 Codex CLI 在「工作区设置 → Codex CLI 接入」完成连接后，默认获得当前工作区的 `pocket_workspace` 工具。
 
-用 `{"area":"tasks","action":"describe"}` 查看操作参数。其他区域为 `automations`、`workflows`、`knowledge`、`projects`、`agents`、`squads` 和 `environment`。重试同一个写操作时沿用原 `requestKey`。
+空调用可以查看管理区域，用 `{"area":"tasks","action":"describe","data":{"operation":"handoff"}}` 查看单个操作及其参数。Pocket 发起的 Agent 可以使用 `data.workspaceId` 操作其他工作区。外部 CLI 使用接入时选定的工作区。
 
 ## Python 自动化
 

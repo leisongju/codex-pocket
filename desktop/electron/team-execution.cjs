@@ -14,7 +14,7 @@ const { createChatDelegation, projectAt, findDelegationPeople } = require('./cha
 const { nextHandoff, recordConsultation, recordSteering } = require('./work-collaboration.cjs')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
 const { planSchema, parseWorkPlan, plannedDrafts, workerResultSchema, parseWorkerResult, workPlanRules } = require('./work-planning.cjs')
-const { readablePlanFormat, readPlanningReply } = require('./work-plan-markdown.cjs')
+const { readPlanningReply } = require('./work-plan-markdown.cjs')
 const { taskCode, taskMatchesCode } = require('./task-code.cjs')
 const { withWorkspaceTool } = require('./workspace-assistant.cjs')
 
@@ -238,7 +238,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const normalizeTitle = (title) => title.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
     const identity = (item) => JSON.stringify([
       normalizeTitle(item.title), item.description?.trim() || '', item.acceptance?.trim() || '',
-      item.assignee?.kind, item.assignee?.id, item.workerRole, !!item.reviewRequired, !!item.readOnly, item.priority, !!item.continueAgentChat,
+      item.assignee?.kind, item.assignee?.id, item.workerRole, !!item.reviewRequired, item.priority, !!item.continueAgentChat,
       [...(item.dependencies || [])].sort(),
     ])
     const comparable = new Map()
@@ -433,7 +433,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         workspaceId: item.workspaceId, projectId: item.projectId, parentId: item.id, hostId,
         directory: item.isolate ? targetFor(item).directory : directory,
         sourceSessionId: sessionId, sourceHostId: hostId, sourceDirectory: directory,
-        isolate: item.isolate, readOnly: item.readOnly, automationChain: item.automationChain,
+        isolate: item.isolate, automationChain: item.automationChain,
       }, { id: requestId, fingerprint, squadId, squadGeneration: generation, agentId: leadId, hostId, directory, sessionId,
         sourceTurnId: result.turnId || attempt.turnId, sourceRootTurnId: item.planRequest?.sourceRootTurnId || item.planRequest?.sourceTurnId }, true)
     }
@@ -491,7 +491,6 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       fallback: false,
       description: '查看或记录当前 Pocket 任务的进展。',
       requiredToolFields: planSubmission ? ['plan'] : expectsReport ? ['report'] : [],
-      ...(planSubmission && { legacyInstructions: '工具不可用时，用二级标题写计划名称。\n' + readablePlanFormat }),
       schema: { type: 'object', properties: {
         action: { type: 'string', enum: ['list', 'read', 'consult', 'relay', 'comment', 'deliver', 'remember', 'submit_report',
           ...(selected?.squad ? ['create'] : [])] },
@@ -502,7 +501,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       }, required: ['action'], additionalProperties: false },
       instructions: [
         taskCode(item) + '。省略 cardId 可操作本卡。',
-        planSubmission && '本轮仅查阅并用 create 提交分工。',
+        planSubmission && '用 board 区域的 create 提交分工。',
         expectsReport && workerReportInstructions,
         !planSubmission && own && '可按需查询同队成员并用 consult 请其复核。',
         !planSubmission && own?.directHandoff && 'relay 指定接手成员及交接说明。',
@@ -604,7 +603,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     return result
   }
 
-  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, readOnly, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel,
+  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel,
     workId, projectId, workspaceId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened, onTurnStarted, forkAgentChat }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
@@ -620,10 +619,10 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const forkEnvironment = !!(!linkedChat && agent && sessionId && priorEnvironment !== agent.environmentRevision)
     const scope = workspaceId || (workId && work.get(workId)?.workspaceId) || agent?.workspaceId
     if (scope && workspaceAccess) workDelegation = withWorkspaceTool(workDelegation, workspaceAccess({
-      workspaceId: scope, home: host, readOnly: !!readOnly, location: { hostId: host.id, projectId, taskId: workId },
+      workspaceId: scope, home: host, location: { hostId: host.id, projectId, taskId: workId },
     }))
     const run = codex.startRun({
-      host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, planning, readOnly,
+      host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, planning,
       workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, resumeColdThread: !!chat,
       environment: agent?.environment, forkEnvironment, forkAgentChat,
       trackWorkTurn: !!linkedChat || !!workId || !!onTurnStarted,
@@ -662,7 +661,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         sessionId, sessionHostId: sessionId ? host.id : undefined,
         attempts: updateAttempt(work.get(workId), run.id, { status: 'running', agentId: agent?.id, ...(squadId ? { squadId, squadPhase, squadGeneration } : {}), startedAt, sessionId, workScope,
           hostId: host.id, directory, directoryKey, prompt, instructions, toolInstructions: workDelegation?.instructions, model, effort, tier, skills,
-          acceptanceAtStart, structuredReport: !!reportChannel, reportChannel, ...(readOnly && { readOnly: true }) }),
+          acceptanceAtStart, structuredReport: !!reportChannel, reportChannel }),
       }, true)
     } catch (error) {
       void codex.cancelRun(run.id).catch(() => {})
@@ -959,7 +958,6 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
           fallback: false,
           description: '查找负责人或提交本轮任务计划。',
           requiredToolFields: ['plan'],
-          legacyInstructions: '工具不可用时，用二级标题写计划名称。\n' + readablePlanFormat,
           schema: { type: 'object', properties: { action: { type: 'string', enum: ['create', 'people'] }, plan: planSchema, query: { type: 'string' } },
             required: ['action'], additionalProperties: false },
           instructions: '用 people 查找负责人，用 create 提交计划。\n\n' + planningContext,
@@ -1271,7 +1269,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         assignees: editable ? planOwnerOptions(batch, card, hostId) : [] }
     })
     const revision = digest([area.id, request.id, items, rows.map(({ card }) => card && [
-      card.projectId, card.hostId, card.directory, card.stageRevision, card.description, card.acceptance, card.readOnly, card.reviewRequired, card.isolate,
+      card.projectId, card.hostId, card.directory, card.stageRevision, card.description, card.acceptance, card.reviewRequired, card.isolate,
     ])])
     return { title: request.title, requestId: request.id, taskPrefix: area.taskPrefix || 'TASK', revision, items }
   }
@@ -1487,13 +1485,12 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       const coordination = target.selected?.squad && squadTurnFor(item, target.selected, [])
       const plannedWorker = item.planRequest?.separateWorkers
       const schema = coordination?.schema || (plannedWorker || item.acceptance || item.reviewRequired ? workerResultSchema : undefined)
-      const readOnly = item.readOnly === true
       const context = briefingFor(item, target.selected, target.project, undefined, target.continuity, !!schema)
       cards.push({
         id, title: item.title, executionId: randomUUID(), directory, isolate: item.isolate, dependencies, prompt: context.prompt,
         instructions: [context.instructions, coordination?.directive, newEnvironment].filter(Boolean).join('\n\n'), acceptance: item.acceptance,
         environmentRevision: agent?.environmentRevision,
-        schema, ...(readOnly ? { readOnly } : schema ? { reportChannel: 'file' } : {}),
+        schema, ...(schema && { reportChannel: 'file' }),
         requiredCheckKeys: requiredCheckKeys(item.acceptance), acceptanceCriteria: acceptanceCriteria(item.acceptance),
         ...(resumeSessionId ? { resumeSessionId, resumeDirectory: previousAttempt?.directory || item.sourceDirectory || directory } : {}),
         review: !!(coordination && !item.planRequest?.autoAcceptSynthesis || item.reviewRequired || item.acceptance && !plannedWorker), agentId: agent?.id,
@@ -1530,7 +1527,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       hostId: record.hostId, sessionId, turnId, continuity, startedAt: startedAt || result.finishedAt || record.createdAt,
       status: 'running', workScope: card.workScope, prompt: card.prompt, instructions: card.instructions, usage,
       ...(card.requiredCheckKeys !== undefined ? { acceptanceAtStart: card.acceptance || '', structuredReport: !!card.schema } : {}),
-      ...(card.reportChannel && { reportChannel: card.reportChannel }), ...(card.readOnly && { readOnly: true }),
+      ...(card.reportChannel && { reportChannel: card.reportChannel }),
       model: card.model, effort: card.effort, tier: card.tier }
     if (result.status === 'running' && existing?.sessionId === sessionId && existing?.turnId === turnId &&
         existing?.directory === attempt.directory && item.status === 'running') return
@@ -1710,7 +1707,6 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         model: profile?.model, effort: profile?.effort, tier: profile?.tier, skills: retry?.skills,
         instructions: retry ? retryInstructions(retry) : [workInstructions, coordination?.directive].filter(Boolean).join('\n\n'),
         planning: !!coordination,
-        readOnly: item.readOnly === true || retry?.readOnly === true,
         squadPhase: coordination?.phase, squadGeneration: coordination?.generation,
         acceptanceAtStart,
         reportChannel: expectsReport ? 'tool' : undefined,

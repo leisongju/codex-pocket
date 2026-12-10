@@ -85,7 +85,6 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const [due, setDue] = useState('')
   const [acceptance, setAcceptance] = useState('')
   const [reviewRequired, setReviewRequired] = useState(false)
-  const [readOnly, setReadOnly] = useState(false)
   const [isolate, setIsolate] = useState(false)
   const [reuseSource, setReuseSource] = useState(false)
   const [busy, setBusy] = useState<'dispatch' | 'save'>()
@@ -173,7 +172,6 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
         customStageId: customStage?.id,
         acceptance: acceptanceText || undefined,
         reviewRequired: reviewRequired || undefined,
-        readOnly: readOnly || undefined,
         isolate: isolate || undefined,
         sourceSessionId: seed.sourceSessionId,
         sourceHostId: seed.sourceHostId,
@@ -245,8 +243,6 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
           ? '将在来源会话续跑' + (seed.sourceDirectory ? ' · ' + seed.sourceDirectory : '') : '将新建执行会话。'
           : sourceReuseReason}</small>
       </div>}
-      <label className="task-composer-toggle"><input type="checkbox" checked={readOnly} disabled={!!busy}
-        onChange={(event) => setReadOnly(event.target.checked)} />只读执行</label>
       <label className="task-composer-toggle">
         <input type="checkbox" checked={reviewRequired || !!acceptanceText} disabled={!!busy || !!acceptanceText}
           onChange={(event) => setReviewRequired(event.target.checked)} />

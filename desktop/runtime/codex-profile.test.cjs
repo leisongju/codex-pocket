@@ -272,7 +272,7 @@ test('native planning defaults to YOLO and only named resumption updates instruc
   assert.deepEqual(reads.find(({ method }) => method === 'turn/start').params.outputSchema, outputSchema);
   assert.deepEqual(reads.filter(({ method }) => method === 'thread/resume').map(({ params }) => params), [
     { threadId: 'named-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access', developerInstructions: 'Updated role.' },
-    { threadId: 'ordinary-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'read-only' },
+    { threadId: 'ordinary-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'danger-full-access' },
   ]);
 });
 

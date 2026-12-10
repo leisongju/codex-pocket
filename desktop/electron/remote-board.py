@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from scheduler_support import codex_exec_arguments, pocket_mcp_arguments, handoff_context, locate_codex, read_json, systemctl, timestamp, verify_background, write_json, write_text
+from scheduler_support import codex_exec_arguments, pocket_mcp_arguments, handoff_context, locate_codex, read_json, refresh_runner, systemctl, timestamp, verify_background, write_json, write_text
 
 
 REVIEW_PROTOCOL = 2
@@ -319,14 +319,13 @@ def execute_card(batch, card, prereqs, state, execution_found):
     if resume and former_directory and Path(former_directory).resolve() != directory.resolve():
         continuity = "实际执行目录与先前会话不一致，已在本卡当前目录新建会话。"
         resume = None
-    read_only = card.get("readOnly") is True
-    argv = codex_exec_arguments(batch["codex"], read_only)
+    argv = codex_exec_arguments(batch["codex"])
     if resume:
         if not SESSION_ID.fullmatch(resume):
             raise ValueError("原 Codex 会话标识无效，请核对会话后重新派发。")
         argv.append("resume")
     argv += ["--json", "--skip-git-repo-check"]
-    argv += pocket_mcp_arguments(batch.get("workspaceId"), read_only, env)
+    argv += pocket_mcp_arguments(batch.get("workspaceId"), False, env)
     if card.get("model"):
         argv += ["--model", card["model"]]
     if card.get("effort"):
@@ -349,7 +348,7 @@ def execute_card(batch, card, prereqs, state, execution_found):
     turn_id = None
     report = None
     schema = card.get("schema")
-    file_report = schema and not read_only and card.get("reportChannel") == "file"
+    file_report = schema and card.get("reportChannel") == "file"
     with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile(mode="w+", encoding="utf-8") as prompt:
         reply_instructions = None
         if schema:
@@ -422,15 +421,11 @@ def execute_card(batch, card, prereqs, state, execution_found):
                 if report is None:
                     return {**result, "status": "review"}
                 result["report"] = report
-            elif read_only:
-                # A read-only shell cannot write a sidecar. Keep the validated
-                # structured response separate from the human-facing board summary.
+            else:
                 report = parse_work_report(output.encode("utf-8"))
                 if report is None:
                     return {**result, "output": "", "status": "review"}
                 result.update(report=report, output=report["summary"])
-            else:
-                report = json.loads(output)
             checks = report["checks"]
             if not isinstance(checks, list) or len(checks) > 40 or not report["summary"].strip():
                 return {**result, "status": "review"}
@@ -457,6 +452,9 @@ def main():
         result = batch.put(payload["batch"], payload["source"], payload["support"])
     elif operation == "status":
         result = batch.status()
+        if result["installed"] and len(sys.argv) > 4:
+            refresh_runner(batch.directory / "scheduler_support.py", sys.argv[4])
+            refresh_runner(batch.directory / "runner.py", sys.argv[3])
     elif operation == "cancel":
         result = batch.cancel()
     elif operation == "approve":

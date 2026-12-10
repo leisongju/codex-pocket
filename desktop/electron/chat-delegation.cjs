@@ -3,7 +3,6 @@
 const { createHash } = require('node:crypto')
 const path = require('node:path')
 const { planSchema, workerResultSchema, workPlanRules } = require('./work-planning.cjs')
-const { readablePlanFormat } = require('./work-plan-markdown.cjs')
 const { taskCode } = require('./task-code.cjs')
 const boardPlanHeading = '## 看板任务计划'
 
@@ -29,7 +28,7 @@ function findDelegationPeople(entries, value) {
 const schema = {
   type: 'object',
   properties: {
-    action: { type: 'string', description: 'Board operations: ' + boardActions.join(', ') + '.' },
+    action: { type: 'string', enum: boardActions },
     query: { type: 'string' },
     cardId: { type: 'string' },
     body: { type: 'string' },
@@ -40,8 +39,6 @@ const schema = {
       leadId: { type: 'string' }, agentIds: { type: 'array', items: { type: 'string' } },
     }, required: ['kind', 'name', 'instructions'], additionalProperties: false },
     plan: planSchema,
-    // A chat may later be linked to a task. Its native tool schema is fixed when the thread starts.
-    report: { type: 'object' },
     dispatch: { type: 'boolean', description: 'True when the user asked the agents to do the work now. False when they asked only to plan or create cards.' },
   },
   required: [],
@@ -109,7 +106,6 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
     requiredToolFields: ['dispatch'],
     fallback: false,
     ...(canReadLegacy && {
-      legacyInstructions: '以「' + boardPlanHeading + '」为首行提交建卡计划。\n' + readablePlanFormat,
       readReply(output, cwd) {
         if (typeof output !== 'string' || !output.trimStart().startsWith(boardPlanHeading + '\n')) return
         return { action: 'create', plan: execution.readChatPlan(output, scopeFor(cwd)), dispatch: alternateDispatch }

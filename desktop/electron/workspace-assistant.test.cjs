@@ -28,8 +28,7 @@ test('workspace operations persist into the actual board, scheduler, workflow an
   const knowledge = createKnowledge({ directory: path.join(root, 'knowledge'), getTeam: team.load, getHosts: () => [home] })
   const docsChanged = []
   const assistant = createWorkspaceAssistant({ team, workspace, work, automations, knowledge, startWorkflow: workspace.start,
-    execution: { enqueueWork: work.enqueue }, onKnowledgeChanged: event => docsChanged.push(event),
-    confirm() { throw new Error('Fixture cancellation') } })
+    execution: { enqueueWork: work.enqueue }, onKnowledgeChanged: event => docsChanged.push(event) })
   context.after(async () => { automations.shutdown(); work.shutdown(); workspace.shutdown(); team.shutdown(); await fs.rm(root, { recursive: true, force: true }) })
   const base = { workspaceId: 'personal', home }
   const access = assistant.forChat(base)
@@ -42,6 +41,8 @@ test('workspace operations persist into the actual board, scheduler, workflow an
   const project = await call('projects', 'create', { name: '渲染组', goal: '对比两个基线' })
   const developer = await call('agents', 'create', { name: '开发工程师', projectId: project.id, role: '修复' })
   assert.equal(developer.projectId, project.id)
+  const tester = await call('agents', 'create', { name: '验收工程师', projectId: project.id })
+  assert.equal((await call('agents', 'reorder', { targetId: developer.id }, tester.id))[0].id, tester.id)
   const upstream = call('tasks', 'create', { title: '先验证现状', projectId: project.id, workspaceId: privateId })
   const downstream = call('tasks', 'create', { title: '后续修复', projectId: project.id })
   const focused = assistant.forChat({ ...base, location: { taskId: downstream.id } })
@@ -60,6 +61,13 @@ test('workspace operations persist into the actual board, scheduler, workflow an
   const privateTask = work.save({ workspaceId: privateId, title: 'Private task' })
   assert.throws(() => call('tasks', 'read', {}, privateTask.id), /当前工作区/)
   assert.throws(() => call('tasks', 'update', { dependencies: [privateTask.id] }, upstream.code), /当前工作区/)
+  const localAgent = assistant.forChat({ ...base, internal: true })
+  assert.equal(localAgent.handle({ area: 'tasks', action: 'read', id: privateTask.id, data: { workspaceId: privateId } }).title, privateTask.title)
+  assert.equal(localAgent.handle({ area: 'tasks', action: 'update_many', data: { ids: [upstream.code], patch: { priority: 'urgent' } } }).items[0].priority, 'urgent')
+  const retired = call('tasks', 'create', { title: '临时卡片' })
+  call('tasks', 'trash', {}, retired.id)
+  assert.equal(call('tasks', 'purge', {}, retired.id).removed, true)
+  assert.equal(work.get(retired.id), undefined)
   const flow = await call('workflows', 'create', { name: '渲染验证', projectId: project.id, tasks: [
     { id: 'verify', title: '验证', prompt: '读取输入', dependencies: [] },
     { id: 'summarize', title: '汇总', prompt: '列出结论', dependencies: ['verify'] },
@@ -77,8 +85,9 @@ test('workspace operations persist into the actual board, scheduler, workflow an
   await new Promise(setImmediate)
   assert.deepEqual(launches, [auto.id])
   await call('automations', 'pause', {}, auto.id)
-  await assert.rejects(call('automations', 'remove', {}, auto.id), /Fixture cancellation/)
   assert.equal((await call('automations', 'read', {}, auto.id)).enabled, false)
+  assert.equal((await call('automations', 'remove', {}, auto.id)).removed, true)
+  await assert.rejects(call('automations', 'read', {}, auto.id), /当前工作区/)
   const doc = await call('knowledge', 'create', { projectId: project.id, relative: 'plan.md', text: '# 草稿' })
   const args = { projectId: project.id, location: 'library', relative: 'plan.md' }
   const docAccess = assistant.forChat({ ...base, location: { projectId: project.id, document: args } })
@@ -88,13 +97,12 @@ test('workspace operations persist into the actual board, scheduler, workflow an
   await assert.rejects(call('knowledge', 'update', { ...args, revision: doc.revision, text: '旧版本' }), /已在其他位置修改/)
   assert.equal(docsChanged.length, 2)
 
-  const readOnly = assistant.forChat({ ...base, readOnly: true })
-  const wrapped = withWorkspaceTool({ handle: () => '原计划工具' }, readOnly)
+  const wrapped = withWorkspaceTool({ handle: () => '原计划工具' }, localAgent)
   const oldCall = (args) => wrapped.handle({ action: 'people', query: 'pocket-workspace:' + JSON.stringify(args) })
   assert.equal(wrapped.handle({ action: 'create' }), '原计划工具')
   assert.equal(oldCall({ area: 'tasks', action: 'read', id: upstream.code }).title, '先验证现状')
-  assert.throws(() => oldCall({ area: 'tasks', action: 'queue', id: upstream.code }), /明确设为只读/)
-  assert.equal(work.get(upstream.id).dispatchRequestedAt, undefined)
+  assert.equal(oldCall({ area: 'tasks', action: 'queue', id: upstream.code }).status, 'queued')
+  assert.ok(work.get(upstream.id).dispatchRequestedAt)
 })
 
 test('workspace assistant bindings reopen by workspace and environment', async (context) => {

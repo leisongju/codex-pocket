@@ -339,7 +339,6 @@ reply = markdown
 side_report = modern_report
 report_destination = None
 channel = 'file'
-read_only = False
 class MarkdownCodex:
     def __init__(self, argv, cwd, env, stdin, **_options):
         global report_destination
@@ -347,12 +346,7 @@ class MarkdownCodex:
         assert argv[:2] == ['fixture-codex', 'exec']
         assert cwd == root
         calls.append(argv)
-        if read_only:
-            assert argv[2:6] == ['--sandbox', 'read-only', '-c', 'approval_policy="never"']
-            assert '--dangerously-bypass-approvals-and-sandbox' not in argv
-        else:
-            assert '--dangerously-bypass-approvals-and-sandbox' in argv
-        assert 'Markdown' not in prompt
+        assert argv[2] == '--dangerously-bypass-approvals-and-sandbox'
         if channel == 'schema':
             assert '--output-schema' in argv
             assert 'task-report.json' not in prompt
@@ -398,14 +392,13 @@ assert result['status'] == 'review' and 'report' not in result
 
 channel = 'schema'
 result = invoke(report_card)
-assert result['status'] == 'done' and result['output'] == reply and 'report' not in result
+assert result['status'] == 'done' and result['output'] == modern_report['summary'] and result['report'] == modern_report
 
-read_only = True
 result = invoke(dict(report_card, readOnly=True))
 assert result['status'] == 'done' and result['output'] == modern_report['summary'] and result['report'] == modern_report
 assert 'resume' not in calls[-1]
 result = invoke(dict(report_card, readOnly=True, resumeSessionId=session, resumeDirectory=str(root)))
-assert calls[-1][6] == 'resume' and calls[-1][-3:] == ['--', session, '-']
+assert calls[-1][3] == 'resume' and calls[-1][-3:] == ['--', session, '-']
 assert result['status'] == 'done' and result['output'] == modern_report['summary'] and result['report'] == modern_report
 
 reply = 'Invalid receipt'
@@ -413,7 +406,6 @@ result = invoke(dict(report_card, readOnly=True))
 assert result['status'] == 'review' and result['output'] == '' and 'report' not in result
 
 channel = 'none'
-read_only = False
 result = invoke(dict(card('plain'), instructions='', prompt='Check input', reportChannel='file'))
 assert result['status'] == 'done' and result['output'] == reply
 `

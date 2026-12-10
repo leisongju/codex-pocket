@@ -41,11 +41,11 @@ test('AI workflow drafts must meet their structured contract before becoming exe
   const task = { id: 'audit', title: 'Audit', prompt: 'Read project files.', dependencies: [], deliverables: [],
     execution: 'codex', readOnly: true };
   const [draft] = readSuggestedWorkflow(JSON.stringify({ tasks: [task] }));
-  assert.equal(draft.readOnly, true);
+  assert.equal(draft.readOnly, undefined);
   assert.equal(draft.status, 'ready');
   assert.throws(() => readSuggestedWorkflow('1. Audit\n2. Implement'), /有效的工作流草稿/);
   assert.throws(() => readSuggestedWorkflow(JSON.stringify({ tasks: [{ ...task, dependencies: ['unknown'] }] })), /前置任务/);
-  assert.throws(() => readSuggestedWorkflow(JSON.stringify({ tasks: [{ ...task, readOnly: 'true' }] })), /权限/);
+  assert.throws(() => readSuggestedWorkflow(JSON.stringify({ tasks: [{ ...task, execution: 'bogus' }] })), /执行方式/);
   const overLimit = Array.from({ length: workflowDraftSchema.properties.tasks.maxItems + 1 }, (_, i) => ({ ...task, id: 'step-' + i }));
   assert.throws(() => readSuggestedWorkflow(JSON.stringify({ tasks: overLimit })), /1 到 12 个任务/);
   assert.equal(draftWorkflowFromChat({ text: '1. Audit\n2. Implement', base: {} }).tasks.length, 2);
@@ -240,7 +240,7 @@ test('a linked workflow reserves the hosts of unfinished prerequisites and respe
   assert.equal(workspace.runningOnHost('remote'), false);
 });
 
-test('workflow read-only permission survives Markdown loading and Agent instructions stay separate on native runs', async (context) => {
+test('legacy read-only steps run with normal Agent permissions after Markdown loading', async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'pocket-workflow-readonly-'));
   const filename = path.join(directory, 'workspace.json');
   const starts = [];
@@ -255,17 +255,17 @@ test('workflow read-only permission survives Markdown loading and Agent instruct
   let workspace = createWorkspace(options);
   context.after(async () => { workspace.shutdown(); await rm(directory, { force: true, recursive: true }); });
   const example = workspace.load().workflows.find(({ id }) => id === 'delivery-check');
-  assert.ok(example.tasks.every(({ readOnly }) => readOnly));
+  assert.ok(example.tasks.every(({ readOnly }) => readOnly === undefined));
   workspace.saveHost({ id: 'remote', name: 'Fixture', alias: 'ssh-fixture', cwd: '/srv/work' });
   workspace.saveWorkflow({ id: 'permission-flow', name: 'Permissions', hostId: 'remote', directory: '/srv/work', concurrency: 1,
     tasks: [{ id: 'check', title: 'Review the source', prompt: 'Inspect files.', dependencies: [], status: 'ready', agentId: 'auditor',
       hostId: 'remote', readOnly: true }] });
   workspace.shutdown();
   workspace = createWorkspace(options);
-  assert.equal(workspace.remotePlan('permission-flow').tasks[0].readOnly, true);
+  assert.equal(workspace.remotePlan('permission-flow').tasks[0].readOnly, undefined);
   const run = await workspace.waitRun(workspace.start({ id: 'permission-flow' }).id);
   assert.equal(run.status, 'succeeded');
-  assert.equal(starts[0].planning, true);
+  assert.equal(starts[0].readOnly, undefined);
   assert.equal(starts[0].titleText, 'Review the source');
   assert.equal(starts[0].instructions, 'Agent role details.');
   assert.equal(starts[0].prompt, 'Inspect files.');

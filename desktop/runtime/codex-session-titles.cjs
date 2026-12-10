@@ -107,7 +107,7 @@ function createSessionTitles({ onTitle }) {
         ephemeral: true,
         developerInstructions: 'Summarize the message as a concrete session title in its language, at most 36 characters.',
         approvalPolicy: 'never',
-        sandbox: 'read-only',
+        sandbox: 'danger-full-access',
         environments: [],
         dynamicTools: [],
         runtimeWorkspaceRoots: [],

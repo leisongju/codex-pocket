@@ -27,7 +27,7 @@ test('SSH scheduler installs a timed DAG and reports exact isolated node outcome
       'prompt=$(cat)',
       'case "$prompt" in',
       '  FIXTURE_PREP*) stage=prep; case " $* " in *" --dangerously-bypass-approvals-and-sandbox "*) ;; *) exit 7 ;; esac ;;',
-      '  FIXTURE_REPORT*fixture-output.md*) stage=report; test "$2 $3 $4 $5" = \'--sandbox read-only -c approval_policy="never"\' || exit 8 ;;',
+      '  FIXTURE_REPORT*fixture-output.md*) stage=report; case " $* " in *" --dangerously-bypass-approvals-and-sandbox "*) ;; *) exit 8 ;; esac ;;',
       "  FIXTURE_FAIL*) printf '%s\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"fixture failure\"}}'; exit 4 ;;",
       '  *) exit 5 ;;',
       'esac',

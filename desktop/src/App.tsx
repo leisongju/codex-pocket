@@ -1056,7 +1056,7 @@ export default function App() {
     if (paneHost.id === demoHost.id) throw new Error('请选择一个 Codex 执行环境。')
     const cwd = directory || paneHost.cwd
     const project = chatProject(team?.projects || [], workspaceId, paneHost.id, cwd)
-    const tasks = await pocket.suggestWorkflow({ hostId: paneHost.id, directory: cwd, description: text })
+    const tasks = await pocket.suggestWorkflow({ hostId: paneHost.id, directory: cwd, description: text, workspaceId })
     const draft: WorkspaceWorkflow = {
       id: crypto.randomUUID(), name: text.trim().split('\n')[0].trim().slice(0, 70), hostId: paneHost.id,
       directory: cwd, workspaceId, concurrency: 2, createdAt: Date.now(), projectId: project?.id, description: text, tasks,

@@ -365,7 +365,6 @@ export interface WorkAttempt {
   structuredReport?: boolean
   reportChannel?: 'tool' | 'file'
   acceptanceAtStart?: string
-  readOnly?: boolean
   squadPhase?: 'planning' | 'synthesis'
   squadGeneration?: number
   id: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string; turnId?: string
@@ -428,7 +427,6 @@ export interface WorkItem {
   acceptance?: string
   summary?: string
   reviewRequired?: boolean
-  readOnly?: boolean
   dueAt?: number
   plannedStartAt?: number
   customFields?: Record<string, string | number | boolean>
@@ -743,7 +741,7 @@ export interface PocketAPI {
   listSshHosts(): Promise<SshHost[]>
   connectSshHost(alias: string): Promise<{ workspace: Workspace; host: HostProfile }>
   runWorkflow(options: { id: string; taskId?: string; workId?: string; retry?: 'fresh'; resumeDownstream?: boolean }): Promise<{ id: string }>
-  suggestWorkflow(options: { hostId: string; directory: string; description: string }): Promise<WorkflowTask[]>
+  suggestWorkflow(options: { hostId: string; directory: string; description: string; workspaceId?: string }): Promise<WorkflowTask[]>
   stopWorkflow(id: string): Promise<boolean>
   approveWorkflowStep(options: { id: string; taskId: string }): Promise<boolean>
   onWorkspace(listener: (value: Workspace) => void): () => void
@@ -790,7 +788,7 @@ export interface PocketAPI {
   cancelRun(id: string): Promise<boolean>
   respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>
   startGoal(args: HostArgs & { cwd: string; objective: string; tokenBudget?: number | null; model?: string; effort?: string; tier?: string; workContext?: ChatWorkContext }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>
-  setGoal(args: ThreadArgs & { objective?: string; status?: string; tokenBudget?: number | null }): Promise<CodexGoal | null>
+  setGoal(args: ThreadArgs & { objective?: string; status?: string; tokenBudget?: number | null; workContext?: ChatWorkContext; cwd?: string }): Promise<CodexGoal | null>
   getGoal(args: ThreadArgs): Promise<CodexGoal | null>
   clearGoal(args: ThreadArgs): Promise<unknown>
   compact(args: ThreadArgs): Promise<unknown>

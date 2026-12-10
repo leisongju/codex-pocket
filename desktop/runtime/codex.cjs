@@ -15,7 +15,7 @@ const { queueRecovery } = require('./codex-queue-recovery.cjs');
 const { connectionFailure, nativeRateLimits, normalizeUsage, queueDraft, usageDifference } = require('./codex-extras.cjs');
 const { artifactType } = require('./artifact-types.cjs');
 const {
-  toolName, createDelegation, boardWriteKey, toolDefinition, exposedTools, delegationFor, routedDelegation, contextFor, structuredTrailer, visibleDelegationText,
+  toolName, createDelegation, boardWriteKey, delegationFor, routedDelegation, contextFor, structuredTrailer, visibleDelegationText,
 } = require('./codex-delegation.cjs');
 const { createBoardQueues, turnEnded } = require('./codex-board-queue.cjs');
 const { createSessionTitles } = require('./codex-session-titles.cjs');
@@ -113,23 +113,8 @@ function threadProfile(connection, id) {
   return profiles.get(id);
 }
 
-function boardTurnContext(connection, threadId, delegation) {
-  const profile = threadProfile(connection, threadId);
-  const fields = profile.boardToolFields;
-  const gateway = profile.agentMcp;
-  if (delegation && gateway?.command) delegation = { ...delegation,
-    instructions: [delegation.instructions, '旧会话的 Pocket 工具可用 ' + gateway.command + " '{}' 调用。将单个 JSON 对象作为参数，空对象列出区域。"]
-      .filter(Boolean).join('\n') };
-  else if (delegation?.additionalTools?.length && !profile.workspaceTool && !gateway?.ready) delegation = { ...delegation,
-    instructions: [delegation.instructions, delegation.legacyWorkspaceInstructions].filter(Boolean).join('\n') };
-  return contextFor(delegation, { toolAvailable: !!(gateway?.ready || gateway?.command) || profile.workspaceTool && delegation?.singleWorkspaceTool || !!fields &&
-    (delegation?.requiredToolFields || []).every((field) => fields.has(field)) });
-}
-
-const threadPermissions = (options) => ({ approvalPolicy: 'never',
-  sandbox: options?.readOnly === true ? 'read-only' : 'danger-full-access' });
-const turnPermissions = (options) => ({ approvalPolicy: 'never',
-  sandboxPolicy: options?.readOnly === true ? { type: 'readOnly', networkAccess: false } : { type: 'dangerFullAccess' } });
+const threadPermissions = { approvalPolicy: 'never', sandbox: 'danger-full-access' };
+const turnPermissions = { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } };
 
 function rememberSettings(connection, id, value) {
   const profile = threadProfile(connection, id);
@@ -375,7 +360,9 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         if (!routed.delegation) throw new Error('此会话没有工作台工具。');
         return submitDelegation(owner, routed.args, randomUUID(), turnId, routed.delegation);
       }));
-    } catch { return; }
+    } catch (error) {
+      throw new Error('未能连接 Pocket 的 Codex MCP 服务。' + (run.host ? '请核对 SSH 转发后重试。' : ''), { cause: error });
+    }
     former?.dispose();
     if (profile) profile.agentMcp = lease;
     run.agentMcp = lease;
@@ -989,7 +976,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
           const response = await connection.request('thread/fork', {
             threadId: parentSessionId, excludeTurns: true,
             ...runConfig({ ...options, environment: options.environment || [], agentMcp: lease }),
-            ...nativeInstructions(options.instructions), ...threadPermissions(options),
+            ...nativeInstructions(options.instructions), ...threadPermissions,
             ...(run.cwd ? { cwd: run.cwd } : {}),
           });
           thread = response.thread;
@@ -1000,7 +987,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
           run.continuity = (options.forkAgentChat ? '已从负责人的会话 ' : '智能体环境变量有变更，已从会话 ') + parentSessionId + ' 分支并继承历史。';
         } else {
           lease = await pocketAccess(connection, run, run.sessionId);
-          thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease });
+          thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease, canceled: () => run.cancelRequested });
         }
         if (!known && archived(thread)) throw Object.assign(new Error('Codex thread is archived.'), { code: 'POCKET_THREAD_MISSING' });
         if (describeThread(thread, run.host).status === 'active') throw busySession();
@@ -1024,7 +1011,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     if (newThread) {
       if (run.cancelRequested) return finish(run, 'canceled');
       lease = await pocketAccess(connection, run);
-      thread = await startThread(connection, run.cwd, { ...options, agentMcp: lease }, run.delegation);
+      thread = await startThread(connection, run.cwd, { ...options, agentMcp: lease });
       if (lease) lease.ready = true;
     }
     run.sessionId = thread.id;
@@ -1045,8 +1032,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         ...patch,
         ...(options.parentTurnId ? { parentTurnId: options.parentTurnId, rootTurnId: options.rootTurnId || options.parentTurnId } : {}),
         ...(options.outputSchema ? { outputSchema: options.outputSchema } : {}),
-        ...turnPermissions(options),
-        ...boardTurnContext(connection, run.sessionId, run.delegation),
+        ...turnPermissions,
+        ...contextFor(run.delegation),
       }));
     } catch (error) {
       if (connectionFailure(error) || /request timed out/i.test(error?.message || '')) run.connectionLost = true;
@@ -1069,7 +1056,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
-  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, readOnly, ephemeral, titleText, workDelegation, replaceMissingWorkThread, resumeColdThread,
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, workDelegation, replaceMissingWorkThread, resumeColdThread,
     parentTurnId, rootTurnId, environment, forkEnvironment, forkAgentChat, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
@@ -1093,7 +1080,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     runs.set(id, run);
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
-      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, readOnly, ephemeral, titleText, environment, forkEnvironment,
+      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, environment, forkEnvironment,
         replaceMissingWorkThread, resumeColdThread, forkAgentChat: forkSource, parentTurnId: parent, rootTurnId: root }).catch((error) =>
         finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
           host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
@@ -1176,6 +1163,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const entries = options.environment;
     const config = {
       ...options.agentMcp?.config,
+      ...(options.agentMcp && { thread_unload_delay_secs: 1 }),
       ...(effort ? { model_reasoning_effort: effort } : {}),
       ...(Array.isArray(entries) ? { 'shell_environment_policy.set': Object.fromEntries(entries.map(({ name, value }) => [name, value])) } : {}),
     };
@@ -1185,50 +1173,56 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
   async function resumeThread(connection, threadId, options) {
     const params = {
       threadId, excludeTurns: true, ...nativeInstructions(options?.instructions), ...runConfig(options || {}),
-      ...(options ? threadPermissions(options) : {}),
+      ...(options ? threadPermissions : {}),
     };
     let response = await connection.request('thread/resume', params);
     const lease = options?.agentMcp;
-    if (lease && lease.ready === undefined && describeThread(response.thread).status !== 'active') {
+    if (lease && !lease.ready && describeThread(response.thread).status !== 'active') {
       const origin = new URL(lease.config['mcp_servers.pocket'].url).origin;
       const connected = async () => {
         const list = await connection.request('mcpServerStatus/list', { threadId, serverName: 'pocket' });
         return list?.data?.some(server => server.httpOrigin === origin && server.tools?.pocket_workspace) === true;
       };
-      lease.ready = await connected().catch(() => false);
-      if (!lease.ready) {
-        // Older app servers ignore config overrides when the thread is loaded.
-        // Release our subscription so an idle thread can resume with our config.
-        try {
-          await connection.request('thread/unsubscribe', { threadId });
-          response = await connection.request('thread/resume', params);
-          lease.ready = await connected();
-        } catch { /* Another client may still own the original thread. */ }
+      if (!await connected().catch(() => false)) {
+        // A loaded thread keeps its MCP configuration. Unsubscribe and wait for
+        // the idle thread to unload before reloading the same saved history.
+        await connection.request('thread/unsubscribe', { threadId });
+        // Codex's default idle unload delay is 60 seconds. Once this thread
+        // loads with Pocket, its shorter per-thread delay applies.
+        const deadline = Date.now() + 65_000;
+        let unloaded;
+        do {
+          if (options.canceled?.()) return response.thread;
+          unloaded = await connection.request('thread/read', { threadId, includeTurns: false })
+            .then(result => describeThread(result.thread).status === 'notLoaded', error => {
+              if (missingThread(error) || /^thread not loaded:/i.test(error.message)) return true;
+              throw error;
+            });
+          if (!unloaded) await new Promise(resolve => setTimeout(resolve, 750));
+        } while (!unloaded && Date.now() < deadline);
+        response = await connection.request('thread/resume', params);
+        if (!await connected().catch(() => false)) {
+          throw new Error('此会话仍由另一个 Codex 客户端加载。请关闭对方的会话页后重试，以便为原会话接入 Pocket MCP。');
+        }
       }
-      if (!lease.ready) lease.command = await lease.compatibility?.().catch(() => undefined);
+      lease.ready = true;
     }
     rememberSettings(connection, threadId, response);
     return response.thread;
   }
 
-  async function startThread(connection, cwd, options = {}, delegation) {
+  async function startThread(connection, cwd, options = {}) {
     const { effort, ...patch } = settingsPatch(options);
     const response = await connection.request('thread/start', {
       ...(cwd ? { cwd } : {}),
       ...patch,
       ...runConfig(options, effort),
       ...nativeInstructions(options.instructions),
-      ...threadPermissions(options),
+      ...threadPermissions,
       ...(options.ephemeral ? { ephemeral: true } : {}),
-      ...(delegation && !options.agentMcp ? { dynamicTools: exposedTools(delegation).map(toolDefinition) } : {}),
     });
     const { thread } = response;
     (connection.ownedThreads ??= new Set()).add(thread.id);
-    if (delegation && !options.agentMcp) {
-      const profile = threadProfile(connection, thread.id);
-      profile.boardToolFields = new Set(Object.keys(delegation.schema.properties || {}));
-      profile.workspaceTool = !!delegationFor(delegation, 'pocket_workspace');
-    }
     rememberSettings(connection, thread.id, response);
     return thread;
   }
@@ -1245,7 +1239,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const delegation = createDelegation(workDelegation, rawObjective);
     const lease = await pocketAccess(connection, { host, delegation });
     let thread;
-    try { thread = await startThread(connection, directory, { model, effort, tier, agentMcp: lease }, delegation); }
+    try { thread = await startThread(connection, directory, { model, effort, tier, agentMcp: lease }); }
     catch (error) { lease?.dispose(); throw error; }
     if (lease) { lease.goal = delegation; lease.ready = true; }
     rememberPocketAccess(connection, thread.id, lease);
@@ -1260,7 +1254,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     }
   }
 
-  async function loadedThreadRequest(method, { id, host: rawHost } = {}, extras, { idleOnly = false, resume = true } = {}) {
+  async function loadedThreadRequest(method, { id, host: rawHost } = {}, extras, { idleOnly = false, resume = true, delegation } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
@@ -1269,9 +1263,14 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     let metadata = describeThread(thread, host);
     if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
     if (idleOnly && metadata.status === 'active') throw new Error('Wait until the current Codex turn finishes.');
-    if (resume && metadata.status === 'notLoaded') {
-      metadata = describeThread(await resumeThread(connection, threadId), host);
+    const lease = delegation && await pocketAccess(connection, { host, delegation }, threadId);
+    if (resume && (metadata.status === 'notLoaded' || lease && !lease.ready)) {
+      metadata = describeThread(await resumeThread(connection, threadId, lease && { agentMcp: lease }), host);
       if (idleOnly && metadata.status === 'active') throw new Error('Wait until the current Codex turn finishes.');
+    }
+    if (lease) {
+      await connection.request('thread/settings/update', { threadId, ...turnPermissions });
+      lease.goal = delegation;
     }
     return connection.request(method, { threadId, ...extras });
   }
@@ -1480,7 +1479,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       }
       const result = await connection.request('turn/steer', {
         threadId, expectedTurnId, input, clientUserMessageId,
-        ...boardTurnContext(connection, threadId, delegation),
+        ...contextFor(delegation),
       });
       if (result.turnId === expectedTurnId) notifyTask(linkedChat?.onAccepted, { id: clientUserMessageId, turnId: result.turnId, cwd: thread.cwd });
       return { status: 'steered', turnId: result.turnId };
@@ -1491,7 +1490,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const prepare = pendingDelegation?.workspaceId && metadata.status !== 'active' && !findRun(host, threadId);
     const existingAccess = profile.agentMcp;
     const lease = prepare ? await pocketAccess(connection, { host, delegation: pendingDelegation }, threadId) : undefined;
-    const currentStatus = metadata.status === 'notLoaded' || lease && existingAccess !== lease
+    const currentStatus = metadata.status === 'notLoaded' || lease && (existingAccess !== lease || !lease.ready)
       ? describeThread(await resumeThread(connection, threadId, prepare ? { ...options, agentMcp: lease } : undefined), host).status
       : metadata.status;
     if (hasSettings) {
@@ -1499,7 +1498,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       await applyThreadSettings(connection, host, threadId, patch);
     }
     if (pendingDelegation?.workspaceId) {
-      await connection.request('thread/settings/update', { threadId, ...turnPermissions(options) });
+      await connection.request('thread/settings/update', { threadId, ...turnPermissions });
     }
     if (pendingDelegation) {
       queuedDelegations.set(clientUserMessageId, { host, sessionId: threadId, cwd: thread.cwd, connection, delegation: pendingDelegation });
@@ -1976,7 +1975,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         ...(objective ? { objective } : {}),
         ...(args?.status ? { status: args.status } : {}),
         ...goalBudget(args?.tokenBudget),
-      }, { resume: !['paused', 'complete'].includes(args?.status) });
+      }, { resume: !['paused', 'complete'].includes(args?.status),
+        delegation: ['paused', 'complete'].includes(args?.status) ? undefined : createDelegation(args?.workDelegation, objective) });
       return result.goal ?? null;
     },
     clearGoal: (args) => loadedThreadRequest('thread/goal/clear', args, { origin: 'user' }, { resume: false }),

@@ -15,7 +15,7 @@ const validId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
 const persistedFields = ['workspaceId', 'status', 'priority', 'projectId', 'hostId', 'directory', 'assignee', 'subscribers', 'labels',
   'sourceSessionId', 'sourceHostId', 'sourceDirectory', 'reuseSourceSession', 'parentId', 'dependencies', 'acceptance', 'summary',
-  'reviewRequired', 'readOnly', 'isolate', 'plannedStartAt', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies', 'customFields', 'customStageId', 'serviceUrl', 'executionSettings', 'continueAgentChat']
+  'reviewRequired', 'isolate', 'plannedStartAt', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies', 'customFields', 'customStageId', 'serviceUrl', 'executionSettings', 'continueAgentChat']
 const editableFields = ['title', 'description', 'workerRole', ...persistedFields]
 const bulkFields = ['projectId', 'priority', 'dueAt', 'labels', 'status', 'assignee', 'customStageId']
 const windowDate = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 ? value : undefined
@@ -419,7 +419,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     const executionSettings = normalizeWorkExecutionSettings(input.executionSettings)
     if (!internal && before?.status === 'running' && before.runId &&
         (input.assignee?.id !== before.assignee?.id || input.assignee?.kind !== before.assignee?.kind ||
-          ['hostId', 'directory', 'projectId', 'isolate', 'workerRole', 'readOnly'].filter((key) => !draft.moveWhileRunning || !['hostId', 'directory', 'projectId'].includes(key)).some((key) => (input[key] || undefined) !== (before[key] || undefined)))) {
+          ['hostId', 'directory', 'projectId', 'isolate', 'workerRole'].filter((key) => !draft.moveWhileRunning || !['hostId', 'directory', 'projectId'].includes(key)).some((key) => (input[key] || undefined) !== (before[key] || undefined)))) {
       throw new Error('请先停止当前执行，或等待执行结束后更换负责人、角色或执行环境。')
     }
     const team = getTeam()
@@ -554,7 +554,6 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
         input.reuseSourceSession === true || undefined,
       parentId, dependencies: dependencies.length ? dependencies : undefined, acceptance: text(input.acceptance, 24000) || undefined,
       summary: text(input.summary, 32000) || undefined, reviewRequired: input.reviewRequired === true || undefined,
-      readOnly: input.readOnly === true || undefined,
       continueAgentChat: (input.assignee?.kind === 'agent' && input.continueAgentChat === true &&
         (!executionChanged || Object.hasOwn(edited, 'continueAgentChat'))) || undefined,
       isolate: input.isolate === true || undefined, dueAt: Number.isSafeInteger(input.dueAt) && input.dueAt > 0 ? input.dueAt : undefined,

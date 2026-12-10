@@ -5,7 +5,7 @@ const { taskCode } = require('./task-code.cjs')
 
 const readablePlanFormat = [
   '每张卡用「### 1. 标题」及正文，最多 ' + maxTasks + ' 项。',
-  '字段用列表：负责人、执行职责、验收、依赖、优先级、人工验收、只读、沿用卡片、继承 Agent 会话。依赖填本批编号或已有 #卡号，沿用卡片填 #卡号。',
+  '字段用列表：负责人、执行职责、验收、依赖、优先级、人工验收、沿用卡片、继承 Agent 会话。依赖填本批编号或已有 #卡号，沿用卡片填 #卡号。',
 ].join('\n')
 
 const taskHeading = /^\s{0,3}#{2,3}\s+(?:任务\s*)?(\d{1,2})[.、．:：)）]\s*(\S.*?)(?:\s+#+)?\s*$/
@@ -13,7 +13,7 @@ const planHeading = /^\s{0,3}#{1,2}\s+(\S.*?)(?:\s+#+)?\s*$/
 const fieldPattern = /^[-*+]\s+(?:\*\*(?<bold>[^：:*]+)(?:\*\*\s*[:：]|[:：]\s*\*\*)|(?<plain>[^：:*]+)\s*[:：])\s*(?<value>.*)$/
 const fields = new Map([
   ['负责人', 'agentId'], ['执行人', 'agentId'], ['执行职责', 'workerRole'], ['验收', 'acceptance'], ['验收标准', 'acceptance'],
-  ['依赖', 'dependencies'], ['前置任务', 'dependencies'], ['优先级', 'priority'], ['人工验收', 'reviewRequired'], ['只读', 'readOnly'],
+  ['依赖', 'dependencies'], ['前置任务', 'dependencies'], ['优先级', 'priority'], ['人工验收', 'reviewRequired'],
   ['沿用卡片', 'existingCardId'],
   ['继承 Agent 会话', 'continueAgentChat'],
 ])
@@ -71,7 +71,7 @@ function taskRecord({ id, title, lines }, resolveCard) {
     } else if (name === 'existingCardId') {
       if (!noValue.test(value)) result.existingCardId = resolveCard(value.normalize('NFKC').replace(/[。.]$/, ''))
     } else if (name === 'priority') result.priority = priorities.get(value.replace(/优先级$/, '')) || value
-    else if (name === 'reviewRequired' || name === 'readOnly' || name === 'continueAgentChat') result[name] = /^(?:是|需要|true)[。.]?$/i.test(value)
+    else if (name === 'reviewRequired' || name === 'continueAgentChat') result[name] = /^(?:是|需要|true)[。.]?$/i.test(value)
     else if (name !== 'agentId' || !noValue.test(value)) result[name] = value
   }
   return { ...result, description: description.join('\n').trim() }

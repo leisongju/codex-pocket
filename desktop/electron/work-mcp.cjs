@@ -4,7 +4,6 @@ const { createHash, randomBytes, randomUUID, timingSafeEqual } = require('node:c
 const { spawn } = require('node:child_process');
 const { createServer } = require('node:http');
 const fs = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
 const { taskCode, taskMatchesCode } = require('./task-code.cjs');
 const { assistantTool, assistantSchema, assistantDescription } = require('./workspace-assistant.cjs');
@@ -19,7 +18,6 @@ const authRealm = 'Bearer realm="Codex Pocket"';
 const idPattern = /^[a-zA-Z0-9_-]{1,128}$/;
 const tokenPattern = /^[a-zA-Z0-9_-]{43}$/;
 const maxRequest = 64 * 1024;
-const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const itemId = { type: 'string', description: 'Task ID or its visible number, such as CP-42.' };
 const string = (description) => ({ type: 'string', description });
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -181,7 +179,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     }
     const result = requests.add(active, false, () => {
       if (active.agent ? !workspaceFor(active.workspaceId) : state !== active) throw new Error('连接授权已变更。');
-      return workspaceAccess(active.workspaceId, active.host, active.readOnly).handle(args);
+      return workspaceAccess(active.workspaceId, active.host, active.agent === true).handle(args);
     });
     if (hash) {
       receipts.set(key, { hash, result });
@@ -300,45 +298,22 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     const token = randomBytes(32).toString('base64url');
     const url = 'http://' + loopback + ':' + port + '/agent';
     agentLeases.set(token, { call });
-    let command;
-    async function compatibilityCommand() {
-      const code = [
-        'import json,sys,urllib.request',
-        'url = ' + JSON.stringify(url),
-        'token = ' + JSON.stringify(token),
-        'packet = dict(jsonrpc="2.0",id=1,method="tools/call",params={"name":"pocket_workspace","arguments":json.loads(sys.argv[1])})',
-        'request = urllib.request.Request(url, json.dumps(packet).encode(), {"Authorization":"Bearer "+token,"Content-Type":"application/json"})',
-        'with urllib.request.urlopen(request, timeout=240) as response:',
-        '    for item in json.load(response)["result"]["content"]: print(item["text"])',
-      ].join('\n');
-      if (host) {
-        const file = (await runSshScript(host, 'umask 077; f=$(mktemp /tmp/pocket_workspace.XXXXXXXX) && cat > "$f" && printf "%s\\n" "$f"', [], { input: code })).trim();
-        if (!/^\/tmp\/pocket_workspace\.[a-zA-Z0-9]+$/.test(file)) throw new Error('无法安装兼容的 Pocket 工具。');
-        return { command: 'python3 ' + shellQuote(file), remove: () => runSshScript(host, 'rm -f -- "$1"', [file]) };
-      }
-      const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-tool-'));
-      const file = path.join(directory, 'pocket_workspace.py');
-      await fs.writeFile(file, code, { mode: 0o600 });
-      return { command: 'python3 ' + shellQuote(file), remove: () => fs.rm(directory, { recursive: true, force: true }) };
-    }
     return {
       config: { 'mcp_servers.pocket': {
         url,
         http_headers: { Authorization: 'Bearer ' + token },
         startup_timeout_sec: 5, tool_timeout_sec: 240,
       } },
-      async compatibility() { return (await (command ||= compatibilityCommand())).command; },
       isConnected: () => agentServer?.listening === true && (!host || tunnels.get(host) === tunnel),
       dispose() {
         agentLeases.delete(token);
-        if (command) void command.then(({ remove }) => remove()).catch(() => {});
       },
     };
   }
 
-  async function syncBackgroundAgent(workspaceId, host, readOnly = false) {
+  async function syncBackgroundAgent(workspaceId, host) {
     if (!workspaceAccess || !host?.alias || !workspaceFor(workspaceId)) return;
-    const key = createHash('sha256').update(workspaceId + (readOnly ? ':read-only' : '')).digest('hex').slice(0, 32);
+    const key = createHash('sha256').update(workspaceId).digest('hex').slice(0, 32);
     const slot = host.alias + ':' + key;
     const previous = backgroundAgents.get(slot);
     if (previous) {
@@ -348,7 +323,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
       if (backgroundAgents.get(slot) !== previous) return;
     }
     const pending = (async () => {
-      const access = { workspaceId, host, readOnly, agent: true };
+      const access = { workspaceId, host, agent: true };
       const lease = await agentAccess(host.alias, (args) => manageRequest(access, args));
       const { url, http_headers: headers } = lease.config['mcp_servers.pocket'];
       try {

@@ -15,10 +15,10 @@ function sampleWorkflow(directory) {
     concurrency: 2,
     createdAt: Date.now(),
     tasks: [
-      { id: 'scan', title: '了解项目', prompt: '阅读 README 和目录结构，说明项目用途、入口和检查范围。', readOnly: true, dependencies: [], position: { x: 34, y: 178 }, status: 'ready' },
-      { id: 'review', title: '检查实现', prompt: '检查主要实现，列出问题、文件位置和判断依据。', readOnly: true, dependencies: ['scan'], position: { x: 302, y: 76 }, status: 'backlog' },
-      { id: 'tests', title: '核对测试', prompt: '检查测试和构建入口，指出覆盖范围及遗漏。', readOnly: true, dependencies: ['scan'], position: { x: 302, y: 280 }, status: 'backlog' },
-      { id: 'report', title: '汇总交付结论', prompt: '根据项目资料整理交付清单、验证项和验证命令。', readOnly: true, dependencies: ['review', 'tests'], position: { x: 570, y: 178 }, status: 'backlog' },
+      { id: 'scan', title: '了解项目', prompt: '阅读 README 和目录结构，说明项目用途、入口和检查范围。', dependencies: [], position: { x: 34, y: 178 }, status: 'ready' },
+      { id: 'review', title: '检查实现', prompt: '检查主要实现，列出问题、文件位置和判断依据。', dependencies: ['scan'], position: { x: 302, y: 76 }, status: 'backlog' },
+      { id: 'tests', title: '核对测试', prompt: '检查测试和构建入口，指出覆盖范围及遗漏。', dependencies: ['scan'], position: { x: 302, y: 280 }, status: 'backlog' },
+      { id: 'report', title: '汇总交付结论', prompt: '根据项目资料整理交付清单、验证项和验证命令。', dependencies: ['review', 'tests'], position: { x: 570, y: 178 }, status: 'backlog' },
     ],
   }
 }
@@ -43,7 +43,6 @@ function signature(workflow, task, hosts) {
     fields.push(task.agentId, task.hostId, task.directory, task.model, task.handoff, task.deliverables)
   }
   if (task.execution === 'manual') fields.push(task.execution)
-  if (task.readOnly === true) fields.push('read-only')
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 }
 
@@ -280,7 +279,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       const prompt = [context && '工作区背景：\n' + context, project?.description && '项目背景：\n' + project.description,
         agent?.instructions && '智能体指令：\n' + agent.instructions, task.prompt].filter(Boolean).join('\n\n')
       return { id: task.id, title: task.title, prompt, dependencies: task.dependencies, cwd, model: task.model || agent?.model, effort: agent?.effort,
-        handoff: task.handoff, deliverables: task.deliverables, ...(task.readOnly === true && { readOnly: true }) }
+        handoff: task.handoff, deliverables: task.deliverables }
     })
     return { workflowId: id, taskId, title: workflow.name, workspaceId, hostId, hostAlias, directory: tasks[0].cwd,
       concurrency: workflow.concurrency, tasks }
@@ -388,7 +387,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return workspace
   }
 
-  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext, readOnly }) {
+  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext }) {
     reload()
     const workflow = workspace.workflows.find((item) => item.id === id)
     if (!workflow) throw new Error('找不到工作流。')
@@ -483,15 +482,14 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         handoffs && '前置任务交付（来源主机可能与当前主机不同）：\n' + handoffs,
         task.deliverables?.length && '本任务预期交付路径：\n' + task.deliverables.join('\n'),
       ].filter(Boolean).join('\n\n')
-      const planning = readOnly === true || task.readOnly === true
-      const workDelegation = workspaceAccess?.({ workspaceId: workflow.workspaceId || 'personal', home: target, readOnly: planning,
+      const workDelegation = workspaceAccess?.({ workspaceId: workflow.workspaceId || 'personal', home: target,
         location: { workflowId: workflow.id, projectId: workflow.projectId, taskId: workId, hostId: target.id } })
       const instance = codex.startRun({
         cwd: targetDirectory,
         host: target.alias || undefined,
         prompt,
         instructions: agent?.instructions,
-        planning, readOnly: planning, ...(workDelegation && { workDelegation }),
+        ...(workDelegation && { workDelegation }),
         titleText: task.title,
         sessionId: onSameTarget ? task.sessionId : undefined,
         model: task.model || agent?.model,

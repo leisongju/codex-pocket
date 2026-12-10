@@ -144,3 +144,7 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+.viewer-library-batch-progress { max-height: 95px; overflow: auto; padding: 5px 12px; font-size: 12px; }
+.viewer-library-batch-progress::before { content: attr(data-directory) " · 同名文件加编号"; display: block; opacity: .75; }
+.viewer-library-batch-progress > div { padding-block: 3px; }

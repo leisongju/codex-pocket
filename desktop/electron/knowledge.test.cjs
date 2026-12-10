@@ -22,7 +22,7 @@ test('knowledge edits are revision-checked and prior Markdown and selected notes
   const { knowledge, root, args } = await fixture(t)
   const first = await knowledge.save({ ...args, revision: null, text: '# 前情\n\n共享给 Agent' })
   assert.equal(first.absolute, path.join(root, '说明', '交接.md'))
-  assert.deepEqual(await knowledge.list({ ...args, query: 'agent' }), { files: [{ relative: args.relative, snippet: '共享给 Agent' }], truncated: false })
+  assert.deepEqual(await knowledge.list({ ...args, query: 'agent' }), { files: [{ relative: args.relative, snippet: '共享给 Agent', heading: '前情', line: 3 }], truncated: false })
   await knowledge.addNote({ ...args, revision: first.revision, quote: '共享给 Agent', text: '请复核' })
   const attempted = await Promise.allSettled([
     knowledge.save({ ...args, revision: first.revision, text: '新版本 A' }),
@@ -76,6 +76,25 @@ test('chat import saves ordered Markdown in its project, links all parts and pre
   assert.equal((await importChat(args)).relative, target)
   assert.equal((await knowledge.read({ ...first, relative: target })).text, '# 人工补充')
   assert.deepEqual(requests, [undefined, 'prior'])
+})
+
+test('chat excerpts save only selected text with a deep link and work in restricted project libraries', async t => {
+  const { directory, knowledge } = await fixture(t)
+  const importChat = createChatKnowledge({ directory: path.join(directory, 'chat-index'),
+    getTeam: () => ({ projects: [{ id: 'demo', workspaceId: 'personal' }] }),
+    getHosts: () => [{ id: 'engine' }], knowledge, changed() {},
+    readThread() { assert.fail('saving an excerpt must not fetch conversation history') },
+  })
+  const scope = { projectId: 'demo', location: 'library' }
+  await knowledge.ranges({ ...scope, change: { type: 'only', value: true } })
+  const args = { workspaceId: 'personal', projectId: 'demo', hostId: 'engine', id: 'thread-a', excerpt: {
+    title: '阶段结论', text: '**仅保存此处**', messageId: 'message-3', turnId: 'turn-7', directory: '/tmp/项目 空格',
+  } }
+  const [result, repeat] = await Promise.all([importChat(args), importChat(args)])
+  assert.deepEqual(repeat, result)
+  const doc = await knowledge.read(result)
+  assert.match(doc.text, /^# 阶段结论\n\n\[打开原消息\]\(pocket-chat:host=engine&id=thread-a&directory=[^&]+&message=message-3&turn=turn-7\)\n\n\*\*仅保存此处\*\*\n$/)
+  assert.deepEqual((await knowledge.list(scope)).files.map(file => file.relative), [result.relative])
 })
 
 test('knowledge reads tracked Git revisions from a project subdirectory', async (t) => {
@@ -174,4 +193,49 @@ test('knowledge range rules and attached sources stay within their own project o
     await knowledge.ranges({ ...args, ...single, change: { type: 'remove-source' } })
     assert.equal(await fs.readFile(file, 'utf8'), 'fixture')
   })
+})
+
+test('batch range preview applies nested precedence and a failed batch leaves rules unchanged', async t => {
+  const { knowledge, root, args } = await fixture(t)
+  await fs.mkdir(path.join(root, 'examples', 'temporary'), { recursive: true })
+  await fs.writeFile(path.join(root, 'examples', 'report.md'), '# Report')
+  await fs.writeFile(path.join(root, 'examples', 'temporary', 'private.md'), '# Draft')
+  const rules = [
+    { type: 'include', path: 'examples', kind: 'directory' },
+    { type: 'exclude', path: 'examples/temporary', kind: 'directory' },
+  ]
+  const preview = await knowledge.ranges({ ...args, change: { type: 'batch', rules, preview: true } })
+  assert.deepEqual(preview.rules.map(rule => rule.include), [false, true])
+  assert.deepEqual((await knowledge.ranges(args)).rules, [])
+  await assert.rejects(knowledge.ranges({ ...args, change: { type: 'batch', rules: [
+    ...rules, { type: 'exclude', path: 'examples/no.md', kind: 'file' },
+  ] } }))
+  assert.deepEqual((await knowledge.ranges(args)).rules, [])
+  await knowledge.ranges({ ...args, change: { type: 'batch', rules } })
+  assert.deepEqual((await knowledge.list(args)).files.map(file => file.relative), ['examples/report.md'])
+})
+
+test('chat import checks and appends newly observed messages while preserving edited Markdown', async t => {
+  const { directory, knowledge } = await fixture(t)
+  const messages = [{ id: 'original', role: 'user', text: '原聊天' }]
+  const importer = createChatKnowledge({ directory: path.join(directory, 'chat-index'),
+    getTeam: () => ({ projects: [{ id: 'demo', workspaceId: 'personal' }] }),
+    getHosts: () => [{ id: 'engine' }], knowledge, changed() {},
+    readThread: async () => ({ thread: { title: '会话' }, messages }),
+  })
+  const args = { workspaceId: 'personal', projectId: 'demo', hostId: 'engine', id: 'example' }
+  const target = await importer(args)
+  const initial = await knowledge.read(target)
+  await knowledge.save({ ...target, revision: initial.revision, text: '# 本地编辑\n\n原文改写' })
+  messages.push({ id: 'next', role: 'assistant', text: '新增结论' })
+  const preview = await importer.refresh(args)
+  assert.equal(preview.count, 1)
+  assert.match(preview.text, /新增结论/)
+  assert.doesNotMatch(preview.text, /原聊天/)
+  await assert.rejects(importer.refresh({ ...args, token: 'out-of-date' }), /重新预览/)
+  await importer.refresh({ ...args, token: preview.token })
+  const updated = await knowledge.read(target)
+  assert.match(updated.text, /本地编辑\n\n原文改写/)
+  assert.match(updated.text, /新增结论/)
+  assert.equal((await importer.refresh(args)).count, 0)
 })

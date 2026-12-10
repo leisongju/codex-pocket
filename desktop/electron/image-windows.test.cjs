@@ -105,3 +105,21 @@ test('directory and recent views keep a typed navigation snapshot alongside thei
   assert.equal(invoke('state').title, 'b.png')
   assert.equal(recordings.at(-1).context.chatTitle, '2')
 })
+
+test('filtered image navigation skips unselected images and restores the complete group', async () => {
+  const files = [source('image', 'train-1.png'), source('image', 'test-1.png'), source('image', 'train-2.png')]
+  const { open, invoke } = setup(files)
+  await open(0)
+  const page = await invoke('library-page', { mode: 'chat', query: 'train' })
+  const first = page.entries[0]
+  await invoke('library-open', { mode: 'chat', index: first.index, key: first.key, filter: 'train' })
+  assert.equal(invoke('state').filteredCount, 2)
+  await invoke('navigate', 1)
+  await settles()
+  assert.equal(invoke('state').title, 'train-2.png')
+  await invoke('library-exit-filter')
+  await settles()
+  assert.equal(invoke('state').filteredCount, undefined)
+  assert.equal(invoke('state').count, 3)
+  assert.equal(invoke('state').title, 'train-2.png')
+})

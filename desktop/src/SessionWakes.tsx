@@ -3,16 +3,18 @@ import { Bell } from 'lucide-react'
 import { pocket, type AutomationDefinition, type AutomationState } from './desktop'
 import { Dialog, errorText } from './components'
 
-export function SessionWakes({ state, hostId, sessionId, workspaceId, onEdit, onRuns }: {
+export function SessionWakes({ state, hostId, sessionId, workspaceId, onEdit, onRuns, onOpenMonitor }: {
   state?: AutomationState; hostId: string; sessionId: string; workspaceId: string
-  onEdit: (rule: AutomationDefinition) => void; onRuns: (id: string) => void
+  onEdit: (rule: AutomationDefinition) => void; onRuns: (id: string) => void; onOpenMonitor?: (id: string) => void
 }) {
   const [pending, setPending] = useState('')
   const [failure, setFailure] = useState('')
   const [cancelRule, setCancelRule] = useState<AutomationDefinition>()
   const rules = state?.automations.filter((rule) => rule.workspaceId === workspaceId
     && rule.action.type === 'codex' && rule.action.hostId === hostId && rule.action.sessionId === sessionId) || []
-  if (!rules.length) return null
+  const monitors = onOpenMonitor ? state?.automations.filter(rule => rule.workspaceId === workspaceId && rule.action.type === 'script' &&
+    rule.source?.sessionId === sessionId && rule.source.hostId === hostId) || [] : []
+  if (!rules.length && !monitors.length) return null
 
   async function update(rule: AutomationDefinition, retry: boolean) {
     setPending(rule.id)
@@ -25,7 +27,14 @@ export function SessionWakes({ state, hostId, sessionId, workspaceId, onEdit, on
   }
 
   return <details className="session-wakes">
-    <summary><Bell size={13} /> 会话唤醒 · {rules.length} 条</summary>
+    <summary><Bell size={13} /> {[rules.length && `会话唤醒 ${rules.length} 条`, monitors.length && `登记的监控 ${monitors.length} 条`].filter(Boolean).join(' · ')}</summary>
+    {monitors.map(rule => {
+      const run = state?.runs.filter(item => item.automationId === rule.id).sort((a, b) => b.startedAt - a.startedAt)[0]
+      return <div className="session-wake-row" key={rule.id}>
+        <div><strong>{rule.name}</strong><small>{run?.status === 'running' ? '运行中' : rule.enabled ? '已登记' : '已暂停'}</small></div>
+        <button className="session-inline-link" type="button" onClick={() => onOpenMonitor?.(rule.id)}>打开监控规则</button>
+      </div>
+    })}
     {rules.map((rule) => {
       const next = rule.nextAt ?? rule.nextRunAt
       const latest = state?.runs.filter((run) => run.automationId === rule.id).sort((a, b) => b.startedAt - a.startedAt)[0]

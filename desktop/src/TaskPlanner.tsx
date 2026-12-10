@@ -5,7 +5,7 @@ import { ArrowUpRight, Bot, Folder, LoaderCircle, MessageSquare, Play, Server } 
 import { Dialog, errorText } from './components'
 import { WorkPlanPreview } from './WorkPlanPreview'
 import { pocket } from './desktop'
-import type { HostProfile, TeamAgent, TeamData, WorkPlanRequest, WorkPlanResult, WorkPlanItem } from './desktop'
+import type { HostProfile, TeamAgent, TeamData, WorkItem, WorkPlanRequest, WorkPlanResult, WorkPlanItem } from './desktop'
 import { workStatusLabels } from './WorkViews'
 import './TaskComposer.css'
 
@@ -46,11 +46,13 @@ interface Props {
   onClose: () => void
   onCreateAgent: (seed: TaskPlannerSeed) => void
   onOpenTask: (id: string) => void
+  relatedItems: WorkItem[]
+  onOpenThread: (id: string, hostId: string, directory: string, focus?: { turnId?: string; messageId?: string }) => void
   onOpenPlanningChat: (agent: TeamAgent, chat: PlanningChat) => void
   onReport: (message: string) => void
 }
 
-export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenTask, onOpenPlanningChat, onReport }: Props) {
+export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenTask, onOpenPlanningChat, onReport, relatedItems, onOpenThread }: Props) {
   const preferredAgent = team.agents.find(({ id }) => id === seed.agentId)
   const projectId = seed.projectId || preferredAgent?.projectId
   const project = team.projects.find(({ id }) => id === projectId)
@@ -149,7 +151,9 @@ export function TaskPlanner({ seed, hosts, team, onClose, onCreateAgent, onOpenT
   }
 
   if (result && previewOpen) return <WorkPlanPreview workspaceId={workspaceId} requestId={result.requestId} hosts={hosts}
-    agents={team.agents} squads={team.squads} onClose={() => setPreviewOpen(false)}
+    agents={team.agents} squads={team.squads} projects={team.projects}
+    relatedItems={relatedItems.filter(item => item.workspaceId === workspaceId)} onClose={() => setPreviewOpen(false)}
+    onOpenTask={id => { onClose(); onOpenTask(id) }} onOpenThread={(...args) => { onClose(); onOpenThread(...args) }}
     onExecuted={({ queued }) => {
       const updated = new Map(queued.map((item) => [item.id, item]))
       setResult({ ...result, items: result.items.map((item) => updated.has(item.id)

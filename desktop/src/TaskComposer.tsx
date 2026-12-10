@@ -4,8 +4,10 @@ import { useId, useRef, useState } from 'react'
 import { Bot, ChevronRight, Folder, LoaderCircle, Server, SlidersHorizontal, Terminal } from 'lucide-react'
 import { Dialog, errorText } from './components'
 import { basename } from './desktop'
-import type { HostProfile, LocalProject, TeamData, WorkAssignee, WorkDraft, WorkExecutionSettings, WorkPriority, WorkStatus } from './desktop'
+import type { HostProfile, LocalProject, TeamData, WorkAssignee, WorkDraft, WorkExecutionSettings, WorkItem, WorkPriority, WorkStatus } from './desktop'
 import { taskDueAt } from './workDates'
+import { taskCode } from './taskCodes'
+import { loadLocalWork, saveLocalWork } from './workFeatures'
 import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
 import './TaskComposer.css'
 
@@ -29,6 +31,8 @@ interface TaskComposerProps {
   workspaceId: string
   onClose: () => void
   onSubmit: (draft: WorkDraft, dispatch: boolean) => Promise<void>
+  items?: WorkItem[]
+  onOpenTask?: (id: string) => void
   onPlan?: (seed: { prompt: string; hostId?: string; directory?: string; projectId?: string; parentId?: string; agentId?: string }) => void
 }
 
@@ -39,6 +43,22 @@ interface TaskLocation {
 }
 
 const priorities: Record<WorkPriority, string> = { none: '无优先级', low: '低', normal: '普通', high: '高', urgent: '紧急' }
+const taskTemplates = {
+  audit: { name: '审计', description: '## 范围\n\n## 审计方法\n\n## 证据位置\n', acceptance: '- 核对审计范围\n- 逐项记录发现、影响和证据' },
+  implementation: { name: '实现', description: '## 目标\n\n## 改动范围\n\n## 实现与验证证据\n', acceptance: '- 按目标完成实现\n- 提供验证结果与对应证据' },
+  validation: { name: '验证', description: '## 验证对象\n\n## 验证步骤\n\n## 结果与证据\n', acceptance: '- 记录验证环境和结果\n- 提供失败项及复现证据' },
+}
+type TaskTemplate = keyof typeof taskTemplates
+
+function similarTitle(left: string, right: string) {
+  const normalize = (title: string) => title.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+  const a = normalize(left), b = normalize(right)
+  if (a === b) return !!a
+  if (Math.min(a.length, b.length) < 4) return false
+  const pairs = (value: string) => new Set([...value].slice(1).map((_, index) => value.slice(index, index + 2)))
+  const first = pairs(a), second = pairs(b)
+  return 2 * [...first].filter(pair => second.has(pair)).length / (first.size + second.size) >= 0.63
+}
 
 function initialLocation(seed: TaskComposerSeed, hosts: HostProfile[], projects: LocalProject[]): TaskLocation {
   const project = projects.find(({ id }) => id === seed.projectId)
@@ -64,7 +84,7 @@ function assignmentKey(assignee: WorkAssignee) {
   return assignee.kind + ':' + assignee.id
 }
 
-export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit, onPlan }: TaskComposerProps) {
+export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit, onPlan, items = [], onOpenTask }: TaskComposerProps) {
   const projects = team.projects.filter((project) => project.workspaceId === workspaceId)
   const agents = team.agents.filter((agent) => !agent.archivedAt && agent.workspaceId === workspaceId)
   const squads = team.squads.filter((squad) => squad.workspaceId === workspaceId)
@@ -84,6 +104,8 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const [customStageId, setCustomStageId] = useState(seed.customStageId || '')
   const [due, setDue] = useState('')
   const [acceptance, setAcceptance] = useState('')
+  const [template, setTemplate] = useState<TaskTemplate>()
+  const [templateNotice, setTemplateNotice] = useState('')
   const [reviewRequired, setReviewRequired] = useState(false)
   const [isolate, setIsolate] = useState(false)
   const [reuseSource, setReuseSource] = useState(false)
@@ -101,7 +123,7 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
     .find((candidate) => assignmentKey(candidate) === (assignment ?? inheritedAssignment))
   const assigneeName = assignee?.kind === 'agent' ? agents.find(({ id }) => id === assignee.id)?.name
     : assignee?.kind === 'squad' ? squads.find(({ id }) => id === assignee.id)?.name : undefined
-  const executionAgentId = assignee?.id || project?.defaultAgentId
+  const executionAgentId = assignee?.kind === 'squad' ? squads.find(({ id }) => id === assignee.id)?.leadId : assignee?.id || project?.defaultAgentId
   const executionAgent = agents.find(({ id }) => id === executionAgentId)
   const invalidDates = !!(plannedStart && due && plannedStart > due)
   const acceptanceText = acceptance.trim()
@@ -110,10 +132,20 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
   const sourceReuseReason = !host || seed.sourceHostId !== host.id
     ? '选择与来源会话相同的执行环境后可续跑。'
     : '使用独立 Git 工作树时会新建执行会话。'
+  const taskPrefix = team.workspaces.find(({ id }) => id === workspaceId)?.taskPrefix || 'CP'
+  const templateKey = ['pocket.work.templates', workspaceId, project?.id || 'unassigned'].join('.')
+  const projectTemplates = loadLocalWork<Partial<Record<TaskTemplate, { description: string; acceptance: string }>>>(templateKey, {})
+  const duplicates = items.filter(item => {
+    if (item.workspaceId !== workspaceId || item.projectId !== project?.id) return false
+    const sessionIds = [item.sourceSessionId, item.sessionId, item.planRequest?.sessionId, ...(item.sourceChats || []).map(chat => chat.sessionId)]
+    return similarTitle(title.trim() || inferredTitle, item.title) || sessionIds.some(id => id && (id === seed.sourceSessionId || id.length >= 8 && text.includes(id)))
+  }).slice(0, 5)
 
   function chooseProject(id: string) {
     const selected = projects.find((entry) => entry.id === id)
     setAssignment(undefined)
+    setTemplate(undefined)
+    setTemplateNotice('')
     setCustomStageId('')
     setLocation((previous) => {
       if (!selected) return { ...previous, projectId: '' }
@@ -214,6 +246,26 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
       />
       <KnowledgeMention value={text} change={setText} projectId={project?.id} workspaceId={workspaceId} hostId={host?.id} directory={directory} />
       <VoiceInput label="听写任务描述" onAppend={(value) => setText((previous) => [previous, value].filter(Boolean).join(' ').slice(0, 120000))} />
+      <label>任务模板<select value={template || ''} disabled={!!busy} onChange={event => {
+        const kind = event.target.value as TaskTemplate | ''
+        setTemplate(kind || undefined)
+        setTemplateNotice('')
+        if (!kind) return
+        const fields = projectTemplates[kind] || taskTemplates[kind]
+        setText(previous => [previous.trim(), fields.description].filter(Boolean).join('\n\n'))
+        setAcceptance(previous => [previous.trim(), fields.acceptance].filter(Boolean).join('\n'))
+      }}><option value="">选择模板</option>{Object.entries(taskTemplates).map(([key, { name }]) => <option key={key} value={key}>{name}</option>)}</select></label>
+      {template && project && <button type="button" className="button secondary compact" disabled={!!busy} onClick={() => {
+        saveLocalWork(templateKey, { ...projectTemplates, [template]: { description: text, acceptance } })
+        setTemplateNotice('已保存为 ' + project.name + ' 的' + taskTemplates[template].name + '模板。')
+      }}>保存当前字段为项目模板</button>}
+      {templateNotice && <small role="status">{templateNotice}</small>}
+      {onOpenTask && duplicates.length > 0 && <div className="task-composer-source">
+        <small>可能已存在的任务</small>{duplicates.map(item => <button key={item.id} type="button" className="button secondary compact"
+          onClick={() => { onClose(); onOpenTask(item.id) }}>
+          {taskCode(item, taskPrefix)} · {item.title}{(item.sourceSessionId || item.sessionId) && ' · 会话 ' + (item.sourceSessionId || item.sessionId)?.slice(0, 8)}
+        </button>)}
+      </div>}
       <div className="task-composer-context" aria-label="执行环境和目录">
         <span title={host?.name || '未选择执行环境'}><Server size={13} /><span>{host?.name || '未选择执行环境'}</span></span>
         <span title={directory || project?.name || '未指定目录'}><Folder size={13} /><span>{locationLabel}</span></span>
@@ -231,6 +283,13 @@ export function TaskComposer({ seed, hosts, team, workspaceId, onClose, onSubmit
           </select>
         </label>
       </div>
+      {executionAgent && <small className="quiet">{[
+        executionAgent.role || executionAgent.description,
+        projects.find(({ id }) => id === executionAgent.projectId)?.name || '跨项目 Agent',
+        hosts.find(({ id }) => id === executionAgent.hostId)?.name || executionAgent.hostId,
+        team.runs.some(run => run.agentId === executionAgent.id && run.status === 'running') ? '有会话运行中' : executionAgent.chat ? '已有关联会话' : '尚无关联会话',
+        '执行目录 ' + (directory || executionAgent.directory),
+      ].filter(Boolean).join(' · ')}</small>}
       {!assignee || assignee.kind === 'agent' ? <WorkExecutionSettingsFields host={host} cwd={directory}
         agent={executionAgent} value={executionSettings} onChange={setExecutionSettings} disabled={!!busy} /> : null}
       {seed.sourceSessionId && <div className="task-composer-source">

@@ -200,6 +200,60 @@ export function workflowTargets(tasks: readonly WorkflowTask[], taskId?: string,
   return tasks.filter((task) => selected.has(task.id))
 }
 
+export function workflowUpstream(tasks: readonly WorkflowTask[], taskId: string) {
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  const selected = new Set<string>()
+  function visit(id: string) {
+    if (selected.has(id)) return
+    selected.add(id)
+    byId.get(id)?.dependencies.forEach(visit)
+  }
+  byId.get(taskId)?.dependencies.forEach(visit)
+  return selected
+}
+
+export function workflowExecutionScope(tasks: readonly WorkflowTask[], targets: readonly WorkflowTask[]) {
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  const waiting = new Set<string>()
+  const reused = new Set<string>()
+  function visit(task: WorkflowTask) {
+    if (task.status === 'completed') { reused.add(task.id); return }
+    if (waiting.has(task.id)) return
+    waiting.add(task.id)
+    for (const id of task.dependencies) {
+      const input = byId.get(id)
+      if (!input) throw new Error('找不到要运行的前置任务。')
+      visit(input)
+    }
+  }
+  targets.forEach(visit)
+  return { waiting, reused }
+}
+
+export function workflowRetryTargets(tasks: readonly WorkflowTask[], ids: readonly string[]) {
+  const selected = new Set(ids)
+  for (const id of selected) {
+    if (!tasks.some(task => task.id === id && ['failed', 'cancelled', 'blocked'].includes(task.status))) {
+      throw new Error('所选节点的运行状态已变化。')
+    }
+  }
+  const scope = new Set([...selected].flatMap(id => workflowTargets(tasks, id, true).map(task => task.id)))
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  const checked = new Map<string, boolean>()
+  function canRun(id: string): boolean {
+    const cached = checked.get(id)
+    if (cached !== undefined) return cached
+    const task = byId.get(id)
+    if (!task) return false
+    if (task.status === 'completed') return true
+    const allowed = scope.has(id) && task.dependencies.every(canRun)
+    checked.set(id, allowed)
+    return allowed
+  }
+  const affected = tasks.filter(({ id }) => scope.has(id))
+  return { targets: affected.filter(({ id }) => canRun(id)), deferred: affected.filter(({ id }) => !canRun(id)) }
+}
+
 export interface WorkflowIssue {
   type: 'duplicate-task' | 'missing-dependency' | 'self-dependency' | 'cycle'
   taskId: string
@@ -328,6 +382,7 @@ interface RunWorkflowOptions {
   concurrency?: number
   workflowRunId?: string
   resumeDownstream?: boolean
+  retryTaskIds?: string[]
 }
 
 /**
@@ -336,28 +391,17 @@ interface RunWorkflowOptions {
  */
 export async function runWorkflow(
   tasks: readonly WorkflowTask[],
-  { execute, onUpdate, signal = new AbortController().signal, taskId, concurrency, workflowRunId, resumeDownstream }: RunWorkflowOptions,
+  { execute, onUpdate, signal = new AbortController().signal, taskId, concurrency, workflowRunId, resumeDownstream, retryTaskIds }: RunWorkflowOptions,
 ): Promise<WorkflowTask[]> {
   const [issue] = validateWorkflow(tasks)
   if (issue) throw new Error(issue.message)
 
   const byId = new Map(tasks.map((task) => [task.id, task]))
-  const waiting = new Set<string>()
-  const addPrerequisites = (id: string) => {
-    const task = byId.get(id)
-    if (!task) throw new Error('找不到要运行的任务。')
-    if (task.status === 'completed' || waiting.has(id)) return
-    waiting.add(id)
-    task.dependencies.forEach(addPrerequisites)
-  }
-  if (taskId === undefined) {
-    for (const task of tasks) {
-      if (task.status !== 'completed') waiting.add(task.id)
-    }
-  } else {
-    if (!byId.has(taskId)) throw new Error('找不到要运行的任务。')
-    workflowTargets(tasks, taskId, resumeDownstream).forEach((task) => addPrerequisites(task.id))
-  }
+  if (taskId !== undefined && !byId.has(taskId)) throw new Error('找不到要运行的任务。')
+  const targets = retryTaskIds ? workflowRetryTargets(tasks, retryTaskIds).targets : workflowTargets(tasks, taskId, resumeDownstream)
+  const waiting = taskId !== undefined || retryTaskIds
+    ? workflowExecutionScope(tasks, targets).waiting
+    : new Set(tasks.filter(task => task.status !== 'completed').map(task => task.id))
 
   const active = new Map<string, Promise<void>>()
   const limit = concurrency === undefined || !Number.isFinite(concurrency)

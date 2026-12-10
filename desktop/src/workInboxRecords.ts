@@ -132,3 +132,17 @@ export function mergeRecords(current: readonly InboxRecord[], incoming: readonly
   }
   return [...merged.values()].sort((a, b) => b.at - a.at).slice(0, 400)
 }
+
+export function groupTaskInboxRecords(records: readonly InboxRecord[]) {
+  const related = new Map<string, InboxRecord[]>()
+  for (const item of records) {
+    const target = item.target
+    const id = target.type === 'chat' ? target.workId : target.type === 'work' || target.type === 'review' ? target.id : undefined
+    // Approvals can require different user responses, even in a single task.
+    const key = id && item.kind !== 'approval' ? 'task:' + id : item.id
+    const group = related.get(key)
+    if (group) group.push(item)
+    else related.set(key, [item])
+  }
+  return [...related.values()].map(([item, ...events]) => ({ item, events }))
+}

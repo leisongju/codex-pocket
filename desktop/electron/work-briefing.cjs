@@ -27,7 +27,7 @@ function publicDiscussion(task, limit = 2600, excluded) {
   }).join('\n')
 }
 
-function createWorkBriefing({ item, project, parent, prerequisites, hosts, agents, extraPrompt, memory, criteria = '' }) {
+function createWorkBriefing({ item, project, parent, prerequisites, hosts, agents, extraPrompt, memory, criteria = '', capturePrerequisites }) {
   const hostNames = new Map(hosts.map((host) => [host.id, host.alias || host.name || host.id]))
   const agentNames = new Map(agents.map((agent) => [agent.id, agent.name]))
   const hostLabel = (id) => hostNames.get(id) || id
@@ -70,6 +70,14 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
       publicDiscussion(task, Math.floor(share * 0.15)), links].filter(Boolean).join('\n')
     return '### ' + task.title + '\n' + excerpt(details, share - 160)
   })
+  if (capturePrerequisites) for (const [index, task] of linked.entries()) {
+    const attempt = deliveryAttempt(task)
+    const id = attempt?.sessionId || task.sessionId
+    capturePrerequisites({ id: task.id, briefing: upstream[index],
+      ...(id && { session: { mode: 'resume', id, hostId: attempt?.hostId || task.sessionHostId || task.hostId || 'local',
+        directory: attempt?.directory || task.directory, turnId: attempt?.turnId } }),
+      ...(task.deliverables?.length && { files: task.deliverables.map(({ snapshot, ...file }) => file) }) })
+  }
   if (prerequisites.length > linked.length) upstream.push('另有 ' + (prerequisites.length - linked.length) + ' 项前置任务，可在本卡查看。')
   const latestSummary = attempts.at(-1)?.summary
   const origin = sessionLink(item.sourceSessionId, item.sourceHostId, item.sourceDirectory, item.planRequest?.sourceTurnId)
@@ -95,7 +103,10 @@ function createWorkBriefing({ item, project, parent, prerequisites, hosts, agent
     item.summary !== latestSummary && section('本卡已记录的结论', excerpt(item.summary, 3200)),
     section('前置任务交付', upstream.join('\n\n')),
     changeRequest && section('最新退回意见', [changeRequest.reviewRunId && '复核执行 ' + changeRequest.reviewRunId,
-      changeRequest.reviewTurnId && '复核轮次 ' + changeRequest.reviewTurnId, excerpt(changeRequest.body, 2400)].filter(Boolean).join('\n')),
+      changeRequest.reviewTurnId && '复核轮次 ' + changeRequest.reviewTurnId, excerpt(changeRequest.body, 2400),
+      ...((changeRequest.checks || []).slice(0, 20).map(({ criterion, evidence, session }) => '- ' + criterion +
+        (evidence ? ' · 证据 ' + excerpt(evidence, 380) : '') + (session ? ' · ' + sessionLink(session.id, session.hostId, session.directory, session.turnId) : '')))
+    ].filter(Boolean).join('\n')),
     section('近期讨论', publicDiscussion(item, 1800, changeRequest)),
     extraPrompt || item.dispatchPrompt,
   ].filter(Boolean).join('\n\n')

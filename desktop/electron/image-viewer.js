@@ -37,6 +37,16 @@ const viewMemory = byId('viewer-view-memory')
 const imageBackground = byId('viewer-image-background')
 const copyImage = byId('viewer-copy-image')
 const copyRegion = byId('viewer-copy-region')
+const alignComparison = byId('viewer-align-comparison')
+const ocrImage = byId('viewer-ocr-image')
+const ocrRegion = byId('viewer-ocr-region')
+const ocrDialog = byId('viewer-ocr-dialog')
+const ocrStatus = byId('viewer-ocr-status')
+const ocrText = byId('viewer-ocr-text')
+const ocrCopy = byId('viewer-ocr-copy')
+let alignment
+let alignmentStep
+let ocrRequest = 0
 const referenceImage = byId('viewer-reference-image')
 const referenceRegion = byId('viewer-reference-region')
 
@@ -87,14 +97,15 @@ const comparison = createImageComparison({
   bridge,
   getCurrent: () => current && { ...current, width: current.width || image.naturalWidth, height: current.height || image.naturalHeight },
   onMode: chooseLayout,
-  onCandidate: (asset) => {
+  onCandidate: (asset, preserve) => {
+    resetAlignment()
     secondary.clearSelection()
     if (asset) {
       imageB.src = asset.url
       imageB.alt = asset.name || '对比图片'
     } else imageB.removeAttribute('src')
     secondary.setAsset(asset && { ...asset, thumbnail: asset.url })
-    if (asset) secondary.update({ ...primary.snapshot(), rotation: 0 }, false)
+    if (asset && !preserve) secondary.update({ ...primary.snapshot(), rotation: 0 }, false)
   },
   notify,
 })
@@ -121,6 +132,7 @@ function chooseLayout({ view, showB }) {
   secondaryPane.hidden = view === 'single' || view === 'difference' || view === 'ab' && !showB
   captionA.hidden = view === 'single'
   captionA.textContent = 'A · ' + (current?.title || '当前图片')
+  alignComparison.hidden = !['side', 'wipe', 'ab'].includes(view)
   captionB.textContent = 'B · ' + (comparison.asset()?.name || '对比图片')
   if (view !== 'side') secondary.clearSelection()
   const focus = view === 'ab' && showB ? secondary : primary
@@ -128,12 +140,14 @@ function chooseLayout({ view, showB }) {
     const { mode, scale, x, y } = primary.snapshot()
     secondary.update({ mode, scale, x, y, ...(view !== 'side' ? { rotation: primary.snapshot().rotation } : {}) }, false)
   }
+  applyAlignment()
   focusView(focus)
   primary.schedule()
   secondary.schedule()
 }
 
 function changedView(view, state, resized) {
+  if (view === primary) queueMicrotask(applyAlignment)
   if (!resized && comparison.asset() && comparison.linked()) {
     const other = view === primary ? secondary : primary
     const { mode, scale, x, y, rotation } = state
@@ -215,6 +229,8 @@ function refreshStatus() {
   rotate.hidden = !visibleSource
   compare.hidden = !visibleSource || !bridge.libraryPage && !bridge.galleryEntries
   viewOptions.hidden = !visibleSource
+  byId('viewer-image-bookmark').hidden = !visibleSource
+  ocrImage.hidden = ocrRegion.hidden = !visibleSource || !bridge.ocr
   copyImage.hidden = copyRegion.hidden = !visibleSource || !bridge.copyImage
   referenceImage.hidden = referenceRegion.hidden = !visibleSource || !bridge.sendReference
   more.disabled = !visibleSource && !Object.values(current?.controls || {}).some(Boolean)
@@ -262,7 +278,8 @@ function restorePosition() {
   const key = imageKey(current)
   const recall = current.retainView || viewMemory.value === 'file'
   const remembered = recall && (fileViews.get(key) || storedFileViews().get(key))
-  const view = recall ? remembered
+  const view = current.bookmark?.kind === 'image' ? current.bookmark.view
+    : recall ? remembered
     : viewMemory.value === 'carry' && viewCarry ? { ...viewCarry, rotation: 0 } : undefined
   const valid = view && ['fit', 'fill', 'width', 'actual', 'exact'].includes(view.mode) &&
     [view.x, view.y, view.scale, view.rotation].every(Number.isFinite) && view.scale > 0
@@ -319,6 +336,8 @@ function render(state) {
     preferOriginal = false
     documentZoom = 1
     selectedRegion = undefined
+    resetAlignment()
+    ocrDialog.close()
     primary.clearSelection()
     feedback.hidden = true
   }
@@ -360,6 +379,7 @@ function notify(message, error = false) {
 }
 
 function navigate(step) {
+  if (comparison.locked()) return comparison.cycle(step)
   if (current?.count > 1) void bridge.navigate(step).catch(error => notify(error.message, true))
 }
 
@@ -367,7 +387,7 @@ function startSelection(mode) {
   const view = mode === 'reference' ? primary : activeView
   if (!view.selectRegion(mode)) return
   const message = { zoom: '拖动鼠标框选要放大的区域', copy: '拖动鼠标框选要复制的区域',
-    reference: '拖动鼠标框选要引用的区域' }[mode]
+    reference: '拖动鼠标框选要引用的区域', ocr: '拖动鼠标框选要识别的文字' }[mode]
   notify(message)
 }
 
@@ -375,6 +395,7 @@ async function useImageSelection(mode, region, asset) {
   if (!asset) return
   const startRevision = current.revision
   try {
+    if (mode === 'ocr') return await recognize(asset, region)
     if (mode === 'reference') {
       await sendImageReference(region)
       return
@@ -384,22 +405,93 @@ async function useImageSelection(mode, region, asset) {
   } catch (error) { notify(error.message, true) }
 }
 
-async function copyToClipboard(asset, region) {
-  if (!region && asset === current) {
-    await bridge.copyImage()
-    return
-  }
+async function imageData(asset, region, maxSize) {
   const revision = current.revision
   const picture = await decodePreviewImage(asset.originalSrc || asset.originalUrl || asset.src || asset.url)
   if (revision !== current?.revision) return
   const { x, y, width, height } = region || { x: 0, y: 0, width: picture.naturalWidth, height: picture.naturalHeight }
-  const scale = Math.min(1, 1600 / Math.max(width, height))
+  const scale = Math.min(1, maxSize / Math.max(width, height))
   const canvas = document.createElement('canvas')
   canvas.width = Math.max(1, Math.round(width * scale))
   canvas.height = Math.max(1, Math.round(height * scale))
   canvas.getContext('2d').drawImage(picture, x, y, width, height, 0, 0, canvas.width, canvas.height)
-  await bridge.copyImage({ dataUrl: canvas.toDataURL() })
+  return canvas.toDataURL()
 }
+
+async function copyToClipboard(asset, region) {
+  if (!region && asset === current) return bridge.copyImage()
+  const dataUrl = await imageData(asset, region, 1600)
+  if (dataUrl) await bridge.copyImage({ dataUrl })
+}
+
+async function recognize(asset, region) {
+  const request = ++ocrRequest
+  ocrText.hidden = ocrCopy.hidden = true
+  ocrStatus.textContent = '正在本机识别…'
+  if (!ocrDialog.open) ocrDialog.showModal()
+  try {
+    const data = !region && asset === current ? undefined : await imageData(asset, region, 2800)
+    if (request !== ocrRequest || !ocrDialog.open) return
+    const text = await bridge.ocr(data)
+    if (request !== ocrRequest || !ocrDialog.open) return
+    ocrText.value = text
+    ocrText.hidden = ocrCopy.hidden = !text
+    ocrStatus.textContent = text ? '选择要复制的文字。' : '未识别到文字。'
+  } catch (error) {
+    if (request === ocrRequest) ocrStatus.textContent = error.message
+  }
+}
+
+function resetAlignment() {
+  alignment = alignmentStep = undefined
+  alignComparison.textContent = '对齐参照点'
+  images.classList.remove('picking-alignment')
+}
+
+function applyAlignment() {
+  if (!alignment?.b || !['wipe', 'ab'].includes(comparison.mode())) return
+  const a = primary.geometry()
+  const b = comparison.asset()
+  if (!a || !b) return
+  const view = primary.snapshot()
+  const box = images.getBoundingClientRect()
+  const scale = a.scale
+  const turned = view.rotation % 180 !== 0
+  const width = (turned ? b.height : b.width) * scale
+  const height = (turned ? b.width : b.height) * scale
+  const anchorX = a.left + alignment.a.x * a.displayWidth
+  const anchorY = a.top + alignment.a.y * a.displayHeight
+  secondary.update({ mode: 'exact', scale, rotation: view.rotation,
+    x: alignment.b.x + (box.width / 2 - anchorX) / width,
+    y: alignment.b.y + (box.height / 2 - anchorY) / height }, false)
+}
+
+function pickAlignment(event, view, pane) {
+  if (alignmentStep !== view) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  const box = view.geometry()
+  if (!box) return
+  const rect = pane.getBoundingClientRect()
+  const x = (event.clientX - rect.left - box.left) / box.displayWidth
+  const y = (event.clientY - rect.top - box.top) / box.displayHeight
+  if (x < 0 || x > 1 || y < 0 || y > 1) return
+  if (view === primary) {
+    alignment = { a: { x, y } }
+    alignmentStep = secondary
+    notify('在 B 图中单击同一参照点')
+  } else {
+    alignment.b = { x, y }
+    alignmentStep = undefined
+    images.classList.remove('picking-alignment')
+    alignComparison.textContent = '清除参照点'
+    const mode = byId('viewer-comparison-mode')
+    mode.value = 'wipe'
+    mode.dispatchEvent(new Event('change'))
+    notify('已按参照点对齐')
+  }
+}
+
 
 function copyCurrentImage(useSelection) {
   if (!visibleSource || !bridge.copyImage) return
@@ -476,6 +568,37 @@ if (bridge) {
     images.dataset.bg = imageBackground.value
     writePreference('image-bg', imageBackground.value)
   })
+  alignComparison.addEventListener('click', () => {
+    if (alignment?.b || alignmentStep) { resetAlignment(); chooseLayout({ view: comparison.mode(), showB: false }); return }
+    const mode = byId('viewer-comparison-mode')
+    mode.value = 'side'
+    mode.dispatchEvent(new Event('change'))
+    // Start both images with a common orientation so the reference points share a scale.
+    primary.update({ rotation: 0 })
+    secondary.update({ rotation: 0 })
+    alignmentStep = primary
+    images.classList.add('picking-alignment')
+    notify('在 A 图中单击参照点')
+  })
+  primaryPane.addEventListener('pointerdown', event => pickAlignment(event, primary, primaryPane), true)
+  secondaryPane.addEventListener('pointerdown', event => pickAlignment(event, secondary, secondaryPane), true)
+  byId('viewer-image-bookmark').addEventListener('click', () => {
+    menu.hidePopover()
+    void window.pocket.artifactBookmark({ bookmark: { kind: 'image', view: primary.snapshot() } })
+      .then(() => notify('已保存阅读书签，可从最近文件恢复。'), error => notify(error.message, true))
+  })
+  ocrImage.addEventListener('click', () => {
+    menu.hidePopover()
+    void recognize(activeView === secondary && comparison.asset() || current)
+  })
+  ocrRegion.addEventListener('click', () => { menu.hidePopover(); startSelection('ocr') })
+  ocrCopy.addEventListener('click', () => {
+    const selected = ocrText.value.slice(ocrText.selectionStart, ocrText.selectionEnd)
+    if (selected) void window.pocket.copyText(selected).then(() => { ocrStatus.textContent = '所选文字已复制。' })
+    else ocrStatus.textContent = '请先选择要复制的文字。'
+  })
+  byId('viewer-ocr-close').addEventListener('click', () => ocrDialog.close())
+  ocrDialog.addEventListener('close', () => { ocrRequest++ })
   copyImage.addEventListener('click', () => {
     menu.hidePopover()
     copyCurrentImage(false)
@@ -501,7 +624,7 @@ if (bridge) {
   })
 
   window.addEventListener('keydown', (event) => {
-    if (event.defaultPrevented || event.altKey ||
+    if (event.defaultPrevented || event.altKey || ocrDialog.open ||
         event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable], video, audio')) return
     const key = event.key.toLowerCase()
     if (key === 'escape' && document.querySelector(':popover-open')) return
@@ -512,7 +635,8 @@ if (bridge) {
     }
     const command = {
       escape: () => {
-        if (primary.hasSelection() || secondary.hasSelection()) {
+        if (alignmentStep) resetAlignment()
+        else if (primary.hasSelection() || secondary.hasSelection()) {
           primary.clearSelection()
           secondary.clearSelection()
         } else if (comparison.asset()) comparison.close()
@@ -531,7 +655,7 @@ if (bridge) {
     const zoomKey = ['+', '=', '-', '0', '1'].includes(key)
     if (!command || (!zoomKey && (event.metaKey || event.ctrlKey || event.shiftKey)) ||
         (key === ' ' && (comparison.mode() !== 'ab' || event.target.closest?.('button'))) ||
-        (key.startsWith('arrow') && !(current?.count > 1)) ||
+        (key.startsWith('arrow') && !(comparison.locked() || current?.count > 1)) ||
         (key === 'r' && !visibleSource) ||
         (zoomKey && !visibleSource && !zoomableDocument())) return
     event.preventDefault()

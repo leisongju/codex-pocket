@@ -238,9 +238,13 @@ def card(id, dependencies=()):
 
 executions = []
 real_execute = runner.execute_card
-def execute(_batch, item, prereqs, _state, execution_found):
+def execute(_batch, item, prereqs, _state, execution_found, cancel_requested=None):
     executions.append(item['id'])
     execution_found(sessionId=session, turnId=item['id'] + '-turn')
+    if item['id'] == 'stop-me':
+        board.cancel_card(dict(id=item['id'], executionId=item['executionId']))
+        assert cancel_requested()
+        return dict(status='canceled')
     if item['id'] == 'reviewed':
         return dict(status='review', output='Awaiting signoff')
     if prereqs:
@@ -282,6 +286,20 @@ legacy_config.pop('version')
 support.write_json(legacy_file, legacy_config)
 legacy.run()
 assert legacy.status()['cards']['dependent']['status'] == 'blocked'
+
+board = runner.BoardRun('c' * 32)
+board.put({'version': 2, 'cards': [card('stop-me'), card('next'), card('prerequisite', ['stop-me'])]}, '', '')
+try:
+    board.cancel_card(dict(id='next', executionId='another-run'))
+except ValueError:
+    pass
+else:
+    raise AssertionError('Canceled a different execution')
+board.run()
+stopped = board.status()['cards']
+assert stopped['stop-me']['status'] == 'canceled'
+assert stopped['next']['status'] == 'done'
+assert stopped['prerequisite']['status'] == 'blocked'
 
 criterion = dict(id='acceptance-fixture', key='checkinput')
 check = dict(criterion='Check input', evidence='Matching content', passed=True)

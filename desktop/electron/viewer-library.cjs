@@ -93,6 +93,26 @@ async function listLocalDirectory(directory) {
   return { directory: resolved, files, truncated: count > directoryLimit };
 }
 
+function validBookmark(value, kind) {
+  if (!value || value.kind !== kind || !Number.isFinite(value.at)) return undefined;
+  if (kind === 'pdf') return Number.isSafeInteger(value.page) && value.page > 0
+    ? { at: value.at, kind, page: value.page } : undefined;
+  if (kind === 'markdown') {
+    const position = value.position;
+    if (position && Number.isFinite(position.x) && Number.isFinite(position.y) &&
+        JSON.stringify(position).length < 100_000) {
+      return { at: value.at, kind, position, title: String(value.title || '').slice(0, 180) };
+    }
+  }
+  if (kind === 'image') {
+    const view = value.view;
+    if (view && ['fit', 'fill', 'width', 'actual', 'exact'].includes(view.mode) &&
+        [view.x, view.y, view.scale, view.rotation].every(Number.isFinite) && view.scale > 0) {
+      return { at: value.at, kind, view: { x: view.x, y: view.y, scale: view.scale, rotation: view.rotation, mode: view.mode } };
+    }
+  }
+}
+
 function createViewerLibrary({ recentPath, ssh = runSshScript } = {}) {
   let recent = [];
   if (recentPath) {
@@ -102,7 +122,8 @@ function createViewerLibrary({ recentPath, ssh = runSshScript } = {}) {
         try {
           const source = regularSource(entry.source);
           return source && Number.isSafeInteger(entry.openedAt)
-            ? [{ source, context: sanitizeContext(entry.context), openedAt: entry.openedAt }]
+            ? [{ source, context: sanitizeContext(entry.context), openedAt: entry.openedAt,
+              ...(entry.bookmark ? { bookmark: validBookmark(entry.bookmark, source.kind) } : {}) }]
             : [];
         } catch { return []; }
       });
@@ -127,8 +148,25 @@ function createViewerLibrary({ recentPath, ssh = runSshScript } = {}) {
     if (!saved) return;
     const key = sourceKey(saved);
     const prior = recent.find((entry) => sourceKey(entry.source) === key);
-    store([{ source: saved, context: sanitizeContext(context) || prior?.context, openedAt: Date.now() },
+    store([{ source: saved, context: sanitizeContext(context) || prior?.context, openedAt: Date.now(),
+      ...(prior?.bookmark ? { bookmark: prior.bookmark } : {}) },
       ...recent.filter((entry) => sourceKey(entry.source) !== key)].slice(0, recentLimit));
+  }
+
+  function bookmarkFor(source, supplied) {
+    const saved = regularSource(source);
+    if (!saved) {
+      if (supplied) throw new Error('会话内嵌图片没有可保存的文件位置。');
+      return undefined;
+    }
+    const key = sourceKey(saved);
+    if (!supplied) return recent.find(entry => sourceKey(entry.source) === key)?.bookmark;
+    const bookmark = validBookmark({ ...supplied, at: Date.now() }, saved.kind);
+    if (!bookmark) throw new Error('阅读位置不可用。');
+    recordRecent(saved);
+    recent[0].bookmark = bookmark;
+    store(recent);
+    return bookmark;
   }
 
   async function localSources(paths) {
@@ -171,7 +209,7 @@ function createViewerLibrary({ recentPath, ssh = runSshScript } = {}) {
     return { directory: result.directory, entries, truncated: Boolean(result.truncated) };
   }
 
-  return { listDirectory, recordRecent, listRecent: () => recent.slice(), clearRecent: () => store([]), localSources };
+  return { listDirectory, recordRecent, bookmarkFor, listRecent: () => recent.slice(), clearRecent: () => store([]), localSources };
 }
 
 module.exports = { createViewerLibrary, kindFor, sourceKey };

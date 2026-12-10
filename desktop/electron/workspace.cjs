@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { createMarkdownWorkflowStore } = require('./markdown-store.cjs')
 const { normalizeWorkExecutionSettings } = require('./work-items.cjs')
-const { resetWorkflowTask, runWorkflow, validateWorkflow, workflowTargets } = require('../dist/workflow-engine.cjs')
+const { resetWorkflowTask, runWorkflow, validateWorkflow, workflowExecutionScope, workflowRetryTargets, workflowTargets } = require('../dist/workflow-engine.cjs')
 
 function sampleWorkflow(directory) {
   return {
@@ -230,16 +230,41 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
   }
 
   function pendingWorkflowHosts(workflow, tasks, targets) {
-    const byId = new Map(tasks.map(task => [task.id, task]))
-    const pending = new Map()
-    function visit(task) {
-      if (task.status === 'completed' || pending.has(task.id)) return
-      pending.set(task.id, task)
-      task.dependencies.forEach(id => visit(byId.get(id)))
-    }
-    targets.forEach(visit)
-    return [...new Set([...pending.values()].filter(task => task.execution !== 'manual').map(task =>
+    const { waiting } = workflowExecutionScope(tasks, targets)
+    return [...new Set(tasks.filter(task => waiting.has(task.id) && task.execution !== 'manual').map(task =>
       task.hostId || (task.agentId && resolveAgent(task.agentId)?.hostId) || workflow.hostId))]
+  }
+
+  function buildRetryPlan(workflow, ids) {
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string')) throw new Error('请选择失败节点。')
+    const [issue] = validateWorkflow(workflow.tasks)
+    if (issue) throw new Error(issue.message)
+    const { targets, deferred } = workflowRetryTargets(workflow.tasks, ids)
+    const { waiting, reused } = workflowExecutionScope(workflow.tasks, targets)
+    const context = contextFor(workflow.workspaceId || 'personal')
+    const project = workflow.projectId && resolveProject(workflow.projectId)
+    const destinations = new Map()
+    const inputs = workflow.tasks.filter(({ id }) => waiting.has(id)).map(task => {
+      const destination = task.execution === 'manual' ? undefined : taskTarget(workflow, task)
+      if (destination) {
+        requireWorkflowHost(destination.host.id)
+        destinations.set(task.id, destination)
+      }
+      return { id: task.id, title: task.title, prompt: task.prompt, dependencies: task.dependencies,
+        handoff: task.handoff, execution: task.execution, deliverables: task.deliverables,
+        host: destination?.host.name, directory: destination?.cwd,
+        model: task.model || destination?.agent?.model,
+        environmentRevision: destination?.agent?.environmentRevision,
+        sessionId: task.sessionId && (!task.executionHostId || task.executionHostId === destination?.host.id) &&
+          (!task.executionDirectory || task.executionDirectory === destination?.cwd) ? task.sessionId : undefined };
+    })
+    const existing = workflow.tasks.filter(({ id }) => reused.has(id))
+    const token = createHash('sha256').update(JSON.stringify([
+      workflow.id, context, project?.description, inputs,
+      [...destinations.values()].map(({ host, cwd, agent }) => [host.id, host.alias, cwd, agent?.instructions, agent?.environmentRevision, agent?.effort, agent?.tier]),
+      existing, targets.map(task => [task.id, task.status]), deferred.map(task => [task.id, task.status]),
+    ])).digest('hex')
+    return { preview: { token, inputs, reused: existing, deferred: deferred.map(({ id, title }) => ({ id, title })) }, targets, destinations, context, project }
   }
 
   function remotePlan(id, taskId, workspaceId = 'personal') {
@@ -387,7 +412,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return workspace
   }
 
-  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext }) {
+  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext, retryBranch }) {
     reload()
     const workflow = workspace.workflows.find((item) => item.id === id)
     if (!workflow) throw new Error('找不到工作流。')
@@ -399,9 +424,11 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     if (!cwd) throw new Error('请先设置执行目录。')
     const [issue] = validateWorkflow(workflow.tasks)
     if (issue) throw new Error(issue.message)
-    const tasks = repeat || retry === 'fresh'
+    const branch = retryBranch && buildRetryPlan(workflow, retryBranch.ids)
+    if (branch && branch.preview.token !== retryBranch.token) throw new Error('分支的指令或输入已经变化，请重新预览。')
+    const tasks = !branch && (repeat || retry === 'fresh')
       ? workflow.tasks.map(task => taskId && task.id !== taskId ? task : resetWorkflowTask(task)) : workflow.tasks
-    const pending = workflowTargets(tasks, taskId, resumeDownstream)
+    const pending = branch ? branch.targets : workflowTargets(tasks, taskId, resumeDownstream)
     if (!pending.some((task) => task.status !== 'completed')) throw new Error('没有待运行的任务。')
     const executionHostIds = pendingWorkflowHosts(workflow, tasks, pending)
     executionHostIds.forEach(requireWorkflowHost)
@@ -415,6 +442,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       automationChain,
       workId,
       taskId,
+      ...(branch && { retryTaskIds: retryBranch.ids }),
       title: workflow.name,
       hostId: host.id,
       hostAlias: host.alias || undefined,
@@ -437,8 +465,8 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
       publish()
     }
 
-    const context = contextFor(workflow.workspaceId || 'personal')
-    const project = workflow.projectId && resolveProject(workflow.projectId)
+    const context = branch ? branch.context : contextFor(workflow.workspaceId || 'personal')
+    const project = branch ? branch.project : workflow.projectId && resolveProject(workflow.projectId)
     async function execute(task, signal, report) {
       const handoffs = task.handoff === 'outputs' || task.execution === 'manual'
         ? workflow.tasks.filter((input) => task.dependencies.includes(input.id))
@@ -470,7 +498,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         run.activity[task.id] = [{ type: 'manual', time: Date.now(), text: '已人工验收。' }]
         return result
       }
-      const { host: target, cwd: targetDirectory, agent } = taskTarget(workflow, task)
+      const { host: target, cwd: targetDirectory, agent } = branch?.destinations.get(task.id) ?? taskTarget(workflow, task)
       requireWorkflowHost(target.id)
       const onSameTarget = (!task.executionHostId || task.executionHostId === target.id) &&
         (!task.executionDirectory || task.executionDirectory === targetDirectory)
@@ -543,10 +571,11 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
 
     const completion = runWorkflow(workflow.tasks, {
       execute, onUpdate, signal: controller.signal, taskId, concurrency: workflow.concurrency, workflowRunId: run.id,
-      resumeDownstream,
+      resumeDownstream, retryTaskIds: retryBranch?.ids,
     })
       .then((tasks) => {
-        const targets = workflowTargets(tasks, taskId, resumeDownstream)
+        const branchIds = branch && new Set(branch.targets.map(({ id }) => id))
+        const targets = branchIds ? tasks.filter(({ id }) => branchIds.has(id)) : workflowTargets(tasks, taskId, resumeDownstream)
         run.status = controller.signal.aborted ? 'canceled'
           : targets.every((task) => task.status === 'completed') ? 'succeeded' : 'failed'
       })
@@ -587,6 +616,12 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     saveHost,
     removeHost,
     start,
+    previewRetryBranch({ id, ids }) {
+      reload()
+      const workflow = workspace.workflows.find(item => item.id === id && !item.template)
+      if (!workflow || active.has(id)) throw new Error('请选择当前可运行的工作流。')
+      return buildRetryPlan(workflow, ids).preview
+    },
     approve({ id, taskId }) {
       const confirm = confirmations.get(id + ':' + taskId)
       if (!confirm) return false

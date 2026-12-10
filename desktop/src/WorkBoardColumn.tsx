@@ -20,9 +20,10 @@ function clampWidth(value: number) {
   return Math.min(maximumWidth, Math.max(minimumWidth, Math.round(value)))
 }
 
-export function WorkBoardColumn({ storageKey, label, children, className, style, ...section }: ComponentPropsWithoutRef<'section'> & {
+export function WorkBoardColumn({ storageKey, label, collapsed, children, className, style, ...section }: ComponentPropsWithoutRef<'section'> & {
   storageKey: string
   label: string
+  collapsed?: boolean
 }) {
   const dragDivider = useDividerDrag()
   const [width, setWidth] = useState(() => {
@@ -51,9 +52,10 @@ export function WorkBoardColumn({ storageKey, label, children, className, style,
     })
   }
 
-  return <section {...section} aria-label={label} className={'work-column' + (className ? ' ' + className : '')} style={{ ...style, width }}>
+  return <section {...section} aria-label={label} data-collapsed={collapsed || undefined} className={'work-column' + (className ? ' ' + className : '')}
+    style={{ ...style, width: collapsed ? 148 : width }}>
     {children}
-    <div className="work-column-resizer" role="separator" aria-orientation="vertical" aria-label={'调整' + label + '列宽'}
+    {!collapsed && <div className="work-column-resizer" role="separator" aria-orientation="vertical" aria-label={'调整' + label + '列宽'}
       aria-valuemin={minimumWidth} aria-valuemax={maximumWidth} aria-valuenow={width} tabIndex={0}
       title="拖动调整列宽，双击恢复默认" onPointerDown={resize} onDoubleClick={() => changeWidth(defaultWidth)}
       onKeyDown={(event) => {
@@ -62,6 +64,6 @@ export function WorkBoardColumn({ storageKey, label, children, className, style,
         if (next === undefined) return
         event.preventDefault()
         changeWidth(next)
-      }} />
+      }} />}
   </section>
 }

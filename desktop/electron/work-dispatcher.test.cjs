@@ -151,7 +151,7 @@ test('only explicitly enqueued work dispatches to Codex, with restart recovery a
   assert.equal(calls.length, 2);
 });
 
-test('Agent queue runs independent roles concurrently and holds work for occupied roles or dependencies', async (context) => {
+test('Agent queue runs separate sessions for the same Agent and still waits for capacity and dependencies', async (context) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-agent-queue-'));
   const host = { id: 'shared', alias: 'fixture', cwd: '/remote/project', maxConcurrent: 2 };
   const agents = ['implementer', 'verifier', 'reporter'].map((id) => ({
@@ -201,15 +201,16 @@ test('Agent queue runs independent roles concurrently and holds work for occupie
     workspaceId: 'personal', title, priority, assignee: { kind: 'agent', id: agentId }, ...more,
   });
   const first = queue('Implement first change', 'implementer', 'urgent', { acceptance: 'Show the validation.' });
-  const serial = queue('Implement follow-up', 'implementer', 'high');
+  const parallel = queue('Implement follow-up', 'implementer', 'high');
   const independent = queue('Verify independently', 'verifier', 'normal');
   const next = queue('Report independent results', 'reporter', 'low');
   const dependent = queue('Report approved result', 'reporter', 'urgent', { dependencies: [first.id] });
   await tick();
-  assert.deepEqual(calls.map(({ options }) => options.prompt.split('\n\n')[0]), [first.title, independent.title]);
+  assert.deepEqual(calls.map(({ options }) => options.prompt.split('\n\n')[0]), [first.title, parallel.title]);
   assert.equal(work.get(first.id).status, 'running');
-  assert.equal(work.get(independent.id).status, 'running');
-  assert.equal(work.get(serial.id).queueReason, '等待所选 Agent 空闲');
+  assert.equal(work.get(parallel.id).status, 'running');
+  assert.notEqual(work.get(first.id).sessionId, work.get(parallel.id).sessionId);
+  assert.equal(work.get(independent.id).queueReason, '等待执行环境的并发名额');
   assert.equal(work.get(next.id).queueReason, '等待执行环境的并发名额');
   assert.match(work.get(dependent.id).queueReason, /等待前置任务完成 · [A-Z]+-\d+ Implement first change（进行中）/);
   assert.equal(active.size, 2);
@@ -221,23 +222,23 @@ test('Agent queue runs independent roles concurrently and holds work for occupie
   calls[0].complete('Accepted evidence goes here.');
   await tick();
   assert.equal(work.get(first.id).status, 'review');
-  assert.equal(work.get(serial.id).status, 'running');
+  assert.equal(work.get(independent.id).status, 'running');
   assert.equal(work.get(dependent.id).status, 'queued');
-  assert.match(calls[2].options.prompt, /Implement follow-up/);
+  assert.match(calls[2].options.prompt, /Verify independently/);
   assert.equal(active.size, 2);
 
-  calls[1].complete('Verified.');
+  calls[1].complete('Follow-up delivered.');
   await tick();
   assert.equal(work.get(next.id).status, 'running');
   assert.equal(work.get(dependent.id).status, 'queued');
   work.save({ id: first.id, status: 'done' });
   await tick();
-  assert.equal(work.get(dependent.id).queueReason, '等待所选 Agent 空闲');
+  assert.equal(work.get(dependent.id).queueReason, '等待执行环境的并发名额');
   calls[3].complete('Reported independently.');
   await tick();
   assert.equal(work.get(dependent.id).status, 'running');
   assert.match(calls[4].options.prompt, /前置任务交付\n### Implement first change\n[\s\S]+状态 · 已完成\nAccepted evidence goes here\./);
-  calls[2].complete('Follow-up delivered.');
+  calls[2].complete('Verified.');
   calls[4].complete('Approved result reported.');
   await tick();
   assert.equal(active.size, 0);

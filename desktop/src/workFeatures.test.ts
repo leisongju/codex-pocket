@@ -26,3 +26,11 @@ test('empty task search puts recent tasks ahead of activity-time order before li
     { label: 'QA-3', snippet: '描述三', score: 0 },
   ])
 })
+
+test('task body search identifies the section used for navigation', () => {
+  const item = { ...task(1, '预处理验收', '检查输出目录'), acceptance: '保留配方校验记录', summary: '生成清单' }
+  const [match] = searchWorkItems([item], 'QA', '配方校验')
+  assert.equal(match.section, 'acceptance')
+  assert.match(match.snippet, /配方校验/)
+  assert.equal(searchWorkItems([item], 'QA', 'QA-1')[0].section, undefined)
+})

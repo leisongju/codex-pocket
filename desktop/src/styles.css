@@ -392,6 +392,8 @@ time { font-variant-numeric: tabular-nums; }
 .input-row input, .input-row select { flex: 1; }
 .search-input { display: flex; min-height: 41px; align-items: center; gap: 7px; padding: 5px 12px; color: var(--muted); }
 .search-input input { flex: 1; min-width: 0; padding: 5px; border: 0; outline: 0; background: transparent; color: var(--text); }
+.search-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 12px 8px; }
+.search-options select { max-width: 260px; min-width: 0; }
 .search-results { max-height: 320px; overflow: auto; padding: 0 8px 8px; }
 .search-results button { display: flex; width: 100%; min-height: 36px; align-items: center; gap: 9px; padding: 7px 8px; border-radius: var(--radius-control); color: var(--muted); text-align: left; }
 .search-results button > span { flex: 1; color: var(--text); }

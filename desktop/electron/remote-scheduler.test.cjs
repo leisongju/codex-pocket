@@ -116,12 +116,24 @@ test('Python rules from the desktop and CLI share the SSH scheduler and history 
   const { filename } = await remote.installScriptCLI(host.id);
   const definition = path.join(home, 'cli-rule.json');
   await fs.writeFile(definition, JSON.stringify({ id: 'agent-monitor', name: 'Agent monitor', cwd, entry: 'monitor.py',
-    args: ['Agent registered', '4'], schedule: { type: 'manual' } }));
+    args: ['Agent registered', '4'], schedule: { type: 'manual' }, heartbeatSeconds: 60,
+    sourceSessionId: 'source-chat', sourceMessageId: 'source-message' }));
   run('python3', [filename, 'register', definition]);
+  const { heartbeatAt } = JSON.parse(run('python3', [filename, 'heartbeat', 'agent-monitor']));
   const settings = await desktop.syncScripts({ workspaceId: 'personal', hosts: [host] });
   assert.deepEqual(settings.automations.map(rule => rule.id).sort(), ['agent-monitor', id]);
   assert.equal(settings.automations[0].action.wakeSessionId, wakeSessionId);
   assert.deepEqual((await remote.listScripts(host.id)).map(rule => rule.id).sort(), ['agent-monitor', id]);
+  const agentRule = settings.automations.find(rule => rule.id === 'agent-monitor');
+  assert.deepEqual(agentRule.source, { sessionId: 'source-chat', messageId: 'source-message', hostId: host.id, directory: cwd });
+  assert.equal(agentRule.heartbeatAt, heartbeatAt);
+  assert.equal(agentRule.heartbeatSeconds, 60);
+  assert.deepEqual((await desktop.pauseUntil({ id, until: Date.now() + 60_000 })).failures, []);
+  const desktopKey = require('node:crypto').createHash('sha256').update(id).digest('hex').slice(0, 32);
+  const schedulerRoot = path.join(home, '.local/state/codex-pocket/scheduler');
+  run('python3', [path.join(schedulerRoot, desktopKey, 'runner.py'), 'run', desktopKey]);
+  assert.deepEqual((await remote.status({ ...settings.automations[0], remoteHostAlias: host.alias })).runs, []);
+  assert.deepEqual((await desktop.pauseUntil({ id, until: null })).failures, []);
 
   for (const rule of settings.automations) {
     const { runId } = await desktop.runNow(rule.id);

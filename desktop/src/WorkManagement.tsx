@@ -62,6 +62,9 @@ export function WorkOrganize({ mode, primary, items, number, onClose, notify }: 
       finally { setBusy(false) }
     }}>
       <p>{mode === 'merge' ? '主任务 · ' + primary.title + '。执行历史和讨论会合并到主任务。' : '同一批次可并行运行。下一批次等待上一批次全部完成。'}</p>
+      {mode === 'merge' && selected.length > 0 && <ul>{items.filter(({ id }) => selections[id]).map(item => <li key={item.id}>
+        {number(item)} · {item.comments?.length || 0} 条讨论 · {item.dependencies?.filter(id => id !== primary.id && !selections[id]).length || 0} 项前置并入主卡 · 原编号跳转到 {number(primary)}
+      </li>)}</ul>}
       {mode === 'batch' && <label>批次数<input type="number" min={2} max={Math.max(2, items.length)} value={batchCount} onChange={(event) => {
         const count = Math.min(items.length, Math.max(2, Number(event.target.value)))
         setBatchCount(count)

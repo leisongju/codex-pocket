@@ -4,6 +4,7 @@ const path = require('node:path')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
 const { settingsPatch } = require('../runtime/codex-thread-profile.cjs')
 const { taskCode, taskSeries, createTaskCodeAllocator } = require('./task-code.cjs')
+const { acceptanceCriteria } = require('./work-acceptance.cjs')
 
 const workStatusLabels = {
   backlog: '待规划', queued: '待办', claimed: '已领取', running: '进行中', review: '审核中',
@@ -17,7 +18,7 @@ const persistedFields = ['workspaceId', 'status', 'priority', 'projectId', 'host
   'sourceSessionId', 'sourceHostId', 'sourceDirectory', 'reuseSourceSession', 'parentId', 'dependencies', 'acceptance', 'summary',
   'reviewRequired', 'isolate', 'plannedStartAt', 'dueAt', 'workflowId', 'deliverables', 'allowCanceledDependencies', 'customFields', 'customStageId', 'serviceUrl', 'executionSettings', 'continueAgentChat']
 const editableFields = ['title', 'description', 'workerRole', ...persistedFields]
-const bulkFields = ['projectId', 'priority', 'dueAt', 'labels', 'status', 'assignee', 'customStageId']
+const bulkFields = ['projectId', 'priority', 'dueAt', 'labels', 'status', 'assignee', 'customStageId', 'hostId', 'directory']
 const windowDate = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 ? value : undefined
 const normalizeFields = (values) => Object.fromEntries(Object.entries(values && typeof values === 'object' && !Array.isArray(values) ? values : {}).slice(0, 30)
   .filter(([key, value]) => /^[\p{L}\p{N} _-]{1,40}$/u.test(key) && (typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)))
@@ -406,18 +407,25 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     return item
   }
 
-  function save(draft, internal = false, requestDispatch = false, validateOnly = false) {
+  function save(draft, internal = false, requestDispatch = false, validateOnly = false, proposedDependencies) {
     if (!draft || typeof draft !== 'object') throw new Error('任务数据无效。')
     const id = draft.id ? safeId(draft.id) : randomUUID()
     const before = itemsById.get(id)
+    const undo = draft.undoBoardState
+    if (undo && (!before || before.status !== undo.status || before.customStageId !== undo.customStageId || before.stageRevision !== undo.revision)) {
+      throw new Error('任务阶段已更新，请查看当前任务。')
+    }
+    if (draft.undoDispatchAt && (before?.status !== 'queued' || before.dispatchRequestedAt !== draft.undoDispatchAt)) {
+      throw new Error('任务已离开本次队列，请查看当前执行。')
+    }
     if (retired.has(id)) throw new Error('此任务已永久删除。')
-    if (!internal && before?.remoteBoard) throw new Error('请先从 SSH 看板队列撤回该任务。')
+    if (!internal && before?.remoteBoard && !(validateOnly && draft.expectedRunId && draft.expectedRunId === before.runId)) throw new Error('请先从 SSH 看板队列撤回该任务。')
     if (before && !isActive(before)) throw new Error('请先从归档或回收站恢复此任务。')
     if (!before && fs.existsSync(filename(id))) throw new Error('已有同名任务文件，请先检查文件格式。')
     const edited = internal ? draft : Object.fromEntries(editableFields.filter((name) => Object.hasOwn(draft, name)).map((name) => [name, draft[name]]))
     const input = { ...before, ...edited }
     const executionSettings = normalizeWorkExecutionSettings(input.executionSettings)
-    if (!internal && before?.status === 'running' && before.runId &&
+    if (!internal && !(validateOnly && draft.expectedRunId === before?.runId) && before?.status === 'running' && before.runId &&
         (input.assignee?.id !== before.assignee?.id || input.assignee?.kind !== before.assignee?.kind ||
           ['hostId', 'directory', 'projectId', 'isolate', 'workerRole'].filter((key) => !draft.moveWhileRunning || !['hostId', 'directory', 'projectId'].includes(key)).some((key) => (input[key] || undefined) !== (before[key] || undefined)))) {
       throw new Error('请先停止当前执行，或等待执行结束后更换负责人、角色或执行环境。')
@@ -468,7 +476,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       ['queued', 'running'].includes(status) && (before.dispatchRequestedAt || before.runId)
     const handoff = sameDispatch ? before.stageHandoff : rule ? { ...rule, stage } : enteringStage ? undefined : before?.stageHandoff
     const stageHandoff = dispatchPlan && handoff ? { ...handoff, assignee: input.assignee } : handoff
-    if (rule?.assignee && !internal && !dispatchPlan) input.assignee = rule.assignee
+    if (rule?.assignee && !internal && !dispatchPlan && !undo) input.assignee = rule.assignee
     const dispatchStage = !internal && !!rule?.autoDispatch && draft.confirmStageDispatch === true &&
       ['agent', 'squad'].includes(input.assignee?.kind)
     if ((requestDispatch || dispatchStage) && before?.pendingChatTurns?.some(({ queuedAt }) => queuedAt > Date.now() - 7 * 86400_000)) {
@@ -496,7 +504,8 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
         if (key === id) return true
         if (visited.has(key)) return false
         visited.add(key)
-        const related = siblings.get(key)?.[relationship]
+        const related = relationship === 'dependencies' && proposedDependencies?.has(key)
+          ? proposedDependencies.get(key) : siblings.get(key)?.[relationship]
         return (Array.isArray(related) ? related : related ? [related] : []).some((entry) => reachesTask(entry, relationship, visited))
       }
       if ((parentId && reachesTask(parentId, 'parentId')) || dependencies.some((key) => reachesTask(key, 'dependencies'))) {
@@ -512,6 +521,10 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       input.assignee?.id !== before.assignee?.id || input.assignee?.kind !== before.assignee?.kind ||
       projectId !== before.projectId || directory !== (before.directory || '') ||
       ['hostId', 'isolate', 'workerRole'].some((key) => (input[key] || undefined) !== (before[key] || undefined)))
+    const formerProject = changesProject && before && team.projects.find((entry) => entry.id === before.projectId)
+    const migratedChat = changesProject && executionChanged && currentExecutionChat(before, formerProject?.hostId)
+    const preserveMigratedChat = migratedChat && !(before.attempts || []).some(attempt => attempt.sessionId === migratedChat.id && attempt.hostId === migratedChat.hostId) &&
+      !(before.sourceChats || []).some(chat => chat.sessionId === migratedChat.id && chat.hostId === migratedChat.hostId && chat.migrated)
     const deliverables = (Array.isArray(input.deliverables) ? input.deliverables : []).slice(0, 60).map((entry) => {
       const file = text(entry?.path, 3000)
       const hostId = text(entry?.hostId, 128) || undefined
@@ -527,7 +540,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       if (requestDispatch || dispatchStage) {
         dispatchRequestedAt = Math.max(now, lastDispatchTime + 1, (before?.dispatchRequestedAt || 0) + 1)
         if (!validateOnly) lastDispatchTime = dispatchRequestedAt
-      } else if (!manualTransition && validDispatchTime(input.dispatchRequestedAt)) {
+      } else if (!draft.undoDispatchAt && !manualTransition && validDispatchTime(input.dispatchRequestedAt)) {
         dispatchRequestedAt = input.dispatchRequestedAt
       }
     }
@@ -535,6 +548,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       ...input, id, number, workspaceId, stageRevision, title, description: text(input.description, 120000), status,
       ...(manualTransition ? { runId: undefined, automationId: undefined, error: undefined, tracking: undefined, queueReason: undefined,
         startedAt: status === 'running' ? now : undefined } : {}),
+      ...(draft.undoDispatchAt && { queueReason: undefined }),
       ...(detachRun || executionChanged ? { sessionId: undefined, sessionHostId: undefined, runId: undefined,
         pendingChatTurns: undefined, tracking: undefined, reuseSourceSession: undefined, retryAttemptId: undefined, manualBinding: undefined,
         ...(executionChanged ? { retryNewSession: undefined } : {}) } : {}),
@@ -547,9 +561,14 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       plannedStartAt: windowDate(input.plannedStartAt),
       customFields: Object.keys(input.customFields || {}).length ? normalizeFields(input.customFields) : undefined,
       serviceUrl: serviceUrl(input.serviceUrl),
+      dispatchPlanId: draft.undoDispatchAt || requestDispatch && requestDispatch !== 'plan' ? undefined : input.dispatchPlanId,
+      dispatchPlanPaused: dispatchRequestedAt && !requestDispatch ? input.dispatchPlanPaused : undefined,
+      executionSessionMode: requestDispatch && requestDispatch !== 'plan' ? undefined : input.executionSessionMode,
       hostId: input.hostId || undefined, directory: directory || undefined,
       sourceSessionId: text(input.sourceSessionId, 128) || undefined, sourceHostId: text(input.sourceHostId, 128) || undefined,
       sourceDirectory: text(input.sourceDirectory, 3000) || undefined,
+      ...(preserveMigratedChat && { sourceChats: [...(before.sourceChats || []), { sessionId: migratedChat.id, hostId: migratedChat.hostId,
+        directory: migratedChat.directory || before.directory || formerProject?.directory || '', migrated: true }] }),
       reuseSourceSession: !detachRun && !(executionChanged && (before.sessionId || before.attempts?.length)) &&
         input.reuseSourceSession === true || undefined,
       parentId, dependencies: dependencies.length ? dependencies : undefined, acceptance: text(input.acceptance, 24000) || undefined,
@@ -594,7 +613,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       ...(Object.hasOwn(draft, 'executionSettings') && { executionSettings: draft.executionSettings }) }, false, 'running', preview)
   }
 
-  function enqueueBatch(ids, assignments = new Map(), settings = new Map()) {
+  function enqueueBatch(ids, assignments = new Map(), settings = new Map(), options = {}) {
     const items = selectItems(ids)
     const selected = new Set(ids)
     if (!(assignments instanceof Map) || [...assignments.keys()].some((id) => !selected.has(id))) {
@@ -615,6 +634,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       originals.set(item.id, source)
       const draft = { id: item.id, status: 'queued' }
       if (settings.has(item.id)) draft.executionSettings = settings.get(item.id)
+      if (options.dependencies?.has(item.id)) draft.dependencies = options.dependencies.get(item.id)
       if (assignments.has(item.id)) {
         const assignee = assignments.get(item.id)
         if (assignee !== null && (!['agent', 'squad'].includes(assignee?.kind) || typeof assignee.id !== 'string')) {
@@ -622,18 +642,25 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
         }
         draft.assignee = assignee ? { kind: assignee.kind, id: assignee.id } : undefined
       }
-      const result = save(draft, false, 'plan', true)
+      const result = save(draft, false, 'plan', true, options.dependencies)
+      if (options.requestId) result.dispatchPlanId = options.requestId
+      delete result.dispatchPlanPaused
+      if (options.sessionModes?.has(item.id)) result.executionSessionMode = options.sessionModes.get(item.id)
       if (draft.assignee?.kind === 'agent' && draft.assignee.id === item.planRequest?.agentId && !item.planRequest.separateWorkers) {
         result.planAssigneeConfirmed = true
       }
       return result
     })
+    return writePlanItems(pending, originals, true)
+  }
+
+  function writePlanItems(pending, originals, enqueue = false) {
     const written = []
     try {
       for (const item of pending) {
-        const dispatchRequestedAt = Math.max(item.dispatchRequestedAt, lastDispatchTime + 1)
+        const dispatchRequestedAt = enqueue ? Math.max(item.dispatchRequestedAt, lastDispatchTime + 1) : item.dispatchRequestedAt
         written.push(write({ ...item, dispatchRequestedAt }, false))
-        lastDispatchTime = dispatchRequestedAt
+        if (enqueue) lastDispatchTime = dispatchRequestedAt
       }
     } catch (error) {
       const conflicts = []
@@ -651,6 +678,14 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     }
     events(snapshot())
     return written
+  }
+
+  function setPlanPaused(ids, paused, requestId) {
+    if (!ids.length) return []
+    const items = selectItems(ids)
+    return writePlanItems(items.map((item) => ({ ...item, dispatchPlanId: requestId,
+      dispatchPlanPaused: paused || undefined, queueReason: paused ? '整组计划已暂停' : undefined,
+      updatedAt: Math.max(Date.now(), item.updatedAt + 1) })), new Map(items.map(({ id }) => [id, diskFiles.get(id)])))
   }
 
   function createPlannedItems(drafts, { dispatch = false } = {}) {
@@ -841,7 +876,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     return snapshot()
   }
 
-  function updateMany({ ids, patch, workspaceId, addLabels, removeLabels, perItem = false } = {}) {
+  function updateMany({ ids, patch, workspaceId, addLabels, removeLabels, perItem = false, expected } = {}) {
     const edits = Object.fromEntries(bulkFields.filter((field) => Object.hasOwn(patch || {}, field)).map((field) => [field, patch[field]]))
     if (perItem) {
       const normalizeLabels = (values) => (Array.isArray(values) ? values : []).map((value) => text(value, 40)).filter(Boolean)
@@ -852,6 +887,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
         try {
           const item = getActiveItem(id)
           if (!item || item.workspaceId !== referenceId) throw new Error('任务已移除、归档或不属于当前工作区。')
+          if (expected && item.updatedAt !== expected[id]) throw new Error('任务已更新，请重新预览迁移影响。')
           const labels = added.length || removed.size ? [...new Set([...item.labels.filter((label) => !removed.has(label)), ...added])] : edits.labels
           if (labels?.length > 15) throw new Error('每张任务最多 15 个标签。')
           const draft = { ...edits, id }
@@ -1057,7 +1093,30 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     }, true, true)
   }
 
-  function discuss({ workspaceId, id, entryId, action, body, expectedBody, replyTo, quote } = {}) {
+  function reviewChecks(id) {
+    const item = getDependency(safeId(id))
+    if (!item) throw new Error('任务已移除。')
+    const attempt = deliveryAttempt(item)
+    const source = handoffSource(item)
+    return acceptanceCriteria(item.acceptance).map(({ id, criterion }) => {
+      const report = attempt?.report?.checks.find(check => check.criterionId === id || check.criterion === criterion)
+      const saved = item.acceptanceChecks?.[id]
+      const verified = saved?.runId === attempt?.id && saved?.verified === true
+      const file = report?.evidenceRef && (item.deliverables || []).find(entry => [entry.path, entry.label, entry.messageId].includes(report.evidenceRef))
+      return { id, criterion, verified, runId: attempt?.id, evidence: report?.evidence,
+        session: source.sessionId && { id: file?.sessionId || source.sessionId, hostId: file?.hostId || source.hostId || item.hostId || 'local',
+          directory: file?.directory || source.directory, turnId: source.turnId, messageId: file?.messageId } }
+    })
+  }
+
+  function setWorkAcceptanceCheck({ id, workspaceId, criterionId, verified, runId } = {}) {
+    const item = getActiveItem(safeId(id))
+    if (!item || item.workspaceId !== workspaceId || typeof verified !== 'boolean' || deliveryAttempt(item)?.id !== runId ||
+        !reviewChecks(id).some(criterion => criterion.id === criterionId)) throw new Error('验收项或交付版本已变化，请重新打开任务。')
+    return write({ ...item, acceptanceChecks: { ...item.acceptanceChecks, [criterionId]: { verified, runId } }, updatedAt: Date.now() })
+  }
+
+  function discuss({ workspaceId, id, entryId, action, body, expectedBody, replyTo, quote, remainingChecks } = {}) {
     const item = getActiveItem(safeId(id))
     if (!item || item.workspaceId !== workspaceId) throw new Error('请打开当前工作区中的活动任务。')
     safeId(entryId)
@@ -1083,10 +1142,15 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     const entry = { id: entryId, at: now, author: 'user', kind: action, body: content, replyTo, quote: reference }
     if (action === 'comment') return write({ ...item, comments: [...comments, entry], updatedAt: now })
     if (item.status !== 'review') throw new Error('任务已离开审核阶段，请刷新后查看。')
+    if (remainingChecks !== undefined && !Array.isArray(remainingChecks)) throw new Error('无效的验收项。')
+    const selected = new Set(remainingChecks || [])
+    const checks = selected.size ? reviewChecks(id).filter(check => selected.has(check.id)) : []
+    if (selected.size !== checks.length) throw new Error('验收项已更新，请刷新后重新选择。')
     const reviewed = deliveryAttempt(item)
     const target = item.stageHandoff?.returnTo || 'queued'
     const updated = save({ id, status: target, reviewRequired: true, confirmStageDispatch: true }, false, target === 'queued', true)
-    return write({ ...updated, comments: [...comments, { ...entry, reviewRunId: reviewed?.id, reviewTurnId: reviewed?.turnId }] })
+    return write({ ...updated, comments: [...comments, { ...entry, reviewRunId: reviewed?.id, reviewTurnId: reviewed?.turnId,
+      ...(checks.length && { checks }) }] })
   }
 
   function withdraw(id) {
@@ -1163,8 +1227,13 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     planItems,
     manage,
     save,
+    validateEditAfterStop(draft) {
+      return save({ ...draft, moveWhileRunning: true }, false, false, true)
+    },
+    previewEdit: (draft) => save(draft, false, false, true),
     enqueue,
     enqueueBatch,
+    setPlanPaused,
     previewRunning(id, hostId) {
       const item = getActiveItem(id)
       if (!item) throw new Error('任务已移除。')
@@ -1180,6 +1249,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
     promptActions,
     handoff,
     discuss,
+    reviewChecks, setWorkAcceptanceCheck,
     withdraw,
     failDispatch,
     refreshItem, saveExecutionCompletion, executionCompletions, clearExecutionCompletion,

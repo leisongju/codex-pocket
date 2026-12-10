@@ -65,6 +65,17 @@
 .work-plan-preview-table tbody tr:last-child > * { border-bottom: 0; }
 .work-plan-preview-table tbody th { font-weight: 550; }
 .work-plan-preview-table tbody th span { display: block; }
+.work-plan-preview-table tr[data-branch] { background: color-mix(in oklab, var(--accent) 12%, var(--background)); }
+.work-plan-filters, .work-plan-bulk { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.work-plan-mode { display: grid; margin-block: 6px; gap: 2px; }
+.work-plan-preview-table td > small { display: block; margin-block: 3px; }
+.work-plan-source { max-width: 100%; text-align: left; white-space: normal; }
+.work-plan-evidence { margin: 4px 0 6px; }
+.work-plan-evidence p { max-height: 7rem; overflow-y: auto; white-space: pre-wrap; }
+.work-plan-preview .work-plan-change { color: var(--accent); }
+.work-plan-source-preview { max-height: 24vh; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-control); padding: 8px; }
+.work-plan-source-preview header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.work-plan-source-preview p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .work-plan-preview-table small {
   color: var(--muted);
   font-size: var(--text-caption);

@@ -1,5 +1,7 @@
+import { QuickFilePreview } from './QuickFilePreview'
+import { PreviewTable } from './SelectablePreviewTable'
 import { effortLabels, modelTiers, tierLabel } from './codexModelOptions'
-import { chatHref, openChatLinkEvent, openKnowledgeEvent, resolveChatHref, resolveKnowledgeHref } from './knowledgeReference'
+import { chatHref, openChatLinkEvent, openKnowledgeEvent, rememberKnowledgeBacklinks, resolveChatHref, resolveKnowledgeHref } from './knowledgeReference'
 import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import { ChatActivitySpinner, chatActivityKey, type ActivitySnapshot, type ChatActivity } from './ChatActivity'
@@ -33,6 +35,7 @@ import { InlineArtifactImage, LinkedImageContext } from './InlineArtifactImage'
 import { buildTurnTimeline, type TurnTimelineRow, type TurnTiming } from './turnTimeline'
 import { buildProcessTimeline, type ProcessActionKind } from './processTimeline'
 import { taskReportText, workReportSessionKey } from './workReportPresentation'
+import { loadLocalWork, saveLocalWork } from './workFeatures'
 import 'katex/dist/katex.min.css'
 import './Sessions.css'
 import './InboxRows.css'
@@ -81,13 +84,16 @@ const MAX_EVIDENCE_PAGES = 40
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
 export type OpenChatEntry = SessionSelection & { title: string; host: HostProfile; tabId: string; groupId: string; active: boolean; pinned?: boolean }
-export type ChatLibrarySource = SessionSelection & { hostId: string; title: string }
+export type ChatLibrarySource = SessionSelection & { hostId: string; title: string;
+  excerpt?: { messageId: string; turnId?: string; text: string }
+}
 type CatalogMenu = { anchor: MenuAnchor } & (
   { kind: 'chat'; thread: Thread; host: HostProfile; tab?: OpenChatEntry } | { kind: 'project'; directory: string }
 )
 type FileContextMenu = (path: string, event: ArtifactContextEvent) => void
 type ImageSource = (path: string, directory?: string) => ArtifactSource | undefined
 type SessionsProps = {
+  activePane?: boolean
   host: HostProfile
   visible?: boolean
   agent?: TeamAgent
@@ -130,6 +136,8 @@ type SessionsProps = {
   onOpenChatTab?: (tab: OpenChatEntry) => void
   onCloseChatTab?: (tab: OpenChatEntry) => void
   onPinChatTab?: (tab: OpenChatEntry) => void
+  onCloseProjectChatTabs?: (path: string, hostId: string) => void
+  onMarkChatsRead?: (keys: ReadonlySet<string>) => void
   onChatChanged?: (change: { hostId: string; id: string; title?: string; deleted?: boolean }) => void
   onAddChatToKnowledge?: (source: ChatLibrarySource) => void
   onCatalogNew?: () => void
@@ -142,7 +150,7 @@ type SessionsProps = {
 type NativeModel = Awaited<ReturnType<typeof pocket.listModels>>[number]
 type QueueItem = { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }
 type SessionDetails = { id: string; contextUsage?: ContextUsage | null; settings?: ModelSettings }
-type HistorySnapshot = { thread: Thread; messages: Message[]; nextCursor?: string | null }
+type HistorySnapshot = { thread: Thread; messages: Message[]; nextCursor?: string | null; cachedAt?: number }
 type HistoryAnchor = {
   view: HTMLDivElement
   row?: Element
@@ -313,6 +321,25 @@ function readDrafts(scope: string) {
     if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, string>
   } catch { /* Draft storage is optional. */ }
   return {}
+}
+
+const draftStoragePrefix = 'codex-pocket.desktop.drafts.'
+const draftChanged = 'pocket:session-drafts-changed'
+
+function catalogDraftKeys() {
+  const result = new Set<string>()
+  try {
+    for (const key of Object.keys(window.localStorage)) {
+      if (!key.startsWith(draftStoragePrefix)) continue
+      const scope = key.slice(draftStoragePrefix.length)
+      const [hostId, alias] = JSON.parse(scope)
+      if (typeof hostId !== 'string' || typeof alias !== 'string') continue
+      for (const [id, draft] of Object.entries(readDrafts(scope))) {
+        if (id !== 'new' && typeof draft === 'string' && draft.trim()) result.add(chatActivityKey(alias, id))
+      }
+    }
+  } catch { /* Draft storage is optional. */ }
+  return result
 }
 
 function formatBytes(bytes: number) {
@@ -546,9 +573,9 @@ function remarkMathDelimiters(this: Processor) {
   }
 }
 
-export function Markdown({ text, openFile, onFileContextMenu, imageSource, imageDirectory, changedLines }: {
+export function Markdown({ text, openFile, onFileContextMenu, imageSource, imageDirectory, changedLines, sourcePositions, tableTools }: {
   text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu; imageSource?: ImageSource;
-  imageDirectory?: string; changedLines?: number[]
+  imageDirectory?: string; changedLines?: number[]; sourcePositions?: boolean; tableTools?: boolean
 }) {
   const openReference = useRef(openFile)
   openReference.current = openFile
@@ -600,7 +627,7 @@ export function Markdown({ text, openFile, onFileContextMenu, imageSource, image
       ? <button type="button" className="session-inline-link" {...artifactContextTrigger(event => contextReference.current?.(children, event))}
         onClick={() => openReference.current?.(children)}><code>{children}</code></button>
       : <code className={className}>{children}</code>,
-    table: ({ children }) => <div className="session-table-scroll" tabIndex={0} role="region" aria-label="表格">
+    table: ({ children }) => tableTools ? <PreviewTable>{children}</PreviewTable> : <div className="session-table-scroll" tabIndex={0} role="region" aria-label="表格">
       <table>{children}</table>
     </div>,
     pre: ({ node }) => {
@@ -611,15 +638,24 @@ export function Markdown({ text, openFile, onFileContextMenu, imageSource, image
       const block = <ChatCodeBlock value={value} language={language} />
       return node?.properties.dataDocumentChanged ? <div data-document-changed>{block}</div> : block
     },
-  }), [canOpenFile, imageDirectory, imageSource])
+  }), [canOpenFile, imageDirectory, imageSource, tableTools])
 
+  const positions = useMemo(() => sourcePositions ? () => (tree: unknown) => {
+    type Node = { type: string; children?: Node[]; position?: { start: { line: number } }; properties?: Record<string, unknown> }
+    function visit(node: Node) {
+      const line = node.position?.start.line
+      if (line && node.type === 'element' && node.properties) node.properties.dataMarkdownLine = line
+      node.children?.forEach(visit)
+    }
+    visit(tree as Node)
+  } : undefined, [sourcePositions])
   const review = useMemo(() => changedLines?.length ? () => markDocumentChanges(changedLines) : undefined, [changedLines])
   return useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
-    rehypePlugins={[rehypeMarkdownDetails, ...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
+    rehypePlugins={[rehypeMarkdownDetails, ...(positions ? [positions] : []), ...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
     urlTransform={(url, key) => key === 'href' && (resolveKnowledgeHref(url) || resolveChatHref(url)) ? url
       : key === 'src' && isInlineImageData(url) ? url
       : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
-    components={components}>{text}</ReactMarkdown>, [canOpenFile, components, review, text])
+    components={components}>{text}</ReactMarkdown>, [canOpenFile, components, positions, review, text])
 }
 
 function ChatCodeBlock({ value, language }: { value: string; language?: string }) {
@@ -986,10 +1022,10 @@ function ProjectSessionChats({ path, regionId, term, version, recent, load, rend
 }
 
 function HostSessions({
-  host, visible = true, agent, workspaceAssistant, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
+  host, visible = true, activePane = true, agent, workspaceAssistant, references = [], wakes, workContext, externalDraft, onExternalDraftApplied, initialDirectory, openThreadId, openRequestId, nativeRequests = [], paneId, compact: isCompact = false, sidebarHidden,
   requestedEvidence, onEvidenceHandled, onOpenRelatedThread, linkedWork, taskChatChoices, focusTaskComposer, chatActivity, unreadChats, onActivityObserved, reportTurnsBySession,
   onOpenInSplit, onOpenInWindow, onNewChatAt, onSelectionChange, onDirectoryChange, onOpenArtifact, catalogTarget, catalogAgents, catalogNavigation, onCatalogNavigation, catalogPages, onCatalogOpen, onCatalogNew, onToggleSidebar, onCreateWork, onPlanWork, onSaveAgent, onCreateWorkflow,
-  openChats, onOpenChatTab, onCloseChatTab, onPinChatTab, onChatChanged, onAddChatToKnowledge,
+  openChats, onOpenChatTab, onCloseChatTab, onPinChatTab, onCloseProjectChatTabs, onMarkChatsRead, onChatChanged, onAddChatToKnowledge,
 }: SessionsProps) {
   const alias = host.alias || undefined
   const scope = sessionScope(host, paneId)
@@ -1039,11 +1075,24 @@ function HostSessions({
   const [stoppedDrafts, setStoppedDrafts] = useState(() => readStored<Record<string, StoppedDraft[]>>(scope, 'stopped', {}))
   const [hasCachedHistory, setHasCachedHistory] = useState(false)
   const [connectionError, setConnectionError] = useState('')
+  const [cacheDate, setCacheDate] = useState<number>()
   const [historyError, setHistoryError] = useState<{ missing: boolean; message: string }>()
   const [historyBusy, setHistoryBusy] = useState(false)
   const [historySettled, setHistorySettled] = useState(false)
   const [evidenceFeedback, setEvidenceFeedback] = useState<{ threadId: string; text: string }>()
   const [evidenceMarker, setEvidenceMarker] = useState<{ threadId: string; messageId: string }>()
+  const [find, setFind] = useState<{ threadId: string; query: string; index: number; prompts: boolean; bookmarks?: boolean }>()
+  const findInput = useRef<HTMLInputElement>(null)
+  const [messageMenu, setMessageMenu] = useState<{ anchor: MenuAnchor; message: Message; threadId: string }>()
+  const bookmarksKey = 'pocket.chat.bookmarks.' + host.id
+  const branchKey = 'pocket.chat.branches.' + host.id
+  const [bookmarks, setBookmarks] = useState(() => loadLocalWork<Record<string, Record<string, string>>>(bookmarksKey, {}))
+  const [bookmarkDraft, setBookmarkDraft] = useState<{ threadId: string; id: string; text: string }>()
+  const [branches, setBranches] = useState(() => loadLocalWork<{ from: { id: string; cwd: string; title?: string }; to: { id: string; cwd: string; title?: string } }[]>(branchKey, []))
+  const [forking, setForking] = useState(false)
+  const [catalogSelection, setCatalogSelection] = useState<ReadonlySet<string>>(new Set())
+  const lastCatalogPick = useRef<string>(undefined)
+  const [closedOpenGroups, setClosedOpenGroups] = useState<ReadonlySet<string>>(new Set())
   const [catalogError, setCatalogError] = useState('')
   const [chatError, setChatError] = useState('')
   const [notice, setNotice] = useState('')
@@ -1059,7 +1108,7 @@ function HostSessions({
   const [queuePreview, setQueuePreview] = useState<{ threadId: string; item: QueueItem }>()
   const [queueMerge, setQueueMerge] = useState<{ threadId: string; item: QueueItem }>()
   const [expandedComposer, setExpandedComposer] = useState(false)
-  const [selectedQuote, setSelectedQuote] = useState<{ threadId: string; text: string }>()
+  const [selectedQuote, setSelectedQuote] = useState<{ threadId: string; text: string; messageId?: string }>()
   const [interruptTarget, setInterruptTarget] = useState<{ threadId: string; turnId: string; item: QueueItem }>()
   const [goal, setGoal] = useState<Goal | null>(null)
   const [goalBusy, setGoalBusy] = useState(false)
@@ -1085,6 +1134,17 @@ function HostSessions({
   const [download, setDownload] = useState<DownloadState | null>(null)
   const [listOpen, setListOpen] = useState(defaultListOpen)
   const receivesCatalog = externalCatalog ? !!catalogTarget : visible && listOpen
+  const [otherDrafts, setOtherDrafts] = useState<ReadonlySet<string>>(new Set())
+  const draftSignature = useRef('')
+  useEffect(() => {
+    if (!receivesCatalog) return
+    const sync = () => setOtherDrafts(catalogDraftKeys())
+    const crossWindow = (event: StorageEvent) => { if (!event.key || event.key.startsWith(draftStoragePrefix)) sync() }
+    sync()
+    window.addEventListener(draftChanged, sync)
+    window.addEventListener('storage', crossWindow)
+    return () => { window.removeEventListener(draftChanged, sync); window.removeEventListener('storage', crossWindow) }
+  }, [receivesCatalog])
   const presentation = useRef({ visible, receivesCatalog })
   presentation.current = { visible, receivesCatalog }
   const activityObserver = useRef(onActivityObserved)
@@ -1163,11 +1223,21 @@ function HostSessions({
     : evidence && (evidenceSearch.current?.key !== evidence.key || !evidenceSearch.current.done) ? '正在定位聊天记录…' : undefined
   const draftKey = selectedId || 'new'
   const draft = drafts[draftKey] || ''
+  useEffect(() => {
+    if (!visible || !activePane || !selectedId) return
+    const focusDraft = (event: Event) => {
+      const detail = (event as CustomEvent<{ id: string; hostId: string }>).detail
+      if (detail?.id === selectedId && detail.hostId === host.id) composer.current?.focus({ preventScroll: true })
+    }
+    window.addEventListener('pocket:focus-chat-draft', focusDraft)
+    return () => window.removeEventListener('pocket:focus-chat-draft', focusDraft)
+  }, [activePane, host.id, selectedId, visible])
   const followUp = !selectedId && workContext?.continueWorkId
     ? references.find(entry => entry.id === 'task:' + workContext.continueWorkId) : undefined
   const chosenReferences = (referenceIds[draftKey] || []).flatMap((id) => references.find((entry) => entry.id === id) || [])
   const recoverable = stoppedDrafts[draftKey]?.[0]
   const attached = attachments[draftKey] || []
+  const [quickAttachment, setQuickAttachment] = useState<ArtifactSource>()
   const images = attached.map(item => item.source)
   const skills = draftSkills[draftKey] || []
   const observed = nativeDetails?.id === selectedId ? nativeDetails : undefined
@@ -1203,8 +1273,8 @@ function HostSessions({
   const canControl = !historyError && thread?.canAcceptDirectInput !== false && !queueOnly
   const updatingSettings = settingsPending === selectedId
   const compactBusy = compacting === selectedId
-  const canTune = canControl && !busy && !updatingSettings && !compactBusy
-  const canCompact = !!selectedId && canTune
+  const canTune = canControl && !connectionError && !launching && (!busy || !!currentTurnId) && !updatingSettings && !compactBusy
+  const canCompact = !!selectedId && canTune && !busy
   const canSubmit = !connectionError && !historyError && !importingImages[draftKey] && thread?.canAcceptDirectInput !== false && !launching && !updatingSettings && !compactBusy &&
     (!busy || !!selectedId) && (!queueOnly || !images.length && !skills.length) && !workTargetError
   const hasDraft = !!draft.trim() || !!images.length || !!skills.length || !!chosenReferences.length
@@ -1227,20 +1297,21 @@ function HostSessions({
   ].map(request => [request.id, request])).values()]
   useEffect(() => {
     const view = transcript.current
-    if (!view || thread?.canAcceptDirectInput === false) return
+    if (!view) return
     const updateQuote = () => {
       const current = document.getSelection()
       const articleBody = (node: Node | null | undefined) => (node instanceof Element ? node : node?.parentElement)
         ?.closest('.session-message > .session-message-body')
       const body = articleBody(current?.anchorNode)
       const text = body && view.contains(body) && body === articleBody(current?.focusNode) ? current?.toString().trim() : ''
+      const messageId = body?.closest<HTMLElement>('[data-session-message]')?.dataset.sessionMessage
       setSelectedQuote(previous => text
-        ? previous?.text === text && previous.threadId === selectedId ? previous : { threadId: selectedId, text }
+        ? previous?.text === text && previous.threadId === selectedId && previous.messageId === messageId ? previous : { threadId: selectedId, text, messageId }
         : previous ? undefined : previous)
     }
     document.addEventListener('selectionchange', updateQuote)
     return () => document.removeEventListener('selectionchange', updateQuote)
-  }, [selectedId, thread?.canAcceptDirectInput])
+  }, [selectedId])
 
   const latestRunError = openRuns.at(-1)?.error
   const reportTextCache = useRef(new WeakMap<Message, Message>())
@@ -1288,13 +1359,53 @@ function HostSessions({
   const catalogAgent = selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined
   const speakingAgent = catalogAgent?.chat && catalogAgent.chat.sessionId === selectedId ? catalogAgent : agent || catalogAgent
   const replyActor = useMemo(() => chatActor(thread, speakingAgent), [thread, speakingAgent])
+  const currentFind = find?.threadId === selectedId ? find : undefined
+  const matchingMessages = useMemo(() => {
+    const query = currentFind?.query.trim().normalize('NFKC').toLocaleLowerCase()
+    if (!query && !currentFind?.prompts && !currentFind?.bookmarks) return []
+    return allMessages.filter(message => (message.role === 'user' || !currentFind?.prompts && message.role === 'assistant') &&
+      (!currentFind?.bookmarks || Object.hasOwn(bookmarks[selectedId] || {}, message.id)) &&
+      (!query || message.text?.normalize('NFKC').toLocaleLowerCase().includes(query)))
+  }, [allMessages, bookmarks, currentFind?.bookmarks, currentFind?.prompts, currentFind?.query, selectedId])
+  const matchIndex = matchingMessages.length && currentFind
+    ? (currentFind.index % matchingMessages.length + matchingMessages.length) % matchingMessages.length : 0
+  const matchingMessageId = matchingMessages[matchIndex]?.id
   const revealMessage = useMemo(() => {
-    if (!evidence) return focusMessage
+    if (!evidence) return matchingMessageId || focusMessage
     if (evidence.messageId && allMessages.some(message => message.id === evidence.messageId)) return evidence.messageId
     if (!evidence.turnId) return focusMessage
     const turn = allMessages.filter(message => message.turnId === evidence.turnId)
     return turn.find(message => message.role === 'assistant' && message.phase === 'final_answer')?.id || turn[0]?.id
-  }, [allMessages, evidence, focusMessage])
+  }, [allMessages, evidence, focusMessage, matchingMessageId])
+
+  useEffect(() => {
+    if (!visible || !activePane || !selectedId) return
+    function findShortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.altKey || (!event.metaKey && !event.ctrlKey) ||
+          event.key.toLowerCase() !== 'f' || document.querySelector('[role="dialog"][aria-modal="true"]')) return
+      event.preventDefault()
+      setFind(current => current?.threadId === selectedId ? current : { threadId: selectedId, query: '', index: 0, prompts: false })
+      requestAnimationFrame(() => findInput.current?.select())
+    }
+    window.addEventListener('keydown', findShortcut)
+    return () => window.removeEventListener('keydown', findShortcut)
+  }, [activePane, selectedId, visible])
+
+  useLayoutEffect(() => {
+    if (!matchingMessageId || !visible) return
+    const view = transcript.current
+    const match = view && [...view.querySelectorAll<HTMLElement>('[data-session-message]')]
+      .find(node => node.dataset.sessionMessage === matchingMessageId)
+    if (!match || !view) return
+    pendingPosition.current = undefined
+    evidencePinned.current = true
+    followsLiveEnd.current = false
+    setAtBottom(false)
+    view.scrollTop += match.getBoundingClientRect().top - view.getBoundingClientRect().top - 16
+  }, [matchingMessageId, visible])
+  useEffect(() => {
+    if (selectedId) rememberKnowledgeBacklinks(allMessages, { hostId: host.id, id: selectedId, directory: cwd })
+  }, [allMessages, selectedId, host.id, cwd])
   const latestResponse = !busy && allMessages.at(-1)?.role === 'assistant' && allMessages.at(-1)?.phase !== 'commentary' ? allMessages.at(-1) : undefined
   const suggestions = useMemo(() => {
     if (!latestResponse?.text) return []
@@ -1388,6 +1499,7 @@ function HostSessions({
       if (!older) {
         latestHistoryLoaded.current = true
         setHasCachedHistory(fromCache)
+        setCacheDate(fromCache ? result.cachedAt : Date.now())
       }
       if (!fromCache && !older) {
         activityObserver.current?.(alias, [result.thread], readingStarted)
@@ -1440,7 +1552,7 @@ function HostSessions({
       if (currentRead()) historyReadFailed.current = false
       const messages = apply(result)
       if (messages && cacheVersion === cacheGeneration.current && (older || !isActive(result.thread.status))) {
-        void disk.cacheWrite?.({ ...entry, value: { ...result, messages } }).catch(() => {})
+        void disk.cacheWrite?.({ ...entry, value: { ...result, messages, cachedAt: Date.now() } }).catch(() => {})
       }
     } catch (error) {
       await cached
@@ -1483,6 +1595,7 @@ function HostSessions({
     setConnectionError('')
     setHistoryError(undefined)
     setHasCachedHistory(false)
+    setCacheDate(undefined)
     olderLoading.current = false
     olderAnchor.current = null
     consumedCursors.current.clear()
@@ -1616,6 +1729,11 @@ function HostSessions({
 
   useEffect(() => {
     draftStored.current = writePreference(scope, 'drafts', JSON.stringify(drafts))
+    const next = Object.keys(drafts).filter(key => key !== 'new' && drafts[key]?.trim()).sort().join('\n')
+    if (next !== draftSignature.current) {
+      draftSignature.current = next
+      window.dispatchEvent(new Event(draftChanged))
+    }
   }, [drafts, scope])
 
   useEffect(() => {
@@ -1719,6 +1837,45 @@ function HostSessions({
     if (visible && selectedId) void refreshQueue(selectedId)
     return () => { queueRead.current += 1 }
   }, [refreshQueue, selectedId, visible])
+
+  useEffect(() => {
+    if (!visible || !selectedId) return
+    let timer = 0
+    const unsubscribe = pocket.onSystemResume?.(() => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => { void refreshHistory(selectedId); void refreshQueue(selectedId) }, activePane ? 300 : 900)
+    })
+    return () => { unsubscribe?.(); window.clearTimeout(timer) }
+  }, [activePane, refreshHistory, refreshQueue, selectedId, visible])
+
+  useEffect(() => {
+    if (!selectedId || !visible || !connectionError) return
+    let stopped = false
+    let running = false
+    let backoff = 3500
+    let timer = 0
+    async function reconnect() {
+      if (stopped || running || document.hidden) return
+      running = true
+      window.clearTimeout(timer)
+      await refreshHistory(selectedId)
+      if (stopped) return
+      void refreshQueue(selectedId)
+      running = false
+      backoff = Math.min(30_000, backoff * 2)
+      timer = window.setTimeout(reconnect, backoff)
+    }
+    function resumeIfVisible() { if (!document.hidden) void reconnect() }
+    timer = window.setTimeout(reconnect, backoff)
+    window.addEventListener('focus', resumeIfVisible)
+    document.addEventListener('visibilitychange', resumeIfVisible)
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', resumeIfVisible)
+      document.removeEventListener('visibilitychange', resumeIfVisible)
+    }
+  }, [!!connectionError, refreshHistory, refreshQueue, selectedId, visible])
 
   useEffect(() => {
     if (!visible || !selectedId || !busy || running && !queue.length) return
@@ -2008,6 +2165,14 @@ function HostSessions({
     composer.current?.focus({ preventScroll: true })
   }
 
+  function saveExcerpt(message: Message, threadId: string, text = message.text) {
+    if (host.id === 'demo' || !onAddChatToKnowledge || message.streaming || !text.trim()) return
+    onAddChatToKnowledge({ id: threadId, hostId: host.id, directory: cwd || '', title: thread?.title || 'Codex 会话',
+      excerpt: { messageId: message.id, turnId: message.turnId || undefined, text } })
+    document.getSelection()?.removeAllRanges()
+    setSelectedQuote(undefined)
+  }
+
   function markTranscriptInput() {
     evidencePinned.current = false
     transcriptInputUntil.current = performance.now() + 300
@@ -2090,8 +2255,13 @@ function HostSessions({
     const id = selectedId
     setSettingsPending(id)
     try {
-      const settings = await pocket.updateThreadSettings({ id, host: alias, ...fields })
+      const { activeTurnUpdate, ...settings } = await pocket.updateThreadSettings({ id, host: alias,
+        ...(busy && currentTurnId ? { expectedTurnId: currentTurnId } : {}), ...fields })
       observeThread(id, { settings })
+      if (selection.current === id && activeTurnUpdate) {
+        setNotice(activeTurnUpdate === 'applied' ? '' : activeTurnUpdate === 'unavailable'
+          ? '目标轮次已结束。设置将用于后续轮次。' : '设置已保存。当前轮次未确认更新，后续轮次会使用新设置。')
+      }
     } catch (error) {
       if (selection.current === id) setChatError(errorText(error))
     } finally {
@@ -2196,10 +2366,13 @@ function HostSessions({
     try {
       const waiting = mode === 'queue' && queue.some(item => !item.uncertain)
       if ((busy || queueOnly || waiting) && idOnStart) {
-        await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
+        const receipt = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
           expectedTurnId: mode === 'steer' ? currentTurnId || undefined : undefined,
           cwd, agentId: agent?.id, workContext: sendWorkContext })
         clearSubmitted()
+        if (receipt.status === 'uncertain' && selection.current === idOnStart) {
+          setNotice('这条消息已在本地保留，服务器接收状态待核对。重连后会检查队列和聊天记录。')
+        }
         void refreshQueue(idOnStart)
         void refreshHistory(idOnStart)
         return
@@ -2767,6 +2940,15 @@ function HostSessions({
   const openHere = new Set(openMatches.filter(tab => tab.host.id === host.id).map(tab => tab.id))
   const recentThreads = openCollapsed && query.trim() ? threads : threads.filter(item => !openHere.has(item.id))
   const displayedOpenChats = !openCollapsed && openMatches.length > 0
+  const projectOpenGroups = new Map<string, OpenChatEntry[]>()
+  for (const tab of openMatches) {
+    const key = JSON.stringify([tab.host.id, tab.directory])
+    const group = projectOpenGroups.get(key)
+    if (group) group.push(tab); else projectOpenGroups.set(key, [tab])
+  }
+  const selectableCatalogKeys = [...(!openCollapsed ? openMatches : []).map(tab => chatActivityKey(tab.host.alias, tab.id)),
+    ...recentThreads.map(thread => chatActivityKey(alias, thread.id))]
+  const selectedOpen = openMatches.filter(tab => catalogSelection.has(chatActivityKey(tab.host.alias, tab.id)))
   function renderCatalogChat(item: Thread, tab?: OpenChatEntry) {
     const source = tab?.host || host
     const catalogAgent = catalogAgents?.get(source.id + ':' + item.id)
@@ -2777,10 +2959,32 @@ function HostSessions({
     const key = chatActivityKey(source.alias, item.id)
     const running = chatActivity?.get(key) ?? isActive(item.status)
     const unread = !running && unreadChats?.has(key)
+    const hasStoredDraft = otherDrafts.has(key) || !!drafts[item.id]?.trim() && source.id === host.id
     return <div className={'session-catalog-row' + (tab ? ' session-open-row' : '')} key={source.id + ':' + item.id}>
       <button type="button" className={`session-thread session-inbox-row ${selected ? 'selected' : ''}`} title={[item.title, actor.name, item.cwd].filter(Boolean).join(' · ')}
-        aria-current={selected ? 'true' : undefined} aria-label={item.title + (running ? ' · 执行中' : unread ? ' · 未读结果' : '')}
-        onClick={() => tab ? onOpenChatTab?.(tab) : pickThread(item)}
+        aria-current={selected ? 'true' : undefined} aria-label={item.title + (running ? ' · 执行中' : unread ? ' · 未读结果' : '') + (hasStoredDraft ? ' · 有未发送草稿' : '')}
+        data-multi-selected={catalogSelection.has(key) || undefined}
+        onClick={event => {
+          if (onMarkChatsRead && (event.metaKey || event.ctrlKey || event.shiftKey)) {
+            const start = lastCatalogPick.current ? selectableCatalogKeys.indexOf(lastCatalogPick.current) : -1
+            const end = selectableCatalogKeys.indexOf(key)
+            setCatalogSelection(previous => {
+              const next = new Set(previous)
+              if (event.shiftKey && start >= 0 && end >= 0) {
+                for (const entry of selectableCatalogKeys.slice(Math.min(start, end), Math.max(start, end) + 1)) next.add(entry)
+              } else if (next.has(key)) next.delete(key)
+              else next.add(key)
+              return next
+            })
+            lastCatalogPick.current = key
+            return
+          }
+          setCatalogSelection(new Set())
+          lastCatalogPick.current = key
+          if (tab) onOpenChatTab?.(tab)
+          else pickThread(item)
+          if (hasStoredDraft) requestAnimationFrame(() => window.dispatchEvent(new CustomEvent('pocket:focus-chat-draft', { detail: { id: item.id, hostId: source.id } })))
+        }}
         onContextMenu={event => {
           event.preventDefault()
           showThreadActions(item, event.currentTarget, event, tab)
@@ -2798,6 +3002,7 @@ function HostSessions({
           <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
         </span>
         <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
+        {hasStoredDraft && <Pencil size={12} aria-label="有未发送草稿"><title>有未发送草稿</title></Pencil>}
         {running ? <ChatActivitySpinner size={16} /> : unread ? <span className="session-result-unread" title="有未读结果" aria-hidden="true" /> : null}
         {tab?.pinned ? <Pin size={12} aria-label="已固定" /> : !tab && <time>{threadTime(item.updatedAt)}</time>}
       </button>
@@ -2836,6 +3041,15 @@ function HostSessions({
         <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => setListView('projects')}>项目</button>
       </div>
       <div className="session-list-scroll">
+        {catalogSelection.size > 0 && <div className="session-catalog-batch" role="group" aria-label="会话批量操作">
+          <small>{catalogSelection.size} 项已选</small>
+          <button type="button" className="session-inline-link" onClick={() => { onMarkChatsRead?.(catalogSelection); setCatalogSelection(new Set()) }}>标为已读</button>
+          {selectedOpen.some(tab => !tab.pinned) && <>
+            <button type="button" className="session-inline-link" onClick={() => { selectedOpen.filter(tab => !tab.pinned).forEach(tab => onPinChatTab?.(tab)); setCatalogSelection(new Set()) }}>固定</button>
+            <button type="button" className="session-inline-link" onClick={() => { selectedOpen.filter(tab => !tab.pinned).forEach(tab => onCloseChatTab?.(tab)); setCatalogSelection(new Set()) }}>关闭</button>
+          </>}
+          <button type="button" className="session-icon-button" aria-label="取消选择" onClick={() => setCatalogSelection(new Set())}><X size={14} /></button>
+        </div>}
         {listView === 'projects' ? projectChats.map(([path, recent], index) => {
           const expanded = expandedProjects.has(path)
           const regionId = listId + '-project-' + index
@@ -2872,9 +3086,24 @@ function HostSessions({
               onClick={() => updateCatalogNavigation(current => ({ ...current, openCollapsed: !current.openCollapsed }))}>
               {openCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}<span>已打开</span><small>{openMatches.length}</small>
             </button>
-            {!openCollapsed && openMatches.map(tab => {
-              const live = tab.host.id === host.id ? threads.find(item => item.id === tab.id) : undefined
-              return renderCatalogChat({ ...live, id: tab.id, title: tab.title, cwd: tab.directory }, tab)
+            {!openCollapsed && [...projectOpenGroups].map(([key, group]) => {
+              const { host: source, directory } = group[0]
+              const collapsed = closedOpenGroups.has(key)
+              return <div key={key} className="session-open-project">
+                <div className="session-open-project-header">
+                  <button type="button" className="session-catalog-section" aria-expanded={!collapsed} title={directory} onClick={() => setClosedOpenGroups(previous => {
+                    const next = new Set(previous)
+                    if (next.has(key)) next.delete(key); else next.add(key)
+                    return next
+                  })}>{collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}<span>{shortPath(directory) || source.name}</span><small>{group.length}</small></button>
+                  {onCloseProjectChatTabs && group.some(tab => !tab.pinned) && <button type="button" className="session-icon-button" aria-label="关闭项目中未固定的标签页"
+                    title="关闭项目中未固定的标签页" onClick={() => onCloseProjectChatTabs(directory, source.id)}><X size={13} /></button>}
+                </div>
+                {!collapsed && group.map(tab => {
+                  const live = tab.host.id === host.id ? threads.find(item => item.id === tab.id) : undefined
+                  return renderCatalogChat({ ...live, id: tab.id, title: tab.title, cwd: tab.directory }, tab)
+                })}
+              </div>
             })}
           </section>}
           {!!recentThreads.length && !!openMatches.length && <h3 className="session-catalog-section session-recent-heading">最近记录</h3>}
@@ -2986,6 +3215,39 @@ function HostSessions({
         </div>}
       </header>
       {selectedId && linkedWork?.(selectedId, historyError?.missing === true, cwd, workTargetId)}
+      {selectedId && branches.some(row => row.from.id === selectedId || row.to.id === selectedId) && <details className="session-wakes session-branches">
+        <summary><GitBranch size={13} />关联分支</summary>
+        {branches.flatMap(({ from, to }) => from.id === selectedId ? [to] : to.id === selectedId ? [from] : []).map(row =>
+          <button key={row.id} type="button" className="session-inline-link" onClick={() => onOpenRelatedThread?.(row.id, row.cwd)}>{row.title || '打开关联会话'}</button>)}
+      </details>}
+      {currentFind && <div className="session-find" role="search" aria-label="查找聊天记录">
+        <Search size={15} />
+        <input ref={findInput} aria-label="查找聊天记录" value={currentFind.query} placeholder={currentFind.prompts ? '查找用户提问' : '在会话中查找'}
+          onChange={event => setFind({ ...currentFind, query: event.target.value, index: 0 })}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            if (event.key === 'Enter') { event.preventDefault(); setFind({ ...currentFind, index: matchIndex + (event.shiftKey ? -1 : 1) }) }
+            if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setFind(undefined); transcript.current?.focus({ preventScroll: true }) }
+          }} />
+        <span role="status">{matchingMessages.length ? `${matchIndex + 1} / ${matchingMessages.length}` : currentFind.query.trim() ? '暂无匹配' : ''}</span>
+        <button type="button" className="session-icon-button" aria-label="上一条匹配" disabled={!matchingMessages.length}
+          onClick={() => setFind({ ...currentFind, index: matchIndex - 1 })}><ArrowUp size={14} /></button>
+        <button type="button" className="session-icon-button" aria-label="下一条匹配" disabled={!matchingMessages.length}
+          onClick={() => setFind({ ...currentFind, index: matchIndex + 1 })}><ArrowDown size={14} /></button>
+        <button type="button" className="session-inline-link" aria-pressed={currentFind.prompts}
+          onClick={() => setFind({ ...currentFind, prompts: !currentFind.prompts, index: 0 })}>只看提问</button>
+        <button type="button" className="session-inline-link" aria-pressed={!!currentFind.bookmarks}
+          onClick={() => setFind({ ...currentFind, bookmarks: !currentFind.bookmarks, index: 0 })}>只看书签</button>
+        {(currentFind.prompts || currentFind.bookmarks) && !!matchingMessages.length && <select aria-label={currentFind.bookmarks ? '消息书签' : '用户提问目录'}
+          value={matchIndex} onChange={event => setFind({ ...currentFind, index: Number(event.target.value) })}>
+          {matchingMessages.map((message, index) => <option key={message.id} value={index}>{[
+            message.startedAt && messageDateFormatter.format(message.startedAt), bookmarks[selectedId]?.[message.id] || message.text.replace(/\s+/g, ' ').slice(0, 70) || '图片消息',
+          ].filter(Boolean).join(' · ')}</option>)}
+        </select>}
+        {cursor && <button type="button" className="session-inline-link" disabled={historyBusy} onClick={() => loadEarlier()}>查找更早记录</button>}
+        <button type="button" className="session-icon-button" aria-label="关闭会话查找"
+          onClick={() => { setFind(undefined); transcript.current?.focus({ preventScroll: true }) }}><X size={14} /></button>
+      </div>}
       {evidenceText && <div className="session-evidence-feedback" role="status">{evidenceText}
         {evidenceFeedback?.threadId === selectedId && <button type="button" className="session-icon-button"
           aria-label="关闭定位提示" onClick={() => setEvidenceFeedback(undefined)}><X size={13} /></button>}
@@ -3000,6 +3262,15 @@ function HostSessions({
       </div>}
       <div key={selectedId} className="session-transcript" ref={transcript} tabIndex={0} aria-label="聊天记录"
         data-follow-live-end={atBottom} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+        onContextMenu={event => {
+          if (!selectedId || event.defaultPrevented || !(event.target instanceof HTMLElement) ||
+              event.target.closest('a, button, img') || !document.getSelection()?.isCollapsed) return
+          const row = event.target.closest<HTMLElement>('[data-session-message]')
+          const message = row && allMessages.find(item => item.id === row.dataset.sessionMessage)
+          if (!row || !message || message.streaming || !['user', 'assistant'].includes(message.role)) return
+          event.preventDefault()
+          setMessageMenu({ anchor: anchorMenu(row, event), message, threadId: selectedId })
+        }}
         onPointerDownCapture={markTranscriptInput}
         onTouchMoveCapture={markTranscriptInput}
         onScroll={event => {
@@ -3046,7 +3317,7 @@ function HostSessions({
               {!selectedId && !cwd && <button type="button" className="session-quiet" onClick={() => openDialog('directory', directory)}><FolderOpen size={15} /> 选择工作目录</button>}
             </div>)}
           <ChatTranscriptRows rows={transcriptRows} actor={replyActor} names={nativeAgentNames} streamingIds={streamingIds}
-            focusMessage={focusMessage} revealMessage={revealMessage} files={transcriptFiles} openRelated={openTranscriptAgent} />
+            focusMessage={matchingMessageId || focusMessage} revealMessage={revealMessage} files={transcriptFiles} openRelated={openTranscriptAgent} />
           {requests.map(request => <RequestCard key={request.id} request={request} reply={async response => {
             await pocket.respondToRequest({ host: alias, id: request.id, response })
             const run = Object.values(runBook.current).find(item => item.requests.some(entry => entry.id === request.id))
@@ -3067,19 +3338,88 @@ function HostSessions({
         </div>
       </div>
       {(!atBottom && allMessages.length > 0 || selectedQuote?.threadId === selectedId) && <div className="session-reading-actions">
-        {selectedQuote?.threadId === selectedId && <button className="session-quiet" type="button"
+        {thread?.canAcceptDirectInput !== false && selectedQuote?.threadId === selectedId && <button className="session-quiet" type="button"
           onPointerDown={event => event.preventDefault()} onClick={quoteSelection}>引用所选文字</button>}
+        {onAddChatToKnowledge && host.id !== 'demo' && selectedQuote?.threadId === selectedId && selectedQuote.messageId &&
+          <button className="session-quiet" type="button" onPointerDown={event => event.preventDefault()} onClick={() => {
+            const message = allMessages.find(item => item.id === selectedQuote.messageId)
+            if (message) saveExcerpt(message, selectedQuote.threadId, selectedQuote.text)
+          }}><BookOpen size={14} />保存所选文字…</button>}
         {!atBottom && allMessages.length > 0 && <button type="button" className="session-to-bottom" title="回到最新消息"
           aria-label="回到最新消息" onClick={event => jumpToLatest(event.detail === 0)}><ArrowDown size={16} /></button>}
       </div>}
+      {quickAttachment && <QuickFilePreview source={quickAttachment} onClose={() => setQuickAttachment(undefined)} />}
+      {messageMenu?.threadId === selectedId && messageMenu && <ActionMenu className="work-action-menu" label="消息操作" anchor={messageMenu.anchor} close={() => setMessageMenu(undefined)}>
+        <button type="button" role="menuitem" onClick={() => {
+          const { message, threadId } = messageMenu
+          const href = chatHref({ hostId: host.id, id: threadId, directory: cwd || '', messageId: message.id, turnId: message.turnId || undefined })
+          setMessageMenu(undefined)
+          void pocket.copyText('[聊天消息](' + href + ')').catch(error => setChatError(errorText(error)))
+        }}><Link2 size={15} />复制消息链接</button>
+        {onAddChatToKnowledge && host.id !== 'demo' && messageMenu.message.role !== 'activity' && messageMenu.message.text.trim() &&
+          <button type="button" role="menuitem" onClick={() => {
+            saveExcerpt(messageMenu.message, messageMenu.threadId)
+            setMessageMenu(undefined)
+          }}><BookOpen size={15} />保存这条消息…</button>}
+        {messageMenu.message.role === 'user' && messageMenu.message.text && <button type="button" role="menuitem" onClick={() => {
+          const { text, images } = messageMenu.message
+          setMessageMenu(undefined)
+          setDrafts(previous => ({ ...previous, [draftKey]: [previous[draftKey], text].filter(Boolean).join('\n\n') }))
+          addAttachments((images || []).filter(image => image.kind === 'local' || /^data:image\//i.test(image.source))
+            .map((image, index) => ({ source: image.source, name: image.kind === 'local' ? shortPath(image.source) : '历史图片 ' + (index + 1) })))
+          composer.current?.focus({ preventScroll: true })
+        }}><Copy size={15} />复制到当前草稿</button>}
+        <button type="button" role="menuitem" onClick={() => {
+          const { threadId, message } = messageMenu
+          setBookmarkDraft({ threadId, id: message.id, text: bookmarks[threadId]?.[message.id] ?? '' })
+          setMessageMenu(undefined)
+        }}>{Object.hasOwn(bookmarks[selectedId] || {}, messageMenu.message.id) ? '编辑书签备注…' : '添加消息书签…'}</button>
+        {Object.hasOwn(bookmarks[selectedId] || {}, messageMenu.message.id) && <button type="button" role="menuitem" onClick={() => {
+          const { threadId, message } = messageMenu
+          const index = loadLocalWork<Record<string, Record<string, string>>>(bookmarksKey, {})
+          if (index[threadId]) delete index[threadId][message.id]
+          saveLocalWork(bookmarksKey, index)
+          setBookmarks(index)
+          setMessageMenu(undefined)
+        }}>移除消息书签</button>}
+        {messageMenu.message.turnId && messageMenu.message.turnId !== currentTurnId && canControl && host.id !== 'demo' && onOpenRelatedThread && <button type="button" role="menuitem" disabled={forking} onClick={async () => {
+          const { message, threadId } = messageMenu
+          if (!message.turnId || forking) return
+          setMessageMenu(undefined)
+          setForking(true)
+          try {
+            const fork = await pocket.forkThreadAtTurn({ host: alias, id: threadId, turnId: message.turnId })
+            const next = [{ from: { id: threadId, cwd, title }, to: { id: fork.id, cwd: fork.cwd || cwd, title: fork.title } }, ...branches].slice(0, 200)
+            saveLocalWork(branchKey, next)
+            setBranches(next)
+            onOpenRelatedThread(fork.id, fork.cwd)
+          } catch (error) { setChatError(errorText(error)) }
+          finally { setForking(false) }
+        }}><GitBranch size={15} />从这一轮创建分支</button>}
+      </ActionMenu>}
+      {bookmarkDraft?.threadId === selectedId && bookmarkDraft && <Dialog title="消息书签" onClose={() => setBookmarkDraft(undefined)}>
+        <form className="form-stack" onSubmit={event => {
+          event.preventDefault()
+          const { threadId, id, text } = bookmarkDraft
+          const index = loadLocalWork<Record<string, Record<string, string>>>(bookmarksKey, {})
+          index[threadId] = { ...index[threadId], [id]: text.trim() }
+          saveLocalWork(bookmarksKey, index)
+          setBookmarks(index)
+          setBookmarkDraft(undefined)
+        }}>
+          <label>个人备注<input value={bookmarkDraft.text} placeholder="可留空" maxLength={140} autoFocus
+            onChange={event => setBookmarkDraft({ ...bookmarkDraft, text: event.target.value })} /></label>
+          <div className="form-actions"><button type="submit" className="button primary">保存书签</button></div>
+        </form>
+      </Dialog>}
       <div className="session-composer-area">
         {selectedId && wakes?.(selectedId, cwd)}
         {!selectedId && workContext?.continueWorkId && <div className="session-connection-state" role="status">
           <ClipboardPlus size={14} /><span title={followUp?.text}>将带入任务记录和执行结论 · {followUp?.label || '关联任务'}</span>
         </div>}
         {(hasCachedHistory || connectionError || historyError || queueOnly) && <div className="session-connection-state" role="status">
-          {hasCachedHistory && <span>正在查看本地缓存</span>}
-          {connectionError && <span title={connectionError}>SSH 会话暂不可用，草稿会保留 <button className="session-inline-link" type="button" onClick={() => void refreshHistory(selectedId)}>重试</button></span>}
+          {hasCachedHistory && <span>正在查看本地缓存{cacheDate ? ' · ' + messageFullFormatter.format(cacheDate) : ''}</span>}
+          {connectionError && <span title={connectionError}>SSH 会话断开，正在重连。草稿保留在本机。 <button className="session-inline-link" type="button" onClick={() => { void refreshHistory(selectedId); void refreshQueue(selectedId) }}>立即重连</button></span>}
           {historyError && <span title={historyError.message}>{historyError.missing ? '原会话记录不可用' : '读取会话记录失败'}，草稿会保留 <button className="session-inline-link" type="button" onClick={() => void refreshHistory(selectedId)}>重试</button></span>}
           {queueOnly && <span>当前连接仅支持排队发送文字</span>}
         </div>}
@@ -3197,6 +3537,15 @@ function HostSessions({
             {agent.starters.map((starter) => <button className="session-quiet" type="button" key={starter.label}
               title={starter.prompt} onClick={() => { setDraft([draft, starter.prompt].filter(Boolean).join('\n\n')); composer.current?.focus() }}>{starter.label}</button>)}
           </div>}
+          {(chosenReferences.length > 0 || skills.length > 0) && <details className="session-reference-review">
+            <summary>本轮引用预览</summary>
+            {chosenReferences.map(reference => <section key={reference.id}>
+              <strong>{reference.label}</strong><button type="button" className="session-inline-link" onClick={() =>
+                setReferenceIds(previous => ({ ...previous, [draftKey]: (previous[draftKey] || []).filter(id => id !== reference.id) }))}>移除</button>
+              <pre>{reference.text}</pre>
+            </section>)}
+            {skills.map(skill => <p key={skill.path}>Skill · {skill.name} <code>{skill.path}</code></p>)}
+          </details>}
           {!!chosenReferences.length && <div className="session-attachments">{chosenReferences.map((reference) => <span key={reference.id} title={reference.text}>
             <FileText size={13} />{reference.label}<button className="session-icon-button" type="button" aria-label={'移除 ' + reference.label}
               onClick={() => setReferenceIds((previous) => ({ ...previous, [draftKey]: (previous[draftKey] || []).filter((id) => id !== reference.id) }))}><X size={13} /></button>
@@ -3205,7 +3554,10 @@ function HostSessions({
             <FileText size={13} /> ${skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
               onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => item.path !== skill.path) }))}><X size={13} /></button></span>)}</div>}
           {!!importingImages[draftKey] && <div className="session-attachments" role="status">正在准备图片…</div>}
-          {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><ImagePlus size={13} /> {item.name}
+          {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><button type="button"
+            className="session-inline-link" title="空格快速预览" aria-label={'预览 ' + item.name}
+            onClick={() => setQuickAttachment({ path: item.source, cwd, cacheHost: 'local', kind: 'image' })}>
+            <ImagePlus size={13} /> {item.name}</button>
             <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
               onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
           {(!!taskTargets.length || workTargetId) && <div className="session-work-target">

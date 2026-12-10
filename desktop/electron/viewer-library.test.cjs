@@ -28,12 +28,15 @@ test('folder browsing lists ordinary files in natural order and keeps workspace 
   assert.equal(truncated, false);
   const context = { workspaceId: 'research', workspaceName: '研究', chatTitle: '阅读报告' };
   library.recordRecent(selected, context);
+  const bookmark = library.bookmarkFor(selected, { kind: 'image',
+    view: { mode: 'exact', scale: .8, x: .2, y: .5, rotation: 0 } });
   library.recordRecent({ ...selected, path: source.path });
   const [restored] = createViewerLibrary({ recentPath }).listRecent();
   assert.equal(library.listRecent().length, 1);
   assert.equal(sourceKey(restored.source), sourceKey(selected));
   assert.equal(restored.source.cwd, root);
   assert.deepEqual(restored.context, context);
+  assert.deepEqual(restored.bookmark, bookmark);
   library.clearRecent();
   assert.deepEqual(createViewerLibrary({ recentPath }).listRecent(), []);
 });

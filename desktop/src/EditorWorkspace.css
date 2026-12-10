@@ -183,3 +183,15 @@
 .editor-tab-menu button:hover, .editor-tab-menu button:focus-visible { background: var(--hover); }
 
 .editor-group-active .editor-tab-active { box-shadow: inset 0 -2px var(--accent); }
+.editor-workspace [data-editor-hidden] { visibility: hidden; pointer-events: none; }
+.editor-tab-origin { margin-inline-start: 6px; color: var(--muted); }
+.editor-tab-preview .editor-tab-select { font-style: italic; }
+.editor-tab-picker { position: absolute; inset: 42px 12px auto auto; z-index: 12; width: min(365px, calc(100% - 24px));
+  background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-control);
+  box-shadow: 0 8px 28px #0003; padding: 6px; }
+.editor-tab-picker input { display: block; width: 100%; margin-bottom: 5px; }
+.editor-tab-picker [role=listbox] { max-height: min(350px, 60vh); overflow: auto; }
+.editor-tab-picker button { display: grid; text-align: start; width: 100%; gap: 2px; padding: 6px 8px; border: 0; border-radius: 4px;
+  color: var(--text); background: transparent; }
+.editor-tab-picker button[aria-selected=true], .editor-tab-picker button:hover { background: var(--hover); }
+.editor-tab-picker button small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }

@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Archive, ArrowUpRight, Bell, CheckCheck, ChevronRight, CircleAlert, ClipboardCheck, Clock, Inbox, Mail, MailOpen } from 'lucide-react'
 import type { CodexEvent } from './desktop'
-import { mergeRecords, recordsFrom, type InboxKind, type InboxRecord, type InboxTarget, type Sources } from './workInboxRecords'
+import { groupTaskInboxRecords, mergeRecords, recordsFrom, type InboxKind, type InboxRecord, type InboxTarget, type Sources } from './workInboxRecords'
 import { loadLocalWork, saveLocalWork } from './workFeatures'
 import { workDate } from './workDates'
 import { AgentAvatar } from './AgentAvatar'
@@ -21,6 +21,12 @@ export function nativeRequestLabel(request: CodexEvent) {
 
 type InboxPreferences = Record<string, InboxKind[]>
 const defaultKinds: InboxKind[] = ['approval', 'review']
+const subscriptionKey = (workspaceId: string) => 'pocket.work.inbox.' + workspaceId + '.subscriptions'
+const chatSubscriptionKey = (workspaceId: string) => subscriptionKey(workspaceId) + '.chat-v1'
+export function shouldNotifyChat(workspaceId: string, projectId?: string) {
+  const preferences = loadLocalWork<Record<string, boolean>>(chatSubscriptionKey(workspaceId), {})
+  return preferences[projectId || ''] ?? preferences['*'] ?? true
+}
 type InboxPatch = Pick<InboxRecord, 'read' | 'archived' | 'snoozedUntil' | 'snoozedRunId'>
 const isAction = (item: InboxRecord, active: ReadonlySet<string>) => !defaultKinds.includes(item.kind) || active.has(item.id) || !!item.snoozedUntil || !!item.snoozedRunId
 const snoozed = (item: InboxRecord, now: number, activeRuns: ReadonlySet<string>) =>
@@ -29,8 +35,10 @@ const snoozed = (item: InboxRecord, now: number, activeRuns: ReadonlySet<string>
 export function useWorkInbox(sources: Sources) {
   const key = 'pocket.work.inbox.' + sources.workspaceId
   const [snapshot, setSnapshot] = useState(() => ({ key, records: loadLocalWork<InboxRecord[]>(key, []) }))
-  const preferencesKey = key + '.subscriptions'
+  const preferencesKey = subscriptionKey(sources.workspaceId)
+  const chatKey = chatSubscriptionKey(sources.workspaceId)
   const [preferenceState, setPreferenceState] = useState(() => ({ key: preferencesKey, values: loadLocalWork<InboxPreferences>(preferencesKey, {}) }))
+  const [, refreshChatPreferences] = useState(0)
   const preferences = preferenceState.key === preferencesKey ? preferenceState.values : loadLocalWork<InboxPreferences>(preferencesKey, {})
   const [now, setNow] = useState(Date.now)
   const { workspaceId, items, approvalRunIds, approvalIds, workflowRuns, automationRuns, standaloneApprovals, requests } = sources
@@ -57,6 +65,19 @@ export function useWorkInbox(sources: Sources) {
     if (snapshot.key === key && sources.workspaceId) saveLocalWork(key, snapshot.records)
   }, [key, snapshot, sources.workspaceId])
 
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === key) {
+        const other = loadLocalWork<InboxRecord[]>(key, [])
+        setSnapshot(previous => previous.key === key && JSON.stringify(previous.records) === JSON.stringify(other)
+          ? previous : { key, records: other })
+      } else if (event.key === preferencesKey) setPreferenceState({ key: preferencesKey, values: loadLocalWork(preferencesKey, {}) })
+      else if (event.key === chatKey) refreshChatPreferences(value => value + 1)
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [key, preferencesKey, chatKey])
+
   const wakeAt = Math.min(...visible.filter(({ snoozedUntil }) => (snoozedUntil || 0) > now).map(({ snoozedUntil }) => snoozedUntil!))
   useEffect(() => {
     if (!Number.isFinite(wakeAt)) return
@@ -71,8 +92,9 @@ export function useWorkInbox(sources: Sources) {
   }
 
   function setSubscription(projectId: string, kind: InboxKind, checked: boolean) {
-    const current = preferences[projectId] ?? preferences['*'] ?? defaultKinds
-    const values = { ...preferences, [projectId]: checked ? [...new Set([...current, kind])] : current.filter((entry) => entry !== kind) }
+    const latest = loadLocalWork<InboxPreferences>(preferencesKey, {})
+    const current = latest[projectId] ?? latest['*'] ?? defaultKinds
+    const values = { ...latest, [projectId]: checked ? [...new Set([...current, kind])] : current.filter((entry) => entry !== kind) }
     setPreferenceState({ key: preferencesKey, values })
     saveLocalWork(preferencesKey, values)
   }
@@ -95,6 +117,11 @@ export function useWorkInbox(sources: Sources) {
     markVisibleRead: (ids: string[]) => update(ids, { read: true }),
     toggleRead: (id: string, read: boolean) => update([id], { read }),
     archive, projects: sources.projects || [], preferences, setSubscription, eligible,
+    chatEnabled: (projectId: string) => shouldNotifyChat(sources.workspaceId, projectId),
+    setChatSubscription(projectId: string, checked: boolean) {
+      saveLocalWork(chatKey, { ...loadLocalWork<Record<string, boolean>>(chatKey, {}), [projectId]: checked })
+      refreshChatPreferences(value => value + 1)
+    },
     snooze: (id: string, until?: number, runId?: string) => {
       setNow(Date.now())
       update([id], { read: false, snoozedUntil: until, snoozedRunId: runId })
@@ -144,7 +171,7 @@ export function MiniWorkInbox({ inbox, selected, expanded, onExpanded, onShow, o
 }
 
 export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxModel; onOpen: (target: InboxTarget) => void; all?: boolean }) {
-  const [tab, setTab] = useState<'unread' | 'pending' | 'all' | 'later' | 'archived'>(all ? 'all' : 'unread')
+  const [tab, setTab] = useState<'unread' | 'pending' | 'decision' | 'all' | 'later' | 'archived'>(all ? 'all' : 'unread')
   const [projectFilter, setProjectFilter] = useState('*')
   const [kindFilter, setKindFilter] = useState<InboxKind | ''>('')
   const [cursor, setCursor] = useState('')
@@ -156,14 +183,19 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
   const pending = (item: InboxRecord) => !item.archived && !snoozed(item, inbox.now, inbox.activeRuns)
     && defaultKinds.includes(item.kind) && inbox.active.has(item.id)
   const pendingCount = inbox.records.filter(pending).length
+  const needsDecision = (item: InboxRecord) => pending(item) || item.kind === 'work' && inbox.active.has(item.id) &&
+    !item.archived && !snoozed(item, inbox.now, inbox.activeRuns)
   const matching = inbox.records.filter((item) => (projectFilter === '*' || (item.projectId || '') === projectFilter) && (!kindFilter || item.kind === kindFilter))
-  const records = matching.filter((item) => {
+  const matchingRecords = matching.filter((item) => {
     if (tab === 'pending') return pending(item)
+    if (tab === 'decision') return needsDecision(item)
     if (tab === 'archived') return item.archived
     const waiting = snoozed(item, inbox.now, inbox.activeRuns)
     if (tab === 'later') return !item.archived && waiting
     return !item.archived && !waiting && (tab === 'all' || inbox.isUnread(item))
   })
+  const groups = groupTaskInboxRecords(matchingRecords)
+  const records = groups.map(({ item }) => item)
   const projectNames = new Map(inbox.projects.map(({ id, name }) => [id, name]))
   for (const { projectId } of inbox.records) {
     if (projectId && !projectNames.has(projectId)) projectNames.set(projectId, '已移除项目 · ' + projectId)
@@ -234,7 +266,7 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
     }}>
     <div className="work-inbox-toolbar">
       <div className="work-format" role="group" aria-label="待处理筛选">
-        {([['unread', '未读', inbox.unreadCount], ['pending', '待处理', pendingCount], ['all', '全部', 0], ['later', '稍后处理', 0], ['archived', '已归档', 0]] as const).map(([id, label, count]) =>
+        {([['unread', '未读', inbox.unreadCount], ['pending', '待处理', pendingCount], ['decision', '需我处理', 0], ['all', '全部', 0], ['later', '稍后处理', 0], ['archived', '已归档', 0]] as const).map(([id, label, count]) =>
           <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); resetFocus() }}>{label}{count > 0 && ` ${count}`}</button>)}
       </div>
       <select aria-label="按项目筛选待处理事项" value={projectFilter} onChange={(event) => { setProjectFilter(event.target.value); resetFocus() }}>
@@ -257,10 +289,12 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
           return <label key={kind} className="work-toggle"><input type="checkbox" checked={(inbox.preferences[subscription] ?? inbox.preferences['*'] ?? defaultKinds).includes(kind)}
             onChange={(event) => inbox.setSubscription(subscription, kind, event.target.checked)} />{label}</label>
         })}</fieldset>
+        <label className="work-toggle"><input type="checkbox" checked={inbox.chatEnabled(subscription)}
+          onChange={event => inbox.setChatSubscription(subscription, event.target.checked)} />会话完成时发送系统通知</label>
       </details>
     </div>
     {undo && <div className="work-inbox-undo" role="status">已更新 {undo.count} 条事项 <button className="button secondary compact" onClick={() => { undo.run(); setUndo(undefined) }}>撤销</button></div>}
-    {records.length ? <ul>{records.map((item) => {
+    {records.length ? <ul>{groups.map(({ item, events }) => {
       const Icon = item.kind === 'approval' ? Bell : item.kind === 'review' ? ClipboardCheck : CircleAlert
       const agent = inbox.agents.find(({ id }) => id === item.agentId)
       const actionable = isAction(item, inbox.active)
@@ -313,6 +347,10 @@ export function WorkInbox({ inbox, onOpen, all = false }: { inbox: WorkInboxMode
         </form>}
         <button className="icon-button" title={item.archived ? '移出归档' : '归档'} aria-label={(item.archived ? '移出归档 ' : '归档 ') + item.title}
           onClick={() => archive([item.id], !item.archived)}>{item.archived ? <ArrowUpRight size={15} /> : <Archive size={15} />}</button>
+        {!!events.length && <details className="work-inbox-related"><summary>同一任务的其他事项（{events.length}）</summary>
+          {events.map(event => <button key={event.id} type="button" className="session-inline-link" onClick={() => { inbox.markRead(event.id); onOpen(event.target) }}>
+            {descriptions[event.kind]} · {workDate(event.at, true)}<ArrowUpRight size={13} /></button>)}
+        </details>}
       </li>
     })}</ul> : <div className="center-state moderate"><Inbox size={24} /><h2>{projectFilter !== '*' || kindFilter ? '没有符合筛选条件的事项' : tab === 'unread' ? '没有未读事项' : tab === 'later' ? '没有稍后处理的事项' : tab === 'archived' ? '没有归档事项' : '没有待处理事项'}</h2></div>}
   </div>

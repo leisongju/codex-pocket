@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, ReactFlow, useNodesState } from '@xyflow/react'
-import type { Connection, Edge, Node, NodeProps } from '@xyflow/react'
+import type { Connection, Edge, Node, NodeProps, Viewport } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Circle, CircleCheck,
   CircleDashed, CircleX, Clock3, Copy, Download, FileText, Folder, GitBranch, History,
   ListChecks, LoaderCircle, LockKeyhole, Network, Pencil, Play, Plus, Save, Settings2, Square,
   Terminal, Trash2, X } from 'lucide-react'
 import { basename, pocket } from './desktop'
-import type { ArtifactOpenOptions, ArtifactSource, CodexEvent, TeamData, Workspace, WorkspaceWorkflow, WorkflowRun } from './desktop'
-import { connectTasks, copyWorkflowFromTemplate, disconnectTasks, getTaskReadiness, resetWorkflowTask, workflowTargets } from './workflow'
+import type { ArtifactOpenOptions, ArtifactSource, CodexEvent, TeamData, Workspace, WorkspaceWorkflow, WorkflowRetryPreview, WorkflowRun } from './desktop'
+import { connectTasks, copyWorkflowFromTemplate, disconnectTasks, getTaskReadiness, resetWorkflowTask, workflowTargets, workflowUpstream } from './workflow'
 import type { TaskStatus, WorkflowTask } from './workflow'
 import { Dialog, errorText } from './components'
 import { RequestCard } from './Sessions'
@@ -52,11 +52,11 @@ function Status({ state }: { state: TaskStatus }) {
   return <span className={'task-status ' + tone}><Icon size={12} />{label}</span>
 }
 
-type FlowNode = Node<{ task: WorkflowTask; status: TaskStatus }, 'pocket-task'>
+type FlowNode = Node<{ task: WorkflowTask; status: TaskStatus; branch: boolean; marked: boolean; dim: boolean }, 'pocket-task'>
 
 function FlowNodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
-  const { task, status } = data
-  return <div className={'flow-node' + (selected ? ' selected' : '')}>
+  const { task, status, branch, marked, dim } = data
+  return <div className={'flow-node' + (selected ? ' selected' : '') + (branch ? ' branch' : '') + (marked ? ' retry-marked' : '') + (dim ? ' dim' : '')}>
     <Handle type="target" position={Position.Left} isConnectable={isConnectable} aria-label="上游连接点" />
     <div className="node-title"><Terminal size={14} /><h3 title={task.title}>{task.title}</h3></div>
     <div className="node-bottom">
@@ -68,6 +68,8 @@ function FlowNodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
 }
 
 const nodeTypes = { 'pocket-task': FlowNodeCard }
+const savedViewports = new Map<string, Viewport>()
+const failedTask = (task: WorkflowTask) => ['failed', 'cancelled', 'blocked'].includes(task.status)
 
 function position(task: WorkflowTask, index: number) {
   return task.position ?? { x: 34 + (index % 3) * 266, y: 70 + Math.floor(index / 3) * 176 }
@@ -93,16 +95,20 @@ interface FlowProps {
 
 export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, theme = 'dark', notify, onOpenThread, onOpenArtifact, nativeRequests, onRemove }: FlowProps) {
   const [tab, setTab] = useState<'canvas' | 'tasks' | 'runs'>(initialRunId ? 'runs' : 'canvas')
-  const [taskId, setTaskId] = useState(initialTask || flow.tasks[0]?.id)
+  const [taskId, setTaskId] = useState<string | null | undefined>(initialTask || flow.tasks[0]?.id)
   const [selectedRunId, setSelectedRunId] = useState(initialRunId)
   const [dialog, setDialog] = useState<'task' | 'settings' | 'delete-task' | 'delete-workflow' | 'reset' | 'template' | null>(null)
+  const [onlyBranch, setOnlyBranch] = useState(false)
+  const [selectRetry, setSelectRetry] = useState(false)
+  const [retryIds, setRetryIds] = useState<string[]>([])
+  const [retryPreview, setRetryPreview] = useState<{ ids: string[]; preview: WorkflowRetryPreview }>()
   const [draft, setDraft] = useState<WorkflowTask>()
   const [busy, setBusy] = useState(false)
   const runs = workspace.runs.filter((run) => run.workflowId === flow.id)
   const running = runs.find((run) => run.status === 'running' && run.runner !== 'ssh')
   const selectedRun = runs.find((run) => run.id === selectedRunId) ?? runs[0]
   const host = workspace.hosts.find((item) => item.id === flow.hostId) ?? workspace.hosts[0]
-  const task = flow.tasks.find((item) => item.id === taskId) ?? flow.tasks[0]
+  const task = taskId === null ? undefined : flow.tasks.find((item) => item.id === taskId) ?? flow.tasks[0]
   const activeRequest = nativeRequests.find((event) => event.runId && event.runId === task?.runId)
   const canEdit = !running && !busy
   const isComplete = flow.tasks.length > 0 && flow.tasks.every((item) => item.status === 'completed')
@@ -120,19 +126,30 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
   useEffect(() => { if (initialTask) { setTaskId(initialTask); setTab('canvas') } }, [initialTask])
   useEffect(() => { if (initialRunId) { setSelectedRunId(initialRunId); setTab('runs') } }, [initialRunId])
 
+  const branch = useMemo(() => {
+    if (!task?.id) return undefined
+    const upstream = workflowUpstream(flow.tasks, task.id)
+    const downstream = new Set(workflowTargets(flow.tasks, task.id, true).map(item => item.id))
+    return { upstream, downstream, ids: new Set([...upstream, ...downstream]) }
+  }, [flow.tasks, task?.id])
   const nodesForFlow = useMemo(() => flow.tasks.map((item, index): FlowNode => ({
     id: item.id,
     type: 'pocket-task',
     position: position(item, index),
-    data: { task: item, status: visualStatus(item, flow.tasks) },
+    hidden: onlyBranch && Boolean(branch && !branch.ids.has(item.id)),
+    data: { task: item, status: visualStatus(item, flow.tasks), branch: Boolean(branch?.ids.has(item.id)), marked: retryIds.includes(item.id),
+      dim: Boolean(branch && !branch.ids.has(item.id)) },
     selected: item.id === task?.id,
-  })), [flow.tasks, task?.id])
+  })), [flow.tasks, task?.id, branch, onlyBranch, retryIds])
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>(nodesForFlow)
   useEffect(() => setNodes(nodesForFlow), [nodesForFlow, setNodes])
 
   const edges = useMemo(() => flow.tasks.flatMap((target) => target.dependencies.map((source): Edge => {
     const upstream = flow.tasks.find((node) => node.id === source)
-    const highlighted = task?.id === source || task?.id === target.id
+    const highlighted = Boolean(branch && (
+      (branch.upstream.has(source) && (branch.upstream.has(target.id) || target.id === task?.id)) ||
+      (branch.downstream.has(source) && branch.downstream.has(target.id))
+    ))
     const palette = edgeColors[theme]
     const color = highlighted ? palette.selected : upstream?.status === 'completed' ? palette.completed : palette.idle
     return {
@@ -140,11 +157,12 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
       source,
       target: target.id,
       type: 'smoothstep',
+      hidden: onlyBranch && !highlighted,
       animated: upstream?.status === 'running',
-      style: { stroke: color, strokeWidth: highlighted ? 1.55 : 1.25 },
+      style: { stroke: color, strokeWidth: highlighted ? 2 : 1.25, opacity: branch && !highlighted ? .32 : 1 },
       markerEnd: { type: MarkerType.ArrowClosed, color, width: 12, height: 12 },
     }
-  })), [flow.tasks, task?.id, theme])
+  })), [flow.tasks, task?.id, theme, branch, onlyBranch])
 
   async function update(next: WorkspaceWorkflow) {
     setBusy(true)
@@ -206,6 +224,27 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
     finally { setBusy(false) }
   }
 
+  async function previewRetry(ids: string[]) {
+    if (!ids.length || busy) return
+    setBusy(true)
+    try { setRetryPreview({ ids, preview: await pocket.previewWorkflowRetry({ id: flow.id, ids }) }) }
+    catch (error) { notify(errorText(error)) }
+    finally { setBusy(false) }
+  }
+
+  async function confirmRetry() {
+    if (!retryPreview || busy) return
+    setBusy(true)
+    try {
+      const run = await pocket.runWorkflow({ id: flow.id, retryBranch: { ids: retryPreview.ids, token: retryPreview.preview.token } })
+      setSelectedRunId(run.id)
+      setRetryPreview(undefined)
+      setSelectRetry(false)
+      setRetryIds([])
+    } catch (error) { notify(errorText(error)); setRetryPreview(undefined) }
+    finally { setBusy(false) }
+  }
+
   function reset() {
     void update({ ...flow, tasks: flow.tasks.map(resetWorkflowTask) }).then((success) => { if (success) setDialog(null) })
   }
@@ -241,6 +280,8 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
   const statusComplete = flow.tasks.filter((item) => item.status === 'completed').length
   const failed = flow.tasks.filter((item) => item.status === 'failed' || item.status === 'blocked').length
   const taskDirectory = flow.directory || host.cwd
+  const viewport = savedViewports.get(flow.id)
+  const retrySelection = retryIds.filter(id => flow.tasks.some(item => item.id === id && failedTask(item)))
 
   return <div className="flow-page">
     <header className="workflow-header">
@@ -283,6 +324,16 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
         </div>
         <div className="flow-toolbar-actions">
           {failed > 0 && <span className="flow-error-count" title={failed + ' 个任务需要处理'}>{failed} 个任务需要处理</span>}
+          {tab === 'canvas' && task && <button className="button secondary compact" aria-pressed={onlyBranch} onClick={() => setOnlyBranch(value => !value)}>
+            <GitBranch size={14} />{onlyBranch ? '查看全部节点' : '只看当前分支'}
+          </button>}
+          {tab === 'canvas' && !flow.template && flow.tasks.some(failedTask) && <>
+            <button className="button secondary compact" aria-pressed={selectRetry} disabled={!canEdit} onClick={() => {
+              setSelectRetry(value => !value); setRetryIds([])
+            }}>{selectRetry ? '取消选择' : '选择失败分支'}</button>
+            {selectRetry && <button className="button primary compact" disabled={!canEdit || !retrySelection.length}
+              onClick={() => void previewRetry(retrySelection)}>预览重试（{retrySelection.length}）</button>}
+          </>}
           <button className="button secondary compact" disabled={!canEdit} onClick={addTask}><Plus size={15} />添加任务</button>
         </div>
       </div>
@@ -290,9 +341,15 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
         <div className="flow-canvas">
           {flow.tasks.length ? <ReactFlow<FlowNode>
             nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
-            onNodeClick={(_event, node) => setTaskId(node.id)}
+            onNodeClick={(_event, node) => {
+              setTaskId(node.id)
+              if (selectRetry && failedTask(node.data.task)) {
+                setRetryIds(ids => ids.includes(node.id) ? ids.filter(id => id !== node.id) : [...ids, node.id])
+              }
+            }}
             onNodeDragStop={(_event, node) => { void update({ ...flow, tasks: flow.tasks.map((item) => item.id === node.id ? { ...item, position: node.position } : item) }) }}
-            onConnect={onConnect} minZoom={0.25} maxZoom={1.65} fitView fitViewOptions={{ padding: 0.2, maxZoom: 1.12 }}
+            onConnect={onConnect} minZoom={0.25} maxZoom={1.65} fitView={!viewport} defaultViewport={viewport}
+            fitViewOptions={{ padding: 0.2, maxZoom: 1.12 }} onMoveEnd={(_event, next) => savedViewports.set(flow.id, next)}
             connectionLineStyle={{ stroke: 'var(--teal)', strokeWidth: 1.55 }}
             nodesDraggable={canEdit} nodesConnectable={canEdit} deleteKeyCode={null} proOptions={{ hideAttribution: true }} forceColorMode={theme}
           >
@@ -307,16 +364,53 @@ export function FlowScreen({ flow, workspace, team, initialTask, initialRunId, t
           onEdit={() => { setDraft(task); setDialog('task') }} onDuplicate={() => duplicateTask(task)}
           onDelete={() => setDialog('delete-task')} onStart={() => void start(task.id)}
           onStartFresh={() => void start(task.id, 'fresh')}
-          onResume={() => void start(task.id, undefined, true)}
+          onResume={() => void previewRetry([task.id])}
+          onClose={() => { setTaskId(null); setOnlyBranch(false) }}
           onApprove={() => void pocket.approveWorkflowStep({ id: flow.id, taskId: task.id }).catch((error) => notify(errorText(error)))}
           onOpenThread={() => { if (task.sessionId) onOpenThread(task.sessionId, task.executionHostId || flow.hostId, task.executionDirectory || taskDirectory) }}
           onConnect={(source) => addDependency(source, task.id)}
           onDisconnect={(source) => { void update({ ...flow, tasks: resetDownstream(disconnectTasks(flow.tasks, source, task.id), task.id) }) }} />}
       </div>}
       {tab === 'tasks' && <div className="flow-table-contain"><TasksTable tasks={flow.tasks.map((item) => ({ task: item, flow }))} onOpen={(_flowId, selected) => { setTaskId(selected); setTab('canvas') }} /></div>}
-      {tab === 'runs' && <RunHistory runs={runs} selected={selectedRun} directory={taskDirectory} workspace={workspace}
+      {tab === 'runs' && <RunHistory runs={runs} selected={selectedRun} initialTask={initialRunId === selectedRun?.id ? initialTask : undefined} directory={taskDirectory} workspace={workspace}
         onSelect={setSelectedRunId} onOpenThread={onOpenThread} onOpenArtifact={onOpenArtifact} />}
     </div>
+
+    {retryPreview && <Dialog title="确认重试分支" onClose={() => setRetryPreview(undefined)}>
+      <div className="form-stack">
+        <section className="form-stack"><strong>将执行 {retryPreview.preview.inputs.length} 个节点</strong>
+          {retryPreview.preview.inputs.map(input => <details key={input.id} className="flow-retry-input">
+            <summary>{input.title}{retryPreview.ids.includes(input.id) && ' · 已选节点'}</summary>
+            <p>{[input.host, input.directory, input.model, input.environmentRevision].filter(Boolean).join(' · ')}</p>
+            <p>{input.execution === 'manual' ? '人工验收' : input.sessionId ? '续用会话 ' + input.sessionId : '创建会话'}</p>
+            <div className="activity-preview">{input.prompt}</div>
+            {!!input.dependencies.length && <ul>{input.dependencies.map(id => {
+              const reused = retryPreview.preview.reused.find(task => task.id === id)
+              const rerun = retryPreview.preview.inputs.find(task => task.id === id)
+              return <li key={id}>{reused?.title || rerun?.title || id} · {input.handoff === 'outputs' || input.execution === 'manual'
+                ? reused ? '复用现有交付' : '使用本次新结果' : '等待前置完成'}</li>
+            })}</ul>}
+          </details>)}
+        </section>
+        <section className="form-stack"><strong>将保留 {retryPreview.preview.reused.length} 个成功结果</strong>
+          {retryPreview.preview.reused.map(task => <details key={task.id} className="flow-retry-input">
+            <summary>{task.title}{task.finishedAt && ' · ' + shortDate.format(task.finishedAt)}</summary>
+            {task.workflowRunId && <p>工作流运行 {task.workflowRunId}</p>}
+            {task.turnId && <p>输入版本 {task.turnId}</p>}
+            {task.resultSummary && <div className="activity-preview">{task.resultSummary}</div>}
+            <Deliverables task={task} hostId={flow.hostId} directory={taskDirectory} workspace={workspace} onOpen={onOpenArtifact} />
+          </details>)}
+        </section>
+        {!!retryPreview.preview.deferred.length && <section className="form-stack">
+          <strong>仍在等待未选前置的节点</strong>
+          <ul>{retryPreview.preview.deferred.map(task => <li key={task.id}>{task.title}</li>)}</ul>
+        </section>}
+        <div className="form-actions">
+          <button className="button secondary" type="button" onClick={() => setRetryPreview(undefined)}>取消</button>
+          <button className="button primary" type="button" disabled={busy || !retryPreview.preview.inputs.length} onClick={() => void confirmRetry()}>确认重试</button>
+        </div>
+      </div>
+    </Dialog>}
 
     {dialog === 'task' && draft && <Dialog title={savedTask ? '编辑任务' : '添加 Codex 任务'} onClose={closeDialog}>
       <form className="form-stack" onSubmit={saveTask}>
@@ -416,13 +510,14 @@ function WorkflowSettings({ flow, workspace, projects, busy, onSave, onRemove, n
 }
 
 function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, request, notify, onSelect, onEdit, onDuplicate, onDelete, onStart, onStartFresh, onResume,
-  onApprove, onOpenThread, onOpenArtifact, onConnect, onDisconnect }: {
+  onApprove, onOpenThread, onOpenArtifact, onConnect, onDisconnect, onClose }: {
   task: WorkflowTask; flow: WorkspaceWorkflow; run?: WorkflowRun; canEdit: boolean; request?: CodexEvent; notify: (message: string) => void;
   workspace: Workspace; onOpenArtifact?: FlowProps['onOpenArtifact'];
   agent?: string; host?: string;
   onSelect: (id: string) => void; onEdit: () => void; onDuplicate: () => void; onDelete: () => void; onStart: () => void; onOpenThread: () => void;
   onStartFresh: () => void; onResume: () => void; onApprove: () => void;
   onConnect: (id: string) => void; onDisconnect: (id: string) => void
+  onClose: () => void
 }) {
   const [adding, setAdding] = useState(false)
   const [addingId, setAddingId] = useState('')
@@ -439,6 +534,7 @@ function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, reque
       <div className="flow-toolbar-actions">
         <button className="icon-button" title="复制任务" aria-label="复制任务" disabled={!canEdit} onClick={onDuplicate}><Copy size={14} /></button>
         <button className="icon-button" title="编辑任务" aria-label="编辑任务" disabled={!canEdit} onClick={onEdit}><Pencil size={14} /></button>
+        <button className="icon-button" title="关闭详情" aria-label="关闭详情" onClick={onClose}><X size={14} /></button>
       </div>
     </header>
     <div className="inspector-scroll">
@@ -482,7 +578,7 @@ function TaskInspector({ task, flow, run, workspace, canEdit, agent, host, reque
       {task.sessionId && <button className="button secondary" onClick={onOpenThread}>打开会话<ArrowUpRight size={14} /></button>}
       {task.awaitingApproval && <button className="button primary" onClick={onApprove}><CircleCheck size={14} />通过验收</button>}
       {canEdit && !flow.template && task.status !== 'completed' && <button className="button primary" onClick={mayRetry ? onResume : onStart}>
-        <Play size={14} />{mayRetry ? '从此处继续' : '运行任务'}
+        <Play size={14} />{mayRetry ? '预览分支重试' : '运行任务'}
       </button>}
       {canEdit && <button className="icon-button delete-icon" onClick={onDelete} title="移除任务" aria-label="移除任务"><Trash2 size={14} /></button>}
     </div>
@@ -554,8 +650,8 @@ function Deliverables({ task, hostId, directory, workspace, onOpen }: {
   </>
 }
 
-function RunHistory({ runs, selected, directory, workspace, onSelect, onOpenThread, onOpenArtifact }: {
-  runs: WorkflowRun[]; selected?: WorkflowRun; directory: string; workspace: Workspace;
+function RunHistory({ runs, selected, initialTask, directory, workspace, onSelect, onOpenThread, onOpenArtifact }: {
+  runs: WorkflowRun[]; selected?: WorkflowRun; initialTask?: string; directory: string; workspace: Workspace;
   onSelect: (id: string) => void; onOpenThread: FlowProps['onOpenThread']; onOpenArtifact?: FlowProps['onOpenArtifact'];
 }) {
   const [inspection, setInspection] = useState<{ runId: string; taskId: string }>()
@@ -578,7 +674,8 @@ function RunHistory({ runs, selected, directory, workspace, onSelect, onOpenThre
     <div className="run-details">
       <div className="run-heading"><strong>{selected.title}</strong><span>{recordStatus[selected.status]} · {shortDate.format(selected.startedAt)}</span></div>
       {selected.error && <p className="inspector-error">{selected.error}</p>}
-      {selected.tasks.map((task) => <details className="run-task" key={task.id}>
+      {selected.tasks.map((task) => <details className="run-task" key={selected.id + task.id}
+        ref={task.id === initialTask ? node => { if (node) { node.open = true; node.scrollIntoView({ block: 'nearest' }) } } : undefined}>
         <summary><FileText size={15} /><strong>{task.title}</strong><Status state={visualStatus(task, selected.tasks)} /></summary>
         <div className="run-task-details">
           {task.error && <p className="inspector-error">{task.error}</p>}

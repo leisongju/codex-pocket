@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, screen, shell, Tray } = require('electron')
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, shell, Tray } = require('electron')
 const { execFile, spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const fs = require('node:fs/promises')
@@ -11,7 +11,7 @@ const { createVoiceController } = require('./voice.cjs')
 const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
 const { assistantWindowBounds, minWidth: assistantMinWidth, minHeight: assistantMinHeight } = require('./assistant-window-bounds.cjs')
 const { createWorkspace } = require('./workspace.cjs')
-const { cronTimes, createAutomationScheduler } = require('./automation.cjs')
+const { cronTimes, createAutomationScheduler, upcomingOccurrences } = require('./automation.cjs')
 const { createRemoteBoard } = require('./remote-board.cjs')
 const { createRemoteScheduler } = require('./remote-scheduler.cjs')
 const { createAutomationWebhook } = require('./automation-webhook.cjs')
@@ -106,6 +106,7 @@ let webhook
 let assistant
 let assistantSessions
 let tray
+const inboxNotifications = new Set()
 let quitting = false
 const publishCodex = (event) => {
   const completion = (event.type === 'status' && event.status !== 'running') ||
@@ -243,6 +244,7 @@ function normalizeLaunch(value) {
     }
     launch[key] = entry
   }
+  if (typeof value.transferKey === 'string' && /^[a-f0-9-]{36}$/.test(value.transferKey)) launch.transferKey = value.transferKey
   return Object.keys(launch).length ? launch : undefined
 }
 
@@ -943,15 +945,17 @@ function registerHandlers() {
     'work:plan': execution.planWork,
     'work:preview-plan': execution.previewWorkPlan,
     'work:execute-plan': execution.executeWorkPlan,
+    'work:pause-plan': execution.setWorkPlanPaused,
     'work:planning-chat': execution.getPlanningChat,
     'work-mcp:status': workMcp.status,
     'work-mcp:configure': workMcp.configure,
     'work-mcp:commands': workMcp.commands,
     'work:load': work.load,
-    'work:save': (draft) => work.save(draft),
+    'work:save': execution.saveWorkEdit,
     'work:enqueue': execution.enqueueWork,
     'work:reorder': work.reorder,
     'work:update-many': work.updateMany,
+    'work:preview-moves': execution.previewWorkMoves,
     'work:organize': work.organize,
     'work:prompt-actions': work.promptActions,
     'work:delivery': work.updateDelivery,
@@ -960,7 +964,36 @@ function registerHandlers() {
     'work:withdraw': work.withdraw,
     'work:handoff': execution.handoffWork,
     'work:discuss': work.discuss,
+    'work:acceptance-checks': work.reviewChecks,
+    'work:acceptance-check': work.setWorkAcceptanceCheck,
     'work:stop': execution.stopWork,
+    'window:inbox-notification': (value, record) => {
+      if (process.platform !== 'darwin' || !Notification.isSupported() || !record ||
+          !value || !['work', 'chat'].includes(value.kind) || typeof value.id !== 'string' || !/^[\w:-]{1,128}$/.test(value.id) ||
+          value.kind === 'chat' && (typeof value.hostId !== 'string' || !/^[\w-]{1,128}$/.test(value.hostId))) return false
+      const target = { kind: value.kind, id: value.id, hostId: value.hostId, directory: typeof value.directory === 'string' ? value.directory.slice(0, 4096) : '' }
+      const note = new Notification({ title: value.kind === 'work' ? '任务等待验收' : 'Codex 有新的回复',
+        body: typeof value.title === 'string' ? value.title.slice(0, 140) : '' })
+      if (inboxNotifications.size >= 40) {
+        const oldest = inboxNotifications.values().next().value
+        oldest.close()
+        inboxNotifications.delete(oldest)
+      }
+      inboxNotifications.add(note)
+      note.on('close', () => inboxNotifications.delete(note))
+      note.on('failed', () => inboxNotifications.delete(note))
+      note.on('click', () => {
+        inboxNotifications.delete(note)
+        const owner = !record.window.isDestroyed() ? record : activeWindow()
+        if (!owner) return
+        if (owner.window.isMinimized()) owner.window.restore()
+        owner.window.show()
+        owner.window.focus()
+        send(owner, 'window:inbox-open', target)
+      })
+      note.show()
+      return true
+    },
     'work:reconcile-execution': execution.reconcileWork,
     'work:bind-execution': execution.bindWorkChat,
     'work:binding-options': execution.workBindingOptions,
@@ -973,12 +1006,17 @@ function registerHandlers() {
     }),
     'project:export': (id, record) => exportProject(id, record.window),
     'knowledge:update-note': knowledge.updateNote,
-    'knowledge:manage': knowledge.manage,
+    'knowledge:manage': async (args) => {
+      const result = await knowledge.manage(args)
+      broadcast('knowledge:changed', { projectId: args.projectId, location: args.location, relative: args.relative,
+        target: args.action === 'move' ? args.target : undefined })
+      return result
+    },
     'knowledge:locate': knowledge.locate,
     'knowledge:ranges': ({ projectId, location }) => knowledge.ranges({ projectId, location }),
     'knowledge:change-range': async (args) => {
       const result = await knowledge.ranges(args)
-      broadcast('knowledge:changed', { projectId: args.projectId, location: args.location })
+      if (!args.change?.preview) broadcast('knowledge:changed', { projectId: args.projectId, location: args.location })
       return result
     },
     'knowledge:file': knowledge.file,
@@ -990,10 +1028,18 @@ function registerHandlers() {
       })
       return result.filePaths[0]
     },
+    'knowledge:pick-range-paths': async ({ folder, directory }, record) => {
+      const selection = await dialog.showOpenDialog(record.window, {
+        title: folder ? '选择资料文件夹' : '选择资料文件', defaultPath: typeof directory === 'string' ? directory : undefined,
+        properties: [folder ? 'openDirectory' : 'openFile', 'multiSelections'],
+      })
+      return selection.canceled ? [] : selection.filePaths
+    },
     'knowledge:list': knowledge.list,
     'knowledge:read': knowledge.read,
     'knowledge:save': knowledge.save,
     'knowledge:import-chat': importChatKnowledge,
+    'knowledge:import-refresh': importChatKnowledge.refresh,
     'knowledge:history': knowledge.history,
     'knowledge:version': knowledge.version,
     'knowledge:notes': knowledge.notes,
@@ -1003,6 +1049,20 @@ function registerHandlers() {
     'stage-catalog:load': stageCatalog.load,
     'stage-catalog:save': stageCatalog.save,
     'automation:cron-preview': ({ expression, timezone }) => cronTimes(expression, timezone, Date.now()),
+    'automation:schedule-preview': async ({ schedule, hostId }) => {
+      const times = upcomingOccurrences(schedule, Date.now())
+      if (!hostId) return { times, serverTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+      try {
+        const { zone } = await remoteScheduler.timezone(hostId)
+        if (zone) new Intl.DateTimeFormat('zh-CN', { timeZone: zone })
+        return { times, serverTimeZone: zone }
+      } catch { return { times, serverTimeZone: null } }
+    },
+    'automation:webhook-preview': ({ id, payload, event, action }) => automations.previewWebhook(id, payload, { event, action }),
+    'automation:pause-until': async (options) => {
+      const result = await automations.pauseUntil(options)
+      return { ...result, state: webhook.snapshot(result.state) }
+    },
     'automation:list': () => webhook.snapshot(automations.load()),
     'automation:sync-scripts': async ({ workspaceId, hostId } = {}) => {
       if (!team.load().workspaces.some(scope => scope.id === workspaceId)) throw new Error('工作区已移除。')
@@ -1022,6 +1082,7 @@ function registerHandlers() {
     'automation:run': automations.runNow,
     'automation:webhook-replay': (id) => automations.replayWebhook(id),
     'cache:read': (args) => cache.read(scopedCacheArgs(args)),
+    'cache:search-history': (args) => cache.searchHistory(scopedCacheArgs(args)),
     'cache:write': (args) => cache.write(scopedCacheArgs(args)),
     'cache:stats': cacheStats,
     'cache:clear': async (args) => {
@@ -1033,6 +1094,7 @@ function registerHandlers() {
     'artifact:report-frame': stageReportFrame,
     'artifact:release-frame': releaseReportFrame,
     'artifact:prepare': prepareArtifact,
+    'artifact:bookmark': ({ source, bookmark }) => viewerLibrary.bookmarkFor({ ...artifactArgs(source), kind: source.kind }, bookmark),
     'artifact:inline-image': prepareInlineImage,
     'artifact:refresh-markdown': refreshMarkdown,
     'artifact:open-external': openArtifactExternally,
@@ -1074,6 +1136,7 @@ function registerHandlers() {
     'workflow:save': workspace.saveWorkflow,
     'workflow:remove': workspace.removeWorkflow,
     'workflow:run': startLinkedWorkflow,
+    'workflow:retry-preview': workspace.previewRetryBranch,
     'workflow:suggest': suggestWorkflow,
     'workflow:stop': workspace.stop,
     'workflow:approve': (options) => workspace.approve(options),
@@ -1155,12 +1218,14 @@ function registerHandlers() {
   }
   const methods = {
     'codex:status': 'status',
+    'codex:diagnose': 'diagnose',
     'codex:list-threads': 'listThreads',
     'codex:read-thread': 'readThread',
     'codex:list-models': 'listModels',
     'codex:get-defaults': 'getCodexDefaults',
     'codex:list-skills': 'listSkills',
     'codex:update-thread-settings': 'updateThreadSettings',
+    'codex:fork-thread-at-turn': 'forkThreadAtTurn',
     'codex:respond': 'respondToRequest',
     'codex:set-goal': 'setGoal',
     'codex:get-goal': 'getGoal',
@@ -1202,6 +1267,7 @@ function registerHandlers() {
           const scope = scopedCacheArgs({ host: cacheHost })
           try {
             await cache.clear({ ...scope, id: 'catalog' })
+            if (method !== 'deleteThread') cache.setHistoryArchived({ ...scope, id: options.id, archived: method === 'archiveThread' })
             if (method === 'deleteThread') {
               await cache.clear({ ...scope, id: options.id })
               await artifacts.clear({ ...scope, id: options.id })
@@ -1239,13 +1305,13 @@ function installMenu() {
         const record = windows.get(window?.id) || activeWindow()
         if (!record) return
         const recent = viewerLibrary.listRecent().slice(0, 12)
-        const items = recent.map(({ source, context }) => ({
-          label: path.basename(source.path),
+        const items = recent.map(({ source, context, bookmark }) => ({
+          label: path.basename(source.path) + (bookmark ? ' · 阅读书签' : ''),
           sublabel: [source.host || '本机', context?.chatTitle || source.cwd].filter(Boolean).join(' · '),
           click: () => {
             const sources = recent.map(entry => entry.source)
             void imageWindows.open({ galleryId: randomUUID(), count: sources.length, index: sources.indexOf(source), source,
-              independent: true, context }, record, sources).catch(error => dialog.showErrorBox('无法打开文件', error.message))
+              independent: true, context, bookmark }, record, sources).catch(error => dialog.showErrorBox('无法打开文件', error.message))
           },
         }))
         Menu.buildFromTemplate(items.length ? items : [{ label: '暂无最近打开的文件', enabled: false }]).popup({ window: window || record.window })
@@ -1352,6 +1418,8 @@ if (!app.requestSingleInstanceLock()) {
       workspaceAccess: (context) => assistant.forChat({ ...context, internal: true }),
       remoteOwnsHost: (id) => remoteBoard?.ownsHost(id, workspace.load().hosts.find((host) => host.id === id)?.alias),
       remoteOwnsCard: (id) => remoteBoard?.owned(id),
+      stopRemoteCard: (target) => remoteBoard?.cancelCard(target),
+      refreshRemoteCard: (id) => remoteBoard?.refreshCard(id),
       onAvailable: () => workDispatcher?.schedule() })
     async function prepareBackgroundAgent(workspaceId, hostId) {
       const host = workspace.load().hosts.find(entry => entry.id === hostId)
@@ -1397,7 +1465,12 @@ if (!app.requestSingleInstanceLock()) {
     automations.refresh()
     void automations.refreshRemote()
     webhook.snapshot(automations.load())
-    powerMonitor.on('resume', () => { automations.refresh(); void automations.refreshRemote(); void execution.refreshTracking() })
+    powerMonitor.on('resume', () => {
+      automations.refresh()
+      void automations.refreshRemote()
+      void execution.refreshTracking()
+      broadcast('window:resume', null)
+    })
     cache = createCache(path.join(app.getPath('userData'), 'cache'))
     downloads = createDownloads({
       codex: {

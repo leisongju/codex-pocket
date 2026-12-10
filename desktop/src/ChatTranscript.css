@@ -53,6 +53,8 @@
 .session-transcript .session-message-body, .session-composer textarea {
   font-size: var(--chat-font-size, 14px);
 }
+.session-transcript .session-message-body { line-height: var(--chat-line-height, 1.65); }
+.session-transcript .session-message-body :is(pre, :not(pre) > code) { font-size: var(--chat-code-size, .88em); }
 .session-message-body > :first-child { margin-block-start: 0; }
 .session-message-body > :last-child { margin-block-end: 0; }
 .session-message-body p { margin: .65em 0; }
@@ -204,6 +206,9 @@
   .session-transcript-inner { gap: 16px; padding-block: 18px; }
 }
 .session-parent-thread, .session-evidence-feedback { display: flex; align-items: center; gap: 6px; }
+.session-find { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.session-find input { flex: 1 1 140px; min-width: 90px; padding: 4px 7px; }
+.session-find button[aria-pressed=true] { color: var(--accent); font-weight: 600; }
 .session-parent-thread { flex: none; }
 .session-evidence-feedback {
   flex: none;

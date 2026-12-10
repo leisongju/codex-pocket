@@ -442,6 +442,37 @@ test('native profile uses rollout history on opening, then live units and settin
   await assert.rejects(runtime.updateThreadSettings({ id, effort: 'low' }), /current Codex turn finishes/);
 });
 
+test('settings for a running chat apply to the expected turn and retain future defaults if unsupported', async (context) => {
+  const calls = [];
+  let updateStatus = 'applied';
+  const connection = {
+    mode: 'shared',
+    async request(method, params) {
+      calls.push({ method, params });
+      if (method === 'thread/read') return { thread: { id: 'chat', status: { type: 'active' } } };
+      if (method === 'thread/settings/update') return {};
+      if (method === 'turn/settings/update') {
+        if (!updateStatus) throw new Error('Method not found');
+        return { status: updateStatus };
+      }
+      throw new Error('Unexpected native method: ' + method);
+    },
+    close() {},
+  };
+  const runtime = createCodexRuntime({ connect: async () => connection });
+  context.after(() => runtime.shutdown());
+  const args = { id: 'chat', expectedTurnId: 'original-turn', model: 'chosen-model', effort: 'high', tier: 'default' };
+  assert.equal((await runtime.updateThreadSettings(args)).activeTurnUpdate, 'applied');
+  assert.deepEqual(calls.at(-2).params, { threadId: 'chat', model: 'chosen-model', effort: 'high', serviceTier: 'default' });
+  assert.deepEqual(calls.at(-1).params, { threadId: 'chat', turnId: 'original-turn', model: 'chosen-model', effort: 'high', serviceTier: null });
+  updateStatus = 'targetUnavailable';
+  assert.equal((await runtime.updateThreadSettings(args)).activeTurnUpdate, 'unavailable');
+  updateStatus = undefined;
+  const result = await runtime.updateThreadSettings({ ...args, effort: 'low' });
+  assert.equal(result.activeTurnUpdate, 'futureOnly');
+  assert.equal(result.effort, 'low');
+});
+
 test('active queue promotion holds the exact original input if steering acknowledgement is lost', async (context) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-promote-queue-'));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));

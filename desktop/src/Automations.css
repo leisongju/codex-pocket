@@ -303,3 +303,33 @@ button.automation-row.selected { box-shadow: inset 2px 0 var(--accent); backgrou
 }
 .automation-observe-service > summary { cursor: pointer; font-weight: 550; }
 .automation-observe-service > form { margin-block-start: 12px; }
+.automation-date-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .78rem;
+}
+
+.automation-schedule-preview {
+  display: grid;
+  gap: 6px;
+  font-size: .8rem;
+}
+
+.automation-schedule-preview th,
+.automation-schedule-preview td {
+  padding: 4px 8px 4px 0;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.automation-run-error-link {
+  height: auto;
+  min-height: 28px;
+  white-space: normal;
+  text-align: left;
+}
+
+.automation-duplicate-deliveries {
+  margin-block: 8px;
+}

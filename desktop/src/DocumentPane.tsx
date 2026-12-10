@@ -1,7 +1,9 @@
+import { loadReportResources, reportResourcePath } from './reportResources'
+import { PreviewTable } from './SelectablePreviewTable'
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, X } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Bookmark, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, X } from 'lucide-react'
 import { pocket } from './desktop'
-import type { ArtifactCitation, ArtifactInfo, ArtifactOpenOptions, ArtifactPreview, ArtifactSource } from './desktop'
+import type { ArtifactCitation, ArtifactInfo, ArtifactOpenOptions, ArtifactPreview, ArtifactReadingBookmark, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
 import { artifactKey, artifactName, artifactSources, createArtifactSource, prefetchArtifacts } from './sessionArtifacts'
 import { Markdown } from './Sessions'
@@ -18,11 +20,24 @@ import './DocumentPane.css'
 import './MarkdownThemes.css'
 import './VSCodeMarkdown.css'
 
-function htmlPreview(input: string, interactive: boolean, positionKey: string) {
+function htmlPreview(input: string, interactive: boolean, positionKey: string,
+  resources?: Awaited<ReturnType<typeof loadReportResources>>['loaded']) {
   const nonce = crypto.randomUUID()
 
   const markup = document.createElement('template')
   markup.innerHTML = input
+  const resourcesByPath = new Map(resources?.map(resource => [resource.path, resource]))
+  for (const link of markup.content.querySelectorAll('link[rel="stylesheet"][href]')) {
+    const resource = resourcesByPath.get(reportResourcePath(link.getAttribute('href') || '') || '')
+    if (!resource || resource.kind !== 'style') continue
+    const style = document.createElement('style')
+    style.textContent = resource.value
+    link.replaceWith(style)
+  }
+  for (const image of markup.content.querySelectorAll('img[src]')) {
+    const resource = resourcesByPath.get(reportResourcePath(image.getAttribute('src') || '') || '')
+    if (resource?.kind === 'image') image.setAttribute('src', resource.value)
+  }
   for (const node of markup.content.querySelectorAll(`iframe, object, embed, base, meta[http-equiv], form, link, audio, video, source${interactive ? '' : ', script'}`)) {
     node.remove()
   }
@@ -30,7 +45,7 @@ function htmlPreview(input: string, interactive: boolean, positionKey: string) {
     for (const attr of [...node.attributes]) {
       if ((!interactive && attr.name.startsWith('on')) || ['srcset', 'ping', 'action', 'formaction', 'xlink:href'].includes(attr.name) ||
           (attr.name === 'href' && !attr.value.startsWith('#')) ||
-          (attr.name === 'src' && !/^data:image\/(?:png|jpeg|webp|gif|bmp);base64,/i.test(attr.value))) {
+          (attr.name === 'src' && !/^data:image\/(?:png|jpeg|webp|gif|bmp|avif);base64,/i.test(attr.value))) {
         node.removeAttribute(attr.name)
       }
     }
@@ -43,6 +58,7 @@ function htmlPreview(input: string, interactive: boolean, positionKey: string) {
 }
 
 interface DocProps {
+  initialBookmark?: ArtifactReadingBookmark
   source: ArtifactSource
   onClose: () => void
   onBack?: () => void
@@ -58,7 +74,7 @@ interface DocProps {
 
 type DocumentPosition = ReadingPosition & { folds?: MarkdownFoldState }
 
-export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForward, standalone, active, visible = true, gallery, comparisonFiles, onCite }: DocProps) {
+export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact, onBack, onForward, standalone, active, visible = true, gallery, comparisonFiles, onCite }: DocProps) {
   const [preview, setPreview] = useState<ArtifactPreview>()
   const previewRef = useRef<ArtifactPreview | undefined>(undefined)
   const pendingPosition = useRef<DocumentPosition | undefined>(undefined)
@@ -72,7 +88,9 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const [opening, setOpening] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [pdfRevision, setPdfRevision] = useState(0)
-  const [pdfPage, setPdfPage] = useState(0)
+  const [pdfPage, setPdfPage] = useState(initialBookmark?.kind === 'pdf' ? initialBookmark.page : 0)
+  const appliedBookmark = useRef(false)
+  const [bookmarkMessage, setBookmarkMessage] = useState('')
   const [infoOpen, setInfoOpen] = useState(false)
   const [info, setInfo] = useState<ArtifactInfo>()
   const [infoError, setInfoError] = useState('')
@@ -101,6 +119,9 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const positionKey = 'pocket-report-position:' + artifactKey({ ...source, id: undefined })
   const body = useRef<HTMLDivElement>(null)
   const frame = useRef<HTMLIFrameElement>(null)
+  const [reportAssets, setReportAssets] = useState<Awaited<ReturnType<typeof loadReportResources>>>()
+  const [loadingResources, setLoadingResources] = useState(false)
+  const resourceRequest = useRef(0)
   const [interactive, setInteractive] = useState(false)
   const [frameUrl, setFrameUrl] = useState<string>()
   const [raw, setRaw] = useState(false)
@@ -112,6 +133,23 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   const canFind = source.kind === 'markdown' || source.kind === 'text' || source.kind === 'html'
   const canCite = onCite && ['markdown', 'text', 'pdf'].includes(source.kind)
   useEffect(() => () => clearTimeout(copyTimer.current), [])
+  async function saveReadingBookmark() {
+    const view = body.current
+    if (!preview || !view) return
+    try {
+      if (source.kind === 'pdf' && preview.url) {
+        const location = await pocket.artifactPdfLocation(preview.url)
+        const page = location?.page || pdfPage
+        if (!page) throw new Error('无法读取当前 PDF 页码。')
+        await pocket.artifactBookmark({ source, bookmark: { kind: 'pdf', page } })
+      } else if (source.kind === 'markdown') {
+        await pocket.artifactBookmark({ source, bookmark: { kind: 'markdown',
+          position: markdownSnapshot(view), title: findHeading()?.title } })
+      }
+      setBookmarkMessage('已保存阅读书签，可从最近文件恢复。')
+    } catch (cause) { setExternalError(errorText(cause)) }
+  }
+
   async function copyPath() {
     try {
       await pocket.copyArtifactPath(source)
@@ -212,12 +250,15 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
   useLayoutEffect(() => {
     const view = body.current
     if (!preview || !visible || !view?.clientHeight || source.kind === 'html' || comparing || source.kind === 'markdown' && raw) return
-    const position = pendingPosition.current ?? positionWriter.read()
+    const bookmark = !appliedBookmark.current && initialBookmark?.kind === 'markdown'
+      ? initialBookmark.position : undefined
+    if (bookmark) appliedBookmark.current = true
+    const position: DocumentPosition = bookmark ?? pendingPosition.current ?? positionWriter.read()
     if (source.kind === 'markdown') restoreMarkdownFolds(view, position.folds)
     restoreReadingPosition(view, position)
     pendingPosition.current = undefined
     if (source.kind === 'markdown') positionWriter.record(markdownSnapshot(view))
-  }, [preview, source.kind, positionWriter, comparing, appearance, raw, visible])
+  }, [preview, source.kind, positionWriter, comparing, appearance, raw, visible, initialBookmark])
 
   useEffect(() => {
     let alive = true
@@ -327,7 +368,25 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
     return () => { active = false }
   }, [key, infoOpen, preview])
 
-  const html = useMemo(() => source.kind === 'html' && preview?.text != null ? htmlPreview(preview.text, interactive, positionKey) : undefined, [preview, source.kind, interactive, positionKey])
+  async function recoverReportAssets(retry = false) {
+    if (source.kind !== 'html' || preview?.text === undefined) return
+    const id = ++resourceRequest.current
+    setLoadingResources(true)
+    try {
+      const assets = await loadReportResources(preview.text, source, preview.path, retry)
+      if (resourceRequest.current === id) setReportAssets(assets)
+    } finally {
+      if (resourceRequest.current === id) setLoadingResources(false)
+    }
+  }
+  useEffect(() => {
+    setReportAssets(undefined)
+    void recoverReportAssets()
+    return () => { resourceRequest.current++ }
+  }, [preview, key])
+  const html = useMemo(() => source.kind === 'html' && preview?.text != null
+    ? htmlPreview(preview.text, interactive, positionKey, reportAssets?.loaded) : undefined,
+    [preview, source.kind, interactive, positionKey, reportAssets])
   useEffect(() => {
     if (!html) return
     let active = true
@@ -628,6 +687,8 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>
     </header>}
     {(canFind || canCite || !standalone) && <div className="artifact-tools" aria-label="文档工具">
+      {(source.kind === 'markdown' || source.kind === 'pdf') && <button type="button" className="button secondary compact"
+        disabled={!preview || raw || comparing} onClick={() => void saveReadingBookmark()}><Bookmark size={14} />阅读书签</button>}
       {canFind && <button className="button secondary compact" type="button" aria-pressed={searchOpen} title="在文档中查找（⌘F）"
         onClick={searchOpen ? closeFind : openFind}><Search size={14} />查找</button>}
       {outline.length > 0 && !comparing && <button className="button secondary compact" type="button" aria-pressed={outlineOpen}
@@ -678,6 +739,14 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       <button className="icon-button" type="button" aria-label="关闭查找" title="关闭查找（Esc）"
         onClick={closeFind}><X size={15} /></button>
     </div>}
+    {source.kind === 'html' && !!reportAssets?.missing.length && <details className="artifact-warning">
+      <summary>{reportAssets.missing.length} 个报告资源缺失 · {source.host || '本机'}</summary>
+      <ul>{reportAssets.missing.map(resource => <li key={resource}><code>{resource}</code></li>)}</ul>
+      <button type="button" className="button secondary compact" disabled={loadingResources} onClick={() => void recoverReportAssets(true)}>
+        {loadingResources ? '正在重新加载…' : '重新加载关联资源'}
+      </button>
+    </details>}
+    {bookmarkMessage && <div role="status" className="artifact-warning">{bookmarkMessage}</div>}
     {externalError && <div role="alert" className="artifact-warning">{externalError}</div>}
     {preview?.truncated && <div className="artifact-warning">这里只显示文件的开头。可用外部应用查看完整文件。</div>}
     <div className="artifact-content">
@@ -721,11 +790,11 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
       </div> : !preview ? <div className="center-state artifact-message" role="status">
         <LoaderCircle size={19} className="artifact-spinner" />正在读取附件…
       </div> : source.kind === 'markdown' && !raw ? <article className="artifact-markdown session-message-body">
-        <Markdown text={preview.text || ''} openFile={openReference} onFileContextMenu={context.showMenu} imageSource={resolveReference} />
+        <Markdown tableTools text={preview.text || ''} openFile={openReference} onFileContextMenu={context.showMenu} imageSource={resolveReference} />
       </article> : isTable && !raw && columnCount ? <>
         {(table?.limited || visibleRows.length < tableRows.length || table?.rows.some((row) => row.length > columnCount)) &&
           <div className="artifact-warning">表格仅显示部分内容，可切换到原文。</div>}
-        <table className="artifact-table">
+        <PreviewTable className="artifact-table">
           <thead><tr>{Array.from({ length: columnCount }, (_, index) => <th key={index}
             aria-sort={sort?.index === index ? sort.descending ? 'descending' : 'ascending' : 'none'}>
             <div><button type="button" onClick={() => setSort(sort?.index === index && sort.descending ? undefined : { index, descending: sort?.index === index })}>
@@ -734,7 +803,7 @@ export function DocumentPane({ source, onClose, onOpenArtifact, onBack, onForwar
           </th>)}</tr></thead>
           <tbody>{visibleRows.map((row, index) => <tr key={index}>{Array.from({ length: columnCount }, (_, column) =>
             <td key={column}>{row[column]}</td>)}</tr>)}</tbody>
-        </table>
+        </PreviewTable>
       </> : (source.kind === 'text' || source.kind === 'markdown') ? <pre className={'artifact-text' + (wrap ? ' artifact-text-wrap' : '')}><code>{preview.text || ''}</code></pre> :
         source.kind === 'html' ? frameUrl && <iframe ref={frame} sandbox="allow-scripts" src={frameUrl} title={title} /> :
         source.kind === 'audio' ? <div className="artifact-media"><audio controls preload="metadata" src={preview.url} aria-label={title} />

@@ -129,6 +129,20 @@
 .session-list-tabs button.selected { border-bottom-color: var(--session-accent); color: var(--session-text); font-weight: 550; }
 .session-list-scroll { min-height: 0; flex: 1; overflow: auto; padding: 0 9px 12px; }
 .session-open-chats { margin-bottom: 5px; padding-bottom: 5px; border-bottom: 1px solid var(--session-divider); }
+.session-open-project-header, .session-catalog-batch { display: flex; align-items: center; gap: 4px; }
+.session-open-project-header > .session-catalog-section { min-width: 0; flex: 1; }
+.session-open-project-header > button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-catalog-batch { flex-wrap: wrap; margin: 3px 5px; padding: 4px; border: 1px solid var(--session-divider); border-radius: 5px; }
+.session-catalog-row button[data-multi-selected=true] { background: var(--session-surface); box-shadow: inset 2px 0 var(--accent); }
+.session-branches button { display: block; margin: 4px 12px; }
+.session-reference-review { margin: 4px 8px; max-height: 180px; overflow: auto; color: var(--session-muted); }
+.session-reference-review section { margin: 7px 0; }
+.session-reference-review strong + button { margin-inline-start: 8px; }
+.session-reference-review pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (prefers-contrast: more) {
+  .session-result-unread { outline: 2px solid currentColor; outline-offset: 2px; }
+  .session-inbox-row[aria-current=true] { outline: 2px solid var(--session-accent); outline-offset: -2px; }
+}
 .session-catalog-section {
   display: flex; width: 100%; align-items: center; gap: 5px; padding: 5px 6px; margin: 0;
   border: 0; background: none; text-align: left; color: var(--session-muted); font-size: var(--text-caption, 12px); font-weight: 550;

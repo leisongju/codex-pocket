@@ -140,13 +140,13 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     }
   }
 
-  function select(viewer, sourceIndex, source = viewer.sources[sourceIndex], retainView = false) {
+  function select(viewer, sourceIndex, source = viewer.sources[sourceIndex], retainView = false, bookmark) {
     const kind = source?.kind || viewer.navigation?.kind || 'image'
     if (viewer.navigation?.sources !== viewer.sources || viewer.navigation.kind !== kind) {
       const indexes = []
       viewer.sources.forEach((entry, index) => {
         // A missing entry is an inline chat image supplied lazily by the owner.
-        if ((entry?.kind || 'image') === kind) indexes.push(index)
+        if ((entry?.kind || 'image') === kind && (!viewer.filtered || viewer.filtered.has(index))) indexes.push(index)
       })
       viewer.navigation = { sources: viewer.sources, kind, indexes, id: randomUUID() }
     }
@@ -157,7 +157,7 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     viewer.dragFile = undefined
     viewer.source = undefined
     publish(viewer, { index: indexes.indexOf(sourceIndex), count: indexes.length, navigationId, sourceIndex,
-      revision, retainView, viewKey: undefined, kind, file: undefined, controls: undefined,
+      revision, retainView, bookmark, filteredCount: viewer.filtered?.size, viewKey: undefined, kind, file: undefined, controls: undefined,
       src: undefined, originalSrc: undefined, width: undefined, height: undefined, error: undefined, loading: true })
     if (source) {
       void load(viewer, source, revision)
@@ -175,7 +175,7 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
   }
 
   function open(options, owner, ownSources) {
-    const { galleryId, index, count, source, independent, anchor, context } = options || {}
+    const { galleryId, index, count, source, independent, anchor, context, bookmark } = options || {}
     if (typeof galleryId !== 'string' || galleryId.length > 64 || !galleryId ||
         !Number.isSafeInteger(count) || count <= 0 || count > 100000 ||
         !Number.isSafeInteger(index) || index < 0 || index >= count || !validSource(source)) {
@@ -194,6 +194,7 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
       viewer.chatSources = sources
       viewer.ownerGallery = !ownSources
       viewer.mode = 'chat'
+    viewer.filtered = undefined
       viewer.context = context
       viewer.chatContext = context
       viewer.libraryRows = new Map()
@@ -202,7 +203,7 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
       viewer.directory = undefined
       viewer.order = ++useOrder
       publish(viewer, { galleryId, mode: 'chat' })
-      select(viewer, index, source)
+      select(viewer, index, source, false, bookmark)
       if (viewer.window.isMinimized()) viewer.window.restore()
       if (viewer.ready) {
         viewer.window.show()
@@ -273,7 +274,7 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
       releaseGallery(viewer)
       for (const url of viewer.frames) documents?.releaseReportFrame(url)
     })
-    select(viewer, index, source)
+    select(viewer, index, source, false, bookmark)
     return window.loadFile(path.join(__dirname, '../dist/image-viewer.html')).catch((error) => {
       if (!window.isDestroyed()) window.close()
       throw error
@@ -337,6 +338,8 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     const target = scopedSource(viewer, source)
     if (!inlineImage.test(target.path)) return actions[name](target, viewer.window)
   })
+  viewerHandler('image-viewer:bookmark', (viewer, { source, bookmark } = {}) =>
+    library?.bookmarkFor?.(scopedSource(viewer, source), bookmark))
   viewerHandler('image-viewer:prepare', (viewer, source) => documents.prepare({ ...scopedSource(viewer, source), refresh: source?.refresh === true }))
   viewerHandler('image-viewer:inline-image', (viewer, source) => documents.prepareInlineImage(scopedSource(viewer, source)))
   viewerHandler('image-viewer:refresh-markdown', (viewer, { source, knownRevision } = {}) =>
@@ -422,7 +425,7 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     return { name: '会话图片', url: artifactScheme + '://' + inlineHost + '/' + viewer.extraInline.get(key) }
   }
 
-  const publicRow = ({ source: _source, ...rest }) => rest
+  const publicRow = ({ source: _source, bookmark: _bookmark, ...rest }) => rest
   viewerHandler('image-viewer:gallery-entries', viewer => viewer.navigation.indexes.map((sourceIndex, index) =>
     publicRow({ ...galleryRow(viewer.sources[sourceIndex], sourceIndex), index })))
   viewerHandler('image-viewer:prepare-image', async (viewer, index) => {
@@ -444,8 +447,9 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
         currentIndex: viewer.state.sourceIndex,
       }
     } else if (mode === 'recent') {
-      rows = library.listRecent().map(({ source, openedAt, context }, index) => ({
+      rows = library.listRecent().map(({ source, openedAt, context, bookmark }, index) => ({
         ...galleryRows([source])[0], index, key: entryKey(source, index), openedAt, context,
+      ...(bookmark ? { bookmark, bookmarked: true } : {}),
       }))
       title = '最近打开'
     } else if (mode === 'directory') {
@@ -483,7 +487,7 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     return row
   }
 
-  viewerHandler('image-viewer:library-open', async (viewer, { mode, index, key, compare } = {}) => {
+  viewerHandler('image-viewer:library-open', async (viewer, { mode, index, key, compare, filter, restore } = {}) => {
     const revision = viewer.revision
     const rows = viewer.libraryRows.get(mode)
     const row = libraryRow(viewer, mode, index, key)
@@ -495,14 +499,65 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
       if (viewer.mode === 'recent') viewer.context = viewer.recentContexts?.[index]
       return select(viewer, index, source)
     }
+    const query = typeof filter === 'string' ? filter.trim().slice(0, 500).toLocaleLowerCase() : ''
+    viewer.filtered = query && row.kind === 'image' ? new Set(rows.filter(item =>
+      item.kind === 'image' && item.name.toLocaleLowerCase().includes(query)).map(item => item.index)) : undefined
+    if (viewer.filtered && !viewer.filtered.has(index)) throw new Error('图片不在当前筛选结果内。')
+    viewer.navigation = undefined
     viewer.mode = mode
     viewer.sources = mode === 'chat' ? viewer.chatSources : rows.map(entry => entry.source)
     viewer.recentContexts = mode === 'recent' ? rows.map(entry => entry.context) : undefined
     if (mode === 'chat') viewer.context = viewer.chatContext
     if (mode === 'recent') viewer.context = row.context
     publish(viewer, { mode, galleryId: mode === 'chat' ? viewer.galleryId : viewer.galleryId + ':' + mode })
-    select(viewer, index, source)
+    select(viewer, index, source, false, restore === true ? row.bookmark : undefined)
   })
+  viewerHandler('image-viewer:library-exit-filter', viewer => {
+    if (!viewer.filtered) return
+    viewer.filtered = undefined
+    viewer.navigation = undefined
+    select(viewer, viewer.state.sourceIndex, viewer.source || viewer.sources[viewer.state.sourceIndex], true)
+  })
+  viewerHandler('image-viewer:ocr', (viewer, dataUrl) => actions.recognizeText(scopedSource(viewer), dataUrl))
+  viewerHandler('image-viewer:library-quick', async (viewer, { mode, index, key } = {}) => {
+    const row = libraryRow(viewer, mode, index, key)
+    const source = row.source || await gallerySource(viewer, index, 'chat')
+    if (!source) throw new Error('无法从会话读取此文件。')
+    open({ galleryId: randomUUID(), index: 0, count: 1, source, independent: true }, viewer.owner, [source])
+  })
+
+  viewerHandler('image-viewer:library-save-batch', async (viewer, { entries, retry } = {}) => {
+    if (viewer.batchSaving) throw new Error('正在保存所选附件。')
+    viewer.batchSaving = true
+    try {
+      let batch = viewer.batchSave
+      if (!retry) {
+        if (!Array.isArray(entries) || entries.length < 1 || entries.length > 500) throw new Error('请选择 1 至 500 个文件。')
+        const selected = [...new Map(entries.map(entry => [
+          entry.mode + ':' + entry.index, { entry, row: libraryRow(viewer, entry.mode, entry.index, entry.key) },
+        ])).values()]
+        const directory = await actions.chooseBatchFolder(viewer.window)
+        if (!directory) return
+        batch = viewer.batchSave = { directory, rows: selected }
+      }
+      if (!batch) return
+      const publishBatch = (item, status, result) => viewer.window.webContents.send('image-viewer:batch-progress', {
+        id: item.entry.mode + ':' + item.entry.index, name: item.row.name, status, result, directory: batch.directory,
+      })
+      for (const item of batch.rows) {
+        if (item.saved || retry && retry !== item.entry.mode + ':' + item.entry.index) continue
+        publishBatch(item, 'saving')
+        try {
+          item.source ||= item.row.source || await gallerySource(viewer, item.row.index, 'chat')
+          if (!item.source) throw new Error('无法从会话读取此文件。')
+          const destination = await actions.saveInFolder(item.source, batch.directory, item.row.name)
+          item.saved = true
+          publishBatch(item, 'saved', destination)
+        } catch (error) { publishBatch(item, 'error', error.message) }
+      }
+    } finally { viewer.batchSaving = false }
+  })
+
   viewerHandler('image-viewer:library-thumbnail', async (viewer, { mode, index, key } = {}) => {
     const { source } = libraryRow(viewer, mode, index, key)
     if (source?.kind !== 'image' || inlineImage.test(source.path)) return

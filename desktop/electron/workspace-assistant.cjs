@@ -283,7 +283,11 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
       if (value.projectId) project(value.projectId)
       return value.workId ? { ...value, workId: card(value.workId).id } : value
     }
-    async function automationOperation(action, id, query, data) {
+    async function automationOperation(action, id, query, data, event) {
+      const originHost = event && workspace.load().hosts.find(entry => (entry.alias || '') === (event.host || ''))
+      const source = originHost && typeof event?.sessionId === 'string' && {
+        sessionId: event.sessionId, hostId: originHost.id, directory: event.cwd || originHost.cwd,
+      }
       if (action === 'list') {
         const results = search(rules(), query, row => [row.id, row.name, row.description])
         return { ...results, matches: results.matches.map(ruleLabel) }
@@ -294,12 +298,12 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
         if (action === 'sync_scripts') await automations.syncScripts({ workspaceId, hosts, refresh: !!data.hostId })
         else {
           if (!data.hostId) throw new Error('请选择 SSH 环境。')
-          await automations.observeService({ workspaceId, host: hosts[0], service: data.service })
+          await automations.observeService({ workspaceId, host: hosts[0], service: data.service, source })
         }
         return rules().filter(entry => entry.observer).slice(0, 40).map(ruleLabel)
       }
       const current = action === 'create' ? undefined : rule(id || context.rule?.id)
-      if (action === 'read') return { ...ruleLabel(current), ...pick(current, automationFields),
+      if (action === 'read') return { ...ruleLabel(current), ...pick(current, [...automationFields, 'source', 'heartbeatSeconds', 'heartbeatAt', 'pauseUntil']),
         runs: automations.load().runs.filter(run => run.automationId === current.id).slice(0, 5).map(run =>
           pick(run, ['id', 'status', 'startedAt', 'finishedAt', 'error', 'summary'])) }
       if (action === 'remove') {
@@ -322,7 +326,7 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
       }
       draft.action = automateReferences(draft.action?.type === 'codex' && !draft.action.hostId
         ? { ...draft.action, hostId: executionPlace(draft).hostId } : draft.action)
-      await automations.save(draft)
+      await automations.save(draft, source)
       return ruleLabel(rule(draft.id))
     }
     async function workflowOperation(action, id, query, data) {
@@ -491,7 +495,7 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
     return {
       toolName: assistantTool, workspaceId, schema, description: assistantDescription, fallback: false, requireNativeTool: dedicated,
       requiredToolFields: ['area', 'action'],
-      handle({ area, action = 'describe', id, query, data = {} } = {}) {
+      handle({ area, action = 'describe', id, query, data = {} } = {}, event) {
         if (!area && action === 'describe') return { areas: Object.keys(available), context: { workspaceId, hostId: defaultHost.id },
           ...(internal && { workspace: '传 data.workspaceId 可选择其他工作区' }) }
         if (!Object.hasOwn(available, area) || !object(data)) throw new Error('请选择有效的工作台区域。')
@@ -503,11 +507,11 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
         if (!Object.hasOwn(available[area], action)) throw new Error('该区域没有此操作，请先调用 describe。')
         if (internal && data.workspaceId && data.workspaceId !== workspaceId) {
           const { workspaceId: target, ...args } = data
-          return forChat({ workspaceId: target, home, internal }).handle({ area, action, id, query, data: args })
+          return forChat({ workspaceId: target, home, internal }).handle({ area, action, id, query, data: args }, event)
         }
         switch (area) {
           case 'tasks': return taskOperation(action, id, query, data)
-          case 'automations': return automationOperation(action, id, query, data)
+          case 'automations': return automationOperation(action, id, query, data, event)
           case 'workflows': return workflowOperation(action, id, query, data)
           case 'knowledge': return knowledgeOperation(action, query, data)
           case 'environment': return environmentOperation(action, id, data)

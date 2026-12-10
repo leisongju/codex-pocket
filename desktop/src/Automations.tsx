@@ -21,8 +21,9 @@ interface AutomationProps {
   tab?: 'all' | 'wakes'
   initialWorkId?: string
   initialRunId?: string
+  initialRuleId?: string
   notify: (message: string) => void
-  onOpenThread?: (id: string, hostId: string, directory: string) => void
+  onOpenThread?: (id: string, hostId: string, directory: string, messageId?: string) => void
   onOpenWorkflow?: (id: string, taskId?: string, runId?: string) => void
   onOpenWork?: (id: string) => void
   onOpenReport?: (path: string, hostId: string, directory: string) => void
@@ -36,6 +37,7 @@ const emptyState: AutomationState = { automations: [], runs: [] }
 const days = ['日', '一', '二', '三', '四', '五', '六']
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const timedTriggers = new Set<AutomationSchedule['type']>(['interval', 'cron', 'hourly', 'daily', 'weekly', 'once'])
 const triggerNames: Record<AutomationSchedule['type'], string> = {
   manual: '手动',
   interval: '固定间隔',
@@ -78,6 +80,146 @@ function date(value?: number | null) {
 function localDateInput(value: number) {
   const time = new Date(value)
   return new Date(value - time.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+}
+
+function monitorStatus(rule: AutomationDefinition, now: number) {
+  if (!rule.enabled) return '已暂停'
+  if (!rule.heartbeatSeconds) return rule.observer ? '按事件观察' : '等待调度'
+  if (rule.heartbeatAt && now - rule.heartbeatAt <= 2 * rule.heartbeatSeconds * 1000) return '正常等待'
+  if (now - (rule.heartbeatAt || rule.updatedAt || now) > 2 * rule.heartbeatSeconds * 1000) return '心跳超时'
+  return '等待首个心跳'
+}
+
+function pythonMonitorReceiver(rule: AutomationDefinition, rules: AutomationDefinition[]) {
+  const action = rule.action
+  if (action.type !== 'script' || !action.wakeSessionId) return undefined
+  return rules.find(item => item.workspaceId === rule.workspaceId && item.publicWebhook && item.action.type === 'codex' &&
+    item.action.hostId === action.hostId && item.action.sessionId === action.wakeSessionId)
+}
+
+function pythonMonitorExample(rule: AutomationDefinition, rules: AutomationDefinition[]) {
+  if (rule.action.type !== 'script') return ''
+  const { cwd, entry, args } = rule.action
+  const config = {
+    id: rule.id, name: rule.name, cwd, entry, args: args.map((_arg, index) => 'ARG_' + (index + 1)), schedule: rule.schedule, enabled: rule.enabled,
+    ...(rule.observer && { observer: rule.observer }), heartbeatSeconds: rule.heartbeatSeconds || 60,
+    ...(rule.action.python && { python: rule.action.python }),
+    sourceSessionId: 'SOURCE_SESSION_ID', ...(rule.action.wakeSessionId && { wakeSessionId: 'WAKE_SESSION_ID' }),
+  }
+  const wake = pythonMonitorReceiver(rule, rules)
+  const filterValue = wake?.webhookFilter?.equals
+  let filterPayload: unknown = { result: 'EXAMPLE_RESULT' }
+  if (wake?.webhookFilter?.jsonPath && filterValue !== undefined) {
+    let value: unknown = filterValue
+    try { value = JSON.parse(filterValue) } catch { /* A bare expected value is matched as text. */ }
+    filterPayload = wake.webhookFilter.jsonPath.split('.').reduceRight((nested, key) => ({ [key]: nested }), value)
+  }
+  return [
+    'import hashlib, hmac, json, os, subprocess, tempfile, urllib.request',
+    'from pathlib import Path',
+    '',
+    'cli = Path.home() / ".local/state/codex-pocket/automation.py"',
+    '# 将示例中的占位值替换成会话 ID、实际参数和事件数据。',
+    'config = json.loads(' + JSON.stringify(JSON.stringify(config, null, 2)) + ')',
+    '# 登记一次。后台循环中每隔 heartbeatSeconds 秒上报心跳。',
+    'with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as config_file:',
+    '    json.dump(config, config_file)',
+    '    config_file.flush()',
+    '    subprocess.run(["python3", str(cli), "register", config_file.name], check=True)',
+    'subprocess.run(["python3", str(cli), "heartbeat", config["id"]], check=True)',
+    '',
+    wake ? '# 接收规则：' + wake.name.replace(/[\r\n]+/g, ' ') : '# 在自动化中配置唤醒会话的外部 Webhook，使用其地址和 HMAC 密钥。',
+    '# 同一事件重发时沿用 event_id。可在规则的投递和运行记录查看结果。',
+    'def send_event(event_id, event, action, payload):',
+    '    data = json.dumps(payload).encode()',
+    '    secret = os.environ["POCKET_WEBHOOK_SECRET"].encode()',
+    '    sig = hmac.new(secret, data, hashlib.sha256).hexdigest()',
+    '    request = urllib.request.Request(os.environ["POCKET_WEBHOOK_URL"], data=data, headers={',
+    '        "Content-Type": "application/json", "X-Hub-Signature-256": "sha256=" + sig,',
+    '        "Idempotency-Key": event_id,',
+    '        "X-Pocket-Event": event, "X-Pocket-Action": action,',
+    '    })',
+    '    with urllib.request.urlopen(request, timeout=15) as response:',
+    '        return json.load(response)',
+    '',
+    'send_event("STABLE_EVENT_ID", ' + JSON.stringify(wake?.webhookFilter?.event || 'EVENT_NAME') + ', ' +
+      JSON.stringify(wake?.webhookFilter?.action || 'ACTION_NAME') + ', json.loads(' + JSON.stringify(JSON.stringify(filterPayload)) + '))',
+  ].join('\n')
+}
+
+function CallbackPreview({ rule, inputs, onClose }: { rule: AutomationDefinition; inputs: Inputs; onClose: () => void }) {
+  const [payload, setPayload] = useState('{}')
+  const [eventName, setEventName] = useState('')
+  const [actionName, setActionName] = useState('')
+  const [result, setResult] = useState<Awaited<ReturnType<typeof pocket.previewAutomationWebhook>>>()
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  async function preview(event: FormEvent) {
+    event.preventDefault()
+    setResult(undefined)
+    setError('')
+    setBusy(true)
+    try { setResult(await pocket.previewAutomationWebhook({ id: rule.id, payload: JSON.parse(payload), event: eventName, action: actionName })) }
+    catch (error) { setError(error instanceof SyntaxError ? '请输入有效的 JSON。' : errorText(error)) }
+    finally { setBusy(false) }
+  }
+  const action = rule.action
+  const item = action.type === 'work' ? inputs.work.items.find(item => item.id === action.workId) : undefined
+  return <Dialog title="模拟 Python 回调" onClose={onClose}>
+    <form className="form-stack" onSubmit={preview}>
+      <label>示例回调 JSON<textarea autoFocus rows={6} spellCheck={false} disabled={busy} value={payload} maxLength={65_536}
+        onChange={event => { setPayload(event.target.value); setResult(undefined); setError('') }} /></label>
+      <details><summary>请求头</summary><div className="automation-form-row">
+        <label>X-Pocket-Event<input disabled={busy} value={eventName} onChange={event => { setEventName(event.target.value); setResult(undefined) }} /></label>
+        <label>X-Pocket-Action<input disabled={busy} value={actionName} onChange={event => { setActionName(event.target.value); setResult(undefined) }} /></label>
+      </div></details>
+      <p className="quiet">模拟只计算条件和交接内容。</p>
+      {error && <p className="automation-error" role="alert">{error}</p>}
+      {result && <div role="status" className="form-stack">
+        <strong>模拟结果 · {result.matches ? result.enabled ? '匹配并触发' : '匹配，规则已暂停' : '条件不匹配'}</strong>
+        <span>目标 · {actionText(action, inputs)}{action.type === 'codex' ? ' · ' + (action.sessionId || '新建会话')
+          : item?.sessionId ? ' · ' + item.sessionId : ''}</span>
+        {result.matches && <pre className="automation-delivery-payload">{result.prompt}</pre>}
+      </div>}
+      <div className="form-actions"><button type="button" className="button secondary" onClick={onClose}>关闭</button>
+        <button className="button primary" disabled={busy}>模拟</button></div>
+    </form>
+  </Dialog>
+}
+
+function PauseDialog({ rule, now, close, save }: {
+  rule: AutomationDefinition; now: number; close: () => void;
+  save: (until: number | null, wholeProject: boolean) => Promise<{ name: string; error: string }[]>;
+}) {
+  const [until, setUntil] = useState(() => localDateInput(Math.max(rule.pauseUntil || 0, Date.now() + 3600_000)))
+  const [wholeProject, setWholeProject] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function submit(at: number | null) {
+    setBusy(true)
+    setError('')
+    try {
+      const failures = await save(at, wholeProject)
+      if (failures.length) setError(failures.map(({ name, error }) => name + ' · ' + error).join('\n'))
+      else close()
+    } catch (error) { setError(errorText(error)) }
+    finally { setBusy(false) }
+  }
+  return <Dialog title="暂停到指定时间" onClose={close}>
+    <form className="form-stack" onSubmit={event => { event.preventDefault(); void submit(Date.parse(until)) }}>
+      {rule.projectId && <label>范围<select value={wholeProject ? 'project' : 'rule'} onChange={event => setWholeProject(event.target.value === 'project')}>
+        <option value="rule">此规则</option><option value="project">该项目下现有的桌面与 SSH 调度规则</option>
+      </select></label>}
+      <label>恢复时间<input required type="datetime-local" value={until} onChange={event => setUntil(event.target.value)} /></label>
+      <p className="quiet">到期恢复触发。暂停期间的新事件与定时触发会跳过，已进入队列的运行继续处理。</p>
+      {error && <p className="automation-error" role="alert">{error}</p>}
+      <div className="form-actions">
+        {Number(rule.pauseUntil) > now && <button className="button secondary" type="button" disabled={busy} onClick={() => void submit(null)}>立即结束限时暂停</button>}
+        <button className="button secondary" type="button" onClick={close}>取消</button>
+        <button className="button primary" type="submit" disabled={busy}>保存</button>
+      </div>
+    </form>
+  </Dialog>
 }
 
 function workflowName(id: string, workspace: Workspace) {
@@ -145,7 +287,7 @@ function Status({ status }: { status: AutomationRun['status'] }) {
   </span>
 }
 
-export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, onOpenThread, onOpenWorkflow, onOpenWork, onOpenReport, onSelection, ...inputs }: AutomationProps) {
+export function Automations({ tab = 'all', initialWorkId, initialRunId, initialRuleId, notify, onOpenThread, onOpenWorkflow, onOpenWork, onOpenReport, onSelection, ...inputs }: AutomationProps) {
   const [mode, setMode] = useState(tab)
   const kind: AutomationKind = mode === 'wakes' ? 'wake' : 'automation'
   const [state, setState] = useState<AutomationState>(emptyState)
@@ -159,12 +301,20 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const [triggerFilter, setTriggerFilter] = useState<keyof typeof triggerGroups | ''>('')
   const [runFilter, setRunFilter] = useState('all')
   const [runRule, setRunRule] = useState('')
+  const [runHost, setRunHost] = useState('')
+  const [runSince, setRunSince] = useState('')
+  const [runUntil, setRunUntil] = useState('')
+  const [deliveryRule, setDeliveryRule] = useState('')
+  const [previewRule, setPreviewRule] = useState<AutomationDefinition>()
+  const [pauseRule, setPauseRule] = useState<AutomationDefinition>()
+  const [now, setNow] = useState(Date.now)
   const [busy, setBusy] = useState(false)
   const [editor, setEditor] = useState<{ definition?: AutomationDefinition; workId?: string; duplicate?: boolean } | null>(null)
   const [removing, setRemoving] = useState<AutomationDefinition>()
   const [scriptSetup, setScriptSetup] = useState(false)
   const initialWork = useRef<string | undefined>(undefined)
   const routedRun = useRef<string | undefined>(undefined)
+  const routedRule = useRef<string | undefined>(undefined)
 
   useEffect(() => { setMode(tab) }, [tab])
 
@@ -195,6 +345,10 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
     setTriggerFilter('')
     setRunFilter('all')
     setRunRule('')
+    setRunHost('')
+    setRunSince('')
+    setRunUntil('')
+    setDeliveryRule('')
     setSelectedId('')
   }, [kind, inputs.workspaceId])
 
@@ -204,6 +358,25 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
     const handle = window.setInterval(sync, 60_000)
     return () => window.clearInterval(handle)
   }, [inputs.workspaceId])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 5_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  const routedDefinition = state.automations.find(({ id, workspaceId }) => id === initialRuleId && (workspaceId || 'personal') === inputs.workspaceId)
+  useEffect(() => {
+    if (!initialRuleId) routedRule.current = undefined
+    if (!routedDefinition || routedRule.current === routedDefinition.id) return
+    const nextMode = routedDefinition.kind === 'wake' ? 'wakes' : 'all'
+    if (nextMode !== mode) { setMode(nextMode); return }
+    routedRule.current = routedDefinition.id
+    setScreen('definitions')
+    setFilter('all')
+    setTriggerFilter('')
+    setQuery('')
+    setSelectedId(routedDefinition.id)
+  }, [initialRuleId, mode, routedDefinition?.id, routedDefinition?.kind])
 
   const routedKind = state.runs.find(({ id, workspaceId }) => id === initialRunId && (workspaceId || 'personal') === inputs.workspaceId)?.kind
   useEffect(() => {
@@ -233,7 +406,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const term = query.trim().toLocaleLowerCase()
   const triggerTypes: AutomationSchedule['type'][] | undefined = triggerFilter ? triggerGroups[triggerFilter].types : undefined
   const visible = definitions.filter((rule) => {
-    if (filter !== 'all' && (filter === 'enabled') !== rule.enabled) return false
+    if (filter !== 'all' && (filter === 'enabled') !== (rule.enabled && !(rule.pauseUntil && rule.pauseUntil > now))) return false
     const schedules = rule.triggers?.length ? rule.triggers.map(({ schedule }) => schedule) : [rule.schedule]
     if (triggerTypes && !schedules.some(({ type }) => triggerTypes.includes(type))) return false
     return !term || [rule.name, ...schedules.map((schedule) => scheduleText(schedule, inputs)), actionText(rule.action, inputs)]
@@ -242,6 +415,9 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const visibleRuns = runs.map((run) => ({ ...run, name: run.name ||
     definitions.find((rule) => rule.id === run.automationId)?.name || '已移除的规则' }))
     .filter((run) => (!runRule || run.automationId === runRule) && (runFilter === 'all' || run.status === runFilter) &&
+      (!runHost || (run.hostId || 'unknown') === runHost) &&
+      (!runSince || (run.startedAt || run.scheduledAt || 0) >= Date.parse(runSince + 'T00:00:00')) &&
+      (!runUntil || (run.startedAt || run.scheduledAt || 0) <= Date.parse(runUntil + 'T23:59:59.999')) &&
       (!term || [run.name, run.triggerDetail || ''].some((value) => value.toLocaleLowerCase().includes(term))))
   const activeRules = new Map<string, number>()
   for (const run of runs) {
@@ -254,6 +430,8 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const ruleNameCounts = new Map<string, number>()
   for (const name of runRules.values()) ruleNameCounts.set(name, (ruleNameCounts.get(name) || 0) + 1)
   const selected = visible.find((rule) => rule.id === selectedId) ?? visible[0]
+  const monitorReceiver = selected && pythonMonitorReceiver(selected, state.automations)
+  const paused = Boolean(selected?.pauseUntil && selected.pauseUntil > now)
   useEffect(() => { onSelection?.(screen === 'definitions' ? selected?.id : undefined) }, [onSelection, screen, selected?.id])
   const [forwardHost, setForwardHost] = useState('')
   const sshHosts = inputs.workspace.hosts.filter(host => host.alias)
@@ -267,7 +445,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
   const observedRun = selected?.observer === 'systemd' ? latest[0] : undefined
   const [selectedDelivery, setSelectedDelivery] = useState<string>()
   const deliveries = (state.deliveries || []).filter(({ workspaceId, event, action, automationId }) =>
-    workspaceId === inputs.workspaceId && (!term || [event, action, state.automations.find(({ id }) => id === automationId)?.name]
+    workspaceId === inputs.workspaceId && (!deliveryRule || deliveryRule === automationId) && (!term || [event, action, state.automations.find(({ id }) => id === automationId)?.name]
       .some((value) => value?.toLocaleLowerCase().includes(term))))
   const createLabel = kind === 'wake' ? '新建唤醒' : '新建自动化'
 
@@ -294,6 +472,9 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
     setQuery('')
     setRunFilter('all')
     setRunRule('')
+    setRunHost('')
+    setRunSince('')
+    setRunUntil('')
     setSelectedRun(id)
   }
 
@@ -322,7 +503,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
         <button type="button" className={screen === 'runs' ? 'active' : ''} aria-pressed={screen === 'runs'}
           onClick={() => setScreen('runs')}><History size={14} />运行记录</button>
         <button type="button" className={screen === 'deliveries' ? 'active' : ''} aria-pressed={screen === 'deliveries'}
-          onClick={() => setScreen('deliveries')}><Webhook size={14} />Webhook 投递</button>
+          onClick={() => { setDeliveryRule(''); setScreen('deliveries') }}><Webhook size={14} />Webhook 投递</button>
       </nav>
       <div className="automation-filters">
         <label className="automation-search"><Search size={14} /><input type="search" aria-label="搜索自动化" value={query}
@@ -345,15 +526,25 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
           <option value="all">所有运行结果</option>
           {Object.entries(runStatus).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
         </select></>}
+        {screen === 'runs' && <>
+          <select aria-label="按主机筛选运行记录" value={runHost} onChange={event => setRunHost(event.target.value)}>
+            <option value="">所有主机</option>
+            {[...new Set(runs.map(({ hostId }) => hostId || 'unknown'))].map(id => <option key={id} value={id}>
+              {id === 'unknown' ? '未报告主机' : inputs.workspace.hosts.find(host => host.id === id)?.name || id}
+            </option>)}
+          </select>
+          <label className="automation-date-filter">起始日期 <input type="date" value={runSince} max={runUntil || undefined} onChange={event => setRunSince(event.target.value)} /></label>
+          <label className="automation-date-filter">结束日期 <input type="date" value={runUntil} min={runSince || undefined} onChange={event => setRunUntil(event.target.value)} /></label>
+        </>}
       </div>
     </div>
     {failure && <p className="automation-error" role="alert"><CircleAlert size={15} />{failure}</p>}
     {loading ? <div className="center-state"><LoaderCircle size={23} className="automation-spinner" /><p>正在读取自动化</p></div> :
       screen === 'runs' ? <RunHistory runs={visibleRuns} selectedRun={selectedRun} hosts={inputs.workspace.hosts}
         onOpenThread={onOpenThread} onOpenWorkflow={onOpenWorkflow} onOpenWork={onOpenWork} onOpenReport={onOpenReport}
-        onOpenDelivery={(id) => { setSelectedDelivery(id); setQuery(''); setScreen('deliveries') }} /> :
+        onOpenDelivery={(id) => { setSelectedDelivery(id); setDeliveryRule(''); setQuery(''); setScreen('deliveries') }} /> :
       screen === 'pending' ? <WakeQueue {...inputs} rules={state.automations} openCard={onOpenWork} edit={definition => setEditor({ definition })} notify={notify} /> :
-      screen === 'deliveries' ? <DeliveryHistory deliveries={deliveries} rules={state.automations} selectedId={selectedDelivery}
+      screen === 'deliveries' ? <DeliveryHistory deliveries={deliveries} rules={state.automations} runs={state.runs} selectedId={selectedDelivery}
         onOpenRun={openRun} busy={busy} onReplay={(id) => void perform(async () => {
           const result = await pocket.replayAutomationDelivery(id)
           openRun(result.runId)
@@ -373,9 +564,9 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
               <span className="automation-name">{rule.action.type === 'script' ? <Terminal size={16} /> : <TriggerIcon schedule={rule.schedule} />}<strong title={rule.name}>{rule.name}</strong></span>
               <span title={rule.observer ? '由原脚本触发' : scheduleText(rule.schedule, inputs)}>{rule.observer ? '外部调度' : rule.triggers ? rule.triggers.filter(t => t.enabled).length + ' 个触发器' : triggerNames[rule.schedule.type]}</span>
               <span>{date(rule.nextRunAt ?? rule.nextAt)}</span>
-              <span className={rule.remoteError || !rule.enabled ? 'automation-paused' : 'automation-enabled'}><i />
+              <span className={rule.remoteError || !rule.enabled || Number(rule.pauseUntil) > now ? 'automation-paused' : 'automation-enabled'}><i />
                 {rule.remoteError ? '待同步' : activeRules.has(rule.id) ? '运行中 · ' + activeRules.get(rule.id) :
-                  rule.observer ? '观察中' : rule.enabled ? '已启用' : '已暂停'}</span>
+                  Number(rule.pauseUntil) > now ? '限时暂停' : rule.action.type === 'script' ? monitorStatus(rule, now) : rule.enabled ? '已启用' : '已暂停'}</span>
             </button>)}
           </div>
           {selected && <aside className="automation-inspector" aria-label="规则详情">
@@ -391,8 +582,18 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
                 <div><dt>{selected.observer === 'systemd' ? '服务' : '入口'}</dt><dd><code>{selected.action.entry}</code></dd></div>
                 <div><dt>目录</dt><dd><code>{selected.action.cwd}</code></dd></div>
                 {!!selected.action.args.length && <div><dt>参数</dt><dd><code>{JSON.stringify(selected.action.args)}</code></dd></div>}
-                {selected.action.wakeSessionId && <div><dt>唤醒会话</dt><dd><code>{selected.action.wakeSessionId}</code></dd></div>}
+                <div><dt>监控状态</dt><dd>{monitorStatus(selected, now)}{selected.heartbeatAt ? ' · 最后心跳 ' + date(selected.heartbeatAt) :
+                  latest[0] ? ' · 最近事件 ' + date(latest[0].startedAt || latest[0].scheduledAt) : ' · 暂无已接收事件'}</dd></div>
+                {selected.action.wakeSessionId && <div><dt>唤醒会话</dt><dd>{onOpenThread
+                  ? <button type="button" className="button secondary compact" onClick={() => {
+                    if (selected.action.type === 'script' && selected.action.wakeSessionId) onOpenThread(selected.action.wakeSessionId, selected.action.hostId, selected.action.cwd)
+                  }}>打开唤醒目标<ArrowUpRight size={13} /></button> : <code>{selected.action.wakeSessionId}</code>}</dd></div>}
               </>}
+              {selected.source && <div><dt>登记来源</dt><dd><button type="button" className="button secondary compact" disabled={!onOpenThread} onClick={() => {
+                const source = selected.source!
+                onOpenThread?.(source.sessionId, source.hostId, source.directory, source.messageId)
+              }}>{selected.source.messageId ? '打开来源消息' : '打开来源会话'}<ArrowUpRight size={13} /></button></dd></div>}
+              {paused && <div><dt>限时暂停</dt><dd>恢复于 {date(selected.pauseUntil)}。暂停期间的新事件与定时触发会跳过，已进入队列的运行继续处理。</dd></div>}
               {selected.execution === 'task' && <div><dt>执行方式</dt><dd>创建任务后执行</dd></div>}
               {selected.projectId && <div><dt>项目</dt><dd>{inputs.team.projects.find((project) => project.id === selected.projectId)?.name || '已移除'}</dd></div>}
               {selected.webhookUrl && <div><dt>Webhook</dt><dd className="automation-url">
@@ -415,20 +616,35 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
             </dl>
             {selected.remoteError && <p className="automation-error" role="status">{selected.remoteError}</p>}
             <div className="automation-actions">
-              {observedRun?.hostId && observedRun.sessionId && onOpenThread && <button type="button" className="button primary compact"
-                onClick={() => onOpenThread(observedRun.sessionId!, observedRun.hostId!, observedRun.directory || '')}>
-                <ArrowUpRight size={14} />打开来源会话</button>}
               {observedRun?.hostId && observedRun.reportPath && onOpenReport && <button type="button" className="button secondary compact"
                 onClick={() => onOpenReport(observedRun.reportPath!, observedRun.hostId!, observedRun.directory || '')}>查看状态文件</button>}
+              {observedRun?.hostId && observedRun.sessionId && onOpenThread && selected.action.type === 'script' && !selected.action.wakeSessionId &&
+                <button type="button" className="button secondary compact" onClick={() => onOpenThread(observedRun.sessionId!, observedRun.hostId!, observedRun.directory || '')}>
+                  打开运行会话<ArrowUpRight size={13} />
+                </button>}
               {!selected.observer && <>
               <button type="button" className="button secondary compact" disabled={busy}
                 onClick={() => setEditor({ definition: selected, duplicate: true })}><Copy size={13} />复制规则</button>
-              <button type="button" className="button primary compact" disabled={busy || Boolean(selected.remoteError) || latest.some(({ status }) => status === 'running' || status === 'queued')}
+              <button type="button" className="button primary compact" disabled={busy || paused || Boolean(selected.remoteError) || latest.some(({ status }) => status === 'running' || status === 'queued')}
                 onClick={() => run(selected)}><Play size={13} />立即运行</button>
               <button type="button" className="button secondary compact" disabled={busy} onClick={() => void perform(async () => {
                 setState(await pocket.saveAutomation({ ...selected, enabled: !selected.enabled }))
               })}>{selected.enabled ? '暂停' : '启用'}</button>
+              <button type="button" className="button secondary compact" disabled={busy || !selected.enabled && !paused}
+                onClick={() => setPauseRule(selected)}>{paused ? '调整恢复时间' : '暂停到指定时间'}</button>
               </>}
+              {(selected.schedule.type === 'webhook' || selected.triggers?.some(trigger => trigger.schedule.type === 'webhook')) && <>
+                <button type="button" className="button secondary compact" onClick={() => setPreviewRule(selected)}>模拟回调</button>
+                <button type="button" className="button secondary compact" onClick={() => {
+                  setDeliveryRule(selected.id); setSelectedDelivery(undefined); setQuery(''); setScreen('deliveries')
+                }}>查看此规则的投递</button>
+              </>}
+              {selected.action.type === 'script' && <button type="button" className="button secondary compact"
+                onClick={() => void pocket.copyText(pythonMonitorExample(selected, state.automations)).then(() => notify('已复制 Python 监控接入示例'), error => notify(errorText(error)))}>
+                <Copy size={13} />复制 Python 接入示例</button>}
+              {monitorReceiver && <button type="button" className="button secondary compact" onClick={() => {
+                setDeliveryRule(monitorReceiver.id); setSelectedDelivery(undefined); setQuery(''); setScreen('deliveries')
+              }}>查看监控回调投递<ArrowUpRight size={13} /></button>}
               <button type="button" className="icon-button automation-delete" disabled={busy} title="移除规则" aria-label="移除规则"
                 onClick={() => setRemoving(selected)}><Trash2 size={15} /></button>
             </div>
@@ -439,6 +655,9 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
                 setQuery('')
                 setRunFilter('all')
                 setRunRule(selected.id)
+                setRunHost('')
+                setRunSince('')
+                setRunUntil('')
                 setSelectedRun(latest[0].id)
               }}>查看此规则的全部运行</button>}
               {latest.length ? latest.map((item) => <button type="button" className="automation-recent-run" key={item.id} onClick={() => openRun(item.id)}><Status status={item.status} /><span>{item.triggerDetail || date(item.startedAt || item.scheduledAt)}</span><ArrowUpRight size={13} /></button>) :
@@ -452,6 +671,13 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, notify, 
       <AutomationEditor kind={editor.definition?.kind || kind} definition={editor.definition} workId={editor.workId} duplicate={editor.duplicate} inputs={inputs}
         save={save} cancel={() => setEditor(null)} />
     </Dialog>}
+    {previewRule && <CallbackPreview rule={previewRule} inputs={inputs} onClose={() => setPreviewRule(undefined)} />}
+    {pauseRule && <PauseDialog rule={pauseRule} now={now} close={() => setPauseRule(undefined)} save={async (until, wholeProject) => {
+      const result = await pocket.pauseAutomationUntil({ until, ...(wholeProject ? { workspaceId: inputs.workspaceId, projectId: pauseRule.projectId } : { id: pauseRule.id }) })
+      setState(result.state)
+      setNow(Date.now())
+      return result.failures
+    }} />}
     {scriptSetup && <ScriptSetup hosts={sshHosts} workspaceId={inputs.workspaceId} onClose={() => setScriptSetup(false)}
       onObserved={(data, id) => {
         setState(data)
@@ -538,7 +764,8 @@ function ScriptSetup({ hosts, workspaceId, onClose, onObserved }: {
       <code>python3 ~/.local/state/codex-pocket/automation.py register rule.json</code>
       <details><summary>规则文件示例</summary><pre>{JSON.stringify({
         id: 'training-watch', name: '训练巡检', cwd: '/path/to/project', entry: 'monitor.py', args: [],
-        schedule: { type: 'interval', minutes: 3 },
+        schedule: { type: 'interval', minutes: 3 }, sourceSessionId: 'SOURCE_SESSION_ID',
+        wakeSessionId: 'WAKE_SESSION_ID', heartbeatSeconds: 60,
       }, null, 2)}</pre></details>
       {status && <p role="status">{status}</p>}
       {failure && <p role="alert" className="automation-error">{failure}</p>}
@@ -559,7 +786,12 @@ function RunHistory({ runs, selectedRun, hosts, onOpenThread, onOpenWorkflow, on
   useEffect(() => { if (selected.current) { selected.current.open = true; selected.current.scrollIntoView({ block: 'nearest' }) } }, [selectedRun, runs.some(({ id }) => id === selectedRun)])
   if (!runs.length) return <div className="center-state"><History size={25} /><h2>尚无运行记录</h2></div>
   return <div className="automation-run-list">
-    {runs.map((run) => <details className="automation-run" key={run.id} ref={run.id === selectedRun ? selected : undefined}>
+    {runs.map((run) => {
+      const openFailure = run.workflowId && (run.taskId || run.workflowRunId) && onOpenWorkflow ? () => onOpenWorkflow(run.workflowId!, run.taskId, run.workflowRunId)
+        : run.workId && onOpenWork ? () => onOpenWork(run.workId!)
+          : run.sessionId && run.hostId && onOpenThread ? () => onOpenThread(run.sessionId!, run.hostId!, run.directory || '')
+            : undefined
+      return <details className="automation-run" key={run.id} ref={run.id === selectedRun ? selected : undefined}>
       <summary>
         <ArrowDownRight size={14} /><strong>{run.name}{run.python && run.triggerDetail ? ' · ' + run.triggerDetail : ''}</strong><span>{date(run.startedAt || run.scheduledAt)}</span><Status status={run.status} />
       </summary>
@@ -573,7 +805,9 @@ function RunHistory({ runs, selectedRun, hosts, onOpenThread, onOpenWorkflow, on
         {run.finishedAt && <div><dt>结束时间</dt><dd>{date(run.finishedAt)}</dd></div>}
         {run.exitCode != null && <div><dt>退出码</dt><dd>{run.exitCode}</dd></div>}
         {run.resultSummary && <div><dt>运行输出</dt><dd className="automation-script-output">{run.resultSummary}</dd></div>}
-        {run.error && <div><dt>错误</dt><dd className="automation-error">{run.error}</dd></div>}
+        {run.error && <div><dt>错误</dt><dd className="automation-error">{openFailure
+          ? <button className="button secondary compact automation-run-error-link" onClick={openFailure}>{run.error}<ArrowUpRight size={13} /></button>
+          : run.error}</dd></div>}
       </dl>
       <div className="automation-actions">
         {run.reportPath && run.hostId && onOpenReport && <button className="button secondary compact"
@@ -581,40 +815,58 @@ function RunHistory({ runs, selectedRun, hosts, onOpenThread, onOpenWorkflow, on
         {run.sessionId && run.hostId && onOpenThread && <button className="button secondary compact"
           onClick={() => onOpenThread(run.sessionId!, run.hostId!, run.directory || hosts.find((host) => host.id === run.hostId)?.cwd || '')}>打开会话<ArrowUpRight size={13} /></button>}
         {run.workflowId && run.workflowRunId && onOpenWorkflow && <button className="button secondary compact"
-          onClick={() => onOpenWorkflow(run.workflowId!, undefined, run.workflowRunId)}>打开工作流运行<ArrowUpRight size={13} /></button>}
+          onClick={() => onOpenWorkflow(run.workflowId!, run.taskId, run.workflowRunId)}>打开工作流运行<ArrowUpRight size={13} /></button>}
         {run.sourceWorkflowId && onOpenWorkflow && <button className="button secondary compact"
           onClick={() => onOpenWorkflow(run.sourceWorkflowId!, run.sourceTaskId, run.sourceRunId)}>查看触发来源<ArrowUpRight size={13} /></button>}
         {run.workId && onOpenWork && <button className="button secondary compact" onClick={() => onOpenWork(run.workId!)}>打开任务<ArrowUpRight size={13} /></button>}
         {run.sourceWorkId && run.sourceWorkId !== run.workId && onOpenWork && <button className="button secondary compact" onClick={() => onOpenWork(run.sourceWorkId!)}>查看来源任务<ArrowUpRight size={13} /></button>}
         {run.deliveryId && <button className="button secondary compact" onClick={() => onOpenDelivery(run.deliveryId!)}>查看投递<ArrowUpRight size={13} /></button>}
       </div>
-    </details>)}
+    </details>})}
   </div>
 }
 
-function DeliveryHistory({ deliveries, rules, selectedId, onOpenRun, onReplay, busy }: {
-  deliveries: AutomationDelivery[]; rules: AutomationDefinition[]; selectedId?: string; busy: boolean;
+function DeliveryHistory({ deliveries, rules, runs, selectedId, onOpenRun, onReplay, busy }: {
+  deliveries: AutomationDelivery[]; rules: AutomationDefinition[]; runs: AutomationRun[]; selectedId?: string; busy: boolean;
   onOpenRun: (id: string) => void; onReplay: (id: string) => void;
 }) {
   const selected = useRef<HTMLDetailsElement>(null)
   useEffect(() => { if (selected.current) { selected.current.open = true; selected.current.scrollIntoView({ block: 'nearest' }) } }, [selectedId, deliveries.some(({ id }) => id === selectedId)])
   if (!deliveries.length) return <div className="center-state"><Webhook size={24} /><h2>尚无投递记录</h2></div>
+  const groups = new Map<string, AutomationDelivery[]>()
+  for (const delivery of deliveries) {
+    const id = delivery.originalDeliveryId || delivery.id
+    const group = groups.get(id) || []
+    group.push(delivery)
+    groups.set(id, group)
+  }
   return <div className="automation-run-list">
-    {deliveries.map((item) => {
+    {[...groups].map(([groupId, entries]) => {
+      const original = entries.find(({ id }) => id === groupId)
+      const item = original ?? entries[0]
+      const duplicates = entries.filter(({ status }) => status === 'duplicate')
       const rule = rules.find(({ id }) => id === item.automationId)
-      return <details key={item.id} className="automation-run" ref={item.id === selectedId ? selected : undefined}>
+      const run = runs.find(({ id }) => id === item.runId)
+      return <details key={groupId} className="automation-run" ref={entries.some(({ id }) => id === selectedId) ? selected : undefined}>
         <summary><ArrowDownRight size={14} /><strong>{rule?.name || '已移除的规则'}</strong><span>{date(item.receivedAt)}</span>
-          <span className="automation-delivery-status">{receiptStatus[item.status]}</span></summary>
+          <span className="automation-delivery-status">{receiptStatus[item.status]}{duplicates.length ? ' · ' + duplicates.length + ' 次去重' : ''}</span></summary>
         <dl className="automation-details">
           {item.event && <div><dt>事件</dt><dd>{item.event}</dd></div>}
           {item.action && <div><dt>操作</dt><dd>{item.action}</dd></div>}
           {item.idempotencyKey && <div><dt>幂等键</dt><dd>{item.idempotencyKey}</dd></div>}
           {item.reason && <div><dt>处理说明</dt><dd>{item.reason}</dd></div>}
+          {run && <div><dt>执行结果</dt><dd>{run.status === 'queued' ? '等待执行' : runStatus[run.status]}{run.error && ' · ' + run.error}
+            {['failed', 'interrupted'].includes(run.status) && item.status === 'accepted' && ' · 可手动重放'}</dd></div>}
+          {item.runId && !run && <div><dt>执行结果</dt><dd>运行记录已过期</dd></div>}
+          {!original && <div><dt>首份投递</dt><dd>已超出当前记录范围</dd></div>}
           {item.replayOf && <div><dt>重放来源</dt><dd>{item.replayOf}</dd></div>}
         </dl>
+        {!!duplicates.length && <details className="automation-duplicate-deliveries"><summary>查看重复上报</summary>
+          <ul>{duplicates.map(duplicate => <li key={duplicate.id}>{date(duplicate.receivedAt)} · {duplicate.reason || '命中幂等键'}</li>)}</ul>
+        </details>}
         {item.payload !== undefined && <pre className="automation-delivery-payload">{JSON.stringify(item.payload, null, 2)}</pre>}
         <div className="automation-actions">
-          {item.runId && <button type="button" className="button secondary compact" onClick={() => onOpenRun(item.runId!)}>查看运行<ArrowUpRight size={13} /></button>}
+          {run && <button type="button" className="button secondary compact" onClick={() => onOpenRun(run.id)}>查看运行<ArrowUpRight size={13} /></button>}
           {item.status === 'accepted' && rule?.enabled && <button type="button" disabled={busy} className="button secondary compact" onClick={() => onReplay(item.id)}>重放投递</button>}
         </div>
       </details>
@@ -775,8 +1027,8 @@ export function AutomationEditor({
   })
   const [otherTriggers, setOtherTriggers] = useState(() => definition?.triggers?.slice(1) || [])
   const [primaryEnabled, setPrimaryEnabled] = useState(definition?.triggers?.[0]?.enabled ?? true)
-  const [preview, setPreview] = useState('')
-  const previewRequest = useRef(0)
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof pocket.previewAutomationSchedule>>>()
+  const [previewError, setPreviewError] = useState('')
   const draftId = useRef<string | undefined>(duplicate ? undefined : definition?.id)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState('')
@@ -806,6 +1058,24 @@ export function AutomationEditor({
     (values.target === 'workflow' && selectedWorkflow && inputs.workspace.hosts.some((entry) => entry.id === selectedWorkflow.hostId && entry.alias))
   ))
   const installedInSsh = !duplicate && definition?.runner === 'ssh'
+  const previewInput = timedTriggers.has(values.trigger) ? JSON.stringify(serializeSchedule(values)) : ''
+  const previewHost = values.target === 'workflow'
+    ? inputs.workspace.hosts.find(item => item.id === selectedWorkflow?.hostId)
+    : host
+  const serverHostId = previewHost?.alias ? previewHost.id : undefined
+  const schedulingServer = (scripting || values.runner === 'ssh') && Boolean(serverHostId)
+
+  useEffect(() => {
+    setPreview(undefined)
+    setPreviewError('')
+    if (!previewInput) return
+    let current = true
+    const timer = window.setTimeout(() => {
+      void pocket.previewAutomationSchedule({ schedule: JSON.parse(previewInput) as AutomationSchedule, hostId: serverHostId })
+        .then(result => { if (current) setPreview(result) }, error => { if (current) setPreviewError(errorText(error)) })
+    }, 350)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [previewInput, serverHostId])
 
   useEffect(() => {
     if (values.target !== 'codex' || values.sessionMode !== 'existing' || !host) return
@@ -821,23 +1091,7 @@ export function AutomationEditor({
   }, [host?.id, host?.alias, values.target, values.sessionMode])
 
   function change<K extends keyof FormValues>(key: K, value: FormValues[K]) {
-    if (key === 'cron' || key === 'timezone') {
-      previewRequest.current++
-      setPreview('')
-    }
     setValues((current) => ({ ...current, [key]: value }))
-  }
-
-  async function previewSchedule() {
-    const request = ++previewRequest.current
-    const { cron: expression, timezone } = values
-    setPreview('正在计算…')
-    try {
-      const times = await pocket.previewCron({ expression, timezone })
-      if (previewRequest.current === request) setPreview(times.map((time) => new Date(time).toLocaleString('zh-CN', { timeZone: timezone })).join(' · '))
-    } catch (error) {
-      if (previewRequest.current === request) setPreview(errorText(error))
-    }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -873,8 +1127,6 @@ export function AutomationEditor({
   }
 
   function preset(trigger: AutomationSchedule['type']) {
-    previewRequest.current++
-    setPreview('')
     setValues((current) => ({ ...current, trigger, outcome: '' }))
   }
 
@@ -936,9 +1188,7 @@ export function AutomationEditor({
       {values.trigger === 'interval' && <label>间隔分钟<input type="number" min={1} max={1440} required value={values.interval}
         onChange={event => change('interval', event.target.value)} /></label>}
       {values.trigger === 'cron' && <div className="automation-form-row"><label>Cron 表达式<input aria-label="Cron 表达式" required value={values.cron} onChange={e => change('cron', e.target.value)} placeholder="0 9 * * 1-5" /></label>
-        <label>时区<input required value={values.timezone} onChange={e => change('timezone', e.target.value)} /></label>
-        <button type="button" className="button secondary" onClick={() => void previewSchedule()}>预览下五次</button>
-        {preview && <small role="status">{preview}</small>}</div>}
+        <label>时区<input required value={values.timezone} onChange={e => change('timezone', e.target.value)} /></label></div>}
       {values.trigger === 'once' && <label>时间<input type="datetime-local" value={values.once} required onChange={(event) => change('once', event.target.value)} />
         <small>{timeZone}</small></label>}
       {recurring && <div className="automation-form-row">
@@ -950,6 +1200,17 @@ export function AutomationEditor({
       {values.trigger === 'weekly' && <div className="automation-weekdays" role="group" aria-label="每周运行日">
         {days.map((day, index) => <button type="button" key={day} aria-label={'周' + day} aria-pressed={values.weekdays.includes(index)}
           onClick={() => change('weekdays', values.weekdays.includes(index) ? values.weekdays.filter((item) => item !== index) : [...values.weekdays, index])}>{day}</button>)}
+      </div>}
+      {previewInput && <div aria-live="polite" className="automation-schedule-preview">
+        <strong>接下来三次触发</strong>
+        {previewError ? <small>{previewError}</small> : preview ? preview.times.length ? <table>
+          <thead><tr><th>本地时间</th><th>{serverHostId ? '服务器时间' : '调度主机时间'}{preview.serverTimeZone && ' · ' + preview.serverTimeZone}</th></tr></thead>
+          <tbody>{preview.times.map(at => <tr key={at}>
+            <td>{new Date(at).toLocaleString('zh-CN', { timeZone })}</td>
+            <td>{preview.serverTimeZone ? new Date(at).toLocaleString('zh-CN', { timeZone: preview.serverTimeZone }) : '时区不可用 · ' + new Date(at).toISOString()}</td>
+          </tr>)}</tbody>
+        </table> : <small>没有未来触发时间</small> : <small>正在计算…</small>}
+        {schedulingServer && values.trigger === 'interval' && <small>远端间隔从上次运行结束起算。预览按当前时间估算。</small>}
       </div>}
       {(values.trigger === 'workflow-completion' || values.trigger === 'task-completion') && <label>来源工作流<select
         required value={values.triggerFlow} onChange={(event) => setValues((current) => ({ ...current, triggerFlow: event.target.value, triggerTask: '' }))}>

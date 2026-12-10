@@ -275,3 +275,7 @@ button:focus-visible { outline: 2px solid var(--viewer-accent); outline-offset: 
   background: transparent;
 }
 .viewer-zoom:focus { outline: 1px solid var(--viewer-accent); color: var(--viewer-text); }
+
+.viewer-images.picking-alignment .viewer-image-pane { cursor: crosshair; }
+#viewer-ocr-text { display: block; width: 100%; box-sizing: border-box; resize: vertical; margin-block: 10px; }
+#viewer-ocr-text[hidden] { display: none; }

@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 from scheduler_support import codex_exec_arguments, pocket_mcp_arguments, handoff_context, locate_codex, read_json, refresh_runner, systemctl, timestamp, verify_background, write_json, write_text
 
@@ -254,6 +256,28 @@ WantedBy=timers.target
                 write_json(self.state, states)
         return self.status()
 
+    def canceled_card(self, card):
+        canceled = read_json(self.directory / "canceled-cards.json", {})
+        return canceled.get(card["id"]) == card["executionId"]
+
+    def cancel_card(self, receipt):
+        with (self.directory / "install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            batch = read_json(self.directory / "batch.json", {})
+            card = next((entry for entry in batch.get("cards", [])
+                         if entry["id"] == receipt.get("id") and entry["executionId"] == receipt.get("executionId")), None)
+            if not card:
+                raise ValueError("远端任务与本次执行标识不匹配。")
+            state = read_json(self.state, {}).get(card["id"], {})
+            if state.get("status") == "running" and not state.get("individualStop"):
+                raise ValueError("该任务由旧版 SSH 常驻进程启动，可打开会话查看或撤回整批。")
+            canceled_file = self.directory / "canceled-cards.json"
+            canceled = read_json(canceled_file, {})
+            canceled[card["id"]] = card["executionId"]
+            write_json(canceled_file, canceled)
+            systemctl("start", "--no-block", self.unit, check=False)
+        return self.status()
+
     def run(self):
         batch = read_json(self.directory / "batch.json", None)
         if not batch:
@@ -270,7 +294,7 @@ WantedBy=timers.target
                 state = states[card["id"]]
                 if state["status"] != "queued":
                     continue
-                if (self.directory / "canceled.json").exists():
+                if (self.directory / "canceled.json").exists() or self.canceled_card(card):
                     state.update(status="canceled", finishedAt=timestamp())
                 else:
                     prerequisites = [(key, states[key]) for key in card["dependencies"]]
@@ -287,7 +311,7 @@ WantedBy=timers.target
                         write_json(self.state, states)
                         continue
                     else:
-                        state.update(status="running", startedAt=timestamp())
+                        state.update(status="running", startedAt=timestamp(), individualStop=True)
                         state.pop("waitingFor", None)
                         state.pop("waitingReason", None)
                         write_json(self.state, states)
@@ -296,7 +320,8 @@ WantedBy=timers.target
                                 state.update(fields)
                                 write_json(self.state, states)
 
-                            state.update(execute_card(batch, card, prerequisites, state, execution_found))
+                            state.update(execute_card(batch, card, prerequisites, state, execution_found,
+                                                      cancel_requested=lambda: self.canceled_card(card)))
                         except Exception as error:
                             state.update(status="failed", error=str(error)[:1800])
                         state["finishedAt"] = timestamp()
@@ -307,7 +332,7 @@ WantedBy=timers.target
                 systemctl("disable", "--now", self.timer, check=False)
 
 
-def execute_card(batch, card, prereqs, state, execution_found):
+def execute_card(batch, card, prereqs, state, execution_found, cancel_requested=None):
     directory = work_directory(card)
     state["directory"] = str(directory)
     env = {**os.environ, "PATH": batch["path"], **card.get("environment", {})}
@@ -343,6 +368,7 @@ def execute_card(batch, card, prereqs, state, execution_found):
     started = False
     completed = False
     error = None
+    canceled = threading.Event()
     output = ""
     usage = {}
     turn_id = None
@@ -369,6 +395,25 @@ def execute_card(batch, card, prereqs, state, execution_found):
         actual_session = None
         with subprocess.Popen([*argv, "--", *([resume] if resume else []), "-"], cwd=directory, env=env, stdin=prompt,
                               stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as codex:
+            monitor_finished = threading.Event()
+
+            def watch_cancel():
+                while not monitor_finished.wait(.25):
+                    if codex.poll() is not None:
+                        return
+                    if cancel_requested():
+                        canceled.set()
+                        try:
+                            codex.send_signal(signal.SIGINT)
+                            if not monitor_finished.wait(6) and codex.poll() is None:
+                                codex.terminate()
+                        except ProcessLookupError:
+                            pass
+                        return
+
+            monitor = threading.Thread(target=watch_cancel, daemon=True) if cancel_requested else None
+            if monitor:
+                monitor.start()
             for line in codex.stdout:
                 try:
                     entry = json.loads(line)
@@ -398,6 +443,9 @@ def execute_card(batch, card, prereqs, state, execution_found):
                     if isinstance(entry.get("turn_id"), str):
                         turn_id = entry["turn_id"]
             failure = codex.wait() or not completed
+            monitor_finished.set()
+            if monitor:
+                monitor.join(timeout=1)
         if started and actual_session and not turn_id:
             rollout = find_rollout(codex_home, actual_session)
             if rollout:
@@ -413,6 +461,8 @@ def execute_card(batch, card, prereqs, state, execution_found):
         result["turnId"] = turn_id
     if continuity:
         result["continuity"] = continuity
+    if canceled.is_set():
+        return {**result, "status": "canceled"}
     if failure:
         return {**result, "status": "failed", "error": str(error or ("Codex 执行未完成。" if started else "Codex 未开始执行。"))[:1800]}
     if schema:
@@ -457,6 +507,8 @@ def main():
             refresh_runner(batch.directory / "runner.py", sys.argv[3])
     elif operation == "cancel":
         result = batch.cancel()
+    elif operation == "cancel-card":
+        result = batch.cancel_card(json.load(sys.stdin))
     elif operation == "approve":
         result = batch.approve(json.load(sys.stdin))
     else:

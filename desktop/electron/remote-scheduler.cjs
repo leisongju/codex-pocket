@@ -18,6 +18,12 @@ const script = 'exec python3 -c "$1" "$2" "$3" "$4" "$5"';
 const week = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const timedTypes = new Set(['hourly', 'daily', 'weekly', 'once']);
 
+function scriptSource(source) {
+  return source ? {
+    sourceSessionId: source.sessionId, sourceHostId: source.hostId, sourceDirectory: source.directory, sourceMessageId: source.messageId,
+  } : {};
+}
+
 function calendarFor(schedule) {
   if (schedule.type === 'once') {
     return new Date(Math.floor(schedule.at / 1000) * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
@@ -30,6 +36,7 @@ function calendarFor(schedule) {
 }
 
 function createRemoteScheduler({ resolveHost, resolveWorkflow, prepareAgent, runSsh = runSshScript }) {
+  const timezones = new Map();
   function sshHost(id) {
     const host = resolveHost(id);
     if (!host?.alias) throw new Error('请选择可连接的 Linux SSH 执行环境。');
@@ -84,7 +91,7 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, prepareAgent, run
       if (rule.action.type === 'script') {
         const { cwd, entry, args, python, wakeSessionId } = rule.action;
         return request(rule, 'script-put', { id: rule.id, name: rule.name, enabled: rule.enabled, schedule: rule.schedule,
-          cwd, entry, args, python, wakeSessionId, revision: rule.updatedAt });
+          cwd, entry, args, python, wakeSessionId, revision: rule.updatedAt, ...scriptSource(rule.source) });
       }
       const { cwd, plan } = target(rule);
       await prepareAgent?.(rule.workspaceId, rule.remoteHostId || rule.action.hostId || plan?.hostId);
@@ -95,6 +102,18 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, prepareAgent, run
       });
     },
     async pause(rule) { return request(rule, 'pause', { revision: rule.updatedAt }); },
+    async pauseUntil(rule, until) { return request(rule, 'pause-until', { until }); },
+    timezone(hostId) {
+      const host = sshHost(hostId).alias;
+      const cached = timezones.get(host);
+      if (cached?.expires > Date.now()) return cached.promise;
+      const entry = { expires: Date.now() + 5 * 60_000, promise: requestHost(host, 'timezone', 'catalog').catch(error => {
+        entry.expires = Date.now() + 15_000;
+        throw error;
+      }) };
+      timezones.set(host, entry);
+      return entry.promise;
+    },
     async status(rule) {
       if (rule.action.type !== 'script') void prepareAgent?.(rule.workspaceId, rule.remoteHostId || rule.action.hostId);
       return request(rule, 'status');
@@ -102,13 +121,14 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, prepareAgent, run
     async run(rule, runId) { return request(rule, 'manual', { runId }); },
     async remove(rule) { return request(rule, 'remove'); },
     async listScripts(hostId) { return requestHost(sshHost(hostId).alias, 'list-scripts', 'catalog'); },
-    async observeService(hostId, { name, unit, cwd, reportPath, sessionId }, registeredId) {
+    async observeService(hostId, { name, unit, cwd, reportPath, sessionId }, registeredId, source) {
       const host = sshHost(hostId).alias;
       if (typeof unit !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]{0,239}\.service$/.test(unit)) {
         throw new Error('请输入完整的 systemd 用户服务名。');
       }
       const id = registeredId || 'service-' + createHash('sha256').update(host + '\0' + unit).digest('hex').slice(0, 24);
-      return requestHost(host, 'script-put', id, { id, name, cwd, entry: unit, reportPath, wakeSessionId: sessionId, observer: 'systemd' });
+      return requestHost(host, 'script-put', id, { id, name, cwd, entry: unit, reportPath, wakeSessionId: sessionId, observer: 'systemd',
+        ...scriptSource(source) });
     },
     async installScriptCLI(hostId) { return requestHost(sshHost(hostId).alias, 'install-cli', 'catalog'); },
   };

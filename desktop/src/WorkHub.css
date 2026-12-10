@@ -143,6 +143,19 @@
 .work-card { position: relative; min-width: 0; border: 1px solid var(--work-hairline); border-radius: var(--radius-control, 7px); background: var(--work-card); color: var(--text); box-shadow: var(--panel-shadow, 0 1px 3px #0001); cursor: default; }
 .work-card-main { display: grid; width: 100%; min-width: 0; gap: 6px; padding: 9px 9px 10px; text-align: left; pointer-events: none; }
 .work-card-open { position: absolute; inset: 0; width: 100%; padding: 0; border-radius: inherit; }
+.work-column[data-collapsed] { align-self: start; }
+.work-column > header > .work-lane-toggle { margin-inline-start: 0; }
+.work-column[data-collapsed] > header > .work-lane-toggle { margin-inline-start: auto; }
+.work-card[data-density='compact'] .work-card-main { gap: 3px; padding-block: 5px; }
+.work-card-title { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
+.work-card-title .icon-button { pointer-events: auto; z-index: 1; width: 20px; height: 20px; opacity: 0; flex-shrink: 0; }
+.work-card:is(:hover, :focus-within) .work-card-title .icon-button { opacity: 1; }
+.work-card-inline-title { position: relative; pointer-events: auto; z-index: 1; }
+.work-card-inline-title input { width: 100%; min-width: 0; }
+.work-card-dependency-links { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.work-draft-preview { max-height: 45vh; overflow: auto; }
+.work-move-preview { display: grid; gap: 12px; }
+.work-move-preview p { margin: 4px 0; overflow-wrap: anywhere; }
 .work-card[draggable='true'] .work-card-open { cursor: grab; }
 .work-card-picker {
   position: relative;
@@ -433,6 +446,9 @@
 .work-page .work-inspector-full .work-detail { max-width: 1000px; margin: 0 auto; }
 .work-inbox li[data-cursor=true] { outline: 1px solid currentColor; outline-offset: -1px; }
 .work-inbox li:has(.work-reminder-form) { flex-wrap: wrap; }
+.work-inbox li:has(.work-inbox-related) { flex-wrap: wrap; }
+.work-inbox-related { flex: 1 0 100%; padding: 3px 10px 6px; font-size: .84em; color: var(--muted); }
+.work-inbox-related button { display: flex; align-items: center; gap: 5px; padding-block: 4px; }
 .work-inbox-undo, .work-reminder-form { padding: 5px 8px; display: flex; align-items: center; gap: 8px; }
 .work-sidebar nav details button { width: 100%; }
 .work-project-group-title { cursor: pointer; font-size: var(--text-caption, .86rem); color: var(--muted); }

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { CronExpressionParser } = require('cron-parser');
+const { webhookContext } = require('./automation-input.cjs');
 
 function cronTimes(expression, timezone, after, count = 5) {
   if (typeof expression !== 'string' || expression.trim().split(/\s+/).length !== 5) throw new Error('Cron 需要五个字段：分 时 日 月 周。');
@@ -78,6 +79,19 @@ function nextOccurrence(schedule, after) {
     if (due > after) return due;
   }
   return null;
+}
+
+function upcomingOccurrences(input, after) {
+  const schedule = normalizeSchedule(input);
+  if (schedule.type === 'cron') return cronTimes(schedule.expression, schedule.timezone, after, 3);
+  const result = [];
+  while (result.length < 3) {
+    const next = nextOccurrence(schedule, after);
+    if (!Number.isFinite(next)) break;
+    result.push(next);
+    after = next;
+  }
+  return result;
 }
 
 function requiredString(value, name, limit = 200) {
@@ -285,9 +299,17 @@ function registeredScript(record, hostId) {
   if (!record || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/.test(record.id) ||
       !Number.isSafeInteger(record.revision) || record.revision < 0) throw new Error('远端脚本登记无效。');
   const observer = ['json', 'nnpd', 'systemd'].includes(record.observer) ? record.observer : undefined;
+  const source = typeof record.sourceSessionId === 'string' && /^[\w:-]{1,128}$/.test(record.sourceSessionId) ? {
+    sessionId: record.sourceSessionId,
+    hostId: typeof record.sourceHostId === 'string' && /^[\w:-]{1,128}$/.test(record.sourceHostId) ? record.sourceHostId : hostId,
+    directory: typeof record.sourceDirectory === 'string' && path.isAbsolute(record.sourceDirectory) ? record.sourceDirectory : record.cwd,
+    ...(typeof record.sourceMessageId === 'string' && /^[\w:-]{1,128}$/.test(record.sourceMessageId) && { messageId: record.sourceMessageId }),
+  } : undefined;
+  const heartbeatSeconds = Number.isInteger(record.heartbeatSeconds) && record.heartbeatSeconds >= 5 && record.heartbeatSeconds <= 86400
+    ? record.heartbeatSeconds : undefined;
   return {
     id: record.id, name: requiredString(record.name, '脚本名称'), schedule: normalizeSchedule(record.schedule),
-    enabled: record.enabled !== false, updatedAt: record.revision, observer,
+    enabled: record.enabled !== false, updatedAt: record.revision, observer, source, heartbeatSeconds,
     action: normalizeAction({ ...record, type: 'script', hostId }),
   };
 }
@@ -327,6 +349,14 @@ function webhookMatches(filter, delivery) {
     value = value[key];
   }
   return (typeof value === 'string' ? value : JSON.stringify(value)) === filter.equals;
+}
+
+function webhookFields(details) {
+  const small = value => typeof value === 'string' ? value.trim().slice(0, 200) || undefined : undefined;
+  return {
+    event: small(details.event || details.payload?.event), action: small(details.action || details.payload?.action),
+    idempotencyKey: small(details.key),
+  };
 }
 
 function createAutomationScheduler({ filename, launch, currentWorkspace = () => undefined, emit = () => {}, now = Date.now,
@@ -369,6 +399,34 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     return automation;
   }
 
+  function isPaused(rule, at = now()) {
+    return Number.isFinite(rule.pauseUntil) && rule.pausedAt <= at && at < rule.pauseUntil;
+  }
+
+  async function pauseUntil({ id, workspaceId, projectId, until } = {}) {
+    if (closed) throw new Error('自动化已关闭。');
+    const at = now();
+    if (until !== null && (!Number.isSafeInteger(until) || until <= at || until > at + 366 * dayMs)) {
+      throw new Error('请选择一年以内的未来恢复时间。');
+    }
+    const rules = id ? [get(id)] : state.automations.filter(rule => projectId && rule.workspaceId === workspaceId && rule.projectId === projectId);
+    const eligible = rules.filter(rule => !rule.observer && (rule.enabled || (until === null && isPaused(rule, at))));
+    if (!eligible.length) throw new Error('没有可暂停的规则。');
+    const settled = await Promise.allSettled(eligible.map(async rule => {
+      if (rule.runner === 'ssh') await withRemote(rule, () => remoteScheduler.pauseUntil(rule, until));
+      if (until === null) {
+        if (rule.pauseUntil > at) rule.pauseUntil = at;
+      } else {
+        if (!isPaused(rule, at)) rule.pausedAt = at;
+        rule.pauseUntil = until;
+      }
+    }));
+    publish();
+    refresh();
+    return { state: load(), failures: settled.flatMap((entry, index) =>
+      entry.status === 'rejected' ? [{ name: eligible[index].name, error: entry.reason.message }] : []) };
+  }
+
   function queue(automation, trigger, time, event) {
     const run = {
       id: randomUUID(), automationId: automation.id, workspaceId: automation.workspaceId,
@@ -386,6 +444,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       ...(automation.action.hostId ? { hostId: automation.action.hostId } : {}),
       ...(automation.action.cwd ? { directory: automation.action.cwd } : {}),
       ...(automation.action.workflowId ? { workflowId: automation.action.workflowId } : {}),
+      ...(automation.action.taskId ? { taskId: automation.action.taskId } : {}),
     };
     state.runs.unshift(run);
     state.runs = state.runs.filter((value, index) => index < 500 || activeStatuses.has(value.status));
@@ -483,6 +542,11 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
         changed = true;
       }
     }
+    const heartbeatAt = Number.isFinite(snapshot.heartbeatAt) ? snapshot.heartbeatAt : undefined;
+    if (rule.action.type === 'script' && heartbeatAt !== rule.heartbeatAt) {
+      rule.heartbeatAt = heartbeatAt;
+      changed = true;
+    }
     if (snapshot.revision !== rule.updatedAt) {
       const error = snapshot.installed === false ? 'SSH 主机上找不到此规则。' : 'SSH 上的规则与桌面配置不同，请重新保存规则。';
       if (rule.remoteError !== error) { rule.remoteError = error; changed = true; }
@@ -516,6 +580,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
         const { workflowId, taskId, title, directory, hostId, hostAlias } = remote.workflow;
         const tasks = remote.workflow.tasks.map((task) => ({ ...task, workflowRunId: remote.id }));
         next.workflowId = workflowId;
+        next.taskId = taskId || undefined;
         next.workflowRunId = remote.id;
         importRemoteWorkflow({
           id: remote.id, runner: 'ssh', workflowId, taskId: taskId || undefined, title, directory, hostId, hostAlias,
@@ -587,11 +652,11 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     return rule;
   }
 
-  async function observeService({ workspaceId, host, service }) {
+  async function observeService({ workspaceId, host, service, source }) {
     const registered = state.automations.find(rule => rule.observer === 'systemd' &&
       rule.remoteHostId === host.id && rule.action.entry === service?.unit);
     if (registered && registered.workspaceId !== workspaceId) throw new Error('此服务已经登记在其他工作区。');
-    const snapshot = await remoteScheduler.observeService(host.id, service, registered?.id);
+    const snapshot = await remoteScheduler.observeService(host.id, service, registered?.id, registered?.source || source);
     if (closed) return load();
     const script = registeredScript(snapshot.registration, host.id);
     const existing = state.automations.find(rule => rule.id === script.id);
@@ -670,14 +735,16 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       const scheduledAt = automation.nextRunAt;
       if (automation.triggers) {
         const due = automation.triggers.filter(t => t.enabled && !t.consumed && Number.isFinite(t.nextAt) && t.nextAt <= at);
+        const runnable = due.filter(t => !isPaused(automation, t.nextAt));
+        const runAt = Math.min(...runnable.map(t => t.nextAt));
         for (const trigger of due) {
           if (['once','work-due'].includes(trigger.schedule.type)) { trigger.consumed = true; trigger.nextAt = null; }
           else trigger.nextAt = nextOccurrence(trigger.schedule, at);
         }
-        if (due.length) {
-          const dateTrigger = due.find(t => t.schedule.type === 'work-due');
+        if (runnable.length) {
+          const dateTrigger = runnable.find(t => t.schedule.type === 'work-due');
           const source = dateTrigger && workItems.get(dateTrigger.schedule.workId);
-          queue(automation, source ? 'work-due' : 'schedule', scheduledAt, source && workEvent(source, 'work-due', scheduledAt));
+          queue(automation, source ? 'work-due' : 'schedule', runAt, source && workEvent(source, 'work-due', runAt));
         }
         nextGroupTime(automation);
         changed = true;
@@ -688,7 +755,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       else automation.nextRunAt = nextOccurrence(automation.schedule, at);
       // Coalesce elapsed intervals while the desktop was closed or asleep.
       const source = isDueDate && workItems.get(automation.schedule.workId);
-      queue(automation, isDueDate ? 'work-due' : 'schedule', scheduledAt, source ? workEvent(source, 'work-due', scheduledAt) : undefined);
+      if (!isPaused(automation, scheduledAt)) queue(automation, isDueDate ? 'work-due' : 'schedule', scheduledAt, source ? workEvent(source, 'work-due', scheduledAt) : undefined);
       changed = true;
     }
     if (changed) publish();
@@ -711,6 +778,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
             event.automationChain?.includes(automation.id) ||
             (Number.isFinite(event.time) && event.time < automation.armedAt)) continue;
         seen.add(event.key);
+        if (isPaused(automation) || isPaused(automation, event.time)) { changed = true; continue; }
         queue(automation, event.type, event.time ?? now(), event);
         changed = true;
         if (!(automation.repeatEvents ?? automation.kind !== 'wake')) {
@@ -871,7 +939,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     return changed;
   }
 
-  function save(input) {
+  function save(input, source) {
     if (closed) throw new Error('自动化已关闭。');
     if (!input || typeof input !== 'object') throw new Error('请填写自动化配置。');
     const id = input.id ? requiredString(input.id, '自动化 ID') : randomUUID();
@@ -902,6 +970,9 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       ...(input.runner === 'ssh' ? { runner: 'ssh' } : {}),
       ...optional(input, ['projectId', 'agentId', 'squadId', 'description']),
       createdAt: existing?.createdAt ?? at, updatedAt: at,
+      ...(existing?.pauseUntil && { pauseUntil: existing.pauseUntil, pausedAt: existing.pausedAt }),
+      ...(action.type === 'script' && (existing?.source || source) && { source: existing?.source || source }),
+      ...(existing?.heartbeatSeconds && { heartbeatSeconds: existing.heartbeatSeconds, heartbeatAt: existing.heartbeatAt }),
       ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
       armedAt: rearmed ? at : existing.armedAt,
       nextRunAt: !enabled ? null : rearmed ? schedule.type === 'once' ? schedule.at : nextOccurrence(schedule, at) : existing.nextRunAt,
@@ -997,6 +1068,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   function runNow(id) {
     if (closed) throw new Error('自动化已关闭。');
     const automation = get(id);
+    if (isPaused(automation)) throw new Error('规则已暂停到指定时间。');
     if (automation.observer) throw new Error('此规则只读取已有后台进程的状态。');
     if (automation.runner === 'ssh') return withRemote(automation, async () => {
       if (automation.remoteError) throw new Error('请先确认 SSH 规则已保存且主机可连接。');
@@ -1031,11 +1103,9 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   }
 
   function deliver(automation, details, replayOf, disabled = false) {
-    const small = (value) => typeof value === 'string' ? value.trim().slice(0, 200) || undefined : undefined;
     const delivery = {
       id: randomUUID(), automationId: automation.id, workspaceId: automation.workspaceId, receivedAt: now(),
-      event: small(details.event || details.payload?.event), action: small(details.action || details.payload?.action),
-      idempotencyKey: replayOf ? undefined : small(details.key),
+      ...webhookFields(details),
       ...(replayOf ? { replayOf } : {}),
     };
     const key = !disabled && delivery.idempotencyKey && JSON.stringify([automation.id, details.key.trim()]);
@@ -1070,6 +1140,20 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     return { status: delivery.status, deliveryId: delivery.id, runId: delivery.runId };
   }
 
+  function previewWebhook(id, payload, overrides = {}) {
+    const automation = get(id);
+    if (!(automation.triggers || [{ schedule: automation.schedule }]).some(t => t.schedule.type === 'webhook')) {
+      throw new Error('此规则没有 Webhook 触发器。');
+    }
+    if (!payload || typeof payload !== 'object') throw new Error('请输入 JSON 对象或数组。');
+    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > 65_536) throw new Error('回调数据上限为 64 KiB。');
+    const details = { ...webhookFields({ ...overrides, payload }), payload };
+    const enabled = automation.enabled && activeSchedules(automation).some(s => s.type === 'webhook') && !isPaused(automation);
+    const matches = webhookMatches(automation.webhookFilter, details);
+    const prompt = [automation.action.prompt, webhookContext(payload)].filter(Boolean).join('\n\n');
+    return { enabled, matches, prompt };
+  }
+
   function triggerWebhook(id, token, details = {}) {
     if (closed) throw new Error('自动化已关闭。');
     const automation = state.automations.find((value) => value.id === id && (value.triggers || [{schedule: value.schedule}]).some(t => t.schedule.type === 'webhook'));
@@ -1082,7 +1166,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
       throw Object.assign(new Error('Webhook 无效。'), { code: 'UNAUTHORIZED' });
     }
     if (details.external && !automation.publicWebhook) throw Object.assign(new Error('未开启外部 Webhook。'), { code: 'UNAUTHORIZED' });
-    if (!automation.enabled || !activeSchedules(automation).some(s => s.type === 'webhook')) {
+    if (!automation.enabled || isPaused(automation) || !activeSchedules(automation).some(s => s.type === 'webhook')) {
       deliver(automation, details, undefined, true);
       throw Object.assign(new Error('自动化已暂停。'), { code: 'DISABLED' });
     }
@@ -1094,7 +1178,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     const original = state.deliveries.find(({ id }) => id === deliveryId);
     if (!original || original.status !== 'accepted') throw new Error('只能重放已接收的投递。');
     const rule = get(original.automationId);
-    if (!rule.enabled || !activeSchedules(rule).some(s => s.type === 'webhook')) throw new Error('请先启用对应的 Webhook 规则。');
+    if (!rule.enabled || isPaused(rule) || !activeSchedules(rule).some(s => s.type === 'webhook')) throw new Error('请先启用对应的 Webhook 规则。');
     return deliver(rule, original, original.id);
   }
 
@@ -1122,7 +1206,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   interrupt('应用重启时发现未完成的运行。');
   armTimer();
   armRemote();
-  return { load, observeWork, observeWorkspace, refresh, refreshRemote, syncScripts, observeService, remove, runNow, save, shutdown, triggerWebhook, replayWebhook };
+  return { load, observeWork, observeWorkspace, refresh, refreshRemote, syncScripts, observeService, remove, runNow, save, shutdown, triggerWebhook, replayWebhook, previewWebhook, pauseUntil };
 }
 
-module.exports = { cronTimes, createAutomationScheduler, nextOccurrence, normalizeSchedule };
+module.exports = { cronTimes, createAutomationScheduler, nextOccurrence, normalizeSchedule, upcomingOccurrences };

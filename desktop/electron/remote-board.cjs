@@ -166,6 +166,22 @@ function createRemoteBoard({ root, work, plan, apply, prepareAgent, runSsh = run
     return list(workspaceId)
   }
 
+  async function cancelCard({ id, runId }) {
+    const record = owned(id)
+    if (record?.status !== 'active' || !record.cards.some((card) => card.id === id && !card.imported && card.executionId === runId)) {
+      throw new Error('SSH 常驻任务的执行状态已变化，请刷新后重试。')
+    }
+    await call(record, 'status') // Refresh the resident runner for queued cards before requesting cancellation.
+    await call(record, 'cancel-card', { id, executionId: runId })
+    await sync(record.key, true)
+    return true
+  }
+
+  async function refreshCard(id) {
+    const record = owned(id)
+    if (record) await sync(record.key, true)
+  }
+
   function schedule() {
     if (closed || scheduled) return
     scheduled = true
@@ -181,7 +197,7 @@ function createRemoteBoard({ root, work, plan, apply, prepareAgent, runSsh = run
 
   const timer = setInterval(() => { for (const [key] of records) void sync(key) }, 12_000)
   timer.unref()
-  return { send, cancel, list, owned, ownsHost, schedule, shutdown() { closed = true; clearInterval(timer) } }
+  return { send, cancel, cancelCard, refreshCard, list, owned, ownsHost, schedule, shutdown() { closed = true; clearInterval(timer) } }
 }
 
 module.exports = { createRemoteBoard }

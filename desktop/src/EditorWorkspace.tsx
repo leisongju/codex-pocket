@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, KeyboardEvent, PointerEvent, ReactNode } from 'react'
-import { PanelBottomOpen, PanelRightOpen, Plus, Pin, X } from 'lucide-react'
+import { ChevronDown, Maximize2, Minimize2, PanelBottomOpen, PanelRightOpen, Plus, Pin, X } from 'lucide-react'
 import { useDividerDrag } from './DividerDrag'
 import { ChatActivitySpinner } from './ChatActivity'
 import './EditorWorkspace.css'
 
-export interface EditorTab { id: string; title: string; pinned?: boolean }
+export interface EditorTab { id: string; title: string; pinned?: boolean; preview?: boolean }
 export type SplitDirection = 'left' | 'right' | 'top' | 'bottom'
 
 interface Group<T> {
@@ -29,9 +29,17 @@ type EditorNode<T> = Group<T> | Split<T>
 interface WorkspaceState<T> {
   root: EditorNode<T>
   activeGroupId: string
+  closedTabs?: ClosedTab<T>[]
 }
 
-interface OpenOptions { groupId?: string; split?: SplitDirection }
+interface ClosedTab<T> {
+  tab: T
+  groupId: string
+  position: number
+  split?: { anchorId: string; id: string; direction: SplitDirection; ratio: number }
+}
+
+interface OpenOptions { groupId?: string; split?: SplitDirection; position?: number }
 type TabPatch<T> = T extends EditorTab ? Partial<Omit<T, 'id'>> : never
 
 const tabDragType = 'application/x-pocket-editor-tab'
@@ -67,7 +75,11 @@ function removeGroup<T>(node: EditorNode<T>, id: string): EditorNode<T> | undefi
 }
 
 function insertTab<T extends EditorTab>(group: Group<T>, tab: T, position = group.tabs.length): Group<T> {
-  if (group.tabs.some(({ id }) => id === tab.id)) return { ...group, activeTabId: tab.id }
+  const existing = group.tabs.find(item => item.id === tab.id)
+  if (existing) return { ...group, activeTabId: tab.id,
+    tabs: existing.preview && !tab.preview ? group.tabs.map(item => item === existing ? { ...item, preview: false } : item) : group.tabs }
+  const replace = tab.preview ? group.tabs.findIndex(item => item.preview && !item.pinned) : -1
+  if (replace >= 0) return { ...group, activeTabId: tab.id, tabs: group.tabs.map((item, index) => index === replace ? tab : item) }
   const tabs = [...group.tabs]
   tabs.splice(position, 0, tab)
   return { ...group, tabs, activeTabId: tab.id }
@@ -92,7 +104,7 @@ function splitGroup<T>(group: Group<T>, added: Group<T>, direction: SplitDirecti
 }
 
 export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
-  const workspaceId = useId()
+  const [workspaceId] = useState(() => crypto.randomUUID())
   const initialTab = useRef(defaultTab)
   const [state, setState] = useState<WorkspaceState<T>>(() => {
     const root = newGroup(crypto.randomUUID(), defaultTab)
@@ -105,17 +117,17 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
   const activeGroup = groups.find((group) => group.id === state.activeGroupId)
   const activeTab = activeGroup?.tabs.find((tab) => tab.id === activeGroup.activeTabId)
 
-  const openTab = useCallback((tab: T, { groupId, split }: OpenOptions = {}) => {
+  const openTab = useCallback((tab: T, { groupId, split, position }: OpenOptions = {}) => {
     const groupKey = crypto.randomUUID()
     const splitKey = crypto.randomUUID()
     setState((current) => {
       const target = collectGroups(current.root).find((group) => group.id === (groupId ?? current.activeGroupId))
       if (!target) return current
       if (!split) {
-        return { root: editNode(current.root, target.id, () => insertTab(target, tab)), activeGroupId: target.id }
+        return { ...current, root: editNode(current.root, target.id, () => insertTab(target, tab, position)), activeGroupId: target.id }
       }
       const added = newGroup(groupKey, tab)
-      return { root: editNode(current.root, target.id, () => splitGroup(target, added, split, splitKey)), activeGroupId: added.id }
+      return { ...current, root: editNode(current.root, target.id, () => splitGroup(target, added, split, splitKey)), activeGroupId: added.id }
     })
   }, [])
 
@@ -125,22 +137,53 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
       if (!target || (tabId && !target.tabs.some((tab) => tab.id === tabId))) return current
       if (current.activeGroupId === groupId && (!tabId || target.activeTabId === tabId)) return current
       const root = tabId ? editNode(current.root, groupId, () => ({ ...target, activeTabId: tabId })) : current.root
-      return { root, activeGroupId: groupId }
+      return { ...current, root, activeGroupId: groupId }
     })
   }, [])
 
-  const closeTab = useCallback((tabId: string, groupId?: string) => {
+  const closeTab = useCallback((tabId: string, groupId?: string, remember = true) => {
     setState((current) => {
       const target = collectGroups(current.root).find((group) => group.id === (groupId ?? current.activeGroupId))
       if (!target) return current
+      const position = target.tabs.findIndex(tab => tab.id === tabId)
+      if (position < 0) return current
       const next = takeTab(target, tabId)
-      if (next === target) return current
       const root = (!next.tabs.length && removeGroup(current.root, target.id))
         || editNode(current.root, target.id, () => next)
       const remaining = collectGroups(root)
       const activeGroupId = remaining.some((group) => group.id === current.activeGroupId)
         ? current.activeGroupId : remaining[0].id
-      return { root, activeGroupId }
+      const closedTabs = current.closedTabs?.filter(({ tab }) => tab.id !== tabId) || []
+      if (!remember) return { root, activeGroupId, closedTabs }
+      const parent = collectSplits(current.root).find(({ first, second }) => first.id === target.id || second.id === target.id)
+      const before = parent?.first.id === target.id
+      const split = parent && !next.tabs.length ? { anchorId: (before ? parent.second : parent.first).id, id: parent.id, ratio: parent.ratio,
+        direction: parent.axis === 'horizontal' ? (before ? 'left' : 'right') as SplitDirection : (before ? 'top' : 'bottom') as SplitDirection } : undefined
+      return { root, activeGroupId, closedTabs: [...closedTabs.slice(-19), { tab: target.tabs[position], groupId: target.id, position, split }] }
+    })
+  }, [])
+
+  const reopenTab = useCallback(() => {
+    setState(current => {
+      const closed = current.closedTabs?.at(-1)
+      if (!closed) return current
+      const closedTabs = current.closedTabs?.slice(0, -1)
+      const all = collectGroups(current.root)
+      const existing = all.find(group => group.tabs.some(tab => tab.id === closed.tab.id))
+      const original = all.find(group => group.id === closed.groupId)
+      const split = closed.split
+      if (!existing && !original && split) {
+        const group = newGroup(closed.groupId, closed.tab)
+        const root = editNode(current.root, split.anchorId, (anchor) => {
+          const before = split.direction === 'left' || split.direction === 'top'
+          return { kind: 'split', id: split.id, ratio: split.ratio, axis: split.direction === 'left' || split.direction === 'right' ? 'horizontal' : 'vertical',
+            first: before ? group : anchor, second: before ? anchor : group }
+        })
+        if (root !== current.root) return { root, activeGroupId: group.id, closedTabs }
+      }
+      const destination = existing || original || all.find(group => group.id === current.activeGroupId) || all[0]
+      return { root: editNode(current.root, destination.id, () => insertTab(destination, closed.tab, closed.position)),
+        activeGroupId: destination.id, closedTabs }
     })
   }, [])
 
@@ -149,7 +192,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
       const root = removeGroup(current.root, groupId)
       if (!root || root === current.root) return current
       const activeGroupId = current.activeGroupId === groupId ? collectGroups(root)[0].id : current.activeGroupId
-      return { root, activeGroupId }
+      return { ...current, root, activeGroupId }
     })
   }, [])
 
@@ -172,7 +215,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
       const target = collectGroups(current.root).find((group) => group.id === (groupId ?? current.activeGroupId))
       if (!target) return current
       const added = newGroup(groupKey, tab ?? target.tabs.find((item) => item.id === target.activeTabId))
-      return { root: editNode(current.root, target.id, () => splitGroup(target, added, direction, splitKey)), activeGroupId: added.id }
+      return { ...current, root: editNode(current.root, target.id, () => splitGroup(target, added, direction, splitKey)), activeGroupId: added.id }
     })
   }, [])
 
@@ -189,7 +232,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
       if (fromId === toId && !split) {
         const at = from.tabs.indexOf(tab)
         const adjusted = position === undefined ? at : position - Number(at < position)
-        return { root: editNode(current.root, fromId, () => insertTab(reduced, tab, adjusted)), activeGroupId: toId }
+        return { ...current, root: editNode(current.root, fromId, () => insertTab(reduced, tab, adjusted)), activeGroupId: toId }
       }
       let root = editNode(current.root, fromId, () => reduced)
       if (split) {
@@ -200,7 +243,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
         root = editNode(root, toId, () => insertTab(to, tab, position))
       }
       if (!reduced.tabs.length && fromId !== toId) root = removeGroup(root, fromId) ?? root
-      return { root, activeGroupId: split ? groupKey : toId }
+      return { ...current, root, activeGroupId: split ? groupKey : toId }
     })
   }, [])
 
@@ -218,7 +261,7 @@ export function useEditorWorkspace<T extends EditorTab>(defaultTab?: T) {
 
   return {
     state, groups, workspaceId, activeGroup, activeGroupId: state.activeGroupId, activeTab,
-    openTab, closeTab, closeGroup, activateTab, updateTab, splitActive, moveTab, resize, reset, restore,
+    openTab, closeTab, reopenTab, closeGroup, activateTab, updateTab, splitActive, moveTab, resize, reset, restore,
   }
 }
 
@@ -307,10 +350,14 @@ interface EditorWorkspaceProps<T extends EditorTab> {
   isTabRunning?: (tab: T) => boolean
   createTab?: (groupId: string) => T | undefined
   resolveDroppedTab?: (serialized: string) => T | undefined
+  prepareTransfer?: (tab: T, groupId: string, key: string) => void
+  receiveTransfer?: (key: string) => T | undefined
+  detachTab?: (tab: T, groupId: string, key: string) => Promise<boolean>
+  onPin?: (tab: T, groupId: string, pinned: boolean) => void
   extraTabActions?: (tab: T, close: () => void) => ReactNode
 }
 
-interface DraggedTab { workspaceId: string; groupId: string; tabId: string }
+interface DraggedTab { workspaceId: string; groupId: string; tabId: string; transferKey?: string }
 interface DropTarget { groupId: string; zone: SplitDirection | 'center' | 'tabs'; index?: number }
 
 function dropZone(event: DragEvent): SplitDirection | 'center' {
@@ -332,7 +379,7 @@ function insertionIndex(event: DragEvent, count: number) {
   return Number(tab.dataset.editorTabIndex) + Number(event.clientX >= left + width / 2)
 }
 
-export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab, isTabRunning, extraTabActions }: EditorWorkspaceProps<T>) {
+export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, createTab, describeTab, resolveDroppedTab, isTabRunning, extraTabActions, prepareTransfer, receiveTransfer, detachTab, onPin }: EditorWorkspaceProps<T>) {
   const surface = useRef<HTMLDivElement>(null)
   const dragDivider = useDividerDrag()
   const bounds = useRef<Rectangle>({ left: 0, top: 0, width: 0, height: 0 })
@@ -343,27 +390,123 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
   const splits = useMemo(() => collectSplits(workspace.state.root), [workspace.state.root])
   const [tabMenu, setTabMenu] = useState<{ tab: T; group: Group<T>; trigger: HTMLElement; left: number }>()
   const [dropTarget, setDropTarget] = useState<DropTarget>()
+  const [focusedGroup, setFocusedGroup] = useState<string>()
+  const focusedGroupRef = useRef<string>(undefined)
+  const [tabPicker, setTabPicker] = useState<{ groupId?: string; query: string; index: number; held?: boolean }>()
+  const pickerSearch = useRef<HTMLInputElement>(null)
+  const editorOrder = useRef<{ groupId: string; tabId: string }[]>([])
+  const focusByGroup = useRef(new Map<string, HTMLElement>())
+  const dragTransfer = useRef<DraggedTab>(undefined)
+  const transferChannel = useRef<BroadcastChannel>(undefined)
+  const availableTabs = workspace.groups.flatMap(group => group.tabs.map(tab => ({ group, tab })))
+  const matchingTabs = (tabPicker?.held ? [...availableTabs].sort((left, right) => {
+    const order = ({ group, tab }: typeof left) => {
+      const index = editorOrder.current.findIndex(item => item.groupId === group.id && item.tabId === tab.id)
+      return index < 0 ? Infinity : index
+    }
+    return order(left) - order(right)
+  }) : availableTabs).filter(({ group, tab }) => (!tabPicker?.groupId || group.id === tabPicker.groupId) &&
+    (!tabPicker?.query.trim() || (describeTab?.(tab) || tab.title).toLowerCase().includes(tabPicker.query.trim().toLowerCase())))
+  const collisionNames = new Set(availableTabs.map(({ tab }) => tab.title).filter((title, index, titles) => titles.indexOf(title) !== index))
+
+  useEffect(() => {
+    if (!receiveTransfer) return
+    const channel = new BroadcastChannel('pocket.editor.tab-transfers')
+    transferChannel.current = channel
+    channel.onmessage = (event: MessageEvent<DraggedTab>) => {
+      const drag = dragTransfer.current
+      if (!drag || event.data?.workspaceId !== workspace.workspaceId || event.data.transferKey !== drag.transferKey) return
+      dragTransfer.current = undefined
+      if (drag.transferKey) localStorage.removeItem('pocket.editor.transfer.' + drag.transferKey)
+      workspace.closeTab(drag.tabId, drag.groupId, false)
+    }
+    return () => { transferChannel.current = undefined; channel.close() }
+  }, [!!receiveTransfer, workspace.closeTab, workspace.workspaceId])
 
   // The same geometry pass handles a window resize and a dragged divider.
   // Only committed split ratios reach React state.
   const applyLayout = useCallback(() => {
     if (!surface.current) return
     const positions = layout(layoutRoot.current, bounds.current, preview.current)
+    const focus = focusedGroupRef.current
+    const focused = focus && positions.groups.some(({ group }) => group.id === focus) ? focus : undefined
     for (const { group, rectangle } of positions.groups) {
       const element = elements.current.get(group.id)
-      if (element) place(element, rectangle)
+      if (!element) continue
+      element.toggleAttribute('inert', !!focused && focused !== group.id)
+      element.toggleAttribute('data-editor-hidden', !!focused && focused !== group.id)
+      place(element, focused === group.id ? bounds.current : rectangle)
     }
     dividers.current.clear()
     for (const divider of positions.dividers) {
       dividers.current.set(divider.id, divider)
       const element = elements.current.get(divider.id)
       if (!element) continue
+      element.toggleAttribute('data-editor-hidden', !!focused)
       place(element, divider.rectangle)
       dividerAria(element, 'aria-valuemin', divider.min)
       dividerAria(element, 'aria-valuemax', divider.max)
       dividerAria(element, 'aria-valuenow', divider.ratio)
     }
   }, [])
+
+  useLayoutEffect(() => {
+    focusedGroupRef.current = focusedGroup
+    applyLayout()
+  }, [applyLayout, focusedGroup])
+
+  useLayoutEffect(() => {
+    const tabId = workspace.activeTab?.id
+    const groupId = workspace.activeGroupId
+    if (!tabId) return
+    editorOrder.current = [{ groupId, tabId }, ...editorOrder.current.filter(item => item.groupId !== groupId || item.tabId !== tabId)].slice(0, 60)
+  }, [workspace.activeGroupId, workspace.activeTab?.id])
+
+  function pickTab(index: number) {
+    const match = matchingTabs[index]
+    setTabPicker(undefined)
+    if (!match) return
+    if (focusedGroup && focusedGroup !== match.group.id) setFocusedGroup(undefined)
+    workspace.activateTab(match.group.id, match.tab.id)
+    requestAnimationFrame(() => elements.current.get(match.group.id)?.querySelector<HTMLElement>('.editor-tab-active [role=tab]')?.focus({ preventScroll: true }))
+  }
+
+  useEffect(() => {
+    if (tabPicker && !tabPicker.held) pickerSearch.current?.focus()
+  }, [tabPicker?.held, tabPicker?.groupId])
+
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || !surface.current?.getClientRects().length ||
+          document.querySelector('[role="dialog"][aria-modal="true"]')) return
+      if (event.key === 'Tab' && event.ctrlKey && !event.metaKey && !event.altKey && availableTabs.length > 1) {
+        event.preventDefault()
+        const count = availableTabs.length
+        const index = tabPicker?.held ? tabPicker.index : 0
+        setTabPicker({ held: true, query: '', index: (index + (event.shiftKey ? -1 : 1) + count) % count })
+      } else if ((event.metaKey || event.ctrlKey) && event.altKey && (event.key === '[' || event.key === ']') && workspace.groups.length > 1) {
+        event.preventDefault()
+        setFocusedGroup(undefined)
+        const index = workspace.groups.findIndex(group => group.id === workspace.activeGroupId)
+        const count = workspace.groups.length
+        const next = workspace.groups[(index + (event.key === '[' ? -1 : 1) + count) % count]
+        workspace.activateTab(next.id)
+        const preferred = focusByGroup.current.get(next.id)
+        requestAnimationFrame(() => (preferred?.isConnected && preferred.getClientRects().length ? preferred :
+          elements.current.get(next.id)?.querySelector<HTMLElement>('.editor-tab-active [role=tab]'))?.focus({ preventScroll: true }))
+      } else if (event.key === 'Escape' && (tabPicker || focusedGroup) &&
+          !(event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable]'))) {
+        if (tabPicker) setTabPicker(undefined)
+        else if (event.target instanceof HTMLElement && surface.current?.contains(event.target)) setFocusedGroup(undefined)
+      }
+    }
+    const onKeyUp = (event: globalThis.KeyboardEvent) => { if (event.key === 'Control' && tabPicker?.held) pickTab(tabPicker.index) }
+    const onBlur = () => { if (tabPicker?.held) setTabPicker(undefined) }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('keyup', onKeyUp); window.removeEventListener('blur', onBlur) }
+  })
 
   const revealActiveTabs = useCallback(() => {
     const shifts: { strip: HTMLElement; by: number }[] = []
@@ -467,6 +610,20 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
         const source = JSON.parse(payload) as DraggedTab
         if (source?.workspaceId === workspace.workspaceId) {
           workspace.moveTab(source.tabId, source.groupId, target.groupId, target.index, split)
+        } else if (source?.transferKey && receiveTransfer) {
+          const key = source.transferKey
+          const merge = (retries: number) => {
+            const channel = transferChannel.current
+            if (!channel) return
+            const tab = receiveTransfer(key)
+            if (tab?.id !== source.tabId) {
+              if (retries) window.setTimeout(() => merge(retries - 1), 90)
+              return
+            }
+            workspace.openTab(tab, { groupId: target.groupId, split, position: target.index })
+            channel.postMessage(source)
+          }
+          merge(5)
         }
       } else {
         const tab = resolveDroppedTab?.(thread)
@@ -518,6 +675,22 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
 
   return (
     <div className="editor-workspace" ref={surface} onDragLeave={clearDrop}>
+      {tabPicker && <div className="editor-tab-picker" aria-label="已打开的标签页" role="region" onKeyDown={event => {
+        if (event.nativeEvent.isComposing) return
+        if (event.key === 'Enter') { event.preventDefault(); pickTab(tabPicker.index) }
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setTabPicker(undefined) }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault()
+          if (matchingTabs.length) setTabPicker({ ...tabPicker, index: (tabPicker.index + (event.key === 'ArrowDown' ? 1 : -1) + matchingTabs.length) % matchingTabs.length })
+        }
+      }}>
+        {!tabPicker.held && <label><input ref={pickerSearch} aria-label="搜索已打开的标签页" placeholder="输入名称或路径…" value={tabPicker.query}
+          onChange={event => setTabPicker({ ...tabPicker, query: event.target.value, index: 0 })} /></label>}
+        <div role="listbox" aria-label="打开的标签">{matchingTabs.map(({ group, tab }, index) => <button type="button" role="option"
+          key={group.id + ':' + tab.id} aria-selected={index === tabPicker.index} onClick={() => pickTab(index)}>
+          <strong>{tab.title}</strong><small>{describeTab?.(tab)?.split(' · ').slice(1).join(' · ') || '分栏 ' + (workspace.groups.indexOf(group) + 1)}</small>
+        </button>)}</div>
+      </div>}
       {workspace.groups.map((group) => {
         const groupActive = group.id === workspace.activeGroupId
         const currentDrop = dropTarget?.groupId === group.id ? dropTarget : undefined
@@ -531,7 +704,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
             data-editor-node={group.id}
             className={'editor-group' + (groupActive ? ' editor-group-active' : '')}
             aria-label="编辑器组"
-            onFocusCapture={() => workspace.activateTab(group.id)}
+            onFocusCapture={event => { if (event.target instanceof HTMLElement) focusByGroup.current.set(group.id, event.target); workspace.activateTab(group.id) }}
             onPointerDownCapture={() => workspace.activateTab(group.id)}
           >
             <header className="editor-group-header">
@@ -547,6 +720,7 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                     key={tab.id}
                     data-editor-tab-index={index}
                     className={'editor-tab' + (tab.id === group.activeTabId ? ' editor-tab-active' : '')
+                      + (tab.preview ? ' editor-tab-preview' : '')
                       + (currentDrop?.zone === 'tabs' && currentDrop.index === index ? ' editor-tab-drop-before' : '')}
                     draggable
                     onAuxClick={(event) => {
@@ -555,12 +729,33 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                       workspace.closeTab(tab.id, group.id)
                     }}
                     onContextMenu={(event) => { event.preventDefault(); showTabMenu(tab, group, event.currentTarget) }}
+                    onDoubleClick={() => { if (tab.preview) workspace.updateTab(tab.id, { preview: false } as TabPatch<T>, group.id) }}
                     onDragStart={(event) => {
-                      const source: DraggedTab = { workspaceId: workspace.workspaceId, groupId: group.id, tabId: tab.id }
+                      const transferKey = prepareTransfer && crypto.randomUUID()
+                      if (transferKey) prepareTransfer?.(tab, group.id, transferKey)
+                      const source: DraggedTab = { workspaceId: workspace.workspaceId, groupId: group.id, tabId: tab.id, transferKey }
+                      dragTransfer.current = source
                       event.dataTransfer.setData(tabDragType, JSON.stringify(source))
                       event.dataTransfer.effectAllowed = 'move'
                     }}
-                    onDragEnd={() => setDropTarget(undefined)}
+                    onDragEnd={(event) => {
+                      setDropTarget(undefined)
+                      const transfer = dragTransfer.current
+                      const key = transfer?.transferKey
+                      if (!transfer || !key || transfer.tabId !== tab.id) return
+                      const { screenX: x, screenY: y } = event
+                      const outside = (x !== 0 || y !== 0) && (x < window.screenX || y < window.screenY ||
+                        x >= window.screenX + window.outerWidth || y >= window.screenY + window.outerHeight)
+                      if (outside && event.dataTransfer.dropEffect === 'none' && detachTab) {
+                        void detachTab(tab, group.id, key).then(opened => { if (opened) workspace.closeTab(tab.id, group.id, false) })
+                        dragTransfer.current = undefined
+                      } else window.setTimeout(() => {
+                        if (dragTransfer.current === transfer) {
+                          localStorage.removeItem('pocket.editor.transfer.' + key)
+                          dragTransfer.current = undefined
+                        }
+                      }, 700)
+                    }}
                   >
                     <button type="button" className="editor-tab-select" role="tab" aria-selected={tab.id === group.activeTabId}
                       title={describeTab?.(tab) || tab.title} tabIndex={tab.id === group.activeTabId ? 0 : -1} onClick={() => workspace.activateTab(group.id, tab.id)}
@@ -574,13 +769,23 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
                           (index + (event.key === 'ArrowRight' ? 1 : count - 1)) % count
                         workspace.activateTab(group.id, group.tabs[next].id)
                         event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus({ preventScroll: true })
-                      } }}>{isTabRunning?.(tab) && <ChatActivitySpinner />}{tab.pinned && <Pin size={11} />}{tab.title}</button>
+                      } }}>{isTabRunning?.(tab) && <ChatActivitySpinner />}{tab.pinned && <Pin size={11} />}{tab.title}
+                      {collisionNames.has(tab.title) && <small className="editor-tab-origin">{(() => {
+                        const [, host, location] = describeTab?.(tab)?.split(' · ') || []
+                        const folders = location?.split(/[\\/]/).filter(Boolean) || []
+                        if (folders.at(-1) === tab.title) folders.pop()
+                        return [host, folders.slice(-2).join('/')].filter(Boolean).join(' · ')
+                      })()}</small>}</button>
                     {!tab.pinned && <button type="button" className="editor-tab-close" tabIndex={tab.id === group.activeTabId ? 0 : -1} aria-label={'关闭 ' + tab.title}
                       onClick={() => workspace.closeTab(tab.id, group.id)}><X size={13} /></button>}
                   </div>
                 ))}
               </div>
               <div className="editor-group-actions">
+                {group.tabs.length > 1 && <button type="button" aria-label="查找打开的标签页" title="查找打开的标签页"
+                  onClick={() => setTabPicker(tabPicker?.groupId === group.id ? undefined : { groupId: group.id, query: '', index: 0 })}><ChevronDown size={14} /></button>}
+                {workspace.groups.length > 1 && <button type="button" aria-label={focusedGroup === group.id ? '还原分栏' : '专注此分栏'} title={focusedGroup === group.id ? '还原分栏' : '专注此分栏'}
+                  onClick={() => setFocusedGroup(current => current === group.id ? undefined : group.id)}>{focusedGroup === group.id ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>}
                 {createTab && <button type="button" aria-label="新建标签页" title="新建标签页" onClick={addTab}><Plus size={15} /></button>}
                 <button type="button" aria-label="向右拆分" title="向右拆分"
                   onClick={() => workspace.splitActive('right', undefined, group.id)}><PanelRightOpen size={15} /></button>
@@ -600,7 +805,8 @@ export function EditorWorkspace<T extends EditorTab>({ workspace, renderTab, cre
               buttons[next]?.focus()
             }}>
               <button type="button" role="menuitem" onClick={() => {
-                workspace.updateTab(tabMenu.tab.id, { pinned: !tabMenu.tab.pinned } as TabPatch<T>, group.id)
+                if (onPin) onPin(tabMenu.tab, group.id, !tabMenu.tab.pinned)
+                else workspace.updateTab(tabMenu.tab.id, { pinned: !tabMenu.tab.pinned, preview: false } as TabPatch<T>, group.id)
                 tabMenu.trigger.focus({ preventScroll: true })
                 setTabMenu(undefined)
               }}>{tabMenu.tab.pinned ? '取消固定' : '固定标签页'}</button>

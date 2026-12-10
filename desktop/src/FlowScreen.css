@@ -391,3 +391,25 @@
   .flow-page .task-inspector { flex-basis: 202px; }
   .flow-page .run-list { flex-basis: 148px; width: 148px; }
 }
+.flow-page .flow-node.branch:not(.selected) {
+  border-color: var(--teal);
+}
+
+.flow-node.dim {
+  opacity: .48;
+}
+
+.flow-node.retry-marked {
+  outline: 2px solid var(--teal);
+  outline-offset: 3px;
+}
+
+.flow-retry-input {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.flow-retry-input summary {
+  cursor: pointer;
+}

@@ -71,6 +71,32 @@ test('transcript and attachment caches reopen and clear by environment and sessi
   assert.equal(reopened.read(remote), null)
 })
 
+test('cached message search returns body excerpts with message links and honors host, project, archive, and clearing', async scope => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-cache-search-'))
+  scope.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const cache = createCache(directory)
+  const thread = { id: 'session-a', title: 'Project chat', cwd: '/projects/alpha/docs', updatedAt: 20 }
+  const messages = [{ id: 'matched', turnId: 'turn-a', role: 'assistant', text: '前言 '.repeat(100) + '验收时间线' },
+    { id: 'activity', role: 'activity', text: '扫描 验收时间线' }]
+  cache.write({ host: 'fixture-a', id: thread.id, value: { thread, messages } })
+  cache.write({ host: 'fixture-a', id: thread.id, key: 'older', value: { thread,
+    messages: [...messages, { id: 'older', role: 'user', text: '旧的验收时间线' }] } })
+  cache.write({ host: 'fixture-a', id: 'another-project', value: { thread: { ...thread, id: 'another-project', cwd: '/projects/alphabet' }, messages } })
+  cache.write({ host: 'fixture-b', id: thread.id, value: { thread, messages } })
+  const request = { host: 'fixture-a', directories: ['/projects/alpha'], query: '验收时间线' }
+  const hits = await createCache(directory).searchHistory(request)
+  assert.deepEqual(hits.map(({ thread: result, messageId }) => [result.id, messageId]), [[thread.id, 'matched'], [thread.id, 'older']])
+  assert.equal(hits[0].turnId, 'turn-a')
+  assert.match(hits[0].snippet, /^….*验收时间线/)
+  cache.setHistoryArchived({ host: request.host, id: thread.id, archived: true })
+  assert.deepEqual(await cache.searchHistory(request), [])
+  cache.setHistoryArchived({ host: request.host, id: thread.id, archived: false })
+  assert.equal((await cache.searchHistory(request)).length, 2)
+  cache.clear({ host: request.host, id: thread.id })
+  assert.deepEqual(await cache.searchHistory(request), [])
+  assert.equal((await cache.searchHistory({ ...request, host: 'fixture-b' })).length, 1)
+})
+
 test('Markdown definitions preserve prompt text and protect changes made in an editor', async (scope) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-markdown-test-'))
   scope.after(() => fs.rm(directory, { recursive: true, force: true }))
@@ -255,4 +281,50 @@ test('workflow edits preserve existing archived Agent bindings and reject new on
   assert.match(result.tasks[0].error, /智能体已归档/)
   const repaired = { ...plan, tasks: [{ ...plan.tasks[0], agentId: undefined }, plan.tasks[1]] }
   assert.doesNotThrow(() => workspace.saveWorkflow(repaired))
+})
+
+test('confirmed workflow branch retries reuse exact successful inputs and leave unselected failures pending', async (scope) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-branch-retry-'))
+  const requests = []
+  let retrying = false
+  let context = '背景 v1'
+  const workspace = createWorkspace({
+    directory, filename: path.join(directory, 'workspace.json'), events() {}, contextFor: () => context,
+    codex: {
+      startRun(options) {
+        requests.push(options)
+        const id = 'native-run-' + requests.length
+        return { id, completion: Promise.resolve({
+          status: /失败分支/.test(options.prompt) && !retrying ? 'failed' : 'succeeded',
+          sessionId: options.sessionId || id, output: '交付版本 v1',
+        }) }
+      },
+      cancelRun() {},
+    },
+  })
+  scope.after(async () => { workspace.shutdown(); await fs.rm(directory, { recursive: true, force: true }) })
+  const task = (id, prompt, dependencies = []) => ({ id, title: id, prompt, dependencies, status: 'ready', handoff: 'outputs' })
+  workspace.saveWorkflow({ ...workflow(directory), tasks: [
+    task('upstream', '生成交付'),
+    task('left', '左侧失败分支', ['upstream']),
+    task('right', '右侧失败分支', ['upstream']),
+    task('merge', '汇总结果', ['left', 'right']),
+  ] })
+  const id = 'project-plan'
+  const original = await workspace.waitRun(workspace.start({ id }).id)
+  const ids = ['left']
+  const preview = workspace.previewRetryBranch({ id, ids })
+  assert.deepEqual(preview.inputs.map(task => task.id), ['left'])
+  assert.deepEqual(preview.deferred.map(task => task.id), ['merge'])
+  assert.equal(preview.reused[0].workflowRunId, original.id)
+
+  context = '背景 v2'
+  assert.throws(() => workspace.start({ id, retryBranch: { ids, token: preview.token } }), /重新预览/)
+  const fresh = workspace.previewRetryBranch({ id, ids })
+  retrying = true
+  const result = await workspace.waitRun(workspace.start({ id, retryBranch: { ids, token: fresh.token } }).id)
+  assert.equal(result.status, 'succeeded')
+  assert.deepEqual(result.tasks.map(task => task.status), ['completed', 'completed', 'failed', 'blocked'])
+  assert.equal(requests.length, 4)
+  assert.match(requests[3].prompt, /背景 v2[\s\S]+左侧失败分支[\s\S]+交付版本 v1/)
 })

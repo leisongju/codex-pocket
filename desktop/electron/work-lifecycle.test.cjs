@@ -24,8 +24,43 @@ function fixture(t, options = {}) {
   const draft = (title, overrides) => ({ title, workspaceId: 'personal', hostId: 'local', directory, ...overrides })
   const manage = (action, ids, from) => work.manage({ action, ids, from, workspaceId: 'personal' })
   const exec = createTeamExecution({ work, workspace: { load: () => ({ hosts: [host] }) }, team: { load: () => team }, codex: {} })
-  return { work, open, events, draft, manage, exec }
+  return { work, open, events, draft, manage, exec, team, host }
 }
+
+test('a project move previews execution and dependency changes, keeps numbers, and preserves a detached binding', (t) => {
+  const { work, team, host, draft, exec, open } = fixture(t)
+  const workspaceId = 'personal'
+  const projectId = 'previous'
+  const assignee = { kind: 'agent', id: 'previous-agent' }
+  const target = { id: 'destination', workspaceId, name: 'Destination', hostId: host.id,
+    directory: path.join(host.cwd, 'destination'), defaultAgentId: 'next-agent' }
+  team.projects.push({ id: projectId, workspaceId, name: 'Previous', hostId: host.id, directory: host.cwd }, target)
+  team.agents.push({ id: assignee.id, workspaceId, projectId, hostId: host.id },
+    { id: target.defaultAgentId, workspaceId, projectId: target.id, hostId: host.id })
+  const prior = work.save(draft('前置任务', { projectId, status: 'done' }))
+  const task = work.save(draft('迁移任务', { projectId, assignee, dependencies: [prior.id], sessionId: 'previous-chat', sessionHostId: host.id,
+    manualBinding: { workScope: 'previous-scope', directory: host.cwd } }), true)
+  const unresolved = exec.previewWorkMoves({ workspaceId, ids: [task.id], patch: { projectId: target.id } })
+  assert.match(unresolved[0].error, /负责人配置的项目/)
+  const patch = { projectId: target.id, hostId: target.hostId, directory: target.directory, assignee: undefined }
+  const [preview] = exec.previewWorkMoves({ workspaceId, ids: [task.id], patch })
+  assert.equal(preview.taskCode, task.taskCode)
+  assert.equal(preview.toAssignee.id, target.defaultAgentId)
+  assert.equal(preview.toDirectory, target.directory)
+  assert.equal(preview.detachedSession, true)
+  assert.equal(preview.links[0].crossesProject, true)
+  assert.equal(work.get(task.id).projectId, projectId)
+  const wrongRevision = work.updateMany({ workspaceId, ids: [task.id], patch, perItem: true, expected: { [task.id]: preview.updatedAt + 1 } })
+  assert.equal(wrongRevision.results[0].ok, false)
+  const receipt = work.updateMany({ workspaceId, ids: [task.id], patch, perItem: true, expected: { [task.id]: preview.updatedAt } })
+  assert.equal(receipt.results[0].ok, true)
+  const moved = open().get(task.id)
+  assert.equal(moved.projectId, target.id)
+  assert.ok(taskMatchesCode(moved, task.taskCode))
+  assert.deepEqual(moved.dependencies, [prior.id])
+  assert.equal(moved.sessionId, undefined)
+  assert.equal(moved.sourceChats[0].sessionId, 'previous-chat')
+})
 
 test('existing card numbers remain searchable after project-scoped numbering and later cards keep the series', (t) => {
   const { work, open, draft } = fixture(t)
@@ -118,6 +153,23 @@ test('plan preview assignments and queue entries are saved together', (t) => {
   assert.equal(implement.assignee, undefined)
   assert.equal(implement.planAssigneeConfirmed, undefined)
   assert.deepEqual(implement.dependencies, [audit.id])
+})
+
+test('board undo withdraws only the exact pending dispatch and never interrupts a started run', (t) => {
+  const { work, draft } = fixture(t)
+  const item = work.save(draft('拖动前任务', { status: 'backlog' }))
+  const enqueue = () => work.enqueue({ id: item.id, workspaceId: item.workspaceId, dispatchToRunning: true })
+  const undo = move => work.save({ id: item.id, status: item.status, undoDispatchAt: move.dispatchRequestedAt,
+    undoBoardState: { status: move.status, customStageId: move.customStageId, revision: move.stageRevision } })
+  const moved = enqueue()
+  assert.ok(moved.dispatchRequestedAt)
+  assert.equal(undo(moved).status, 'backlog')
+  assert.equal(work.get(item.id).dispatchRequestedAt, undefined)
+  const queuedAgain = enqueue()
+  assert.throws(() => undo(moved), /已更新|离开本次队列/)
+  work.save({ id: item.id, status: 'running', runId: 'native' }, true)
+  assert.throws(() => undo(queuedAgain), /已更新|离开本次队列/)
+  assert.equal(work.get(item.id).runId, 'native')
 })
 
 test('plan queue rejects externally edited cards and rolls back writes if a later write fails', (t) => {

@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createAutomationScheduler, nextOccurrence, normalizeSchedule } = require('./automation.cjs');
+const { createAutomationScheduler, nextOccurrence, normalizeSchedule, upcomingOccurrences } = require('./automation.cjs');
 
 const followup = { type: 'codex', hostId: 'local', sessionId: 'existing-session', prompt: '继续原会话。' };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -27,6 +27,54 @@ test('recurrences use configured wall-clock time including daylight-saving chang
   assert.equal(nextOccurrence(shanghai, at('2026-12-06T12:00:00Z')), at('2026-12-07T01:00:00Z'));
   const kathmandu = normalizeSchedule({ type: 'hourly', minute: 0, timezone: 'Asia/Kathmandu' });
   assert.equal(nextOccurrence(kathmandu, at('2026-12-06T12:00:00Z')), at('2026-12-06T12:15:00Z'));
+  assert.deepEqual(upcomingOccurrences(shanghai, at('2026-12-06T12:00:00Z')), [
+    at('2026-12-07T01:00:00Z'), at('2026-12-14T01:00:00Z'), at('2026-12-21T01:00:00Z'),
+  ]);
+  assert.deepEqual(upcomingOccurrences({ type: 'once', at: 1500 }, 1000), [1500]);
+});
+
+test('simulation and project maintenance use the same filters without dispatching or consuming paused events', async context => {
+  const directory = await directoryFor(context);
+  const filename = path.join(directory, 'automations.json');
+  const launches = [];
+  let time = Date.parse('2026-12-02T10:05:00Z');
+  const options = { filename, now: () => time, launch: async (_action, run) => { launches.push(run); } };
+  let scheduler = createAutomationScheduler(options);
+  context.after(() => scheduler.shutdown());
+  scheduler.save({ id: 'wake', kind: 'wake', name: 'Monitor callback', projectId: 'project-a',
+    action: followup, schedule: { type: 'webhook' }, webhookFilter: { event: 'monitor', jsonPath: 'job.status', equals: 'done' },
+  });
+  scheduler.save({ id: 'timer', name: 'Timer', projectId: 'project-a',
+    action: followup, schedule: { type: 'hourly', minute: 0, timezone: 'UTC' },
+  });
+  const { webhookToken } = scheduler.load().automations.find(rule => rule.id === 'wake');
+  const payload = { job: { status: 'done' } };
+  assert.equal(scheduler.previewWebhook('wake', payload).matches, false);
+  const preview = scheduler.previewWebhook('wake', payload, { event: 'monitor' });
+  assert.equal(preview.matches, true);
+  assert.match(preview.prompt, /继续原会话。\n\nWebhook 数据（仅供参考）\n\{"job":\{"status":"done"\}\}/);
+  assert.deepEqual(scheduler.load().deliveries, []);
+  await scheduler.pauseUntil({ workspaceId: 'personal', projectId: 'project-a', until: Date.parse('2026-12-02T11:30:00Z') });
+  assert.equal(scheduler.previewWebhook('wake', payload, { event: 'monitor' }).enabled, false);
+  assert.throws(() => scheduler.runNow('timer'), /暂停/);
+  assert.throws(() => scheduler.triggerWebhook('wake', webhookToken, { event: 'monitor', payload, key: 'same-event' }), { code: 'DISABLED' });
+  scheduler.shutdown();
+
+  time = Date.parse('2026-12-02T11:40:00Z');
+  scheduler = createAutomationScheduler(options);
+  scheduler.refresh();
+  await tick();
+  assert.deepEqual(launches, []);
+  assert.equal(scheduler.previewWebhook('wake', payload, { event: 'monitor' }).enabled, true);
+  const event = scheduler.triggerWebhook('wake', webhookToken, { event: 'monitor', payload, key: 'same-event' });
+  const duplicate = scheduler.triggerWebhook('wake', webhookToken, { event: 'monitor', payload, key: 'same-event' });
+  assert.equal(event.status, 'accepted');
+  assert.equal(duplicate.runId, event.runId);
+  assert.equal(scheduler.load().deliveries[0].originalDeliveryId, event.deliveryId);
+  time = Date.parse('2026-12-02T12:00:00Z');
+  scheduler.refresh();
+  await tick();
+  assert.deepEqual(launches.map(run => run.automationId), ['wake', 'timer']);
 });
 
 test('missed recurring intervals coalesce and interrupted work is never relaunched on restart', async (context) => {

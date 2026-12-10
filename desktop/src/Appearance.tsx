@@ -1,7 +1,9 @@
 import { Check, Minus, Monitor, Moon, Plus, Sun } from 'lucide-react'
 import { useState } from 'react'
-import { Shortcuts } from './Shortcuts'
+import { exportShortcuts, importShortcuts, Shortcuts } from './Shortcuts'
 import { MarkdownThemeSelect } from './MarkdownThemeSelect'
+import { loadLocalWork, saveLocalWork } from './workFeatures'
+import { navigationEntries, normalizePersonalPreferences, savePersonalPreferences, usePersonalPreferences, type PersonalNav, type PersonalPreferences } from './personalPreferences'
 import type { AppearancePalette, AppearancePatch, WindowContext } from './desktop'
 import './Controls.css'
 
@@ -35,10 +37,45 @@ function FontSizeControl({ label, value, onChange }: { label: string; value: num
   </div>
 }
 
-export function Appearance({ context, update }: { context: WindowContext; update: (patch: AppearancePatch) => void }) {
+const navLabels: Record<PersonalNav, string> = { tasks: '工作', flows: '工作流', sessions: '会话', automations: '自动化', team: 'Agent', knowledge: '资料' }
+
+export function Appearance({ context, workspaceId, update }: { context: WindowContext; workspaceId: string; update: (patch: AppearancePatch) => void }) {
+  const personal = usePersonalPreferences()
+  const navigation = personal.navigation[workspaceId] || { order: [...navigationEntries], hidden: [] }
+  const saveNavigation = (order: PersonalNav[], hidden = navigation.hidden) => savePersonalPreferences({ ...personal, navigation: { ...personal.navigation, [workspaceId]: { order, hidden } } })
   const [themeError, setThemeError] = useState('')
   const [preview, setPreview] = useState<AppearancePalette>()
   const [previewTheme, setPreviewTheme] = useState<'dark' | 'light'>('dark')
+  const [systemNotifications, setSystemNotifications] = useState(() => loadLocalWork('pocket.inbox.system-notifications', false))
+  const [imported, setImported] = useState<{ shortcuts: unknown; personal: PersonalPreferences; display: AppearancePatch }>()
+  const [preferencesError, setPreferencesError] = useState('')
+
+  function exportPreferences() {
+    const display = { density: context.density, chatFontSize: context.chatFontSize, fontSize: context.fontSize, chineseFont: context.chineseFont }
+    const url = URL.createObjectURL(new Blob([JSON.stringify({ version: 1, shortcuts: exportShortcuts(), personal, display }, null, 2)], { type: 'application/json' }))
+    const archive = document.createElement('a')
+    archive.href = url
+    archive.download = 'Codex Pocket 偏好设置.json'
+    archive.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  async function readPreferences(file: File) {
+    setPreferencesError('')
+    try {
+      if (file.size > 96_000) throw new Error('偏好设置文件过大。')
+      const value = JSON.parse(await file.text())
+      if (value?.version !== 1 || !value.personal || !value.shortcuts || !value.display) throw new Error('此文件不是 Codex Pocket 偏好设置。')
+      const { density, chatFontSize, fontSize, chineseFont } = value.display
+      const display: AppearancePatch = {
+        ...(['compact', 'roomy'].includes(density) && { density }),
+        ...(['system', 'sans', 'serif'].includes(chineseFont) && { chineseFont }),
+        ...(Number.isInteger(fontSize) && fontSize >= 11 && fontSize <= 24 && { fontSize }),
+        ...(Number.isInteger(chatFontSize) && chatFontSize >= 11 && chatFontSize <= 24 && { chatFontSize }),
+      }
+      setImported({ shortcuts: value.shortcuts, personal: normalizePersonalPreferences(value.personal), display })
+    } catch (error) { setPreferencesError(error instanceof Error ? error.message : '无法导入设置。') }
+  }
   return <div className="page-scroll settings-page">
     <div className="standard-hero"><div><h1>外观设置</h1>{context.appVersion && <p>Codex Pocket {context.appVersion}</p>}</div></div>
     <div className="settings-section">
@@ -73,6 +110,21 @@ export function Appearance({ context, update }: { context: WindowContext; update
         <FontSizeControl label="聊天字号" value={context.chatFontSize ?? 14} onChange={chatFontSize => update({ chatFontSize })} />
       </div>
       <div className="setting-row">
+        <div><h2>聊天行距</h2><p className="appearance-chat-sample" style={{ lineHeight: personal.lineHeight }}>回复正文第一行<br />回复正文第二行</p></div>
+        <select className="control-select" aria-label="聊天行距" value={personal.lineHeight}
+          onChange={event => savePersonalPreferences({ ...personal, lineHeight: Number(event.target.value) })}>
+          <option value={1.45}>紧凑</option><option value={1.65}>标准</option><option value={1.9}>宽松</option>
+          {![1.45, 1.65, 1.9].includes(personal.lineHeight) && <option value={personal.lineHeight}>{personal.lineHeight}</option>}
+        </select>
+      </div>
+      <div className="setting-row">
+        <div><h2>聊天代码字号</h2><p><code style={{ fontSize: personal.codeSize || undefined }}>python train.py</code></p></div>
+        <select className="control-select" aria-label="聊天代码字号" value={personal.codeSize}
+          onChange={event => savePersonalPreferences({ ...personal, codeSize: Number(event.target.value) })}>
+          <option value={0}>跟随聊天</option>{Array.from({ length: 14 }, (_, index) => index + 11).map(size => <option key={size} value={size}>{size} px</option>)}
+        </select>
+      </div>
+      <div className="setting-row">
         <div><h2>中文字体</h2><p>适用于导航与阅读正文</p></div>
         <select className="control-select" aria-label="中文字体" value={context.chineseFont ?? 'system'} onChange={(event) => update({ chineseFont: event.target.value as WindowContext['chineseFont'] })}>
           <option value="system">跟随系统</option><option value="sans">黑体</option><option value="serif">宋体</option>
@@ -88,6 +140,46 @@ export function Appearance({ context, update }: { context: WindowContext; update
         <div><h2>Markdown 阅读主题</h2><p>用于分屏和独立窗口的文档预览</p></div>
         <MarkdownThemeSelect />
       </div>
+      {context.platform === 'darwin' && <div className="setting-row">
+        <div><h2>系统通知</h2><p>点击通知可打开未读回复或待验收任务</p></div>
+        <label><input type="checkbox" aria-label="启用系统通知" checked={systemNotifications} onChange={event => {
+          const enabled = event.target.checked
+          setSystemNotifications(enabled)
+          saveLocalWork('pocket.inbox.system-notifications', enabled)
+        }} />启用</label>
+      </div>}
+      <details className="setting-row"><summary>主侧栏入口</summary>
+        {navigation.order.map((id, index) => <div className="setting-row" key={id}>
+          <label><input type="checkbox" checked={!navigation.hidden.includes(id)} onChange={event => {
+            saveNavigation(navigation.order, event.target.checked ? navigation.hidden.filter(item => item !== id) : [...navigation.hidden, id])
+          }} />{navLabels[id]}</label>
+          {[-1, 1].map(delta => <button type="button" className="button secondary compact" key={delta} disabled={index + delta < 0 || index + delta >= navigation.order.length}
+            aria-label={(delta < 0 ? '上移' : '下移') + navLabels[id]} onClick={() => {
+              const order = [...navigation.order]
+              ;[order[index], order[index + delta]] = [order[index + delta], order[index]]
+              saveNavigation(order)
+            }}>{delta < 0 ? '上移' : '下移'}</button>)}
+        </div>)}
+      </details>
+      <div className="setting-row">
+        <div><h2>个人偏好备份</h2><p>快捷键、显示和主侧栏布局</p></div>
+        <button type="button" className="button secondary compact" onClick={exportPreferences}>导出</button>
+        <label className="button secondary compact">导入<input type="file" accept=".json,application/json" onChange={event => {
+          const file = event.target.files?.[0]
+          event.target.value = ''
+          if (file) void readPreferences(file)
+        }} /></label>
+      </div>
+      {preferencesError && <p role="alert" className="appearance-theme-error">{preferencesError}</p>}
+      {imported && <div className="setting-row">
+        <div><h2>导入预览</h2><p>行距 {personal.lineHeight} → {imported.personal.lineHeight}，侧栏设置 {Object.keys(imported.personal.navigation).length} 个工作区</p>
+          <p>{imported.display.density && ('界面密度将改为' + (imported.display.density === 'compact' ? '紧凑' : '宽松'))}</p></div>
+        <button type="button" className="button secondary compact" onClick={() => setImported(undefined)}>取消</button>
+        <button type="button" className="button primary compact" onClick={() => {
+          try { importShortcuts(imported.shortcuts); savePersonalPreferences(imported.personal); update(imported.display); setImported(undefined) }
+          catch (error) { setPreferencesError(error instanceof Error ? error.message : '无法导入设置。') }
+        }}>应用配置</button>
+      </div>}
       <div className="setting-row">
         <div><h2>配色主题</h2><p>预览内置配色，或导入 JSON 颜色表</p></div>
         <div className="appearance-palettes">

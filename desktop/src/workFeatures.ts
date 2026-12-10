@@ -75,17 +75,28 @@ export function searchWorkItems(items: readonly WorkItem[], prefix: string, quer
   const projects = new Map(options.projects?.map((project) => [project.id, project.name]))
   const rank = new Map(options.recentIds?.map((id, index) => [id, index]))
   const hasQuery = Boolean(query.trim())
+  const normalized = normalizedText(query).trim()
   const search = prepareWorkSearch(query)
   return items.flatMap((item) => {
     const label = taskCode(item, prefix)
     const project = projects.get(item.projectId || '') || ''
     const assignee = options.names?.get(item.assignee?.id || '') || ''
-    const score = hasQuery ? Math.max(search([label, item.title, project, item.labels.join(' '), assignee, item.description, item.summary || '']), item.legacyTaskCode ? search([item.legacyTaskCode]) : -1) : 0
-    return score >= 0 ? [{ item, label, score, project }] : []
-  }).sort((a, b) => (rank.get(a.item.id) ?? 99) - (rank.get(b.item.id) ?? 99) ||
+    const body = [
+      { section: 'description', text: item.description || '' },
+      { section: 'acceptance', text: item.acceptance || '' },
+      { section: 'summary', text: item.summary || '' },
+    ] as const
+    const score = hasQuery ? Math.max(search([label, item.title, project, item.labels.join(' '), assignee, ...body.map(field => field.text)]), item.legacyTaskCode ? search([item.legacyTaskCode]) : -1) : 0
+    const exact = hasQuery && [label, item.legacyTaskCode || ''].some(code => normalizedText(code) === normalized)
+    if (score < 0) return []
+    const terms = hasQuery ? normalized.split(/\s+/) : []
+    const match = !exact && body.find(field => terms.some(term => normalizedText(field.text).includes(term)))
+    return [{ item, label, score, project, exact, bodyMatch: match || undefined }]
+  }).sort((a, b) => Number(b.exact) - Number(a.exact) || (rank.get(a.item.id) ?? 99) - (rank.get(b.item.id) ?? 99) ||
       b.score - a.score || b.item.updatedAt - a.item.updatedAt || b.item.number - a.item.number)
     .slice(0, options.limit)
-    .map(match => ({ ...match, snippet: searchSnippet([match.item.description, match.item.summary].filter(Boolean).join(' '), query) }))
+    .map(({ bodyMatch, ...match }) => ({ ...match, section: bodyMatch?.section,
+      snippet: searchSnippet(bodyMatch?.text || match.item.description || match.item.summary || '', query) }))
 }
 
 export function workBoardLane(item: WorkItem, blocked?: boolean): WorkStatus {

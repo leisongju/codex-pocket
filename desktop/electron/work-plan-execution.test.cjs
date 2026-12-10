@@ -215,9 +215,69 @@ test('the plan preview shows persisted owners and dependencies and commits reass
   assert.equal(calls[1].options.effort, settings.effort)
   assert.match(calls[1].options.instructions, /Role instructions: updated-worker/)
   assert.match(calls[1].options.prompt, /前置任务交付[\s\S]*已核实的渲染瓶颈/)
+  const [handoff] = work.get(fix.id).attempts.at(-1).prerequisiteBriefings
+  assert.equal(handoff.id, audit.id)
+  assert.match(handoff.briefing, /已核实的渲染瓶颈/)
+  assert.ok(calls[1].options.prompt.includes(handoff.briefing))
+  assert.equal(handoff.session.id, 'session-run-1')
   await calls[1].complete('修复完成并复测。', fix.acceptance)
   await tick()
   assert.equal(work.get(fix.id).status, 'done')
+})
+
+test('plan dependency edits are checked as a group and survive pause and reopen', async context => {
+  const { work, execution, open, scope, calls, savePlan } = await fixture(context)
+  const input = { workspaceId: scope.workspaceId, requestId: 'edited-plan' }
+  const { items: [audit, fix] } = savePlan(execution, input.requestId, auditAndFix(true))
+  const { revision } = execution.previewWorkPlan(input)
+  assert.throws(() => execution.executeWorkPlan({ ...input, revision, dependencies: [{ id: audit.id, dependencies: [fix.id] }] }), /循环/)
+  assert.equal(work.get(audit.id).dispatchRequestedAt, undefined)
+  execution.executeWorkPlan({ ...input, revision, dependencies: [
+    { id: audit.id, dependencies: [fix.id] }, { id: fix.id, dependencies: [] },
+  ], sessionModes: [{ id: fix.id, mode: 'fresh' }] })
+  assert.deepEqual(work.get(audit.id).dependencies, [fix.id])
+  assert.equal(work.get(fix.id).dependencies, undefined)
+  await tick()
+  assert.equal(calls.length, 1)
+  assert.equal(work.get(fix.id).status, 'running')
+  const paused = execution.setWorkPlanPaused({ ...input, paused: true })
+  assert.equal(paused.started, 1)
+  assert.equal(paused.waiting, 1)
+  assert.equal(paused.paused, true)
+  assert.equal(work.get(fix.id).status, 'running')
+  await calls[0].complete('修复完成。', fix.acceptance)
+  await tick()
+  work.save({ id: fix.id, status: 'done' })
+  const restored = open()
+  await tick()
+  assert.equal(calls.length, 1, 'the paused successor stays queued after restart')
+  restored.execution.setWorkPlanPaused({ ...input, paused: false })
+  await tick()
+  assert.equal(restored.work.get(audit.id).status, 'running')
+  assert.equal(calls.length, 2)
+})
+
+test('verification is scoped to the delivered attempt and specific return items flow to the same session', async context => {
+  const { work, execution, scope, calls, savePlan } = await fixture(context)
+  const input = { workspaceId: scope.workspaceId, requestId: 'acceptance-return-plan' }
+  const { items: [audit] } = savePlan(execution, input.requestId, auditAndFix(true))
+  execution.executeWorkPlan(input)
+  await tick()
+  await calls[0].complete('初次结果。', audit.acceptance)
+  await tick()
+  const [check] = work.reviewChecks(audit.id)
+  assert.equal(check.verified, false)
+  assert.throws(() => work.setWorkAcceptanceCheck({ id: audit.id, workspaceId: scope.workspaceId,
+    criterionId: check.id, verified: true, runId: 'wrong-run' }), /交付版本已变化/)
+  work.setWorkAcceptanceCheck({ id: audit.id, workspaceId: scope.workspaceId, criterionId: check.id, verified: true, runId: check.runId })
+  assert.equal(work.reviewChecks(audit.id)[0].verified, true)
+  assert.equal(work.get(audit.id).status, 'review')
+  work.discuss({ id: audit.id, workspaceId: scope.workspaceId, entryId: 'review-return', action: 'changes_requested',
+    body: '需要补充复测环境。', remainingChecks: [check.id] })
+  await tick()
+  assert.equal(calls[1].options.sessionId, 'session-run-1')
+  assert.match(calls[1].options.prompt, /最新退回意见[\s\S]*需要补充复测环境[\s\S]*记录瓶颈与证据[\s\S]*Confirmed in the test delivery/)
+  assert.equal(work.reviewChecks(audit.id)[0].verified, false)
 })
 
 test('a stale preview or invalid owner never applies partial work-plan changes', async (context) => {

@@ -4,10 +4,10 @@ import '@fontsource-variable/inter/wght.css'
 import '@fontsource-variable/geist-mono/wght.css'
 import './styles.css'
 import { DocumentPane } from './DocumentPane'
-import type { ArtifactCitation, ArtifactOpenOptions, ArtifactSource } from './desktop'
+import type { ArtifactCitation, ArtifactOpenOptions, ArtifactReadingBookmark, ArtifactSource } from './desktop'
 import { errorText } from './components'
 
-interface ViewerDocumentState { file?: ArtifactSource; revision: number }
+interface ViewerDocumentState { file?: ArtifactSource; revision: number; bookmark?: ArtifactReadingBookmark }
 
 const bridge = (window as Window & { imageViewer?: {
   getState: () => Promise<ViewerDocumentState>
@@ -35,7 +35,7 @@ function ViewerDocument() {
   if (!state?.file || !bridge) return null
   return <>
     {error && <p className="viewer-action-status" role="alert" data-error="true">{error}</p>}
-    <DocumentPane key={state.revision} source={state.file} standalone onClose={() => { void bridge.close() }}
+    <DocumentPane key={state.revision} source={state.file} initialBookmark={state.bookmark} standalone onClose={() => { void bridge.close() }}
       comparisonFiles={loadComparisonFiles}
       onCite={(_source, citation) => bridge.cite(citation)}
       onOpenArtifact={(source, gallery, options) => {

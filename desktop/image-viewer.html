@@ -42,6 +42,8 @@
       <label id="viewer-threshold-control" hidden>差异阈值 <input id="viewer-threshold" type="range" min="0" max="255" value="0"><output id="viewer-threshold-value">0</output></label>
       <output id="viewer-comparison-status" role="status"></output>
       <div class="viewer-comparison-actions">
+        <button class="viewer-pin" id="viewer-align-comparison" type="button" hidden>对齐参照点</button>
+        <label id="viewer-lock-baseline-wrap" hidden><input type="checkbox" id="viewer-lock-baseline">固定 A 图</label>
         <button class="viewer-pin" id="viewer-change-comparison" type="button">更换 B 图</button>
         <button class="viewer-pin" id="viewer-close-comparison" type="button">退出对比</button>
       </div>
@@ -69,6 +71,7 @@
         <button id="viewer-original" class="viewer-pin" type="button" title="查看原图" aria-pressed="false" hidden>原图</button>
       </div>
       <div class="viewer-actions">
+        <button id="viewer-library-exit-filter" class="viewer-pin" type="button" hidden>退出筛选组</button>
         <button id="viewer-library-open" class="viewer-pin" type="button" title="浏览附件、同目录和最近文件">文件</button>
         <button id="viewer-compare" class="viewer-pin" type="button" title="选择另一张图片进行对比" hidden>对比</button>
         <div class="viewer-view-wrap">
@@ -101,8 +104,11 @@
           <div id="viewer-file-actions" class="viewer-file-actions" popover>
             <button id="viewer-library-choose" type="button" title="打开文件 ⌘O">打开文件…</button>
             <button id="viewer-rotate" type="button" title="旋转 R" hidden>顺时针旋转 90°</button>
+            <button id="viewer-image-bookmark" type="button" hidden>保存阅读书签</button>
             <button id="viewer-copy-image" type="button" hidden>复制原图</button>
             <button id="viewer-copy-region" type="button" hidden>复制选区</button>
+            <button id="viewer-ocr-image" type="button" hidden>识别图片文字</button>
+            <button id="viewer-ocr-region" type="button" hidden>识别选区文字</button>
             <button id="viewer-reference-image" type="button" hidden>引用图片到会话</button>
             <button id="viewer-reference-region" type="button" hidden>引用选区到会话</button>
             <button type="button" data-action="open">用外部应用打开</button>
@@ -142,14 +148,24 @@
           <input type="search" id="viewer-library-query" aria-label="搜索文件名" placeholder="搜索文件名">
         </div>
       </div>
+      <label id="viewer-library-browse-filter" class="viewer-library-location" hidden><input type="checkbox" id="viewer-library-browse-filter-toggle">在结果中选择图片后，仅浏览匹配图片</label>
       <p id="viewer-library-location" class="viewer-library-location" hidden></p>
       <p id="viewer-library-status" class="viewer-library-status" role="status" aria-live="polite" hidden></p>
       <div id="viewer-library-results" class="viewer-library-results" aria-label="文件"></div>
+      <div id="viewer-library-batch-progress" class="viewer-library-batch-progress" aria-live="polite" hidden></div>
       <footer class="viewer-library-footer">
+        <button id="viewer-library-select-files" type="button" class="viewer-pin" aria-pressed="false">多选</button>
+        <button id="viewer-library-save-files" type="button" class="viewer-pin" hidden>保存所选…</button>
         <button id="viewer-library-previous-page" type="button" class="viewer-pin">上一页</button>
         <span id="viewer-library-page"></span>
         <button id="viewer-library-next-page" type="button" class="viewer-pin">下一页</button>
       </footer>
+    </dialog>
+    <dialog id="viewer-ocr-dialog" class="viewer-inspector" aria-labelledby="viewer-ocr-heading">
+      <header><h1 id="viewer-ocr-heading">图片文字</h1><button type="button" id="viewer-ocr-close" class="viewer-arrow" aria-label="关闭识别结果">×</button></header>
+      <p id="viewer-ocr-status" role="status"></p>
+      <textarea id="viewer-ocr-text" aria-label="识别出的文字" rows="10" readonly hidden></textarea>
+      <button type="button" id="viewer-ocr-copy" class="viewer-pin" hidden>复制所选文字</button>
     </dialog>
     <dialog id="viewer-inspector" class="viewer-inspector" aria-labelledby="viewer-inspector-heading">
       <header><h1 id="viewer-inspector-heading">文件信息</h1><button id="viewer-inspector-close" type="button" class="viewer-arrow" aria-label="关闭文件信息">×</button></header>

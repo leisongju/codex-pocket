@@ -30,6 +30,8 @@ export function createImageComparison({ bridge, getCurrent, onMode, onCandidate,
   const images = document.getElementById('viewer-images')
   const diff = document.getElementById('viewer-difference')
   const differenceContext = diff.getContext('bitmaprenderer')
+  const lock = document.getElementById('viewer-lock-baseline')
+  const lockWrap = document.getElementById('viewer-lock-baseline-wrap')
   let asset
   let candidate
   let awaiting = 0
@@ -55,7 +57,7 @@ export function createImageComparison({ bridge, getCurrent, onMode, onCandidate,
     const view = mode()
     bar.hidden = !asset
     syncControl.hidden = view !== 'side'
-    switcher.hidden = view !== 'ab'
+    switcher.hidden = lockWrap.hidden = view !== 'ab'
     switcher.textContent = showB ? '显示 A' : '显示 B'
     wipeControl.hidden = view !== 'wipe'
     thresholdControl.hidden = view !== 'difference'
@@ -75,12 +77,13 @@ export function createImageComparison({ bridge, getCurrent, onMode, onCandidate,
     candidate = undefined
     status.textContent = ''
     showB = false
+    lock.checked = false
     clearDifference()
     onCandidate(undefined)
     publish()
   }
 
-  async function load(detail) {
+  async function load(detail, cycle = false) {
     const current = getCurrent()
     if (current?.kind !== 'image' || !Number.isSafeInteger(detail?.index) || detail.index < 0) return
     if (detail.mode ? detail.mode === current.mode && detail.index === (current.sourceIndex ?? current.index)
@@ -100,8 +103,8 @@ export function createImageComparison({ bridge, getCurrent, onMode, onCandidate,
       asset = { ...result, url,
         width: result.width || image.naturalWidth, height: result.height || image.naturalHeight }
       status.textContent = ''
-      showB = false
-      onCandidate(asset)
+      if (!cycle) showB = false
+      onCandidate(asset, cycle)
       publish()
       if (mode() === 'difference') void startDifference()
     } catch (error) {
@@ -204,6 +207,19 @@ export function createImageComparison({ bridge, getCurrent, onMode, onCandidate,
     window.dispatchEvent(new CustomEvent('viewer-pick-comparison'))
   }
 
+  const locked = () => mode() === 'ab' && lock.checked
+  async function cycle(step) {
+    const state = getCurrent()
+    const entries = await bridge.galleryEntries()
+    if (state?.revision !== getCurrent()?.revision || !locked()) return
+    const candidates = entries.filter(entry => entry.index !== state.index)
+    if (!candidates.length) return
+    const active = candidate?.mode ? -1 : candidates.findIndex(entry => entry.index === candidate?.index)
+    const next = active === -1 ? (step > 0 ? 0 : candidates.length - 1)
+      : (active + candidates.length + step) % candidates.length
+    await load({ index: candidates[next].index }, true)
+  }
+
   function displayCandidateChanged() {
     if (mode() === 'difference') void startDifference()
   }
@@ -217,5 +233,5 @@ export function createImageComparison({ bridge, getCurrent, onMode, onCandidate,
   document.getElementById('viewer-change-comparison').addEventListener('click', pick)
   document.getElementById('viewer-close-comparison').addEventListener('click', close)
 
-  return { mode, linked, close, pick, toggleAB, displayCandidateChanged, asset: () => asset, candidate: () => candidate }
+  return { mode, linked, close, pick, toggleAB, locked, cycle, displayCandidateChanged, asset: () => asset, candidate: () => candidate }
 }

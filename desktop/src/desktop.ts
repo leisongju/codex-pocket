@@ -40,6 +40,7 @@ export interface WorkflowRun {
   workflowId: string
   workId?: string
   taskId?: string
+  retryTaskIds?: string[]
   hostId: string
   hostAlias?: string
   directory?: string
@@ -51,6 +52,17 @@ export interface WorkflowRun {
   tasks: WorkflowTask[]
   activity: Record<string, RunActivity[]>
   error?: string
+}
+
+export interface WorkflowRetryPreview {
+  token: string
+  inputs: {
+    id: string; title: string; prompt: string; dependencies: string[]; handoff?: WorkflowTask['handoff'];
+    execution?: WorkflowTask['execution']; deliverables?: string[]; host?: string; directory?: string;
+    model?: string; environmentRevision?: string; sessionId?: string;
+  }[]
+  reused: WorkflowTask[]
+  deferred: { id: string; title: string }[]
 }
 
 export interface Workspace {
@@ -67,6 +79,11 @@ export interface CodexStatus {
   mode?: string
   error?: string
 }
+export interface CodexDiagnostics {
+  host?: string; checkedAt: number; connection: CodexStatus
+  checks: { id: 'ssh' | 'codex' | 'threads' | 'directory'; status: 'ok' | 'failed' | 'skipped'; error?: string }[]
+}
+export type InboxNotificationTarget = { kind: 'work'; id: string } | { kind: 'chat'; id: string; hostId: string; directory?: string }
 
 export interface CodexContextUsage { used: number; capacity: number | null }
 
@@ -112,6 +129,14 @@ export interface CodexMessage extends CodexTurnTiming {
   commandActions?: { type: 'read' | 'listFiles' | 'search' | 'unknown' }[]
   agentAction?: string
   nativeAgents?: { id: string; name?: string; status?: string; output?: string; model?: string }[]
+}
+
+export interface CachedMessageHit {
+  thread: CodexThread
+  messageId: string
+  turnId?: string
+  role: 'user' | 'assistant'
+  snippet: string
 }
 
 export interface CodexModel {
@@ -192,6 +217,11 @@ interface FileArgs extends HostArgs { path: string; cwd: string }
 
 export type ArtifactKind = 'markdown' | 'html' | 'pdf' | 'image' | 'text' | 'audio' | 'video' | 'binary'
 
+export type ArtifactReadingBookmark =
+  | { kind: 'markdown'; at?: number; title?: string; position: import('./markdownReadingPosition').ReadingPosition }
+  | { kind: 'pdf'; at?: number; page: number }
+  | { kind: 'image'; at?: number; view: { x: number; y: number; scale: number; rotation: number; mode: string } }
+
 export interface ArtifactOpenOptions {
   independent?: boolean
   anchor?: { x: number; y: number }
@@ -269,6 +299,7 @@ export interface WindowLaunch {
   hostId?: string
   threadId?: string
   directory?: string
+  transferKey?: string
 }
 
 export type AppearancePalette = Partial<Record<'background' | 'sidebar-fill' | 'panel' | 'surface' | 'text' | 'body-text' | 'muted' | 'accent' | 'work-lane-fill' | 'work-card-fill', string>>
@@ -360,6 +391,7 @@ export interface ProjectStageTemplate { id: string; name: string; rules: NonNull
 export type WorkStageCatalog = { stages: ProjectCustomStage[]; revision: string | null }
 export type ProjectStageRule = { assignee?: WorkAssignee; instructions?: string; next?: WorkStage; returnTo?: WorkStage; autoDispatch?: boolean }
 export interface WorkAttempt {
+  prerequisiteBriefings?: WorkPlanPrerequisite[]
   continuity?: string
   source?: 'chat-follow-up'
   structuredReport?: boolean
@@ -372,6 +404,8 @@ export interface WorkAttempt {
   prompt?: string; instructions?: string; toolInstructions?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; usage?: CodexRunUsage
   report?: { outcome: 'completed' | 'blocked'; checks: { criterion: string; criterionId?: string | null; evidence: string; evidenceRef?: string | null; passed: boolean }[]; deliverables: WorkDeliverable[] }
 }
+export interface WorkAcceptanceCheck { id: string; criterion: string; verified: boolean; runId?: string; evidence?: string;
+  session?: { id: string; hostId: string; directory?: string; turnId?: string; messageId?: string } }
 export interface WorkEvent { id: string; at: number; kind: string; text?: string; fromStatus?: WorkStatus; toStatus?: WorkStatus; fromProjectId?: string; toProjectId?: string }
 export interface WorkDeliverable { path: string; label?: string; hostId?: string; directory?: string; sessionId?: string; messageId?: string; version?: string; snapshot?: string }
 export interface WorkSteering { id: string; at: number; runId: string; turnId: string; body: string; status: 'sending' | 'delivered' | 'failed' | 'uncertain'; error?: string }
@@ -388,7 +422,7 @@ export interface WorkItem {
   squadCoordination?: { squadId: string; generation?: number; memberIds?: string[]; removedIds?: string[]; reusedIds?: string[]; replan?: { generation: number; note: string } }
   consultations?: WorkConsultation[]
   steering?: WorkSteering[]
-  comments?: { id: string; at: number; editedAt?: number; author: 'user'; body: string; kind: 'comment' | 'changes_requested'; replyTo?: string; quote?: string; reviewRunId?: string; reviewTurnId?: string }[]
+  comments?: { id: string; at: number; editedAt?: number; author: 'user'; body: string; kind: 'comment' | 'changes_requested'; replyTo?: string; quote?: string; reviewRunId?: string; reviewTurnId?: string; checks?: WorkAcceptanceCheck[] }[]
   id: string
   archivedAt?: number
   trashedAt?: number
@@ -414,7 +448,7 @@ export interface WorkItem {
   sessionHostId?: string
   runId?: string
   sourceSessionId?: string
-  sourceChats?: { sessionId: string; hostId: string; directory: string; turnId?: string; rootTurnId?: string; planner?: boolean; followUp?: boolean; previousThreadId?: string }[]
+  sourceChats?: { sessionId: string; hostId: string; directory: string; turnId?: string; rootTurnId?: string; planner?: boolean; followUp?: boolean; migrated?: boolean; previousThreadId?: string }[]
   sourceHostId?: string
   sourceDirectory?: string
   planRequest?: { id: string; squadId?: string; agentId?: string; sessionId?: string; hostId?: string; directory?: string;
@@ -431,6 +465,7 @@ export interface WorkItem {
   plannedStartAt?: number
   customFields?: Record<string, string | number | boolean>
   customStageId?: string
+  stageRevision?: string
   serviceUrl?: string
   mergedSources?: { id: string; number: number; title: string }[]
   mergedInto?: string
@@ -455,6 +490,10 @@ export type WorkDraft = Pick<WorkItem, 'title' | 'workspaceId'> & Partial<Omit<W
   linkCurrentProject?: boolean
   confirmStageDispatch?: boolean
   moveWhileRunning?: boolean
+  expectedRunId?: string
+  restartAfterStop?: boolean
+  undoDispatchAt?: number
+  undoBoardState?: { status: WorkStatus; customStageId?: string; revision?: string }
 }
 export type WorkPromptAction = { id: string; name: string; prompt: string }
 export type WorkLifecycleAction = 'archive' | 'trash' | 'restore' | 'purge'
@@ -492,6 +531,14 @@ export interface WorkPlanResult {
 }
 export interface WorkPlanDispatchResult { title: string; queued: WorkPlanItem[]; skipped: number }
 export type WorkPlanOwner = { kind: 'agent' | 'squad'; id: string }
+export type WorkPlanSessionMode = 'automatic' | 'fresh' | 'fork' | 'resume'
+export interface WorkPlanSession { mode: 'fresh' | 'fork' | 'resume'; id?: string; hostId?: string; directory?: string }
+export interface WorkPlanPrerequisite extends WorkPlanDependency {
+  status?: WorkStatus
+  briefing?: string
+  session?: WorkPlanSession & { turnId?: string }
+  files?: WorkDeliverable[]
+}
 export interface WorkPlanPreviewItem {
   taskCode?: string
   continueAgentChat?: boolean
@@ -508,21 +555,38 @@ export interface WorkPlanPreviewItem {
   directory?: string
   executionSettings?: WorkExecutionSettings
   assignees: (WorkPlanOwner & { name: string })[]
-  prerequisites: (WorkPlanDependency & { status?: WorkStatus })[]
+  prerequisites: WorkPlanPrerequisite[]
+  allowCanceledDependencies?: boolean
+  session?: WorkPlanSession
+  forkSource?: WorkPlanSession
+  resumeSource?: WorkPlanSession
+  sessionMode?: WorkPlanSessionMode
+  paused?: boolean
   canQueue: boolean
   issue?: string
 }
 export interface WorkPlanPreviewData {
   title: string
   requestId: string
+  sourceKey?: string
   taskPrefix: string
   revision: string
   items: WorkPlanPreviewItem[]
+  waiting?: number
+  started?: number
+  paused?: boolean
 }
-export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'dueAt' | 'labels' | 'status' | 'assignee' | 'customStageId'>>
+export type WorkBulkPatch = Partial<Pick<WorkItem, 'projectId' | 'priority' | 'dueAt' | 'labels' | 'status' | 'assignee' | 'customStageId' | 'hostId' | 'directory'>>
+export interface WorkMoveImpact {
+  id: string; title?: string; taskCode?: string; legacyTaskCode?: string; updatedAt?: number; error?: string
+  fromProject?: string; toProject?: string; fromAssignee?: WorkAssignee; toAssignee?: WorkAssignee
+  fromHost?: string; toHost?: string; fromDirectory?: string; toDirectory?: string
+  oldSession?: string; detachedSession?: boolean; withdrawnDispatch?: boolean
+  links?: { id: string; taskCode?: string; title?: string; status?: WorkStatus; crossesProject: boolean }[]
+}
 
 export interface KnowledgeScope { projectId: string; location: string }
-export interface KnowledgePath extends KnowledgeScope { relative: string }
+export interface KnowledgePath extends KnowledgeScope { relative: string; heading?: number; line?: number }
 export interface KnowledgeRule { path: string; kind: 'file' | 'directory'; include: boolean }
 export interface KnowledgeRange {
   rules: KnowledgeRule[]; only: boolean; directory: string; hostId: string; remote: boolean; filename?: string
@@ -530,12 +594,13 @@ export interface KnowledgeRange {
 }
 export type KnowledgeRangeChange =
   | { type: 'include' | 'exclude' | 'remove'; path: string; kind: KnowledgeRule['kind'] }
+  | { type: 'batch'; rules: { type: 'include' | 'exclude'; path: string; kind: KnowledgeRule['kind'] }[]; preview?: boolean }
   | { type: 'only'; value: boolean }
   | { type: 'remove-source' }
-export interface KnowledgeDoc { relative: string; absolute: string; directory: string; hostId: string; host?: string; text: string; revision: string }
+export interface KnowledgeDoc { relative: string; absolute: string; directory: string; hostId: string; host?: string; text: string; revision: string; quote?: string }
 export interface KnowledgeVersion { id: string; kind: 'app' | 'git'; at: number; label?: string }
 export interface KnowledgeNote { assignment?: {workId: string; number: number}; resolved?: boolean; replies?: {id: string; at: number; text: string}[]; id: string; at: number; revision: string; quote: string; text: string }
-export interface KnowledgeCatalog { files: { relative: string; snippet?: string }[]; truncated: boolean }
+export interface KnowledgeCatalog { files: { relative: string; snippet?: string; heading?: string | null; line?: number }[]; truncated: boolean }
 
 export type AutomationSchedule =
   | { type: 'manual' | 'webhook' }
@@ -566,6 +631,10 @@ export interface AutomationDefinition {
   runner?: 'desktop' | 'ssh'
   remoteError?: string
   observer?: 'json' | 'nnpd' | 'systemd'
+  source?: { sessionId: string; hostId: string; directory: string; messageId?: string }
+  heartbeatSeconds?: number
+  heartbeatAt?: number
+  pauseUntil?: number
   projectId?: string
   agentId?: string
   schedule: AutomationSchedule
@@ -602,6 +671,7 @@ export interface AutomationRun {
   workflowRunId?: string
   workflowId?: string
   sourceRunId?: string
+  taskId?: string
   sourceWorkflowId?: string
   sourceTaskId?: string
   sourceWorkId?: string
@@ -653,10 +723,13 @@ export interface PocketAPI {
   listSkills(args?: HostArgs & { cwd?: string }): Promise<CodexSkill[]>
   launchAgent(args: { agentId: string; prompt: string; squadId?: string }): Promise<{ hostId: string; sessionId?: string; directory: string }>
   planWork(request: WorkPlanRequest): Promise<WorkPlanResult>
-  previewWorkPlan(args: { workspaceId: string; requestId: string }): Promise<WorkPlanPreviewData>
+  previewWorkPlan(args: { workspaceId: string; requestId: string; targetEdits?: { id: string; assignee?: WorkPlanOwner | null; settings?: WorkExecutionSettings | null }[] }): Promise<WorkPlanPreviewData>
   executeWorkPlan(args: { workspaceId: string; requestId: string; revision?: string;
     assignments?: { id: string; assignee: WorkPlanOwner | null }[];
-    executionSettings?: { id: string; settings: WorkExecutionSettings | null }[] }): Promise<WorkPlanDispatchResult>
+    executionSettings?: { id: string; settings: WorkExecutionSettings | null }[];
+    dependencies?: { id: string; dependencies: string[] }[];
+    sessionModes?: { id: string; mode: WorkPlanSessionMode }[] }): Promise<WorkPlanDispatchResult>
+  setWorkPlanPaused(args: { workspaceId: string; requestId: string; paused: boolean }): Promise<WorkPlanPreviewData>
   getPlanningChat(scope: Omit<WorkPlanRequest, 'prompt' | 'requestId' | 'dispatch'>): Promise<{ sessionId: string; hostId: string; directory: string } | null>
   loadWork(): Promise<WorkData>
   saveWorkItem(item: WorkDraft | ({ id: string; workspaceId: string } & Partial<WorkDraft>)): Promise<WorkItem>
@@ -670,11 +743,14 @@ export interface PocketAPI {
   replanSquad(args: { id: string; workspaceId: string; note?: string }): Promise<WorkItem>
   manageWorktree(args: { id: string; remove?: boolean }): Promise<{ exists: boolean; directory?: string; branch?: string; dirty?: boolean }>
   projectMemory(args: { workspaceId: string; projectId: string; workId?: string; body?: string }): Promise<string>
-  discussWorkItem(args: { workspaceId: string; id: string; entryId: string; action: 'comment' | 'changes_requested' | 'edit' | 'remove'; body?: string; expectedBody?: string; replyTo?: string; quote?: string }): Promise<WorkItem>
+  discussWorkItem(args: { workspaceId: string; id: string; entryId: string; action: 'comment' | 'changes_requested' | 'edit' | 'remove'; body?: string; expectedBody?: string; replyTo?: string; quote?: string; remainingChecks?: string[] }): Promise<WorkItem>
+  getWorkAcceptanceChecks(id: string): Promise<WorkAcceptanceCheck[]>
+  setWorkAcceptanceCheck(args: { id: string; workspaceId: string; criterionId: string; verified: boolean; runId?: string }): Promise<WorkItem>
   enqueueWorkItem(item: WorkDraft | { id: string; workspaceId: string; hostId?: string; customStageId?: string; dispatchToRunning: true }): Promise<WorkItem>
   reorderWorkItems(args: { ids: string[] }): Promise<WorkData>
   manageWorkItems(args: { workspaceId: string; ids: string[]; action: WorkLifecycleAction; from?: 'archive' | 'trash'; direct?: boolean }): Promise<WorkData & { results?: { id: string; ok: boolean; error?: string }[] }>
-  updateWorkItems(args: { ids: string[]; workspaceId?: string; patch: WorkBulkPatch; addLabels?: string[]; removeLabels?: string[]; perItem?: boolean }): Promise<WorkData & { results?: { id: string; ok: boolean; error?: string }[] }>
+  updateWorkItems(args: { ids: string[]; workspaceId?: string; patch: WorkBulkPatch; addLabels?: string[]; removeLabels?: string[]; perItem?: boolean; expected?: Record<string, number> }): Promise<WorkData & { results?: { id: string; ok: boolean; error?: string }[] }>
+  previewWorkMoves(args: { workspaceId: string; ids: string[]; patch: WorkBulkPatch }): Promise<WorkMoveImpact[]>
   updateWorkDelivery(args: { id: string; workspaceId: string; reference: WorkDeliverable; remove?: boolean }): Promise<WorkItem>
   workPromptActions(args: { workspaceId: string; action?: WorkPromptAction; remove?: boolean }): Promise<WorkPromptAction[]>
   organizeWorkItems(args: { workspaceId: string; primaryId: string; mergeIds?: string[]; batches?: string[][]; executionCardId?: string }): Promise<WorkData>
@@ -693,13 +769,17 @@ export interface PocketAPI {
   onWork(listener: (state: WorkData) => void): () => void
   locateKnowledge(args: KnowledgePath): Promise<KnowledgePath>
   getKnowledgeRange(args: KnowledgeScope): Promise<KnowledgeRange>
-  changeKnowledgeRange(args: KnowledgeScope & { change: KnowledgeRangeChange }): Promise<{location: string}>
+  changeKnowledgeRange(args: KnowledgeScope & { change: KnowledgeRangeChange }): Promise<{location: string; rules?: KnowledgeRule[]; only?: boolean}>
   getKnowledgeFile(args: KnowledgePath): Promise<Pick<KnowledgeDoc, 'relative' | 'absolute' | 'directory' | 'hostId' | 'host'>>
+  pickKnowledgeRangePaths(args: { folder: boolean; directory: string }): Promise<string[]>
   pickKnowledgeRangePath(args: { kind: KnowledgeRule['kind'] }): Promise<string | undefined>
   listKnowledge(args: KnowledgeScope & { query?: string }): Promise<KnowledgeCatalog>
   readKnowledge(args: KnowledgePath): Promise<KnowledgeDoc>
   saveKnowledge(args: KnowledgePath & { text: string; revision: string | null }): Promise<KnowledgeDoc>
-  importChatKnowledge(args: { workspaceId: string; projectId: string; hostId: string; id: string }): Promise<KnowledgePath>
+  refreshChatKnowledge(args: { workspaceId: string; projectId: string; hostId: string; id: string; token?: string }):
+    Promise<{ text: string; count: number; truncated: boolean; token: string }>
+  importChatKnowledge(args: { workspaceId: string; projectId: string; hostId: string; id: string;
+    excerpt?: { title: string; text: string; directory: string; messageId: string; turnId?: string } }): Promise<KnowledgePath>
   listKnowledgeVersions(args: KnowledgePath): Promise<KnowledgeVersion[]>
   readKnowledgeVersion(args: KnowledgePath & Pick<KnowledgeVersion, 'kind' | 'id'>): Promise<string>
   listKnowledgeNotes(args: KnowledgePath): Promise<KnowledgeNote[]>
@@ -711,6 +791,9 @@ export interface PocketAPI {
   listStageTemplates(workspaceId: string): Promise<ProjectStageTemplate[]>
   saveStageTemplate(draft: { workspaceId: string; name: string; rules: ProjectStageTemplate['rules'] }): Promise<ProjectStageTemplate>
   previewCron(options: { expression: string; timezone: string }): Promise<number[]>
+  previewAutomationSchedule(options: { schedule: AutomationSchedule; hostId?: string }): Promise<{ times: number[]; serverTimeZone?: string | null }>
+  previewAutomationWebhook(options: { id: string; payload: unknown; event?: string; action?: string }): Promise<{ enabled: boolean; matches: boolean; prompt: string }>
+  pauseAutomationUntil(options: { id?: string; workspaceId?: string; projectId?: string; until: number | null }): Promise<{ state: AutomationState; failures: { name: string; error: string }[] }>
   syncScriptAutomations(options: { workspaceId: string; hostId?: string }): Promise<AutomationState>
   installScriptAutomationCLI(options: { hostId: string }): Promise<{ filename: string }>
   observeAutomationService(options: { workspaceId: string; hostId: string;
@@ -722,6 +805,9 @@ export interface PocketAPI {
   replayAutomationDelivery(id: string): Promise<{ runId: string }>
   onAutomations(listener: (state: AutomationState) => void): () => void
   getWindowContext(): Promise<WindowContext>
+  showInboxNotification(target: InboxNotificationTarget & { title?: string }): Promise<boolean>
+  onInboxNotificationOpen(listener: (target: InboxNotificationTarget) => void): () => void
+  onSystemResume(listener: () => void): () => void
   newWindow(launch?: WindowLaunch): Promise<WindowContext>
   closeWindow(): Promise<void>
   openImageWindow(args: ArtifactOpenOptions & { galleryId: string; count: number; index: number; source: ArtifactSource; sources?: (ArtifactSource | null)[] }): Promise<void>
@@ -741,7 +827,9 @@ export interface PocketAPI {
   removeHost(id: string): Promise<Workspace>
   listSshHosts(): Promise<SshHost[]>
   connectSshHost(alias: string): Promise<{ workspace: Workspace; host: HostProfile }>
-  runWorkflow(options: { id: string; taskId?: string; workId?: string; retry?: 'fresh'; resumeDownstream?: boolean }): Promise<{ id: string }>
+  runWorkflow(options: { id: string; taskId?: string; workId?: string; retry?: 'fresh'; resumeDownstream?: boolean;
+    retryBranch?: { ids: string[]; token: string } }): Promise<{ id: string }>
+  previewWorkflowRetry(options: { id: string; ids: string[] }): Promise<WorkflowRetryPreview>
   suggestWorkflow(options: { hostId: string; directory: string; description: string; workspaceId?: string }): Promise<WorkflowTask[]>
   stopWorkflow(id: string): Promise<boolean>
   approveWorkflowStep(options: { id: string; taskId: string }): Promise<boolean>
@@ -754,6 +842,7 @@ export interface PocketAPI {
   releaseReportFrame(url: string): Promise<void>
   stageReportFrame(markup: string): Promise<string>
   prepareArtifact(args: ArtifactSource & { refresh?: boolean }): Promise<ArtifactPreview>
+  artifactBookmark(args: { source?: ArtifactSource; bookmark?: ArtifactReadingBookmark }): Promise<ArtifactReadingBookmark | undefined>
   prepareInlineImage(source: ArtifactSource): Promise<{ url: string; width?: number; height?: number }>
   refreshMarkdown(source: ArtifactSource, knownRevision?: string): Promise<ArtifactPreview | null>
   refreshArtifact(args: ArtifactSource): Promise<void>
@@ -772,6 +861,7 @@ export interface PocketAPI {
   cancelDownload(id: string): Promise<boolean>
   onDownload(listener: (value: { id: string; status: 'preparing' | 'downloading' | 'completed' | 'cancelled' | 'failed'; received: number; total: number; error?: string; destination?: string }) => void): () => void
   cacheRead(args: CacheArgs): Promise<unknown>
+  searchCachedMessages(args: { host: string; directories?: string[]; query: string }): Promise<CachedMessageHit[]>
   cacheWrite(args: CacheArgs & { value: unknown }): Promise<boolean>
   cacheStats(scope?: { host?: string; id?: string }): Promise<CacheStats>
   cacheClear(scope?: { host?: string; id?: string }): Promise<CacheStats>
@@ -781,6 +871,7 @@ export interface PocketAPI {
   openLink(url: string): Promise<void>
   copyText(text: string): Promise<void>
   status(args?: HostArgs): Promise<CodexStatus>
+  diagnoseCodex(args: HostArgs & { cwd?: string }): Promise<CodexDiagnostics>
   listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string; archived?: boolean }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
   listModels(args?: HostArgs): Promise<CodexModel[]>
@@ -798,8 +889,10 @@ export interface PocketAPI {
   unarchiveThread(args: ThreadArgs): Promise<unknown>
   deleteThread(args: ThreadArgs): Promise<unknown>
   activeRuns(): Promise<ActiveCodexRun[]>
-  updateThreadSettings(args: ThreadArgs & { model?: string; effort?: string; tier?: string }): Promise<CodexThreadSettings>
-  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; expectedTurnId?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; cwd?: string; agentId?: string; workContext?: ChatWorkContext }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' }>
+  updateThreadSettings(args: ThreadArgs & { model?: string; effort?: string; tier?: string; expectedTurnId?: string }): Promise<
+    CodexThreadSettings & { activeTurnUpdate?: 'applied' | 'unavailable' | 'futureOnly' }>
+  forkThreadAtTurn(args: ThreadArgs & { turnId: string }): Promise<CodexThread>
+  enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; expectedTurnId?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; cwd?: string; agentId?: string; workContext?: ChatWorkContext }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' | 'uncertain' }>
   interruptAndStartQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId: string }): Promise<{ status: 'started' | 'queued' | 'left' | 'uncertain'; turnId?: string; note?: string }>
   promoteQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId?: string }): Promise<{ status: 'started' | 'steered' | 'uncertain'; turnId?: string; note?: string }>
   listQueue(args: ThreadArgs & { limit?: number; cursor?: string }): Promise<{ items: { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }[]; nextCursor?: string | null }>

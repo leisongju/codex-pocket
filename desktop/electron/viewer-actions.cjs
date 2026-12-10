@@ -1,5 +1,6 @@
-const { execFile } = require('node:child_process')
+const { execFile, spawn } = require('node:child_process')
 const fs = require('node:fs/promises')
+const { COPYFILE_EXCL } = require('node:fs').constants
 const path = require('node:path')
 const { promisify } = require('node:util')
 const { resolveReference } = require('./artifact-store.cjs')
@@ -70,6 +71,66 @@ function createViewerActions({ dialog, nativeImage, clipboard, openFile, localAr
     clipboard.writeImage(image)
   }
 
+  async function chooseBatchFolder(window) {
+    const selection = await dialog.showOpenDialog(window, { title: '选择附件保存目录', properties: ['openDirectory', 'createDirectory'] })
+    return selection.canceled ? undefined : selection.filePaths[0]
+  }
+
+  async function saveInFolder(source, directory, suggested) {
+    const inline = inlineImage.exec(source.path)
+    const record = inline ? undefined : await localArtifact(source)
+    const format = /image\/([a-z]+)/i.exec(inline?.[0] || '')?.[1]
+    const name = record?.name || suggested + '.' + (format || 'png')
+    const extension = path.extname(name)
+    const base = path.basename(name, extension)
+    for (let index = 0; index < 1000; index++) {
+      const destination = path.join(directory, index ? base + ' (' + (index + 1) + ')' + extension : base + extension)
+      try {
+        if (record) await fs.copyFile(record.filename, destination, COPYFILE_EXCL)
+        else await fs.writeFile(destination, Buffer.from(source.path.slice(inline[0].length), 'base64'), { flag: 'wx' })
+        return path.basename(destination)
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+      }
+    }
+    throw new Error('同名副本数量过多，请更换保存目录。')
+  }
+
+  async function recognizeText(source, dataUrl) {
+    if (process.platform !== 'darwin' || source.kind !== 'image') throw new Error('请选择 macOS 上可预览的图片。')
+    const encoded = dataUrl ?? (inlineImage.test(source.path) ? source.path : undefined)
+    if (encoded !== undefined && (typeof encoded !== 'string' || !inlineImage.test(encoded) || encoded.length > 24 * 1024 * 1024)) {
+      throw new Error('图片选区太大或格式无效。')
+    }
+    const image = encoded ? nativeImage.createFromDataURL(encoded)
+      : nativeImage.createFromPath((await localArtifact(source)).filename)
+    if (image.isEmpty()) throw new Error('无法读取图片像素。')
+    const { width, height } = image.getSize()
+    const bytes = (Math.max(width, height) > 4000
+      ? image.resize(width >= height ? { width: 4000 } : { height: 4000 }) : image).toPNG()
+    const command = path.join(__dirname, 'voice-helper').replace('app.asar/', 'app.asar.unpacked/')
+    return new Promise((resolve, reject) => {
+      const child = spawn(command, ['--recognize-image'], { stdio: ['pipe', 'pipe', 'ignore'] })
+      const output = []
+      const timer = setTimeout(() => child.kill(), 60_000)
+      child.stdout.on('data', value => output.push(value))
+      child.stdin.on('error', () => {})
+      child.once('error', () => {
+        clearTimeout(timer)
+        reject(new Error('本机文字识别组件不可用。'))
+      })
+      child.once('close', () => {
+        clearTimeout(timer)
+        try {
+          const result = JSON.parse(Buffer.concat(output))
+          if (typeof result.text === 'string') return resolve(result.text)
+        } catch { /* Interrupted or incomplete recognition. */ }
+        reject(new Error('无法从该图片识别文字。'))
+      })
+      child.stdin.end(bytes)
+    })
+  }
+
   function cite(source, citation = {}, owner) {
     const inline = inlineImage.test(source.path)
     const host = hosts().find(item => item.id === source.cacheHost && (item.alias || '') === (source.host || '')) ||
@@ -95,7 +156,7 @@ function createViewerActions({ dialog, nativeImage, clipboard, openFile, localAr
     sendCitation(owner, { text, target: { id: source.id, hostId: host.id, directory: source.cwd }, ...(inline ? { image: source.path } : {}) })
   }
 
-  return { openWith, openRemembered, copyImage, cite }
+  return { openWith, openRemembered, copyImage, recognizeText, chooseBatchFolder, saveInFolder, cite }
 }
 
 module.exports = { createViewerActions }

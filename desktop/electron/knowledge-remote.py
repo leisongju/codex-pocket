@@ -56,6 +56,26 @@ def resolve_file(root, relative, create=False):
     return os.path.join(current, parts[-1])
 
 
+def content_match(text, query):
+    heading = None
+    fence = None
+    for number, line in enumerate(text.split("\n"), 1):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker and (not fence or marker[1][0] == fence[0] and len(marker[1]) >= len(fence)):
+            fence = None if fence else marker[1]
+        elif not fence:
+            title = re.match(r"^ {0,3}#{1,6}[ \t]+(.+?)\s*#*\s*$", line)
+            if title:
+                heading = title[1]
+        text = line.strip()
+        offset = fold(text).find(query)
+        if offset >= 0:
+            start = max(0, offset - 50)
+            end = min(len(text), start + 220)
+            return {"snippet": ("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""),
+                    "line": number, "heading": heading}
+
+
 def list_documents(root, query, rules, only, only_file, browse_all):
     files = []
     visited = 0
@@ -91,11 +111,11 @@ def list_documents(root, query, rules, only, only_file, browse_all):
             elif markdown and body_bytes < 64 * MAX_BYTES:
                 try:
                     document = read_document(filename)
-                    line = next((line for line in document["text"].splitlines() if query in fold(line)), None) if document else None
+                    match = content_match(document["text"], query) if document else None
                     if document:
                         body_bytes += len(document["text"].encode("utf-8"))
-                    if line:
-                        files.append({"relative": relative, "snippet": line.strip()[:220]})
+                    if match:
+                        files.append({"relative": relative, **match})
                 except (OSError, ValueError):
                     pass
             if len(files) >= MAX_FILES:

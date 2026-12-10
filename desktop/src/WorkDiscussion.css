@@ -14,3 +14,5 @@
 .work-discussion article time { color: var(--muted); font-size: .85em; }
 .work-discussion article header span { margin-left: auto; display: flex; }
 .work-discussion article > p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.work-acceptance-checks { display: grid; gap: 5px; padding-inline-start: 0; list-style: none; }
+.work-acceptance-checks li > small { display: block; overflow-wrap: anywhere; }

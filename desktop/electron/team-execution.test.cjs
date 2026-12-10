@@ -51,6 +51,22 @@ test('assigned avatars survive reopening, renaming and editing a legacy Agent', 
   assert.equal(publicTeamSnapshot({ agents: [record] }).agents[0].icon, 'auto:classic')
 })
 
+test('explicitly resuming an occupied session waits while a fresh session of the same Agent can run', context => {
+  const { openWork, team, host, workspace, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const thread = '9f3c6894-bad9-4dbb-a53f-2572cc7d14b2'
+  const activeRuns = [{ id: 'native-existing-run', sessionId: thread, host: host.alias }]
+  const execution = createTeamExecution({ codex: { activeRuns: () => activeRuns }, team, work, workspace })
+  const assignment = { workspaceId: 'personal', hostId: host.id, directory: host.cwd, assignee: { kind: 'agent', id: 'author' } }
+  const next = work.save({ ...assignment, title: '续接已有会话', sourceSessionId: thread, sourceHostId: host.id, sourceDirectory: host.cwd, reuseSourceSession: true })
+  const fresh = work.save({ ...assignment, title: '独立会话', executionSessionMode: 'fresh' })
+  assert.equal(execution.dispatchBlock(next), '等待原会话空闲')
+  assert.equal(execution.dispatchBlock(fresh), undefined)
+  activeRuns.length = 0
+  assert.equal(execution.dispatchBlock(next), undefined)
+})
+
 test('saving an Agent from a chat preserves the original thread and avatar', (context) => {
   const { team, host, openTeam, remove } = fixture()
   context.after(remove)
@@ -771,8 +787,11 @@ test('restart reattaches the exact saved Codex turn and leaves unrelated active 
   const sameHost = work.save({ workspaceId: 'personal', title: '不同 Agent 使用同一执行环境',
     assignee: { kind: 'agent', id: 'author' } })
   const assertReservations = () => {
-    assert.equal(execution.dispatchBlock(sameAgent), '等待所选 Agent 空闲')
+    assert.equal(execution.dispatchBlock(sameAgent), '等待执行环境的并发名额')
     assert.equal(execution.dispatchBlock(sameHost), '等待执行环境的并发名额')
+    delete host.maxConcurrent
+    assert.equal(execution.dispatchBlock(sameAgent), undefined)
+    host.maxConcurrent = 1
   }
   assert.equal(work.get(item.id).tracking, 'reconnecting')
   assertReservations()
@@ -805,6 +824,44 @@ test('restart reattaches the exact saved Codex turn and leaves unrelated active 
   assert.equal(execution.dispatchBlock(sameHost), undefined)
   assert.equal(team.load().runs.find((run) => run.id === runId).status, 'succeeded')
   assert.deepEqual(interrupts, [])
+})
+
+test('editing a running task validates first, interrupts its exact run, and preserves its old attempt', async (context) => {
+  const { openWork, team, workspace, host, remove } = fixture()
+  const work = openWork()
+  context.after(() => { work.shutdown(); remove() })
+  const item = work.save({ workspaceId: 'personal', title: '正在执行的卡', hostId: host.id,
+    assignee: { kind: 'agent', id: 'author' } })
+  const interrupts = []
+  let finish
+  const execution = createTeamExecution({ codex: {
+    startRun(_options, notify) {
+      return { id: 'old-run', completion: new Promise(resolve => {
+        finish = resolve
+        queueMicrotask(() => notify({ type: 'status', status: 'running', runId: 'old-run', sessionId: 'old-chat', turnId: 'old-turn' }))
+      }) }
+    },
+    async cancelRun(id) {
+      interrupts.push(id)
+      finish({ status: 'canceled', sessionId: 'old-chat', turnId: 'old-turn', output: '阶段成果' })
+      return true
+    },
+  }, team, workspace, work })
+  const run = execution.launchWork(item.id)
+  await run.opened
+  const change = { id: item.id, workspaceId: 'personal', expectedRunId: 'old-run', title: item.title }
+  await assert.rejects(execution.saveWorkEdit({ ...change, expectedRunId: 'stale' }), /状态已变化/)
+  await assert.rejects(execution.saveWorkEdit({ ...change, assignee: { kind: 'agent', id: 'missing' } }), /负责人/)
+  assert.deepEqual(interrupts, [])
+  const updated = await execution.saveWorkEdit({ ...change, assignee: { kind: 'agent', id: 'reviewer' } })
+  assert.deepEqual(interrupts, ['old-run'])
+  assert.equal(updated.status, 'queued')
+  assert.equal(updated.dispatchRequestedAt, undefined)
+  assert.equal(updated.assignee.id, 'reviewer')
+  assert.equal(updated.sessionId, undefined)
+  assert.equal(updated.attempts[0].sessionId, 'old-chat')
+  assert.equal(updated.attempts[0].status, 'canceled')
+  await run.completion
 })
 
 test('a Markdown answer and its private report keep provenance and release dependencies only with matching evidence', async (context) => {

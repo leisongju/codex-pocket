@@ -3,6 +3,9 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const kinds = ['history', 'file', 'image', 'catalog']
+const historyPages = 640
+const historyBytes = 48 * 1024 * 1024
+const historyMatches = 15
 
 function hash(value) {
   if (typeof value !== 'string' || !value || value.length > 8192) throw new Error('缓存标识无效。')
@@ -73,7 +76,74 @@ function createCache(root) {
     return stats({ host, id })
   }
 
-  return { read, write, stats, clear }
+  function setHistoryArchived({ host, id, archived }) {
+    const directory = scoped('history', host, id)
+    if (!fs.existsSync(directory)) return
+    const marker = path.join(directory, 'archived')
+    if (archived) fs.writeFileSync(marker, '', { mode: 0o600 })
+    else fs.rmSync(marker, { force: true })
+  }
+
+  async function searchHistory({ host, directories, query }) {
+    if (!host || directories && (!Array.isArray(directories) || directories.some(item => typeof item !== 'string'))) {
+      throw new Error('请选择有效的会话搜索范围。')
+    }
+    const fold = value => value.normalize('NFKC').toLowerCase()
+    const term = typeof query === 'string' ? fold(query.trim().replace(/\s+/g, ' ')).slice(0, 240) : ''
+    if (term.length < 2) return []
+    const allowed = (directory) => !directories || directories.some(prefix => {
+      const root = prefix.replace(/\\/g, '/').replace(/\/$/, '')
+      const cwd = directory.replace(/\\/g, '/')
+      return cwd === root || cwd.startsWith(root + '/')
+    })
+    const files = fs.promises
+    const root = scoped('history', host)
+    const collections = await files.readdir(root, { withFileTypes: true }).catch(() => [])
+    const folders = await Promise.all(collections.filter(entry => entry.isDirectory()).slice(0, historyPages).map(async entry => {
+      const directory = path.join(root, entry.name)
+      return { directory, time: (await files.stat(directory).catch(() => null))?.mtimeMs || 0 }
+    }))
+    const hits = []
+    let bytes = 0
+    let pages = 0
+    for (const { directory } of folders.sort((a, b) => b.time - a.time)) {
+      if (await files.stat(path.join(directory, 'archived')).catch(() => null)) continue
+      const entries = await files.readdir(directory).catch(() => [])
+      const latest = hash('latest') + '.json'
+      const ordered = [latest, ...entries.filter(name => name !== latest && /^[a-f0-9]{64}\.json$/.test(name))]
+      const found = new Set()
+      for (const entry of ordered) {
+        if (hits.length >= historyMatches || pages >= historyPages || bytes >= historyBytes) return hits
+        if (found.size >= 3) break
+        const filename = path.join(directory, entry)
+        const info = await files.stat(filename).catch(() => null)
+        if (!info?.isFile() || info.size > 4 * 1024 * 1024 || bytes + info.size > historyBytes) continue
+        pages++
+        bytes += info.size
+        let cached
+        try { cached = JSON.parse(await files.readFile(filename, 'utf8')) } catch { continue }
+        const thread = cached?.thread
+        if (!thread?.id || typeof thread.title !== 'string' || typeof thread.cwd !== 'string' || thread.archived) continue
+        if (!allowed(thread.cwd)) break
+        if (!Array.isArray(cached.messages)) continue
+        for (const message of [...cached.messages].reverse()) {
+          if (hits.length >= historyMatches || found.size >= 3) break
+          if (!['user', 'assistant'].includes(message?.role) || typeof message.id !== 'string' || typeof message.text !== 'string' || found.has(message.id)) continue
+          const text = message.text.normalize('NFKC').replace(/\s+/g, ' ').trim()
+          const index = fold(text).indexOf(term)
+          if (index === -1) continue
+          const start = Math.max(0, index - 48)
+          const end = Math.min(text.length, index + term.length + 84)
+          found.add(message.id)
+          hits.push({ thread, messageId: message.id, turnId: message.turnId || undefined, role: message.role,
+            snippet: (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '') })
+        }
+      }
+    }
+    return hits
+  }
+
+  return { read, write, stats, clear, searchHistory, setHistoryArchived }
 }
 
 module.exports = { createCache }

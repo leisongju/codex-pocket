@@ -203,6 +203,18 @@ def register_script(data, source, expected_key=None):
     wake_session = data.get("wakeSessionId")
     if wake_session and (not isinstance(wake_session, str) or not re.fullmatch(r"[\w:-]{1,128}", wake_session, re.ASCII)):
         raise ValueError("唤醒会话 ID 无效。")
+    source_session = data.get("sourceSessionId")
+    source_message = data.get("sourceMessageId")
+    source_host = data.get("sourceHostId")
+    source_directory = data.get("sourceDirectory")
+    for value in (source_session, source_message, source_host):
+        if value and (not isinstance(value, str) or not re.fullmatch(r"[\w:-]{1,128}", value, re.ASCII)):
+            raise ValueError("监控来源 ID 无效。")
+    if source_directory and not absolute(source_directory):
+        raise ValueError("来源会话目录必须为绝对路径。")
+    heartbeat_seconds = data.get("heartbeatSeconds")
+    if heartbeat_seconds is not None and (type(heartbeat_seconds) is not int or not 5 <= heartbeat_seconds <= 86400):
+        raise ValueError("心跳周期应为 5 至 86400 秒。")
     observer = data.get("observer")
     schedule = data.get("schedule") or {"type": "manual"}
     calendar, timing = script_timing(schedule)
@@ -214,6 +226,11 @@ def register_script(data, source, expected_key=None):
                         python=python, wakeSessionId=wake_session, enabled=enabled, revision=revision)
     runner = Schedule(key)
     previous = read_json(runner.config, {})
+    for field, value in (("sourceSessionId", source_session), ("sourceMessageId", source_message),
+                         ("sourceHostId", source_host), ("sourceDirectory", source_directory), ("heartbeatSeconds", heartbeat_seconds)):
+        value = value if value is not None else previous.get("registration", {}).get(field)
+        if value is not None:
+            registration[field] = value
     if previous and (not previous.get("registration") or previous.get("observer") != observer):
         raise ValueError("此 ID 已由其他自动化使用，请另选 ID。")
     if observer:
@@ -228,7 +245,7 @@ def register_script(data, source, expected_key=None):
                 raise ValueError("请输入完整的 systemd 用户服务名，例如 blender-monitor.service。")
             if data.get("reportPath") and not absolute(data["reportPath"]):
                 raise ValueError("状态文件必须使用远端绝对路径。")
-            report_path = data.get("reportPath")
+            report_path = data.get("reportPath", previous.get("registration", {}).get("reportPath"))
             if report_path:
                 registration["reportPath"] = report_path
             runs = observe_systemd(registration)
@@ -387,8 +404,10 @@ class Schedule:
     def status(self, running=None):
         config = read_json(self.config, {})
         registration = config.get("registration")
+        heartbeat = read_json(self.folder / "heartbeat.json", {}).get("at")
+        metadata = {"heartbeatAt": heartbeat} if type(heartbeat) is int else {}
         if config.get("observer"):
-            return {"installed": True, "revision": config.get("revision"), "registration": registration, "runs": observe_script(config)}
+            return {**metadata, "installed": True, "revision": config.get("revision"), "registration": registration, "runs": observe_script(config)}
         runs = read_json(self.history, [])
         active = self.active() if running is None and config and any(run["status"] == "running" for run in runs) else running
         for run in runs:
@@ -399,7 +418,7 @@ class Schedule:
                         task.update(status="cancelled", finishedAt=run["finishedAt"])
         consumed = config.get("once") and read_json(self.consumed, None) == config.get("calendar")
         pending = read_json(self.manual, {})
-        return {"installed": bool(config), "consumed": bool(consumed), "runs": runs[:20],
+        return {**metadata, "installed": bool(config), "consumed": bool(consumed), "runs": runs[:20],
                 "pendingId": pending.get("id"), "revision": config.get("revision"), "registration": registration}
 
     def put(self, data, source):
@@ -456,11 +475,25 @@ class Schedule:
         write_json(self.config, {**config, "enabled": False, "revision": revision})
         return self.status()
 
+    def pause_until(self, until):
+        config = read_json(self.config, {})
+        if not config or config.get("observer"):
+            raise RuntimeError("请选择由 Codex Pocket 调度的远端规则。")
+        filename = self.folder / "pause-until.json"
+        if until is None:
+            filename.unlink(missing_ok=True)
+        elif type(until) is int:
+            write_json(filename, until)
+        else:
+            raise ValueError("恢复时间无效。")
+        return {"pauseUntil": until}
+
     def remove(self):
         if not self.config.exists():
             return {"installed": False, "runs": []}
         if read_json(self.config, {}).get("observer"):
             self.config.unlink()
+            (self.folder / "heartbeat.json").unlink(missing_ok=True)
             return {"installed": False, "runs": []}
         if (self.units / self.timer_unit).is_file():
             systemctl("disable", "--now", self.timer_unit)
@@ -502,6 +535,11 @@ class Schedule:
             manual = read_json(self.manual, None)
             self.manual.unlink(missing_ok=True)
         history = self.status(running=False)
+        paused = read_json(self.folder / "pause-until.json", 0)
+        if not manual and type(paused) is int and paused > timestamp():
+            if config.get("once"):
+                write_json(self.consumed, config["calendar"])
+            return
         if not manual and (not config["enabled"] or history["consumed"]):
             return
         run = {**(manual or {"id": str(uuid.uuid4()), "scheduledAt": timestamp()}),
@@ -708,16 +746,26 @@ def cli(operation, args):
     if operation == "register" and len(args) == 1:
         source = Path(__file__).read_text(encoding="utf-8")
         with Path(args[0]).open(encoding="utf-8") as handle:
-            return register_script(json.load(handle), source)
+            data = json.load(handle)
+        if os.environ.get("POCKET_SOURCE_SESSION_ID"):
+            data.setdefault("sourceSessionId", os.environ["POCKET_SOURCE_SESSION_ID"])
+        return register_script(data, source)
+    if operation == "heartbeat" and len(args) == 1:
+        runner = Schedule(script_key(args[0]))
+        if read_json(runner.config, {}).get("registration", {}).get("id") != args[0]:
+            raise ValueError("此监控器尚未登记。")
+        at = timestamp()
+        write_json(runner.folder / "heartbeat.json", {"at": at})
+        return {"heartbeatAt": at}
     if operation == "watch-nnpd" and len(args) == 1:
         cwd = str(Path(args[0]).resolve())
         return register_script(dict(id="nnpd-" + script_key(cwd), name="NNPD 实验调度", cwd=cwd, entry="-m agent.manage", observer="nnpd"), "")
-    raise ValueError("用法：automation.py list | register RULE.json | watch-nnpd PROJECT_DIR")
+    raise ValueError("用法：automation.py list | register RULE.json | heartbeat RULE_ID | watch-nnpd PROJECT_DIR")
 
 
 def main():
     os.umask(0o077)
-    if len(sys.argv) > 1 and sys.argv[1] in ("list", "register", "watch-nnpd"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("list", "register", "heartbeat", "watch-nnpd"):
         print(json.dumps(cli(sys.argv[1], sys.argv[2:]), ensure_ascii=False))
         return
     operation, key = sys.argv[1:3]
@@ -749,6 +797,16 @@ def main():
         result = schedule.status()
     elif operation == "pause":
         result = schedule.pause(data["revision"])
+    elif operation == "pause-until":
+        result = schedule.pause_until(data.get("until"))
+    elif operation == "timezone":
+        zone = os.environ.get("TZ") or ""
+        if not zone:
+            candidate = str(Path("/etc/localtime").resolve())
+            zone = candidate.partition("/zoneinfo/")[2]
+        if not zone and Path("/etc/timezone").is_file():
+            zone = Path("/etc/timezone").read_text(encoding="utf-8").strip()
+        result = {"zone": zone or None}
     else:
         raise ValueError("未知 SSH 自动化操作。")
     print(json.dumps(result, ensure_ascii=False))

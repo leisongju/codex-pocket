@@ -4,17 +4,37 @@ import { VoiceInput } from './VoiceInput'
 import { useEffect, useRef, useState } from 'react'
 import { MessageSquare, Pencil, Trash2 } from 'lucide-react'
 import { errorText } from './components'
-import { pocket, type WorkItem } from './desktop'
+import { pocket, type WorkAcceptanceCheck, type WorkItem } from './desktop'
 import { workDate } from './workDates'
 import './WorkDiscussion.css'
 
 type FeedbackProps = { item: WorkItem; notify: (message: string) => void }
 
-export function RequestChanges({ item, destination, recipient, currentRecipient, disabled }: { item: WorkItem } & {
+export function WorkAcceptanceChecks({ item, checks, notify, openThread }: { item: WorkItem; checks: WorkAcceptanceCheck[];
+  notify: (message: string) => void; openThread: (id: string, hostId: string, directory: string, focus?: { turnId?: string; messageId?: string }) => void }) {
+  const [busy, setBusy] = useState(false)
+  if (!checks.length) return null
+  return <ul className="work-acceptance-checks">{checks.map(({ id, criterion, verified, evidence, session, runId }) => <li key={id}>
+    <label className="work-toggle"><input type="checkbox" disabled={busy || !!item.remoteBoard} checked={verified} onChange={async event => {
+      setBusy(true)
+      try { await pocket.setWorkAcceptanceCheck({ id: item.id, workspaceId: item.workspaceId, criterionId: id,
+        verified: event.target.checked, runId }) }
+      catch (failure) { notify(errorText(failure)) }
+      finally { setBusy(false) }
+    }} /><span>{criterion} · {verified ? '已验证' : '待补证据'}</span></label>
+    {evidence && <small>{evidence}</small>}
+    {session && <button type="button" className="button text-button compact" onClick={() => openThread(session.id, session.hostId,
+      session.directory || '', { turnId: session.turnId, messageId: session.messageId })}>查看来源消息</button>}
+  </li>)}</ul>
+}
+
+export function RequestChanges({ item, destination, recipient, currentRecipient, disabled, checks }: { item: WorkItem } & {
   destination: string; recipient: string; currentRecipient: string; disabled: boolean
+  checks: WorkAcceptanceCheck[]
 }) {
   const [open, setOpen] = useState(false)
   const [reason, setReason] = useState('')
+  const [selected, setSelected] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const [failure, setFailure] = useState('')
   const request = useRef<string | null>(null)
@@ -34,12 +54,18 @@ export function RequestChanges({ item, destination, recipient, currentRecipient,
     setFailure('')
     try {
       request.current ??= crypto.randomUUID()
-      await pocket.discussWorkItem({ id: item.id, workspaceId: item.workspaceId, entryId: request.current, body: reason, action: 'changes_requested' })
-      setOpen(false); setReason(''); request.current = null
+      await pocket.discussWorkItem({ id: item.id, workspaceId: item.workspaceId, entryId: request.current, body: reason, action: 'changes_requested', remainingChecks: selected })
+      setOpen(false); setReason(''); setSelected([]); request.current = null
     } catch (error) { setFailure(errorText(error)) }
     finally { submitting.current = false; setSaving(false) }
   }}>
     <p className="quiet">接手人 · {recipient}{currentRecipient !== recipient && ' · 本轮执行者：' + currentRecipient}</p>
+    {!!checks.length && <fieldset disabled={saving} className="work-dependency-fields"><legend>仍需处理的验收项</legend>
+      {checks.map(({ id, criterion }) => <label className="work-toggle" key={id}><input type="checkbox" checked={selected.includes(id)} onChange={event => {
+        setSelected(previous => event.target.checked ? [...previous, id] : previous.filter(entry => entry !== id))
+        request.current = null
+      }} />{criterion}</label>)}
+    </fieldset>}
     <label>退回原因<textarea autoFocus required maxLength={12000} rows={3} value={reason} disabled={saving}
       onChange={(event) => { setReason(event.target.value); setFailure(''); request.current = null }} /></label>
     {failure && <p className="check-error" role="alert">{failure}</p>}
@@ -47,7 +73,7 @@ export function RequestChanges({ item, destination, recipient, currentRecipient,
       <button type="submit" className="button primary compact" disabled={disabled || saving || !reason.trim()}>{saving ? '正在提交…' : destination}</button>
       <button type="button" className="button secondary compact" disabled={saving} onClick={collapse}>收起</button>
       {reason && <button type="button" className="button secondary compact" disabled={saving}
-        onClick={() => { setReason(''); setFailure(''); request.current = null; collapse() }}>清空退回意见</button>}
+        onClick={() => { setReason(''); setFailure(''); setSelected([]); request.current = null; collapse() }}>清空退回意见</button>}
     </div>
   </form>
 }
@@ -116,6 +142,9 @@ export function WorkDiscussion({ item, notify, onConvert, quotedPassage, draft, 
         }}>查看原留言</button> : <small className="quiet">原留言已删除</small>)}
       {entry.quote && <blockquote>{entry.quote}</blockquote>}
       <div className="session-message-body" id={'work-comment-' + entry.id} tabIndex={-1}><Markdown text={entry.body} /></div>
+      {!!entry.checks?.length && <ul className="work-acceptance-checks">{entry.checks.map(({ id, criterion, evidence }) => <li key={id}>
+        {criterion}{evidence && <small>{evidence}</small>}
+      </li>)}</ul>}
       {!readOnly && <div className="work-detail-actions">
         <button type="button" className="button secondary compact" disabled={busy || !!editing} onClick={() => {
           const selection = window.getSelection()

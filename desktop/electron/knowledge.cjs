@@ -73,6 +73,27 @@ async function readMarkdown(filename) {
   return { text: bytes.toString('utf8'), revision: digest(bytes) }
 }
 
+function contentMatch(text, query) {
+  let heading
+  let fence
+  for (const [index, line] of text.split('\n').entries()) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    if (marker && (!fence || marker[0] === fence[0] && marker.length >= fence.length)) {
+      fence = fence ? undefined : marker
+    } else if (!fence) {
+      const title = /^ {0,3}#{1,6}[ \t]+(.+?)\s*#*\s*$/.exec(line)?.[1]
+      if (title) heading = title
+    }
+    const text = line.trim()
+    const offset = fold(text).indexOf(query)
+    if (offset !== -1) {
+      const start = Math.max(0, offset - 50)
+      const end = Math.min(text.length, start + 220)
+      return { snippet: (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : ''), line: index + 1, heading }
+    }
+  }
+}
+
 async function localOperation(root, operation, { relative, query, text, revision, commit, target, rules = [], only = false, filename: onlyFile, browseAll } = {}) {
   if (operation === 'inspect') {
     const stat = await fs.lstat(relative ? await ensureParent(root, relative, false) : root).catch(missing)
@@ -101,8 +122,8 @@ async function localOperation(root, operation, { relative, query, text, revision
         if (!isMarkdown || bodyBytes >= 64 * maxBytes) continue
         const doc = await readMarkdown(filename).catch(() => null)
         if (doc) bodyBytes += Buffer.byteLength(doc.text)
-        const line = doc?.text.split('\n').find((line) => fold(line).includes(query))
-        if (line) results.push({ relative, snippet: line.trim().slice(0, 220) })
+        const match = doc && contentMatch(doc.text, query)
+        if (match) results.push({ relative, ...match })
       }
     }
     if (onlyFile) {
@@ -111,8 +132,8 @@ async function localOperation(root, operation, { relative, query, text, revision
         if (!query || fold(onlyFile).includes(query)) results.push({ relative: onlyFile })
         else if (markdown.test(onlyFile)) {
           const doc = await readMarkdown(path.join(root, onlyFile)).catch(() => null)
-          const line = doc?.text.split('\n').find((line) => fold(line).includes(query))
-          if (line) results.push({ relative: onlyFile, snippet: line.trim().slice(0, 220) })
+          const match = doc && contentMatch(doc.text, query)
+          if (match) results.push({ relative: onlyFile, ...match })
         }
       }
     } else await walk(root)
@@ -236,48 +257,59 @@ function createKnowledge({ directory, getTeam, getHosts, assignNote, renameRefer
       const paths = source.host ? path.posix : path
       const key = rangeKey(source)
       const range = config.ranges[key] || { only: false, rules: [] }
-      const { change } = args
+      const changes = args.change.type === 'batch' ? args.change.rules : [args.change]
+      if (!Array.isArray(changes) || !changes.length || changes.length > 128 ||
+          args.change.type === 'batch' && changes.some(change => !['include', 'exclude'].includes(change?.type))) {
+        throw new Error('请选择 1 至 128 条资料范围规则。')
+      }
       let selected = args.location
-      if (change.type === 'remove-source') {
-        if (!args.location?.startsWith('ref:')) throw new Error('只能移除手动加入的来源。')
-        config.sources = config.sources.filter(record => 'ref:' + record.id !== args.location)
-        delete config.ranges[key]
-        selected = 'library'
-      } else if (change.type === 'only') {
-        range.only = change.value === true
-      } else if (['include', 'exclude', 'remove'].includes(change.type)) {
-        const input = typeof change.path === 'string' ? change.path.trim() : ''
-        if (!input || input.length > 4096 || /[\u0000-\u001f]/.test(input)) throw new Error('请输入有效路径。')
-        const relative = paths.isAbsolute(input) ? paths.relative(source.root, input).split(paths.sep).join('/') : input.replace(/\/$/, '')
-        const isOutside = paths.isAbsolute(input) && (!relative || relative === '..' || relative.startsWith('../') || paths.isAbsolute(relative))
-        if (change.type === 'include' && (isOutside || source.filename && relative !== source.filename)) {
-          if (!paths.isAbsolute(input)) throw new Error('加入其他位置时请输入绝对路径。')
-          const full = paths.resolve(input)
-          const name = relativePath(paths.basename(full))
-          const parent = paths.dirname(full)
-          const kind = await operation({ ...source, root: parent }, 'inspect', { relative: name })
-          const root = kind === 'file' ? parent : full
-          const filename = kind === 'file' ? name : undefined
-          const entry = { id: randomUUID(), name, directory: root, filename, hostId: source.hostId, hostAlias: source.host || '' }
-          const existing = config.sources.find(row => row.hostId === entry.hostId && row.hostAlias === entry.hostAlias &&
-            row.directory === entry.directory && row.filename === entry.filename)
-          if (!existing) {
-            if (config.sources.length >= 128) throw new Error('此项目最多可加入 128 个资料来源。')
-            config.sources.push(entry)
+      for (const change of changes) {
+        if (change.type === 'remove-source') {
+          if (!args.location?.startsWith('ref:')) throw new Error('只能移除手动加入的来源。')
+          config.sources = config.sources.filter(record => 'ref:' + record.id !== args.location)
+          delete config.ranges[key]
+          selected = 'library'
+        } else if (change.type === 'only') {
+          range.only = change.value === true
+        } else if (['include', 'exclude', 'remove'].includes(change.type)) {
+          const input = typeof change.path === 'string' ? change.path.trim() : ''
+          if (!input || input.length > 4096 || /[\u0000-\u001f]/.test(input)) throw new Error('请输入有效路径。')
+          const relative = paths.isAbsolute(input) ? paths.relative(source.root, input).split(paths.sep).join('/') : input.replace(/\/$/, '')
+          const isOutside = paths.isAbsolute(input) && (!relative || relative === '..' || relative.startsWith('../') || paths.isAbsolute(relative))
+          if (change.type === 'include' && (isOutside || source.filename && relative !== source.filename)) {
+            if (args.change.type === 'batch') throw new Error('批量操作只接受当前资料位置内的相对路径。')
+            if (!paths.isAbsolute(input)) throw new Error('加入其他位置时请输入绝对路径。')
+            const full = paths.resolve(input)
+            const name = relativePath(paths.basename(full))
+            const parent = paths.dirname(full)
+            const kind = await operation({ ...source, root: parent }, 'inspect', { relative: name })
+            const root = kind === 'file' ? parent : full
+            const filename = kind === 'file' ? name : undefined
+            const entry = { id: randomUUID(), name, directory: root, filename, hostId: source.hostId, hostAlias: source.host || '' }
+            const existing = config.sources.find(row => row.hostId === entry.hostId && row.hostAlias === entry.hostAlias &&
+              row.directory === entry.directory && row.filename === entry.filename)
+            if (!existing) {
+              if (config.sources.length >= 128) throw new Error('此项目最多可加入 128 个资料来源。')
+              config.sources.push(entry)
+            }
+            selected = 'ref:' + (existing || entry).id
+          } else {
+            const value = relativePath(relative)
+            const kind = change.kind === 'directory' ? 'directory' : 'file'
+            if (args.change.type === 'batch' && await operation(source, 'inspect', { relative: value }) !== kind) {
+              throw new Error('路径与所选类型不符：' + value)
+            }
+            range.rules = range.rules.filter(rule => !(rule.path === value && rule.kind === kind))
+            if (change.type !== 'remove') {
+              if (range.rules.length >= 128) throw new Error('此资料位置最多支持 128 条范围规则。')
+              range.rules.push({ path: value, kind, include: change.type === 'include' })
+              range.rules.sort((a, b) => b.path.length - a.path.length)
+            }
           }
-          selected = 'ref:' + (existing || entry).id
-        } else {
-          const value = relativePath(relative)
-          const kind = change.kind === 'directory' ? 'directory' : 'file'
-          range.rules = range.rules.filter(rule => !(rule.path === value && rule.kind === kind))
-          if (change.type !== 'remove') {
-            if (range.rules.length >= 128) throw new Error('此资料位置最多支持 128 条范围规则。')
-            range.rules.push({ path: value, kind, include: change.type === 'include' })
-            range.rules.sort((a, b) => b.path.length - a.path.length)
-          }
-        }
-      } else throw new Error('未知的资料范围操作。')
-      if (change.type !== 'remove-source') config.ranges[key] = range
+        } else throw new Error('未知的资料范围操作。')
+      }
+      if (args.change.type !== 'remove-source') config.ranges[key] = range
+      if (args.change.preview === true && args.change.type === 'batch') return { location: selected, rules: range.rules, only: range.only }
       await fs.mkdir(path.dirname(rangeFile(project.id)), { recursive: true, mode: 0o700 })
       await atomicWrite(rangeFile(project.id), JSON.stringify(config))
       return { location: selected }

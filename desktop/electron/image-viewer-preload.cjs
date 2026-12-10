@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron')
 const fileAction = (name, source) => ipcRenderer.invoke('image-viewer:action', { name, source })
 
 contextBridge.exposeInMainWorld('pocket', {
+  artifactBookmark: (request) => ipcRenderer.invoke('image-viewer:bookmark', request),
   prepareArtifact: (source) => ipcRenderer.invoke('image-viewer:prepare', source),
   prepareInlineImage: (source) => ipcRenderer.invoke('image-viewer:inline-image', source),
   refreshMarkdown: (source, knownRevision) => ipcRenderer.invoke('image-viewer:refresh-markdown', { source, knownRevision }),
@@ -31,8 +32,17 @@ contextBridge.exposeInMainWorld('imageViewer', {
   close: () => ipcRenderer.invoke('image-viewer:close'),
   fileAction: (name) => fileAction(name),
   libraryPage: (query) => ipcRenderer.invoke('image-viewer:library-page', query),
+  libraryQuick: (entry) => ipcRenderer.invoke('image-viewer:library-quick', entry),
+  saveBatch: (options) => ipcRenderer.invoke('image-viewer:library-save-batch', options),
+  onBatchProgress: (listener) => {
+    const receive = (_event, progress) => listener(progress)
+    ipcRenderer.on('image-viewer:batch-progress', receive)
+    return () => ipcRenderer.removeListener('image-viewer:batch-progress', receive)
+  },
   libraryOpen: (entry) => ipcRenderer.invoke('image-viewer:library-open', entry),
   libraryThumbnail: (entry) => ipcRenderer.invoke('image-viewer:library-thumbnail', entry),
+  exitFilter: () => ipcRenderer.invoke('image-viewer:library-exit-filter'),
+  ocr: (dataUrl) => ipcRenderer.invoke('image-viewer:ocr', dataUrl),
   libraryClear: () => ipcRenderer.invoke('image-viewer:library-clear'),
   libraryChoose: () => ipcRenderer.invoke('image-viewer:library-choose'),
   libraryDrop: (files) => ipcRenderer.invoke('image-viewer:library-drop', [...files].map(file => webUtils.getPathForFile(file)).filter(Boolean)),

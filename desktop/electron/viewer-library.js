@@ -24,6 +24,13 @@ const dateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', ti
 let viewerState
 let mode = 'chat'
 let comparing = false
+let selectFiltered = false
+let selectingFiles = false
+let savingFiles = false
+const selectedFiles = new Map()
+const progressRows = new Map()
+const progress = element('batch-progress')
+const saveFiles = element('save-files')
 let offset = 0
 let total = 0
 let requestId = 0
@@ -139,7 +146,51 @@ function openEntry(entry, sourceMode, node) {
     return
   }
   node.disabled = true
-  void bridge.libraryOpen(requestFor(entry, sourceMode)).then(closeLibrary, showError).finally(() => { node.disabled = false })
+  const request = requestFor(entry, sourceMode)
+  if (selectFiltered && entry.kind === 'image' && sourceMode !== 'navigation') request.filter = query.value.trim()
+  void bridge.libraryOpen(request).then(closeLibrary, showError).finally(() => { node.disabled = false })
+}
+
+function updateBatchControls() {
+  saveFiles.hidden = !selectingFiles
+  saveFiles.disabled = !selectedFiles.size || savingFiles
+  saveFiles.textContent = '保存所选（' + selectedFiles.size + '）…'
+  element('select-files').setAttribute('aria-pressed', String(selectingFiles))
+}
+
+async function saveBatch(request) {
+  savingFiles = true
+  updateBatchControls()
+  try {
+    await bridge.saveBatch(request)
+  } catch (error) { showError(error) }
+  finally {
+    savingFiles = false
+    updateBatchControls()
+    for (const row of progressRows.values()) {
+      const retry = row.querySelector('button')
+      if (retry) retry.disabled = false
+    }
+  }
+}
+
+function displayBatch(item) {
+  let row = progressRows.get(item.id)
+  if (!row) {
+    row = document.createElement('div')
+    progressRows.set(item.id, row)
+    progress.append(row)
+  }
+  progress.hidden = false
+  progress.dataset.directory = item.directory
+  row.textContent = item.name + ' · ' + (item.status === 'saving' ? '正在保存…'
+    : item.status === 'saved' ? '已保存：' + item.result : '保存失败：' + item.result)
+  if (item.status === 'error') {
+    const retry = button('重试', 'viewer-pin')
+    retry.disabled = savingFiles
+    retry.addEventListener('click', () => void saveBatch({ retry: item.id }))
+    row.append(' ', retry)
+  }
 }
 
 function makeTile(entry, page, sourceMode, compact = false) {
@@ -154,6 +205,9 @@ function makeTile(entry, page, sourceMode, compact = false) {
   choose.setAttribute('aria-label', (comparing ? '对比 ' : '打开 ') + title)
   choose.setAttribute('aria-current', picked ? 'true' : 'false')
   choose.addEventListener('click', () => openEntry(entry, sourceMode, choose))
+  if (!comparing && !compact && bridge.libraryQuick) choose.addEventListener('quick-preview', () => {
+    void bridge.libraryQuick(requestFor(entry, sourceMode)).catch(showError)
+  })
   const thumb = span(kind, 'viewer-library-thumb')
   if (entry.kind === 'image' && bridge.libraryThumbnail) {
     thumbnails.set(thumb, requestFor(entry, sourceMode))
@@ -169,6 +223,26 @@ function makeTile(entry, page, sourceMode, compact = false) {
     }
   }
   tile.append(choose)
+  if (entry.bookmarked && !comparing && !compact) {
+    const restore = button('恢复阅读书签', 'viewer-pin')
+    restore.addEventListener('click', () => {
+      void bridge.libraryOpen({ ...requestFor(entry, sourceMode), restore: true }).then(closeLibrary, showError)
+    })
+    tile.append(restore)
+  }
+  if (selectingFiles && !comparing && !compact) {
+    const key = sourceMode + ':' + entry.index
+    const select = document.createElement('input')
+    select.type = 'checkbox'
+    select.checked = selectedFiles.get(key)?.key === entry.key
+    select.setAttribute('aria-label', '选择 ' + title)
+    select.addEventListener('change', () => {
+      if (select.checked) selectedFiles.set(key, requestFor(entry, sourceMode))
+      else selectedFiles.delete(key)
+      updateBatchControls()
+    })
+    tile.append(select)
+  }
   if (!comparing && !compact && entry.kind === 'image' && viewerState?.kind === 'image' && !picked) {
     const compare = button('对比', 'viewer-pin viewer-library-compare')
     compare.setAttribute('aria-label', '与 ' + title + ' 对比')
@@ -190,6 +264,7 @@ async function loadPage({ reselect = false, refresh = false } = {}) {
   const sourceMode = mode
   const search = query.value.trim()
   const filters = { mode: sourceMode, sort: sort.value, query: search, imagesOnly: comparing }
+  element('browse-filter').hidden = !search || comparing
   message('正在读取文件…')
   removeTiles(results)
   previous.disabled = next.disabled = true
@@ -275,6 +350,8 @@ function chooseMode(value) {
 function openLibrary({ sourceMode = 'chat', forComparison = false, trigger } = {}) {
   if (!bridge.libraryPage) return
   comparing = forComparison
+  element('select-files').hidden = comparing
+  if (comparing) { selectingFiles = false; updateBatchControls() }
   opener = trigger || document.activeElement
   element('title').textContent = comparing ? '选择对比图片' : '浏览文件'
   query.value = ''
@@ -284,6 +361,7 @@ function openLibrary({ sourceMode = 'chat', forComparison = false, trigger } = {
 }
 
 function onState(value) {
+  element('exit-filter').hidden = !value?.filteredCount
   const changed = viewerState?.navigationId !== value?.navigationId
   viewerState = value
   if (changed) stripPage = undefined
@@ -321,16 +399,34 @@ if (bridge?.libraryPage) {
   element('open').addEventListener('click', () => openLibrary({ sourceMode: viewerState?.mode, trigger: element('open') }))
   element('grid').addEventListener('click', () => openLibrary({ sourceMode: viewerState?.mode, trigger: element('grid') }))
   element('close').addEventListener('click', closeLibrary)
+  const unsubscribeBatch = bridge.onBatchProgress(displayBatch)
+  window.addEventListener('pagehide', unsubscribeBatch, { once: true })
+  element('select-files').addEventListener('click', () => {
+    selectingFiles = !selectingFiles
+    if (!selectingFiles) selectedFiles.clear()
+    updateBatchControls()
+    void loadPage()
+  })
+  saveFiles.addEventListener('click', () => {
+    progressRows.clear()
+    progress.replaceChildren()
+    progress.hidden = true
+    void saveBatch({ entries: [...selectedFiles.values()] })
+  })
+  element('browse-filter-toggle').addEventListener('change', event => { selectFiltered = event.target.checked })
+  element('exit-filter').addEventListener('click', () => void bridge.exitFilter().catch(showError))
   element('choose').addEventListener('click', chooseFiles)
   toggle.addEventListener('click', () => setStripOpen(strip.hidden))
   window.addEventListener('viewer-pick-comparison', () => openLibrary({ forComparison: true }))
   previous.addEventListener('click', () => { offset = Math.max(0, offset - pageSize); void loadPage() })
   next.addEventListener('click', () => { offset += pageSize; void loadPage() })
-  query.addEventListener('input', () => {
+  const searchLibrary = () => {
     offset = 0
     clearTimeout(debounce)
     debounce = setTimeout(loadPage, 130)
-  })
+  }
+  query.addEventListener('input', event => { if (!event.isComposing) searchLibrary() })
+  query.addEventListener('compositionend', searchLibrary)
   sort.addEventListener('change', () => { offset = 0; void loadPage() })
   element('refresh').addEventListener('click', () => { offset = 0; void loadPage({ refresh: true }) })
   modes.addEventListener('click', (event) => {
@@ -355,6 +451,11 @@ if (bridge?.libraryPage) {
     if (dialog.open) {
       // Prevent viewer-wide photo shortcuts from navigating behind its modal.
       if (event.key === 'Escape') { event.preventDefault(); closeLibrary() }
+      const tile = event.target.closest?.('.viewer-library-item')
+      if (event.key === ' ' && !event.isComposing && tile) {
+        event.preventDefault()
+        tile.dispatchEvent(new CustomEvent('quick-preview'))
+      }
       event.stopImmediatePropagation()
     } else if (event.metaKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'o') {
       event.preventDefault()

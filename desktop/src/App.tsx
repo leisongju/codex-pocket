@@ -1,6 +1,6 @@
 import { taskCode } from './taskCodes'
 import { knowledgeHref, openChatLinkEvent, openKnowledgeEvent, type ChatLinkTarget } from './knowledgeReference'
-import type { KnowledgePath } from './desktop'
+import type { CodexDiagnostics, InboxNotificationTarget, KnowledgePath } from './desktop'
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, BookOpen, Boxes, ChevronDown, Columns2, Layers3,
@@ -28,13 +28,14 @@ import { useResizableSidebar } from './ResizableSidebar'
 import { artifactKey, artifactName, createArtifactSource } from './sessionArtifacts'
 import { copyWorkflowFromTemplate } from './workflow'
 import { loadLocalWork, saveLocalWork, searchWorkItems } from './workFeatures'
-import { nativeRequestLabel, useWorkInbox, type InboxTarget } from './WorkInbox'
+import { nativeRequestLabel, shouldNotifyChat, useWorkInbox, type InboxTarget } from './WorkInbox'
 import { useWindowNavigation } from './useWindowNavigation'
 import { usePaletteSearch } from './usePaletteSearch'
 import { shortcutAction, useShortcutLabel } from './Shortcuts'
 import { SessionWakes } from './SessionWakes'
 import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
 import { useWindowAppearance } from './useWindowAppearance'
+import { usePersonalPreferences } from './personalPreferences'
 import type { WorkspaceAssistantWindowRequest } from './desktop'
 
 const assistantName = '工作台 Agent'
@@ -51,12 +52,23 @@ const KnowledgeScreen = lazy(() => import('./KnowledgeScreen').then(({ Knowledge
 type UnreadChat = { id: string; host: string; title: string; directory?: string }
 const unreadKey = 'pocket.chat.unread'
 const runningWorkKey = 'pocket.chat.running-work'
+const inboxNotificationKey = 'pocket.inbox.system-notifications'
+const chatPinPrefix = 'pocket.chat.pin.'
+const chatPinKey = (hostId: string, id: string) => chatPinPrefix + JSON.stringify([hostId, id])
 
 type View = 'flows' | 'tasks' | 'sessions' | 'automations' | 'team' | 'knowledge' | 'workspace' | 'hosts' | 'settings'
 type SessionSelection = { id: string; directory: string; title?: string }
-type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; evidence?: ChatEvidence; restore?: boolean; agentId?: string; continueWorkId?: string; executionWorkId?: string; previousThreadId?: string; externalDraft?: { id: string; text: string; image?: string } }
-type DocumentTab = { pinned?: boolean; id: string; title: string; kind: 'document'; source: ArtifactSource; gallery?: ArtifactSource[]; trail?: ArtifactSource[]; trailIndex?: number }
+type ChatTab = { pinned?: boolean; id: string; title: string; kind: 'chat'; hostId?: string; threadId?: string; directory?: string; request?: string; evidence?: ChatEvidence; restore?: boolean; agentId?: string; continueWorkId?: string; executionWorkId?: string; previousThreadId?: string; sessionPaneId?: string; externalDraft?: { id: string; text: string; image?: string } }
+type DocumentTab = { pinned?: boolean; preview?: boolean; id: string; title: string; kind: 'document'; source: ArtifactSource; gallery?: ArtifactSource[]; trail?: ArtifactSource[]; trailIndex?: number }
 type WorkspaceTab = ChatTab | DocumentTab
+type TabTransfer = { tab: WorkspaceTab; groupId: string; workspaceId: string; createdAt: number }
+const tabTransferKey = (key: string) => 'pocket.editor.transfer.' + key
+
+function readTabTransfer(key: string) {
+  if (!/^[a-f0-9-]{36}$/.test(key)) return
+  const value = loadLocalWork<TabTransfer | undefined>(tabTransferKey(key), undefined)
+  return value && Date.now() - value.createdAt < 90_000 ? value : undefined
+}
 type AppLocation = { view: View; workspaceId: string; work?: WorkHubLocation; knowledgeProject?: string;
   flow?: { id?: string; taskId?: string; runId?: string };
   automation?: { workId?: string; runId?: string };
@@ -91,12 +103,17 @@ function newChat(selection?: SessionSelection, hostId?: string): ChatTab {
     title: selection?.title || '新建会话',
     kind: 'chat',
     hostId,
+    pinned: selection && hostId ? loadLocalWork(chatPinKey(hostId, selection.id), false) || undefined : undefined,
     threadId: selection?.id,
     directory: selection?.directory,
     request: selection ? crypto.randomUUID() : undefined,
   }
 }
-type Modal = 'new-flow' | 'search' | 'connection' | 'window-name' | null
+type Modal = 'new-flow' | 'search' | 'connection' | 'window-name' | 'editor-layouts' | null
+type SearchScope = 'all' | 'project' | 'host'
+type SearchKind = 'all' | 'task' | 'chat' | 'document' | 'project' | 'agent' | 'workflow'
+type SavedSearch = { query: string; scope: SearchScope; scopeId?: string; kind?: SearchKind }
+const searchKindLabels: Record<SearchKind, string> = { all: '全部类型', task: '任务', chat: '会话和消息', document: '资料', project: '项目', agent: 'Agent', workflow: '工作流' }
 const demoHost: HostProfile = { id: 'demo', name: '离线演示', alias: 'pocket-demo', cwd: '/demo/codex-pocket' }
 const mainNavigation = [
   { id: 'tasks', label: '工作', icon: ListChecks },
@@ -134,6 +151,7 @@ export default function App() {
   const assistantShortcut = useShortcutLabel('workspace-assistant')
   const workbenchFrame = useRef<HTMLDivElement>(null)
   const [selectedAutomation, setSelectedAutomation] = useState<string>()
+  const [automationRuleTarget, setAutomationRuleTarget] = useState<string>()
   const [selectedKnowledge, setSelectedKnowledge] = useState<KnowledgePath>()
   const [view, setView] = useState<View>('sessions')
   const [windowContext, setWindowContext] = useState<WindowContext>()
@@ -143,6 +161,23 @@ export default function App() {
   const agentChatEditor = useRef(editor)
   const agentChatRequest = useRef(0)
   useLayoutEffect(() => { agentChatEditor.current = editor }, [editor])
+  useEffect(() => {
+    if (windowContext?.primary || !windowContext?.launch?.transferKey || editor.groups.some(group => group.tabs.length)) return
+    void pocket.closeWindow().catch(() => {})
+  }, [editor.groups, windowContext?.launch?.transferKey, windowContext?.primary])
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (!event.key?.startsWith(chatPinPrefix)) return
+      const current = agentChatEditor.current
+      for (const group of current.groups) for (const tab of group.tabs) {
+        if (tab.kind !== 'chat' || !tab.hostId || !tab.threadId || chatPinKey(tab.hostId, tab.threadId) !== event.key) continue
+        const pinned = event.newValue === 'true'
+        if (!!tab.pinned !== pinned) current.updateTab(tab.id, { pinned }, group.id)
+      }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [])
   const [catalogTarget, setCatalogTarget] = useState<HTMLElement | null>(null)
   const [catalogNavigation, setCatalogNavigation] = useState<Record<string, SessionCatalogNavigation>>({})
   const [catalogPages] = useState<SessionCatalogPages>(() => new Map())
@@ -194,6 +229,7 @@ export default function App() {
   const quickSelection = quickPicked?.scope === quickScope ? quickPicked : undefined
   const [unread, setUnread] = useState(() => loadLocalWork<UnreadChat[]>(unreadKey, []))
   const eventWindow = useRef<string | undefined>(undefined)
+  const notificationOpen = useRef<(target: InboxNotificationTarget) => void>(undefined)
   eventWindow.current = windowContext?.key
   const updateUnread = useCallback((change: (previous: UnreadChat[]) => UnreadChat[]) => {
     const previous = loadLocalWork<UnreadChat[]>(unreadKey, [])
@@ -221,8 +257,17 @@ export default function App() {
   const unreadChats = useMemo(() => new Set(unread.map(entry => chatActivityKey(entry.host, entry.id))), [unread])
   const announceUnread = useCallback((entry: UnreadChat) => {
     if (document.hasFocus() && !document.hidden && visibleChatKeys.current.has(chatActivityKey(entry.host, entry.id))) return
+    const alreadyUnread = loadLocalWork<UnreadChat[]>(unreadKey, []).some(item => item.id === entry.id && item.host === entry.host)
     updateUnread(previous => [entry, ...previous.filter(item => item.id !== entry.id || item.host !== entry.host)].slice(0, 200))
-  }, [updateUnread])
+    if (!alreadyUnread && windowContext?.primary && loadLocalWork(inboxNotificationKey, false)) {
+      const profile = workspace?.hosts.find(item => (item.alias || '') === entry.host)
+      const directory = entry.directory
+      const related = profile && directory && team?.workspaces.map(space => chatProject(team.projects, space.id, profile.id, directory)).find(Boolean)
+      if (profile && shouldNotifyChat(related ? related.workspaceId : scopeId, related ? related.id : undefined)) void pocket.showInboxNotification({ kind: 'chat', id: entry.id, hostId: profile.id,
+        directory: entry.directory, title: entry.title }).catch(() => {})
+    }
+  }, [updateUnread, workspace?.hosts, windowContext?.primary, team?.workspaces, team?.projects, scopeId])
+  useEffect(() => pocket.onInboxNotificationOpen(target => notificationOpen.current?.(target)), [])
   useEffect(() => {
     const readVisible = () => {
       if (!document.hasFocus() || document.hidden) return
@@ -241,6 +286,12 @@ export default function App() {
   }, [visibleSnapshot, updateUnread])
   const [modal, setModal] = useState<Modal>(null)
   const [search, setSearch] = useState('')
+  const [searchText, setSearchText] = useState('')
+  const [searchScope, setSearchScope] = useState<SearchScope>('all')
+  const [searchScopeId, setSearchScopeId] = useState<string>()
+  const [searchKind, setSearchKind] = useState<SearchKind>('all')
+  const searchComposing = useRef(false)
+  const [, refreshSavedSearch] = useState(0)
   const [searchSelection, setSearchSelection] = useState('')
   const searchShortcut = useShortcutLabel('search')
   const searchInput = useRef<HTMLInputElement>(null)
@@ -288,7 +339,13 @@ export default function App() {
   const reportTurnsBySession = useMemo(() => workReportIndex(work), [work])
   const notify = useCallback((message: string) => setHint(message), [])
   const openViewer = useImageWindows(notify)
-  const closeModal = useCallback(() => { setModal(null); setSearch(''); setSearchSelection('') }, [])
+  const closeModal = useCallback(() => { setModal(null); setSearch(''); setSearchText(''); setSearchSelection(''); searchComposing.current = false }, [])
+
+  function commitSearch(query: string) {
+    setSearchText(query)
+    setSearch(query)
+    setSearchSelection('')
+  }
 
   useLayoutEffect(() => {
     if (!searchList.current) return
@@ -348,8 +405,14 @@ export default function App() {
       let saved: { editor?: typeof editor.state; view?: View; hostId?: string; scopeId?: string; work?: WorkHubLocation; knowledgeProject?: string; flowId?: string; automationRun?: string; sidebarHidden?: boolean } | undefined
       try { saved = JSON.parse(localStorage.getItem('pocket.window:' + context.key) || 'null') }
       catch { /* A new editor can open if a local snapshot is corrupt. */ }
+      const transfer = !saved?.editor && launch?.transferKey ? readTabTransfer(launch.transferKey) : undefined
       setHostId(saved?.hostId || launch?.hostId || (context.primary ? window.localStorage.getItem('pocket.host') : '') || 'local')
       if (saved?.editor) editor.restore(saved.editor)
+      else if (transfer) {
+        editor.restore({ root: { kind: 'group', id: transfer.groupId, tabs: [transfer.tab], activeTabId: transfer.tab.id }, activeGroupId: transfer.groupId })
+        setScopeId(transfer.workspaceId)
+        localStorage.removeItem(tabTransferKey(launch!.transferKey!))
+      }
       else if (launch?.threadId) editor.reset(newChat({ id: launch.threadId, directory: launch.directory || '' }, launch.hostId))
       if (saved?.view) setView(saved.view)
       if (saved?.scopeId) setScopeId(saved.scopeId)
@@ -432,6 +495,7 @@ export default function App() {
   }, [windowName, activeHost?.name])
 
   const effectiveTheme = useWindowAppearance(windowContext)
+  const personalPreferences = usePersonalPreferences()
 
   useEffect(() => {
     const follow = (event: Event) => followChatLink.current?.((event as CustomEvent<ChatLinkTarget>).detail)
@@ -626,6 +690,18 @@ export default function App() {
   const inbox = useWorkInbox({ workspaceId, items: work?.items || noWork, approvalRunIds, approvalIds,
     workflowRuns: inboxWorkflowRuns, automationRuns: automationState?.runs, standaloneApprovals,
     requests: waitingRequests.requests, agents: team?.agents, projects: team?.projects.filter((entry) => entry.workspaceId === workspaceId) })
+  const reviewNotices = useRef<{ workspaceId: string; keys: Set<string> }>(undefined)
+  useEffect(() => {
+    if (!work || !windowContext?.primary) return
+    const active = inbox.unreadRecords.filter(row => row.target.type === 'review' && inbox.active.has(row.id))
+    const keys = new Set(active.map(row => row.reviewOccurrence || row.id))
+    const previous = reviewNotices.current
+    reviewNotices.current = { workspaceId, keys }
+    if (previous?.workspaceId !== workspaceId || !loadLocalWork(inboxNotificationKey, false) || document.hasFocus()) return
+    for (const row of active.filter(row => !previous.keys.has(row.reviewOccurrence || row.id)).slice(0, 4)) {
+      void pocket.showInboxNotification({ kind: 'work', id: row.target.id, title: row.title }).catch(() => {})
+    }
+  }, [work, windowContext?.primary, workspaceId, inbox.unreadRecords])
 
   const catalogAgents = useMemo(() => {
     const sessions = new Map<string, TeamAgent>()
@@ -655,7 +731,21 @@ export default function App() {
   }, [team, work?.items, workspaceId])
 
   const paletteProjects = useMemo(() => team?.projects.filter((project) => project.workspaceId === workspaceId && !project.archivedAt) || noProjects, [team?.projects, workspaceId])
-  const palette = usePaletteSearch(modal === 'search', search, workspace?.hosts || noHosts, paletteProjects, activeHost?.id)
+  const currentSearchProject = (workLocation.view.startsWith('project:') && view === 'tasks' ? paletteProjects.find(project => project.id === workLocation.view.slice(8)) : undefined)
+    || (view === 'knowledge' ? paletteProjects.find(project => project.id === knowledgeProject) : undefined)
+    || (activeChat?.directory && activeHost ? chatProject(paletteProjects, workspaceId, activeChat.hostId || activeHost.id, activeChat.directory) : undefined)
+  const searchProject = searchScope === 'project' && searchScopeId ? paletteProjects.find(project => project.id === searchScopeId) : currentSearchProject
+  const searchHost = searchScope === 'host' && searchScopeId ? workspace?.hosts.find(item => item.id === searchScopeId) : activeHost
+  const filteredSearchProjects = useMemo(() => searchScope === 'project' && searchProject ? [searchProject] : searchScope === 'host'
+    ? paletteProjects.filter(project => project.hostId === searchHost?.id || project.environments?.some(env => env.hostId === searchHost?.id)) : paletteProjects,
+  [searchScope, searchProject, paletteProjects, searchHost?.id])
+  const filteredSearchHosts = useMemo(() => (workspace?.hosts || noHosts).filter(item => searchScope === 'all' ||
+    (searchScope === 'host' ? item.id === searchHost?.id : searchProject && (searchProject.hostId === item.id || searchProject.environments?.some(env => env.hostId === item.id)))),
+  [workspace?.hosts, searchScope, searchHost?.id, searchProject])
+  const effectiveSearchScope = searchScope === 'project' && !searchProject || searchScope === 'host' && !searchHost ? 'all' : searchScope
+  const palette = usePaletteSearch(modal === 'search', search, effectiveSearchScope === 'all' ? workspace?.hosts || noHosts : filteredSearchHosts,
+    filteredSearchProjects, activeHost?.id, effectiveSearchScope === 'project' ? searchProject : undefined, effectiveSearchScope === 'host' ? searchHost?.id : undefined,
+    paletteProjects, searchKind === 'all' || searchKind === 'chat', searchKind === 'all' || searchKind === 'document')
   const referenceItems = useMemo(() => [
     ...paletteProjects.map((project) => ({
       id: 'project:' + project.id, label: '项目 · ' + project.name,
@@ -717,6 +807,10 @@ export default function App() {
         editor.openTab(newChat(undefined, activeHost?.id))
         setView('sessions')
       }
+      if (action === 'reopen-tab' && editor.state.closedTabs?.length) {
+        editor.reopenTab()
+        setView('sessions')
+      }
       if (action === 'quick-chat') {
         setView('tasks')
         setQuickChat((value) => !value)
@@ -724,7 +818,7 @@ export default function App() {
     }
     window.addEventListener('keydown', shortcuts)
     return () => window.removeEventListener('keydown', shortcuts)
-  }, [activeHost?.id, closeActiveTab, editor.openTab, openAssistant])
+  }, [activeHost?.id, closeActiveTab, editor.openTab, editor.reopenTab, editor.state.closedTabs?.length, openAssistant])
 
   if (!workspace || !windowContext) return <div className="initial-view"><Logo /><strong>Codex Pocket</strong><span>{fatal || '正在打开工作台…'}</span></div>
 
@@ -735,18 +829,68 @@ export default function App() {
   const runs = workspace.runs.filter((run) => run.status === 'running')
   const unsavedSsh = sshHosts.filter(({ alias }) => !workspace.hosts.some((item) => item.alias.toLowerCase() === alias.toLowerCase()))
   const projects = team?.projects.filter((item) => item.workspaceId === workspaceId) || []
+  const railPreference = personalPreferences.navigation[workspaceId]
+  const railEntries = railPreference ? railPreference.order.flatMap(id => {
+    const item = mainNavigation.find(entry => entry.id === id)
+    return item && !railPreference.hidden.includes(id) ? [item] : []
+  }) : mainNavigation
   const recentWorkKey = 'pocket.work.recent.' + workspaceId
-  const workMatches = modal === 'search' && scope ? (() => {
-    const items = work?.items.filter((item) => item.workspaceId === workspaceId) || []
+  const workMatches = modal === 'search' && scope && (searchKind === 'all' || searchKind === 'task') ? (() => {
+    const items = work?.items.filter((item) => item.workspaceId === workspaceId && (effectiveSearchScope === 'all' ||
+      (effectiveSearchScope === 'project' ? item.projectId === searchProject?.id : (item.sessionHostId || item.hostId || projects.find(project => project.id === item.projectId)?.hostId || 'local') === searchHost?.id))) || []
     const hasQuery = Boolean(search.trim())
     const names = new Map([...(team?.agents || []), ...(team?.squads || []), ...(team?.members || [])].map((entry) => [entry.id, entry.name]))
     return searchWorkItems(items, scope.taskPrefix, search, { projects, names, limit: hasQuery ? 12 : 6,
       recentIds: hasQuery ? undefined : loadLocalWork<string[]>(recentWorkKey, []) })
   })() : []
+  const hostCounts = new Map<string, { running: number; waiting: number; offline: number }>()
+  if (view === 'hosts' || modal === 'connection') {
+    const projectsById = new Map(projects.map(project => [project.id, project]))
+    for (const item of work?.items || []) {
+      if (item.workspaceId !== workspaceId) continue
+      const id = item.sessionHostId || item.hostId || projectsById.get(item.projectId || '')?.hostId || 'local'
+      const counts = hostCounts.get(id) || { running: 0, waiting: 0, offline: 0 }
+      if (item.status === 'running') counts.running++
+      if (item.dispatchRequestedAt && item.status === 'queued') counts.waiting++
+      if (item.tracking === 'unverified' || item.tracking === 'reconnecting' || item.queueReason?.includes('执行环境恢复')) counts.offline++
+      if (counts.running || counts.waiting || counts.offline) hostCounts.set(id, counts)
+    }
+  }
+  const hostCountLabel = (id: string) => {
+    const counts = hostCounts.get(id)
+    return counts && `${counts.running} 执行中 · ${counts.waiting} 等待${counts.offline ? ` · ${counts.offline} 待连接` : ''}`
+  }
+  const savedSearchKey = 'pocket.search.saved.' + workspaceId
+  const savedSearches = modal === 'search' ? loadLocalWork<SavedSearch[]>(savedSearchKey, []) : []
+  const effectiveSearchScopeId = effectiveSearchScope === 'project' ? searchProject?.id : effectiveSearchScope === 'host' ? searchHost?.id : undefined
+  const matchesSavedSearch = (row: SavedSearch) => row.query === search.trim() && row.scope === effectiveSearchScope &&
+    row.scopeId === effectiveSearchScopeId && (row.kind || 'all') === searchKind
+  const pinnedSearch = savedSearches.some(matchesSavedSearch)
+  const editorLayoutKey = JSON.stringify(['pocket.editor.layouts', workspaceId, currentSearchProject?.id || host.id])
+  const editorLayouts = modal === 'editor-layouts' ? loadLocalWork<{ name: string; state: typeof editor.state }[]>(editorLayoutKey, []) : []
+  const commandQuery = search.trim().replace(/^>\s*/, '').toLocaleLowerCase()
+  const paletteActions = [
+    { id: 'copy-path', label: '复制当前路径', keywords: '复制路径 copy path', icon: Folder, run: () => {
+      void pocket.copyText(activeChat?.directory || searchProject?.directory || host.cwd).catch(error => notify(errorText(error)))
+    } },
+    { id: 'running-tasks', label: '切到运行中任务', keywords: '查看执行中 running', icon: Activity, run: () => {
+      setWorkLocation(current => ({ ...current, view: 'running', detailId: undefined })); setView('tasks')
+    } },
+    { id: 'open-knowledge', label: '打开项目资料', keywords: '资料库 文档 knowledge', icon: BookOpen, run: () => openKnowledge(searchProject?.id) },
+    { id: 'reopen-tab', label: '恢复关闭的标签页', keywords: '最近关闭 reopen', icon: Rows2, run: () => { editor.reopenTab(); setView('sessions') } },
+  ].filter(action => (action.id !== 'reopen-tab' || editor.state.closedTabs?.length) &&
+    (!commandQuery || `${action.label} ${action.keywords}`.includes(commandQuery)))
+
+  function workSearchOption({ item, label, project, snippet, section }: (typeof workMatches)[number]) {
+    return searchOption('work:' + item.id, () => { closeModal(); openWork(item.id, section) }, <>
+      <ListChecks size={16} /><span className="search-work-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
+      <small>{[label, item.legacyTaskCode, project].filter(Boolean).join(' · ')}</small><ArrowRight size={14} />
+    </>)
+  }
 
   function navigate(next: View) {
     agentChatRequest.current++
-    if (next === 'automations') { setWakeWorkId(undefined); setAutomationRun(undefined) }
+    if (next === 'automations') { setWakeWorkId(undefined); setAutomationRun(undefined); setAutomationRuleTarget(undefined) }
     if (next === 'tasks' && view === 'tasks') setWorkLocation((current) => ({ view: 'all', format: current.format }))
     if (next === 'knowledge') { openKnowledge(); return }
     setView(next)
@@ -928,7 +1072,14 @@ export default function App() {
     setHostId(taskHostId)
     setView('sessions')
   }
-  followChatLink.current = ({ id, hostId, directory }) => openThread(id, hostId, directory)
+  followChatLink.current = ({ id, hostId, directory, messageId, turnId }) => openThread(id, hostId, directory, { messageId, turnId })
+  notificationOpen.current = (target) => {
+    if (target.kind === 'chat') { openThread(target.id, target.hostId, target.directory || ''); return }
+    const item = work?.items.find(row => row.id === target.id)
+    if (!item) return
+    if (item.workspaceId !== workspaceId) selectWorkspace(item.workspaceId)
+    openWork(item.id)
+  }
 
   function openTaskChat(item: WorkItem) {
     const target = currentExecutionChat(item, projects.find(project => project.id === item.projectId)?.hostId)
@@ -951,10 +1102,10 @@ export default function App() {
     else openThread(quickSelection.id, quickSelection.hostId, quickSelection.directory || '')
   }
 
-  function openWork(id: string) {
+  function openWork(id: string, searchSection?: WorkHubLocation['searchSection']) {
     const recent = loadLocalWork<string[]>(recentWorkKey, [])
     saveLocalWork(recentWorkKey, [id, ...recent.filter((entry) => entry !== id)].slice(0, 15))
-    setWorkLocation((current) => ({ view: 'all', detailId: id, format: current.format }))
+    setWorkLocation((current) => ({ view: 'all', detailId: id, format: current.format, searchSection }))
     setWorkSelectionRevision((value) => value + 1)
     setView('tasks')
     closeModal()
@@ -1037,6 +1188,7 @@ export default function App() {
 
   function knowledgeReference(doc: KnowledgeDoc, path: KnowledgePath, targetHost: string) {
     const link = `[${doc.relative.replace(/[\[\]]/g, '')}](${knowledgeHref(path)})`
+    if (doc.quote) return `参考资料 ${link}\n\n${doc.quote}`
     return targetHost === doc.hostId ? `参考资料 ${link} (\`${doc.absolute}\`)` :
       `参考资料 ${link}\n\n${doc.text.slice(0, 32_000)}${doc.text.length > 32_000 ? '\n\n（仅引用开头 32,000 字符）' : ''}`
   }
@@ -1148,25 +1300,47 @@ export default function App() {
     if (active || !openedChats.has(key)) openedChats.set(key, { id: tab.threadId, tabId: tab.id, groupId: group.id,
       title: tab.title, host: profile, directory: tab.directory || profile.cwd, pinned: tab.pinned, active })
   }
+  function pinEditorTab(tab: WorkspaceTab, groupId: string, pinned: boolean) {
+    if (tab.kind !== 'chat' || !tab.threadId) {
+      editor.updateTab(tab.id, { pinned, ...(tab.kind === 'document' && { preview: false }) }, groupId)
+      return
+    }
+    const hostId = tab.hostId || host.id
+    saveLocalWork(chatPinKey(hostId, tab.threadId), pinned)
+    for (const group of editor.groups) for (const existing of group.tabs) {
+      if (existing.kind === 'chat' && existing.threadId === tab.threadId && (existing.hostId || host.id) === hostId) {
+        editor.updateTab(existing.id, { pinned }, group.id)
+      }
+    }
+  }
   const catalogChatActions = {
     openChats: [...openedChats.values()],
     onOpenChatTab: ({ groupId, tabId }: OpenChatEntry) => editor.activateTab(groupId, tabId),
     onCloseChatTab: ({ groupId, tabId }: OpenChatEntry) => editor.closeTab(tabId, groupId),
-    onPinChatTab: ({ groupId, tabId, pinned }: OpenChatEntry) => editor.updateTab(tabId, { pinned: !pinned }, groupId),
+    onPinChatTab: ({ groupId, tabId, pinned }: OpenChatEntry) => {
+      const tab = editor.groups.find(group => group.id === groupId)?.tabs.find(tab => tab.id === tabId)
+      if (tab) pinEditorTab(tab, groupId, !pinned)
+    },
+    onMarkChatsRead: (keys: ReadonlySet<string>) => updateUnread(previous => previous.filter(item => !keys.has(chatActivityKey(item.host, item.id)))),
+    onCloseProjectChatTabs: (projectPath: string, hostId: string) => {
+      for (const group of editor.groups) for (const tab of group.tabs) {
+        if (tab.kind === 'chat' && (tab.hostId || host.id) === hostId && tab.directory === projectPath && !tab.pinned && tab.threadId) editor.closeTab(tab.id, group.id)
+      }
+    },
     onAddChatToKnowledge: setChatLibrarySource,
     onChatChanged: ({ hostId, id, title, deleted }: { hostId: string; id: string; title?: string; deleted?: boolean }) => {
       for (const group of editor.groups) for (const tab of group.tabs) {
         if (tab.kind !== 'chat' || (tab.hostId || host.id) !== hostId || tab.threadId !== id) continue
-        if (deleted) editor.closeTab(tab.id, group.id)
+        if (deleted) editor.closeTab(tab.id, group.id, false)
         else if (title) editor.updateTab(tab.id, { title }, group.id)
       }
     },
   }
 
-  function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions, groupId = editor.activeGroupId) {
+  function openArtifact(source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions, groupId = editor.activeGroupId, preview = false) {
     if (source.kind !== 'image' && !options?.independent) {
       const existing = editor.groups.find((group) => group.tabs.some((tab) => tab.kind === 'document'))
-      editor.openTab({ id: 'artifact:' + artifactKey(source), title: artifactName(source), kind: 'document', source, gallery: options?.collection || gallery },
+      editor.openTab({ id: 'artifact:' + artifactKey(source), title: artifactName(source), kind: 'document', source, gallery: options?.collection || gallery, preview },
         existing ? { groupId: existing.id } : { groupId, split: 'right' })
       return
     }
@@ -1182,6 +1356,29 @@ export default function App() {
     .map((tab) => ({ groupId: group.id, tabId: tab.id })))
   const catalogOwner = visibleChats.find(({ groupId }) => groupId === editor.activeGroupId) ?? visibleChats[0]
   const restoreGroupId = editor.groups.find((group) => group.tabs.some((tab) => tab.kind === 'chat' && tab.restore))?.id
+
+  function chatPaneId(tab: ChatTab, groupId: string) {
+    if (tab.sessionPaneId !== undefined) return tab.sessionPaneId || undefined
+    return windowContext?.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id
+  }
+
+  function prepareTabTransfer(tab: WorkspaceTab, groupId: string, key: string) {
+    const moving = tab.kind === 'chat' ? { ...tab, restore: false, sessionPaneId: chatPaneId(tab, groupId) || '' } : { ...tab, preview: false }
+    saveLocalWork(tabTransferKey(key), { tab: moving, groupId, workspaceId, createdAt: Date.now() })
+  }
+
+  async function detachTab(tab: WorkspaceTab, groupId: string, key: string) {
+    prepareTabTransfer(tab, groupId, key)
+    if (!readTabTransfer(key)) return false
+    try {
+      await pocket.newWindow({ hostId: tab.kind === 'chat' ? tab.hostId || host.id : tab.source.cacheHost, transferKey: key })
+      return true
+    } catch (error) {
+      localStorage.removeItem(tabTransferKey(key))
+      notify(errorText(error))
+      return false
+    }
+  }
 
   function droppedChat(payload: string) {
     try {
@@ -1224,6 +1421,7 @@ export default function App() {
           </select>
         </div>}
         <div className="titlebar-layout" role="group" aria-label="窗口布局">
+          <button className="icon-button" type="button" onClick={() => setModal('editor-layouts')} aria-label="保存与恢复分栏布局" title="保存与恢复分栏布局"><Layers3 size={15} /></button>
           <button className="icon-button" onClick={() => splitChat('right')} aria-label="向右拆分会话" title="向右拆分会话"><Columns2 size={16} /></button>
           <button className="icon-button" onClick={() => splitChat('bottom')} aria-label="向下拆分会话" title="向下拆分会话"><Rows2 size={16} /></button>
           <button className="icon-button" onClick={() => openWindow()} aria-label="新建窗口" title={isWindows ? '新建窗口 Ctrl+N' : '新建窗口 ⌘N'}><SquarePlus size={16} /></button>
@@ -1244,7 +1442,7 @@ export default function App() {
           title={assistantName + ' · ' + assistantShortcut}><Compass size={19} strokeWidth={1.8} /></button>
         <button className="icon-button rail-create" onClick={() => { void openWorkComposer() }} aria-label="快速新建任务" title="快速新建任务"><Plus size={18} strokeWidth={1.8} /></button>
         <div className="rail-group">
-          {mainNavigation.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'rail-button active' : 'rail-button'} onClick={() => navigate(id)} title={label} aria-label={label} aria-current={view === id ? 'page' : undefined}><Icon size={18} strokeWidth={1.8} /><span>{label}</span></button>)}
+          {railEntries.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'rail-button active' : 'rail-button'} onClick={() => navigate(id)} title={label} aria-label={label} aria-current={view === id ? 'page' : undefined}><Icon size={18} strokeWidth={1.8} /><span>{label}</span></button>)}
         </div>
         <div className="rail-bottom">
           <button className="rail-button rail-inbox" onClick={() => { setWorkLocation((current) => ({ view: 'inbox', format: current.format })); setView('tasks') }}
@@ -1294,7 +1492,8 @@ export default function App() {
               onOpenAutomation={(_id, runId) => { setWakeWorkId(undefined); setAutomationRun(runId); setView('automations') }}
               onCreateTask={(status, project, parentId, customStageId) => { void openWorkComposer({ status, project, parentId, customStageId }) }}
               onPlanWork={planWorkForBoard}
-              onOpenThread={openThread} onOpenTaskChat={openTaskChat} onSchedule={(id) => { setAutomationRun(undefined); setWakeWorkId(id); setView('automations') }} />
+              onOpenThread={openThread} onOpenTaskChat={openTaskChat} onOpenHosts={() => navigate('hosts')}
+              onSchedule={(id) => { setAutomationRun(undefined); setWakeWorkId(id); setView('automations') }} />
           : view === 'tasks' && <div className="center-state">{managementError || '正在读取任务…'}</div>)}
         {view === 'tasks' && <div className="quick-chat-control">
           {quickChat && <section className="quick-chat-panel" aria-label="看板快捷会话">
@@ -1339,7 +1538,8 @@ export default function App() {
         </div>}
         {view === 'automations' && (team && work
           ? <Automations key={workspaceId} workspace={scopedWorkspace} workspaceId={workspaceId} team={team} work={work} notify={notify}
-              tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} initialRunId={automationRun} onOpenThread={openThread} onSelection={setSelectedAutomation}
+              tab={wakeWorkId ? 'wakes' : 'all'} initialWorkId={wakeWorkId} initialRunId={automationRun} initialRuleId={automationRuleTarget}
+              onOpenThread={(id, hostId, directory, messageId) => openThread(id, hostId, directory, { messageId })} onSelection={setSelectedAutomation}
               onOpenWorkflow={openFlow} onOpenWork={openWork} onOpenReport={(path, hostId, cwd) => {
                 const ssh = scopedWorkspace.hosts.find(host => host.id === hostId)
                 if (ssh) openArtifact({ path, cwd, host: ssh.alias || undefined, cacheHost: ssh.id,
@@ -1361,8 +1561,10 @@ export default function App() {
               onLaunchAgent={launchAgent} onOpenAgentChat={openAgentChat} onOpenHosts={() => navigate('hosts')} onTeamChange={setTeam} notify={notify} />
           : <div className="center-state">{managementError || '正在读取工作区…'}</div>)}
         {view === 'knowledge' && <KnowledgeScreen target={knowledgeTarget} key={workspaceId + ':' + (knowledgeProject || projects[0]?.id || '')}
-          workspaceId={workspaceId} agents={team?.agents || []} onWork={openWork} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork}
+          workspaceId={workspaceId} agents={team?.agents || []} onWork={openWork}
+          onOpenChat={chat => window.dispatchEvent(new CustomEvent(openChatLinkEvent, { detail: chat }))} projects={projects} projectId={knowledgeProject} workItems={work?.items || noWork}
           onProject={(id) => { setKnowledgeTarget(undefined); setKnowledgeProject(id) }} onSelection={setSelectedKnowledge}
+          referenceHostId={activeChat?.hostId || host.id}
           onUseInChat={(doc, path) => draftInChat(knowledgeReference(doc, path, activeChat?.hostId || host.id))}
           onUseInTask={(doc, path, project) => { void openWorkComposer({ project, text: knowledgeReference(doc, path, project.hostId), deliverables: [
             { path: doc.absolute, label: doc.relative, hostId: doc.hostId, directory: doc.directory },
@@ -1383,7 +1585,10 @@ export default function App() {
             onOpenInSplit={(id, directory, source = host.id) => editor.openTab(newChat({ id, directory }, source), { split: 'right' })}
             onOpenInWindow={(id, directory, source = host.id) => openWindow({ id, directory }, source)}
             onToggleSidebar={() => setSidebarHidden((value) => !value)} /></div>}
-          <EditorWorkspace workspace={editor} extraTabActions={(tab, close) => {
+          <EditorWorkspace workspace={editor} onPin={pinEditorTab} prepareTransfer={prepareTabTransfer} receiveTransfer={key => {
+            const transfer = readTabTransfer(key)
+            return transfer?.workspaceId === workspaceId ? transfer.tab : undefined
+          }} detachTab={detachTab} extraTabActions={(tab, close) => {
             if (tab.kind !== 'chat' || !tab.threadId || (tab.hostId || host.id) === demoHost.id) return
             const source = { id: tab.threadId, hostId: tab.hostId || host.id, title: tab.title, directory: tab.directory || '' }
             return <button type="button" role="menuitem" onClick={() => { close(); setChatLibrarySource(source) }}>添加到资料库…</button>
@@ -1417,7 +1622,7 @@ export default function App() {
               }
               const paneHost = tab.hostId === demoHost.id ? demoHost : tab.hostId ? workspace.hosts.find((profile) => profile.id === tab.hostId) : host
               if (!paneHost) return <div className="center-state">此会话的执行环境已移除。</div>
-              return <Sessions host={paneHost} visible={active} paneId={windowContext.primary && tab.restore && groupId === restoreGroupId ? undefined : groupId + ':' + tab.id}
+              return <Sessions host={paneHost} visible={active} activePane={active && groupActive && view === 'sessions'} paneId={chatPaneId(tab, groupId)}
                   compact={editor.groups.length > 1} sidebarHidden={sidebarHidden ?? false} initialDirectory={tab.directory || paneHost.cwd}
                   openThreadId={tab.threadId} openRequestId={tab.request} focusTaskComposer={!!tab.executionWorkId}
                   chatActivity={chatActivity} unreadChats={unreadChats} onActivityObserved={observeChatActivity} reportTurnsBySession={reportTurnsBySession}
@@ -1427,7 +1632,8 @@ export default function App() {
                   taskChatChoices={id => taskChatsFor(paneHost.id, id)}
                   references={referenceItems}
                   wakes={(id) => <SessionWakes state={automationState} hostId={paneHost.id} sessionId={id} workspaceId={workspaceId}
-                    onEdit={setWakeEdit} onRuns={(run) => { setWakeWorkId(undefined); setAutomationRun(run); setView('automations') }} />}
+                    onEdit={setWakeEdit} onRuns={(run) => { setWakeWorkId(undefined); setAutomationRuleTarget(undefined); setAutomationRun(run); setView('automations') }}
+                    onOpenMonitor={(ruleId) => { setWakeWorkId(undefined); setAutomationRun(undefined); setAutomationRuleTarget(ruleId); setView('automations') }} />}
                   workContext={scope && paneHost.id !== demoHost.id ? { workspaceId, continueWorkId: tab.threadId ? undefined : tab.continueWorkId, previousThreadId: tab.previousThreadId, executionWorkId: tab.executionWorkId } : undefined}
                   agent={team?.agents.find((entry) => entry.id === tab.agentId)} externalDraft={tab.externalDraft}
                   onExternalDraftApplied={(id) => { if (tab.externalDraft?.id === id) editor.updateTab(tab.id, { externalDraft: undefined }, groupId) }}
@@ -1467,8 +1673,8 @@ export default function App() {
                   onOpenInWindow={(id, directory, source = paneHost.id) => openWindow({ id, directory }, source)} />
             }} />
         </div>}
-        {view === 'settings' && <Appearance context={windowContext} update={updateAppearance} />}
-        {view === 'hosts' && <Hosts hosts={workspace.hosts} activeHost={host.id} notify={notify} onSelect={selectHost}
+        {view === 'settings' && <Appearance context={windowContext} workspaceId={workspaceId} update={updateAppearance} />}
+        {view === 'hosts' && <Hosts hosts={workspace.hosts} activeHost={host.id} notify={notify} onSelect={selectHost} hostCountLabel={hostCountLabel}
           onRefresh={setHealth} onDemo={() => selectHost(demoHost.id)}
           sshHosts={sshHosts} unsavedSsh={unsavedSsh} loading={sshLoading} sshError={sshError}
           connecting={connecting} onConnect={(alias) => void connectSsh(alias)} onReload={() => void refreshSsh()} />}
@@ -1481,7 +1687,7 @@ export default function App() {
       close={() => setChatLibrarySource(undefined)} open={path => { setChatLibrarySource(undefined); setPendingKnowledge(path) }} />}
     {workComposer && team && <Suspense fallback={null}>
       <TaskComposer seed={workComposer.seed} workspaceId={workComposer.workspaceId} hosts={workspace.hosts} team={team}
-        onClose={() => finishWorkComposer(false)} onSubmit={submitWork}
+        onClose={() => finishWorkComposer(false)} onSubmit={submitWork} items={work?.items} onOpenTask={openWork}
         onPlan={(seed) => {
           const source = workComposer.source
           finishWorkComposer(false)
@@ -1490,7 +1696,7 @@ export default function App() {
     </Suspense>}
     {taskPlanner && team && <Suspense fallback={null}>
       <TaskPlanner seed={taskPlanner} hosts={workspace.hosts} team={team} onReport={notify}
-        onClose={() => setTaskPlanner(undefined)} onOpenTask={openWork}
+        onClose={() => setTaskPlanner(undefined)} onOpenTask={openWork} onOpenThread={openThread} relatedItems={[...(work?.items || []), ...(work?.archived || [])]}
         onOpenPlanningChat={(agent, chat) => {
           agentChatRequest.current++
           openAgentSession(agent, chat)
@@ -1517,10 +1723,28 @@ export default function App() {
         </div>
       </form>
     </Dialog>}
+    {modal === 'editor-layouts' && <Dialog title="分栏布局" onClose={closeModal}>
+      <div className="form-stack">
+        <small>{searchProject?.name || host.name}</small>
+        {editorLayouts.map(({ name, state }) => <button key={name} className="button secondary" type="button"
+          onClick={() => { editor.restore({ ...state, closedTabs: editor.state.closedTabs }); setView('sessions'); closeModal() }}>
+          <Columns2 size={15} />{name}</button>)}
+        <form className="input-row" onSubmit={event => {
+          event.preventDefault()
+          const name = String(new FormData(event.currentTarget).get('name') || '').trim()
+          if (!name) return
+          saveLocalWork(editorLayoutKey, [{ name, state: { root: editor.state.root, activeGroupId: editor.activeGroupId } },
+            ...editorLayouts.filter(layout => layout.name !== name)].slice(0, 20))
+          closeModal()
+        }}><input name="name" aria-label="布局名称" placeholder="当前布局名称" maxLength={64} required autoFocus />
+          <button className="button primary" type="submit">保存当前布局</button></form>
+      </div>
+    </Dialog>}
     {modal === 'connection' && <Dialog title="连接 Codex" onClose={closeModal}>
       <div className="connection-list">
         {workspace.hosts.map((item) => <button className="connection-option" key={item.id} onClick={() => selectHost(item.id)}>
           {item.alias ? <Terminal size={16} /> : <HardDrive size={16} />}<span>{item.name}</span>
+          {hostCountLabel(item.id) && <small>{hostCountLabel(item.id)}</small>}
           {host.id === item.id && <CircleCheck size={15} className="connection-selected" />}
         </button>)}
         {(unsavedSsh.length > 0 || sshLoading || sshError) && <div className="connection-divider">SSH 配置</div>}
@@ -1552,10 +1776,33 @@ export default function App() {
     {modal === 'search' && <Dialog title="搜索工作台" onClose={closeModal}>
       <div className="search-input"><Search size={16} aria-hidden="true" /><input ref={searchInput} aria-label="搜索工作台" role="combobox"
         aria-expanded="true" aria-controls={searchListId} aria-activedescendant={searchSelection || undefined}
-        aria-autocomplete="list" autoFocus placeholder="搜索任务、项目、Agent、文档和 SSH 会话…" value={search}
-        onKeyDown={searchKey} onChange={(event) => { setSearch(event.target.value); setSearchSelection('') }} />
-        {search && <button type="button" className="icon-button" aria-label="清空搜索" onClick={() => { setSearch(''); searchInput.current?.focus() }}><X size={14} /></button>}</div>
+        aria-autocomplete="list" autoFocus placeholder="搜索任务、项目、Agent、文档和 SSH 会话…" value={searchText}
+        onCompositionStart={() => { searchComposing.current = true }} onCompositionEnd={event => { searchComposing.current = false; commitSearch(event.currentTarget.value) }}
+        onKeyDown={searchKey} onChange={event => { if (searchComposing.current) setSearchText(event.target.value); else commitSearch(event.target.value) }} />
+        {searchText && <button type="button" className="icon-button" aria-label="清空搜索" onClick={() => { commitSearch(''); searchInput.current?.focus() }}><X size={14} /></button>}</div>
+      <div className="search-options">
+        <select aria-label="搜索范围" value={effectiveSearchScope} onChange={event => { setSearchScope(event.target.value as SearchScope); setSearchScopeId(undefined); setSearchSelection(''); searchInput.current?.focus() }}>
+          <option value="all">整个工作区</option><option value="project" disabled={!searchProject}>{searchScopeId && searchScope === 'project' ? '项目' : '当前项目'}{searchProject && ' · ' + searchProject.name}</option><option value="host">{searchScopeId && searchScope === 'host' ? '主机' : '当前主机'} · {searchHost?.name || host.name}</option>
+        </select>
+        <select aria-label="搜索结果类型" value={searchKind} onChange={event => { setSearchKind(event.target.value as SearchKind); setSearchSelection(''); searchInput.current?.focus() }}>
+          {Object.entries(searchKindLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        </select>
+        {!!savedSearches.length && <select aria-label="常用搜索" value="" onChange={event => {
+          const saved = savedSearches[Number(event.target.value)]
+          if (saved) { setSearchScope(saved.scope); setSearchScopeId(saved.scopeId); setSearchKind(saved.kind || 'all'); commitSearch(saved.query); searchInput.current?.focus() }
+        }}><option value="">常用搜索</option>{savedSearches.map((item, index) => {
+          const name = item.scope === 'project' ? paletteProjects.find(row => row.id === item.scopeId)?.name : item.scope === 'host' ? workspace.hosts.find(row => row.id === item.scopeId)?.name : '工作区'
+          return <option key={index} value={index}>{item.query} · {name || '原范围'} · {searchKindLabels[item.kind || 'all']}</option>
+        })}</select>}
+        {!!search.trim() && !search.startsWith('>') && <button type="button" className="button secondary compact" onClick={() => {
+          const rest = savedSearches.filter(row => !matchesSavedSearch(row))
+          saveLocalWork(savedSearchKey, pinnedSearch ? rest : [{ query: search.trim(), scope: effectiveSearchScope, scopeId: effectiveSearchScopeId, kind: searchKind }, ...rest].slice(0, 20))
+          refreshSavedSearch(value => value + 1)
+        }}>{pinnedSearch ? '移除常用搜索' : '保存搜索'}</button>}
+      </div>
       <div className="search-results" ref={searchList} id={searchListId} role="listbox" aria-label="搜索结果">
+        {workMatches.filter(row => row.exact).map(workSearchOption)}
+        {paletteActions.map(({ id, label, icon: Icon, run }) => searchOption('command:' + id, () => { closeModal(); run() }, <><Icon size={16} /><span>{label}</span></>))}
         {!search.trim() || search.startsWith('>') ? <>
           <div className="search-section-label">操作</div>
           {searchOption('action:workspace-assistant', () => { closeModal(); openAssistant() },
@@ -1573,36 +1820,45 @@ export default function App() {
             }, <><MessageSquare size={16} /><span>{command ? '在任务会话中准备指令' : '从当前任务起草指令'}</span><small>{item.title}</small></>)
           })()}
         </> : <>
-          {paletteProjects.filter((project) => [project.name, project.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((project) =>
+          {(searchKind === 'all' || searchKind === 'project') && filteredSearchProjects.filter((project) => [project.name, project.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((project) =>
             searchOption('project:' + project.id, () => {
               setWorkLocation((current) => ({ ...current, view: 'project:' + project.id, detailId: undefined })); setView('tasks'); closeModal()
             }, <><Folder size={16} /><span>{project.name}</span><small>项目</small><ArrowRight size={14} /></>))}
-          {team?.agents.filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && [agent.name, agent.role, agent.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((agent) =>
+          {(searchKind === 'all' || searchKind === 'agent') && team?.agents.filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt &&
+            (effectiveSearchScope === 'all' || (effectiveSearchScope === 'project' ? agent.projectId === searchProject?.id : agent.hostId === searchHost?.id)) &&
+            [agent.name, agent.role, agent.description].join(' ').toLowerCase().includes(search.trim().toLowerCase())).slice(0, 10).map((agent) =>
             searchOption('agent:' + agent.id, () => { openAgentChat(agent); closeModal() },
               <><Users size={16} /><span>{agent.name}</span><small>Agent</small><ArrowRight size={14} /></>))}
           {palette.sessions.slice(0, 18).map(({ thread, host: source }) => searchOption('session:' + source.id + ':' + thread.id,
             () => { openThread(thread.id, source.id, thread.cwd); closeModal() },
             <><MessageSquare size={16} /><span>{thread.title}</span><small title={thread.cwd}>{[source.name, thread.cwd].filter(Boolean).join(' · ')}</small><ArrowRight size={14} /></>))}
+          {palette.messages.slice(0, 18).map(({ thread, host: source, messageId, turnId, role, snippet }) =>
+            searchOption('message:' + source.id + ':' + thread.id + ':' + messageId, () => {
+              openThread(thread.id, source.id, thread.cwd, { messageId, turnId }); closeModal()
+            }, <><MessageSquare size={16} /><span className="search-work-copy"><strong>{thread.title}</strong><small>{snippet}</small></span>
+              <small title={thread.cwd}>{[role === 'user' ? '用户提问' : 'Codex 回复', source.name,
+                chatProject(paletteProjects, workspaceId, source.id, thread.cwd)?.name].filter(Boolean).join(' · ')}</small><ArrowRight size={14} /></>))}
           {palette.documents.slice(0, 18).map((doc) => searchOption('doc:' + [doc.projectId, doc.location, doc.relative].map(encodeURIComponent).join(':'), () => {
             closeModal()
-            void pocket.readKnowledge(doc).then((file) => {
+            if (doc.line) { setPendingKnowledge({ projectId: doc.projectId, location: doc.location, relative: doc.relative, line: doc.line }); return }
+            void pocket.readKnowledge({ projectId: doc.projectId, location: doc.location, relative: doc.relative }).then((file) => {
               const source = createArtifactSource(file.absolute, { cwd: file.directory, host: file.host, cacheHost: file.hostId })
-              if (source) { openArtifact(source, []); setView('sessions') }
+              if (source) { openArtifact(source, [], undefined, editor.activeGroupId, true); setView('sessions') }
               else openKnowledge(doc.projectId)
             }).catch((error) => notify(errorText(error)))
-          }, <><BookOpen size={16} /><span>{doc.relative}</span><small title={doc.label}>{doc.label}</small><ArrowRight size={14} /></>))}
+          }, <><BookOpen size={16} /><span className="search-work-copy"><strong>{doc.relative}</strong>
+            {doc.snippet && <small>{doc.heading && doc.heading + ' · '}{doc.snippet}</small>}</span>
+            <small title={doc.label}>资料 · {doc.label}</small><ArrowRight size={14} /></>))}
           {!searchSelection && !palette.loading && <p className="search-section-label" role="status">{search.trim().length < 2 ? '没有本地匹配项。输入至少两个字符可搜索会话和资料。' : '没有匹配结果，试试任务名、目录或 SSH 别名。'}</p>}
           {palette.loading && <p className="search-section-label" role="status">正在查询会话和项目资料…</p>}
+          {search.trim().length >= 2 && (searchKind === 'all' || searchKind === 'chat') && <p className="search-section-label">消息正文来自本机已缓存的会话历史。</p>}
           {palette.unavailable > 0 && <p className="search-section-label" role="status">{palette.unavailable} 个来源暂不可用</p>}
         </>}
-        {!!workMatches.length && <div className="search-section-label">{search.trim() ? '任务' : '最近任务'}</div>}
-        {workMatches.map(({ item, label, project, snippet }) => searchOption('work:' + item.id, () => openWork(item.id), <>
-          <ListChecks size={16} /><span className="search-work-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
-          <small>{[label, project].filter(Boolean).join(' · ')}</small><ArrowRight size={14} />
-        </>))}
+        {workMatches.some(row => !row.exact) && <div className="search-section-label">{search.trim() ? '任务' : '最近任务'}</div>}
+        {workMatches.filter(row => !row.exact).map(workSearchOption)}
         {navigation.filter(({ label }) => !search || label.includes(search)).map(({ id, label, icon: Icon }) =>
           searchOption('view:' + id, () => { navigate(id); closeModal() }, <><Icon size={16} /><span>{label}</span><ArrowRight size={14} /></>))}
-        {scopedWorkflows.flatMap((item) => [
+        {(searchKind === 'all' || searchKind === 'workflow') && scopedWorkflows.flatMap((item) => [
           ...(item.name.toLowerCase().includes(search.toLowerCase()) ? [searchOption('flow:' + item.id, () => openFlow(item.id),
             <><GitBranch size={16} /><span>{item.name}</span><ArrowRight size={14} /></>)] : []),
           ...item.tasks.filter((task) => search && task.title.toLowerCase().includes(search.toLowerCase())).map((task) =>
@@ -1628,8 +1884,9 @@ export default function App() {
   </div>
 }
 
-function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHosts, unsavedSsh, loading, sshError, connecting, onConnect, onReload }: {
+function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh, onDemo, sshHosts, unsavedSsh, loading, sshError, connecting, onConnect, onReload }: {
   hosts: HostProfile[]; activeHost: string; onSelect: (id: string) => void; notify: (message: string) => void; onRefresh: (status: CodexStatus) => void; onDemo: () => void
+  hostCountLabel: (id: string) => string | undefined
   sshHosts: SshHost[]; unsavedSsh: SshHost[]; loading: boolean; sshError: string; connecting?: string
   onConnect: (alias: string) => void; onReload: () => void
 }) {
@@ -1637,6 +1894,8 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
   const [editingDefaults, setEditingDefaults] = useState<{ hostId: string; value?: WorkExecutionSettings }>()
   const defaultsHost = hosts.find((host) => host.id === editingDefaults?.hostId)
   const [status, setStatus] = useState<Record<string, CodexStatus>>({})
+  const [diagnostics, setDiagnostics] = useState<{ host: HostProfile; value: CodexDiagnostics }>()
+  const [showDiagnosticCopy, setShowDiagnosticCopy] = useState(false)
   const [checking, setChecking] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
   const [saveError, setSaveError] = useState('')
@@ -1657,12 +1916,19 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
   async function check(host: HostProfile) {
     setChecking((current) => new Set(current).add(host.id))
     try {
-      const result = await pocket.status({ host: host.alias || undefined })
-      setStatus((previous) => ({ ...previous, [host.id]: result }))
-      if (!host.alias) onRefresh(result)
+      const result = await pocket.diagnoseCodex({ host: host.alias || undefined, cwd: host.cwd || undefined })
+      setStatus((previous) => ({ ...previous, [host.id]: result.connection }))
+      setDiagnostics({ host, value: result })
+      setShowDiagnosticCopy(false)
+      if (host.id === activeHost) onRefresh(result.connection)
     } catch (error) { notify(errorText(error)) }
     finally { setChecking((current) => { const next = new Set(current); next.delete(host.id); return next }) }
   }
+
+  const phases = { ssh: 'SSH 登录', codex: 'Codex 服务', threads: '会话目录', directory: '工作目录' }
+  const phaseStatus = { ok: '可用', failed: '失败', skipped: '待前一步通过' }
+  const diagnosticCopy = diagnostics ? ['Codex Pocket 连接诊断', new Date(diagnostics.value.checkedAt).toLocaleString('zh-CN'),
+    diagnostics.host.alias ? 'SSH 执行环境' : '本机执行环境', ...diagnostics.value.checks.map(item => `${phases[item.id]} ${phaseStatus[item.status]}`)].join('\n') : ''
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -1695,6 +1961,7 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
           ? sshHosts.some(({ alias }) => alias.toLowerCase() === host.alias.toLowerCase()) ? 'SSH 配置 · ' + host.alias : 'SSH · ' + host.alias
           : 'Codex CLI'}</span></div>
         {host.cwd && <div className="host-path" title={host.cwd}><Folder size={15} /><span>{basename(host.cwd)}</span></div>}
+        {hostCountLabel(host.id) && <small>{hostCountLabel(host.id)}</small>}
         {status[host.id] && <span className={status[host.id].available ? 'check-ok' : 'check-error'} title={status[host.id].error}>{status[host.id].available ? status[host.id].version || '可连接' : status[host.id].error || '连接失败'}</span>}
         <button className="button secondary compact" disabled={checking.has(host.id)} onClick={() => void check(host)}>{checking.has(host.id) ? '检测中…' : '检测'}</button>
         <button className="button secondary compact" onClick={() => setEditingDefaults({ hostId: host.id, value: host.workExecutionDefaults })}
@@ -1707,6 +1974,18 @@ function Hosts({ hosts, activeHost, onSelect, notify, onRefresh, onDemo, sshHost
       </article>)}
     </div>
 
+    {diagnostics && <Dialog title={'连接诊断 · ' + diagnostics.host.name} onClose={() => setDiagnostics(undefined)}>
+      <div className="form-stack">{diagnostics.value.checks.map(item => <div className="setting-row" key={item.id}>
+        <strong>{phases[item.id]}</strong><span className={item.status === 'failed' ? 'check-error' : 'quiet'} title={item.error}>{phaseStatus[item.status]}</span>
+        {item.status === 'failed' && item.id === 'directory' && <button className="button secondary compact" type="button" onClick={() => {
+          setEditing(diagnostics.host); setDiagnostics(undefined)
+        }}>编辑路径</button>}
+      </div>)}
+        <div className="form-actions"><button type="button" className="button secondary" onClick={() => setShowDiagnosticCopy(!showDiagnosticCopy)}>{showDiagnosticCopy ? '收起诊断文本' : '预览脱敏诊断'}</button>
+          <button type="button" className="button primary" onClick={() => void pocket.copyText(diagnosticCopy).catch(error => notify(errorText(error)))}>复制脱敏诊断</button></div>
+        {showDiagnosticCopy && <pre>{diagnosticCopy}</pre>}
+      </div>
+    </Dialog>}
     <div className="host-section-header"><h2>SSH 配置</h2>
       <button className="icon-button" onClick={onReload} disabled={loading} title="重新读取 SSH 配置" aria-label="重新读取 SSH 配置"><RefreshCw size={15} /></button>
     </div>

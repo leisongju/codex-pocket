@@ -339,3 +339,25 @@
 }
 .artifact-document[data-markdown-appearance="paper"] .artifact-markdown :is(h1, h2, h3) { font-weight: 650; }
 .artifact-document[data-markdown-appearance="light"] .artifact-markdown th { background: var(--panel); }
+
+.quick-file-preview {
+  width: min(740px, 75vw);
+  height: min(550px, 68vh);
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.quick-file-preview > img { max-width: 100%; max-height: 100%; object-fit: contain; margin: auto; }
+.quick-file-preview > .artifact-pane { flex: 1; min-height: 0; }
+
+.preview-table-group { min-width: 0; }
+.preview-table-tools { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 4px; }
+.preview-table-scroll { max-height: min(62vh, 620px); overflow: auto; }
+.preview-table-scroll table :is(th,td) { position: relative; }
+.preview-table-scroll table thead th { position: sticky; top: 0; z-index: 2; background: var(--panel); }
+.preview-table-scroll[data-pin-first='true'] table tr > :first-child {
+  position: sticky; left: 0; z-index: 1; background: var(--panel);
+}
+.preview-table-scroll[data-pin-first='true'] table thead tr > :first-child { z-index: 3; }
+.preview-table-scroll[data-selecting='true'] table :is(th,td) { cursor: crosshair; user-select: none; }
+.preview-table-scroll table :is(th,td)[data-table-selected] { background: color-mix(in srgb, var(--accent) 28%, var(--panel)); }

@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Speech
+import Vision
 
 private func emit(_ event: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: event) else { return }
@@ -136,6 +137,21 @@ private final class Dictation {
     private func fail(_ message: String) -> Never {
         emit(["type": "error", "message": message])
         cancel()
+    }
+}
+
+if CommandLine.arguments.dropFirst().first == "--recognize-image" {
+    do {
+        let image = try FileHandle.standardInput.readToEnd() ?? Data()
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        try VNImageRequestHandler(data: image).perform([request])
+        emit(["text": (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")])
+        exit(EXIT_SUCCESS)
+    } catch {
+        emit(["error": "无法从该图片识别文字。"])
+        exit(EXIT_FAILURE)
     }
 }
 

@@ -6,7 +6,7 @@ const { homedir } = require('node:os');
 const path = require('node:path');
 const {
   CodexConnection, commandFor, normalizeHost, versionFor, runCodexCommand,
-  readRemoteFile, remoteFileInfo, streamRemoteFile,
+  readRemoteFile, remoteFileInfo, streamRemoteFile, runSshScript,
 } = require('./codex-transport.cjs');
 const { describeThread, describeItem, describeTurnTimes, mergeTurnTimes, normalizeInputs } = require('./codex-presentation.cjs');
 const { lookupRolloutProfile, normalizeContextUsage, normalizeThreadSettings, settingsPatch } =
@@ -712,6 +712,27 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     }
   }
 
+  async function diagnose({ host: rawHost, cwd } = {}) {
+    const host = normalizeHost(rawHost);
+    const directory = directoryPath(cwd, host);
+    const checkedAt = Date.now();
+    const result = [];
+    const check = async (id, fn) => {
+      try { await fn(); result.push({ id, status: 'ok' }); return true; }
+      catch (error) { result.push({ id, status: 'failed', error: error.message }); return false; }
+    };
+    if (host) await check('ssh', () => runSshScript(host, 'printf ok', [], { timeout: 8000 }));
+    const connection = await status({ host });
+    result.push({ id: 'codex', status: connection.available ? 'ok' : 'failed', error: connection.error || undefined });
+    if (connection.available) await check('threads', () => listThreads({ host, limit: 1 }));
+    else result.push({ id: 'threads', status: 'skipped' });
+    if (directory) await check('directory', async () => {
+      if (host) await runSshScript(host, 'test -d "$1" && test -x "$1" || exit 44', [directory], { timeout: 8000 });
+      else if (!(await stat(directory)).isDirectory()) throw new Error('Expected a directory.');
+    });
+    return { host, checkedAt, connection, checks: result };
+  }
+
   async function listSkills({ host: rawHost, cwd } = {}) {
     const host = normalizeHost(rawHost);
     const directory = directoryPath(cwd, host);
@@ -1293,13 +1314,15 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     if (profile.settings === former) publishSettings(connection, host, threadId, patch);
   }
 
-  async function updateThreadSettings({ id, host: rawHost, ...options } = {}) {
+  async function updateThreadSettings({ id, host: rawHost, expectedTurnId, ...options } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
+    if (expectedTurnId !== undefined) requireThreadId(expectedTurnId);
     const patch = settingsPatch(options);
     const connection = await acquire(host);
     requireControl(host, connection, threadId);
     let { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+    let activeTurnUpdate;
     if (Object.keys(patch).length) {
       let metadata = describeThread(thread, host);
       if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
@@ -1307,13 +1330,40 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         thread = await resumeThread(connection, threadId);
         metadata = describeThread(thread, host);
       }
-      if (metadata.status === 'active' || findRun(host, threadId)) {
+      const busy = metadata.status === 'active' || !!findRun(host, threadId);
+      if (busy && !expectedTurnId) {
         throw new Error('Wait until the current Codex turn finishes.');
       }
       await applyThreadSettings(connection, host, threadId, patch);
+      if (expectedTurnId) {
+        activeTurnUpdate = 'unavailable';
+        if (busy) {
+          try {
+            const livePatch = patch.serviceTier === 'default' ? { ...patch, serviceTier: null } : patch;
+            const result = await connection.request('turn/settings/update', { threadId, turnId: expectedTurnId, ...livePatch });
+            if (result?.status === 'applied') activeTurnUpdate = 'applied';
+            else if (result?.status !== 'targetUnavailable') activeTurnUpdate = 'futureOnly';
+          } catch {
+            activeTurnUpdate = 'futureOnly';
+          }
+        }
+      }
     }
     const { model, effort, tier } = describeConnectionThread(thread, host, connection);
-    return { model, effort, tier };
+    return { model, effort, tier, ...(activeTurnUpdate ? { activeTurnUpdate } : {}) };
+  }
+
+  async function forkThreadAtTurn({ id, host: rawHost, turnId } = {}) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const lastTurnId = requireThreadId(turnId);
+    const connection = await acquire(host);
+    requireControl(host, connection, threadId);
+    const { thread } = await connection.request('thread/fork', { threadId, lastTurnId, excludeTurns: true });
+    if (!thread?.id || thread.id === threadId) throw new Error('Codex did not confirm a separate conversation.');
+    const metadata = describeThread(thread, host);
+    publish({ type: 'sessionChanged', method: 'thread/started', sessionId: thread.id, host });
+    return metadata;
   }
 
   async function activeTurn(connection, threadId) {
@@ -1444,7 +1494,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const input = normalizeInputs(prompt, images, skills);
     const patch = settingsPatch(options);
     const hasSettings = Object.keys(patch).length > 0;
-    const connection = await acquire(host);
+    const connection = await acquire(host).catch(error => { throw offlineBeforeSubmission(error); });
     if (threadAccess(host, connection, threadId) === 'queueOnly') {
       if (workDelegation?.requireNativeTool) throw new Error('共享 Codex 服务未连接，工作台操作暂不可用。');
       if (linkedChat) throw new Error('共享 Codex 服务未连接，暂不能继续看板任务。可切换为普通聊天。');
@@ -1460,6 +1510,13 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const metadata = describeThread(thread, host);
     if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
     const clientUserMessageId = randomUUID();
+    const retainUnconfirmed = async (error) => {
+      if (!connectionFailure(error) && !/request timed out/i.test(error?.message || '')) return false;
+      const recovery = await recoveryFor(host, threadId);
+      if (!recovery) return false;
+      await recovery.retain({ id: clientUserMessageId, input, clientUserMessageId, submissionUnconfirmed: true });
+      return true;
+    };
     if (mode === 'steer') {
       if (hasSettings) throw new Error('Steering uses the active Codex turn settings.');
       const expectedTurnId = await activeTurn(connection, threadId);
@@ -1477,10 +1534,13 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         }
         run.delegation = delegation;
       }
-      const result = await connection.request('turn/steer', {
-        threadId, expectedTurnId, input, clientUserMessageId,
-        ...contextFor(delegation),
-      });
+      let result;
+      try {
+        result = await connection.request('turn/steer', { threadId, expectedTurnId, input, clientUserMessageId, ...contextFor(delegation) });
+      } catch (error) {
+        if (await retainUnconfirmed(error)) return { status: 'uncertain' };
+        throw error;
+      }
       if (result.turnId === expectedTurnId) notifyTask(linkedChat?.onAccepted, { id: clientUserMessageId, turnId: result.turnId, cwd: thread.cwd });
       return { status: 'steered', turnId: result.turnId };
     }
@@ -1509,10 +1569,11 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       linkedChat?.onQueue({ id: clientUserMessageId, cwd: thread.cwd });
       queued = await connection.request('thread/queue/add', { threadId, input, clientUserMessageId });
     } catch (error) {
-      queuedDelegations.delete(clientUserMessageId);
       if (!connectionFailure(error) && !/request timed out/i.test(error?.message || '')) {
+        queuedDelegations.delete(clientUserMessageId);
         notifyTask(linkedChat?.onQueue, { id: clientUserMessageId, error });
       }
+      if (await retainUnconfirmed(error)) return { status: 'uncertain' };
       throw error;
     }
     const queuedSubmissionId = queued.queuedSubmission?.id;
@@ -1544,12 +1605,12 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     }), 'thread/queue/list');
   }
 
-  async function findQueued(connection, threadId, submissionId) {
+  async function findQueued(connection, threadId, submissionId, clientUserMessageId) {
     const cursors = new Set();
     let cursor;
     do {
       const result = await queuePage(connection, threadId, 100, cursor);
-      const queued = result.data.find((item) => item.id === submissionId);
+      const queued = result.data.find((item) => item.id === submissionId || clientUserMessageId && item.clientUserMessageId === clientUserMessageId);
       if (queued) return queued;
       cursor = result.nextCursor;
       if (cursors.has(cursor)) throw new Error('Codex returned a repeated queue cursor.');
@@ -1571,7 +1632,9 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     }
     const held = [];
     for (const entry of entries) {
-      if (accepted.has(entry.clientUserMessageId)) {
+      const acceptedInQueue = entry.submissionUnconfirmed && (native.data.some(item => item.clientUserMessageId === entry.clientUserMessageId) ||
+        native.nextCursor && await findQueued(connection, threadId, entry.id, entry.clientUserMessageId));
+      if (accepted.has(entry.clientUserMessageId) || acceptedInQueue) {
         await recovery.remove(entry.id).catch(() => {});
       } else if (!native.nextCursor || !await findQueued(connection, threadId, entry.id)) {
         held.push(queueCard(entry, true));
@@ -1929,6 +1992,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       .filter(request => request.host === normalizeHost(host) && request.threadId === threadId)
       .map(request => request.event),
     status,
+    diagnose,
     listThreads,
     listSkills,
     readThread,
@@ -1939,6 +2003,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     getCodexDefaults,
     startRun,
     updateThreadSettings,
+    forkThreadAtTurn,
     cancelRun,
     enqueueTurn,
     promoteQueued,

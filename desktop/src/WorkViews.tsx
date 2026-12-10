@@ -8,8 +8,10 @@ export const workStatusLabels: Record<WorkStatus, string> = {
   done: '已完成', failed: '失败', canceled: '已取消',
 }
 
-export const cardFields = { assignee: '执行者', due: '截止日期', project: '项目', priority: '优先级', labels: '标签' }
-export type BoardDisplay = { group?: 'agent' | 'parent'; hidden?: string[]; fields?: (keyof typeof cardFields)[]; includeChildren?: boolean }
+export const cardFields = { identifier: '卡号', assignee: '执行者', due: '截止日期', project: '项目', priority: '优先级', labels: '标签', activity: '最近更新' }
+export const defaultCardFields = (Object.keys(cardFields) as (keyof typeof cardFields)[]).filter(key => key !== 'activity')
+export type BoardDisplay = { group?: 'agent' | 'parent'; hidden?: string[]; collapsed?: string[]; density?: 'compact' | 'comfortable';
+  fields?: (keyof typeof cardFields)[]; includeChildren?: boolean }
 
 export function WorkLaneScroll({ storageKey, children }: { storageKey: string; children: ReactNode }) {
   const scroll = useWorkScrollMemory(storageKey, 'scrollTop')

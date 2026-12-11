@@ -13,7 +13,8 @@ export function SessionWakes({ state, hostId, sessionId, workspaceId, onEdit, on
   const rules = state?.automations.filter((rule) => rule.workspaceId === workspaceId
     && rule.action.type === 'codex' && rule.action.hostId === hostId && rule.action.sessionId === sessionId) || []
   const monitors = onOpenMonitor ? state?.automations.filter(rule => rule.workspaceId === workspaceId && rule.action.type === 'script' &&
-    rule.source?.sessionId === sessionId && rule.source.hostId === hostId) || [] : []
+    ((rule.source?.sessionId === sessionId && rule.source.hostId === hostId) ||
+      (rule.action.wakeSessionId === sessionId && rule.action.hostId === hostId))) || [] : []
   if (!rules.length && !monitors.length) return null
 
   async function update(rule: AutomationDefinition, retry: boolean) {

@@ -837,8 +837,8 @@ export interface PocketAPI {
   onWorkspace(listener: (value: Workspace) => void): () => void
   chooseDirectory(): Promise<string | null>
   chooseImages(): Promise<string[]>
-  chooseImageAttachments(): Promise<{ name: string; source: string }[]>
-  importImageAttachment(input: { name: string; bytes: Uint8Array }): Promise<{ name: string; source: string }>
+  chooseImageAttachments(): Promise<{ name: string; source: string; thumbnail: string }[]>
+  importImageAttachment(input: { name: string; bytes: Uint8Array }): Promise<{ name: string; source: string; thumbnail: string }>
   previewFile(args: FileArgs): Promise<FilePreview>
   releaseReportFrame(url: string): Promise<void>
   stageReportFrame(markup: string): Promise<string>

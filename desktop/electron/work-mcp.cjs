@@ -323,6 +323,11 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
     await Promise.allSettled(restorable.map(host => agentPort(host, true)));
   }
 
+  async function agentEndpoint(host, workspaceId) {
+    const { port } = await agentPort(host, !!(links && host && workspaceId));
+    return 'http://' + loopback + ':' + port + '/agent';
+  }
+
   async function agentAccess(host, call, identity) {
     const durable = !!(links && host && identity?.workspaceId);
     const { port, tunnel } = await agentPort(host, durable);
@@ -460,7 +465,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
 
   return {
     start() { transition = start(); return transition; },
-    status: ({ workspaceId } = {}) => status(workspaceId), configure, commands, agentAccess, syncBackgroundAgent, restoreAgentLinks,
+    status: ({ workspaceId } = {}) => status(workspaceId), configure, commands, agentAccess, agentEndpoint, syncBackgroundAgent, restoreAgentLinks,
     drain() {
       draining = true;
       if (!liveCalls.size) return;

@@ -495,7 +495,6 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const scope = { workspaceId: item.workspaceId, projectId: item.projectId, hostId: host.id, directory }
     return {
       fallback: false,
-      fileReport: !!reportReceiptId,
       description: '查看或记录当前 Pocket 任务的进展。',
       requiredToolFields: planSubmission ? ['plan'] : expectsReport ? ['report'] : [],
       schema: { type: 'object', properties: {

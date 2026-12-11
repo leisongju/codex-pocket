@@ -122,6 +122,7 @@ const publishCodex = (event) => {
 }
 const codex = createCodexRuntime({
   agentAccess: (host, call, scope) => workMcp.agentAccess(host, call, scope),
+  agentEndpoint: (host, workspaceId) => workMcp.agentEndpoint(host, workspaceId),
   onEvent: publishCodex,
   onUserTurn: event => execution?.chatWork.acceptedUser(event),
   onQueueDiscarded: event => execution?.chatWork.discardedSubmission(event),
@@ -556,7 +557,9 @@ function imageAttachment(image, name) {
   if (Math.max(width, height) > 2048) {
     image = image.resize(width >= height ? { width: 2048 } : { height: 2048 })
   }
-  return { name, source: 'data:image/jpeg;base64,' + image.toJPEG(86).toString('base64') }
+  const thumb = Math.max(width, height) > 256 ? image.resize(width >= height ? { width: 256 } : { height: 256 }) : image
+  return { name, source: 'data:image/jpeg;base64,' + image.toJPEG(86).toString('base64'),
+    thumbnail: 'data:image/jpeg;base64,' + thumb.toJPEG(83).toString('base64') }
 }
 
 function importImageAttachment({ bytes, name }) {
@@ -876,7 +879,6 @@ function registerHandlers() {
         work.load(), state, scopeId, profile.id, threadId, linkedChat?.scope.parentId, !!linkedChat?.reportInstructions)
       if (context) workDelegation.instructions += '\n\n' + context
       if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
-      if (linkedChat?.fileReport) workDelegation.fileReport = true
     }
     if (workDelegation && profile) {
       workDelegation = withWorkspaceTool(workDelegation, assistant.forChat({
@@ -1174,7 +1176,7 @@ function registerHandlers() {
       return true
     },
     'system:open-link': openWebLink,
-    'codex:start-run': (options, record) => {
+    'codex:start-run': async (options, record) => {
       const builtIn = assistantContext(options)
       if (builtIn) {
         const { workspaceId, host, input } = builtIn
@@ -1201,9 +1203,21 @@ function registerHandlers() {
           if (!input.workDelegation) throw new Error('无法加载任务上下文，请重新打开任务。')
           input.workDelegation.instructions += '\n\n' + followUp.instructions
         }
-        const run = input.agentId ? execution.launchAgentChat(input, linkedChat)
-          : runtime.startRun({ ...input, trackWorkTurn: !!linkedChat }, linkedChat?.onRun || followUp?.onEvent)
-        if (linkedChat) void run.completion.then(linkedChat.release, linkedChat.release)
+        if (linkedChat) {
+          if (!input.workDelegation) throw new Error('无法加载任务工作台，请从任务卡重新打开会话。')
+          const accepted = Promise.withResolvers()
+          const run = runtime.startRun({ ...input, trackWorkTurn: true }, event => {
+            linkedChat.onRun(event)
+            if (event.type === 'status' && event.turnAccepted) accepted.resolve()
+          })
+          // Keep the composer's draft until Codex acknowledges the task turn.
+          await Promise.race([accepted.promise, run.completion.then(result => {
+            if (!result.turnAccepted) throw new Error(result.error || '消息尚未发出。')
+          })]).finally(linkedChat.release)
+          return { id: run.id }
+        }
+        const run = input.agentId ? execution.launchAgentChat(input)
+          : runtime.startRun(input, followUp?.onEvent)
         return { id: run.id }
       } catch (error) {
         linkedChat?.release()

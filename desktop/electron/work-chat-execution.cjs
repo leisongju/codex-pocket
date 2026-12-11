@@ -165,7 +165,6 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     return {
       scope: { workspaceId: item.workspaceId, projectId: item.projectId, parentId: item.id, hostId: host.id,
         agentId: prior?.agentId },
-      fileReport: !!reportReceiptId,
       reportInstructions: structured || reportReceiptId ? continuationReportInstructions(criteria, acceptanceAtStart,
         reportReceiptId ? remoteReportInstructions(reportReceiptId) : undefined) : undefined,
       submitReport: structured ? (report, event) => {

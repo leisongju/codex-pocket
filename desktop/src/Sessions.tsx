@@ -74,7 +74,7 @@ type Event = {
 type FilePreview = { name: string; path: string; mime: string; text?: string; dataUrl?: string }
 type FileSource = { path: string; cwd: string; host?: string }
 type DownloadState = Parameters<Parameters<typeof pocket.onDownload>[0]>[0]
-type Attachment = { name: string; source: string }
+type Attachment = { name: string; source: string; thumbnail?: string }
 type StoppedDraft = { id: string; text: string; attachments: Attachment[]; skills: SkillReference[]; references?: string[] }
 type SessionReference = { id: string; label: string; text: string }
 type ScrollPosition = { row?: string; offset: number; pages: number; scrollTop?: number }
@@ -3636,28 +3636,35 @@ function HostSessions({
           {!!skills.length && <div className="session-attachments">{skills.map((skill) => <span key={skill.path} title={skill.path}>
             <FileText size={13} /> ${skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
               onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => item.path !== skill.path) }))}><X size={13} /></button></span>)}</div>}
-          {!!importingImages[draftKey] && <div className="session-attachments" role="status">正在准备图片…</div>}
-          {!!attached.length && <div className="session-attachments">{attached.map((item, index) => <span key={index} title={item.name}><button type="button"
-            className="session-inline-link" title="空格快速预览" aria-label={'预览 ' + item.name}
-            onClick={() => setQuickAttachment({ path: item.source, cwd, cacheHost: 'local', kind: 'image' })}>
-            <ImagePlus size={13} /> {item.name}</button>
-            <button className="session-icon-button" type="button" aria-label={`移除 ${item.name}`}
-              onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button></span>)}</div>}
-          {(!!taskTargets.length || workTargetId) && <div className="session-work-target">
-            <label title={targetTask?.title || '选择这条消息是否继续看板任务'}>
-              <ClipboardPlus size={14} aria-hidden="true" />
-              <select aria-label="消息关联任务" value={workTargetId || ''} onChange={event => {
-                setWorkTarget({ key: workTargetKey, id: event.target.value || undefined })
-                setChatError('')
-              }}>
-                <option value="">普通聊天</option>
-                {workTargetId && !targetTask && <option value={workTargetId} disabled>任务会话已变化</option>}
-                {taskTargets.map(task => <option key={task.id} value={task.id} disabled={queueOnly}>
-                  继续 {task.label}{taskTargets.length > 1 ? ' · ' + task.title : ''}
-                </option>)}
-              </select>
-            </label>
-            {workTargetError && <small role="status">{workTargetError}可切换为普通聊天。</small>}
+          {(!!taskTargets.length || workTargetId || !!attached.length || !!importingImages[draftKey]) && <div className="session-composer-header">
+            {(!!taskTargets.length || workTargetId) && <div className="session-work-target">
+              <label title={targetTask?.title || '选择这条消息是否继续看板任务'}>
+                <ClipboardPlus size={14} aria-hidden="true" />
+                <select aria-label="消息关联任务" value={workTargetId || ''} onChange={event => {
+                  setWorkTarget({ key: workTargetKey, id: event.target.value || undefined })
+                  setChatError('')
+                }}>
+                  <option value="">普通聊天</option>
+                  {workTargetId && !targetTask && <option value={workTargetId} disabled>任务会话已变化</option>}
+                  {taskTargets.map(task => <option key={task.id} value={task.id} disabled={queueOnly}>
+                    继续 {task.label}{taskTargets.length > 1 ? ' · ' + task.title : ''}
+                  </option>)}
+                </select>
+              </label>
+            </div>}
+            {(!!attached.length || !!importingImages[draftKey]) && <div className="session-image-attachments" role="group" aria-label="待发送图片">
+              {attached.map((item, index) => {
+                const source: ArtifactSource = { path: item.source, cwd, cacheHost: 'local', kind: 'image' }
+                return <div className="session-attachment-thumbnail" key={index}>
+                  <InlineArtifactImage reference={item.thumbnail || item.source} source={source} label={item.name} title={item.name}
+                    openFile={() => setQuickAttachment(source)} />
+                  <button className="session-attachment-remove" type="button" aria-label={`移除 ${item.name}`}
+                    onClick={() => setAttachments(old => ({ ...old, [draftKey]: (old[draftKey] || []).filter(image => image.source !== item.source) }))}><X size={13} /></button>
+                </div>
+              })}
+              {!!importingImages[draftKey] && <small role="status">正在准备图片…</small>}
+            </div>}
+            {workTargetError && <small className="session-work-target-error" role="status">{workTargetError}可切换为普通聊天。</small>}
           </div>}
           <textarea aria-label="消息" aria-keyshortcuts="ArrowUp ArrowDown" ref={composer} rows={3} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : targetTask ? '给 ' + targetTask.label + ' 补充执行要求…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}

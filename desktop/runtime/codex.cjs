@@ -159,7 +159,7 @@ async function confirmDaemonUnavailable(target, proxyError) {
   throw new Error(proxyError || '无法确认共享 Codex 服务的状态。');
 }
 
-function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () => {}, onUserTurn, onQueueDiscarded, onExternalTurnCompleted,
+function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint, onEvent = () => {}, onUserTurn, onQueueDiscarded, onExternalTurnCompleted,
   connect = null, restartDaemon = restartSharedDaemon } = {}) {
   const connections = new Map();
   const restartingHosts = new Set();
@@ -405,7 +405,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       // A send that starts during this read waits for the lease already being prepared.
       const lease = await pocketAccess(connection, { host, delegation: workDelegation }, threadId);
       if (thread && thread.status !== 'notLoaded') {
-        lease.ready = await hasPocketAccess(connection, threadId, lease);
+        lease.ready = await hasPocketAccess(connection, threadId, lease.config['mcp_servers.pocket'].url);
         if (!lease.ready) await unsubscribeThread(connection, threadId);
       } else {
         await resumeThread(connection, threadId, { agentMcp: lease, allowWithoutMcp: true, prepareOnly: true });
@@ -1135,7 +1135,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
           run.previousSessionId = parentSessionId;
           run.continuity = (options.forkAgentChat ? '已从负责人的会话 ' : '智能体环境变量有变更，已从会话 ') + parentSessionId + ' 分支并继承历史。';
         } else {
-          const allowWithoutMcp = (!run.trackWorkTurn || run.delegation?.fileReport) && !options.planning && !run.delegation?.requireNativeTool;
+          const allowWithoutMcp = !run.trackWorkTurn && !options.planning && !run.delegation?.requireNativeTool;
           lease = await existingPocketAccess(connection, run, run.sessionId, allowWithoutMcp);
           thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease, allowWithoutMcp, canceled: () => run.cancelRequested });
           pocketToolUnavailable = !!(agentAccess && run.delegation?.workspaceId && !lease?.ready);
@@ -1323,11 +1323,13 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     return Object.keys(config).length ? { config } : {};
   }
 
-  async function hasPocketAccess(connection, threadId, lease) {
-    const origin = new URL(lease.config['mcp_servers.pocket'].url).origin;
+  async function hasPocketAccess(connection, threadId, url) {
+    if (!url) return false;
+    const endpoint = new URL(url);
     try {
       const list = await connection.request('mcpServerStatus/list', { threadId, serverName: 'pocket', detail: 'toolsAndAuthOnly' }, 5_000);
-      return list?.data?.some(server => server.httpOrigin === origin && server.tools?.pocket_workspace) === true;
+      return list?.data?.some(server => server.tools?.pocket_workspace &&
+        (server.httpUrl ? server.httpUrl === endpoint.href : server.httpOrigin === endpoint.origin)) === true;
     } catch (error) {
       if (connectionFailure(error)) throw error;
       return false;
@@ -1341,15 +1343,22 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     });
   }
 
+  function pocketRebindRequired() {
+    return Object.assign(new Error('原会话尚未接入 Pocket 工作台工具。等会话空闲后，Pocket 会自动重新连接。'), {
+      code: 'POCKET_MCP_REBIND_REQUIRED',
+    });
+  }
+
   async function resumeThread(connection, threadId, options) {
     const params = {
       threadId, excludeTurns: true, ...nativeInstructions(options?.instructions), ...runConfig(options || {}),
       ...(options ? threadPermissions : {}),
     };
     const lease = options?.agentMcp;
+    const endpoint = lease?.config['mcp_servers.pocket'].url;
     let response = await connection.request('thread/resume', params);
-    if (lease && !lease.ready && describeThread(response.thread).status !== 'active') {
-      lease.ready = await hasPocketAccess(connection, threadId, lease);
+    if (lease && (!lease.ready || !options.allowWithoutMcp) && describeThread(response.thread).status !== 'active') {
+      lease.ready = await hasPocketAccess(connection, threadId, endpoint);
       if (!lease.ready && !options.canceled?.()) {
         // A loaded thread keeps its MCP configuration. Unsubscribe and wait for
         // the idle thread to unload before reloading the same saved history.
@@ -1357,26 +1366,27 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         // Opening a chat must not keep resubscribing to the old instance.
         // The visible chat checks again after Codex has had time to unload it.
         if (detached && !options.prepareOnly) {
-          // The default idle unload delay is 60 seconds. Ordinary chats
-          // can continue sooner if this existing thread keeps its old config.
           const deadline = Date.now() + (options.allowWithoutMcp ? 1_800 : 65_000);
-          while (detached.status === 'unsubscribed' && Date.now() < deadline) {
+          let status = detached.status;
+          while (['unsubscribed', 'notSubscribed', 'idle', 'systemError'].includes(status) && Date.now() < deadline) {
             if (options.canceled?.()) return response.thread;
-            const status = await connection.request('thread/read', { threadId, includeTurns: false }, 5_000)
+            if (options.allowWithoutMcp && detached.status === 'notSubscribed') break;
+            status = await connection.request('thread/read', { threadId, includeTurns: false }, 5_000)
               .then(result => describeThread(result.thread).status, error => {
-                if (missingThread(error) || /^thread not loaded:/i.test(error.message)) return 'notLoaded';
+                if (missingThread(error)) return 'notLoaded';
                 throw error;
               });
-            if (status === 'notLoaded' || status === 'active') break;
-            await new Promise(resolve => setTimeout(resolve, 400));
+            if (status === 'idle' || status === 'systemError') await new Promise(resolve => setTimeout(resolve, 500));
           }
           if (options.canceled?.()) return response.thread;
-          response = await connection.request('thread/resume', params);
-          lease.ready = await hasPocketAccess(connection, threadId, lease);
+          if (status === 'active' && !options.allowWithoutMcp) throw busySession();
+          if (status === 'notLoaded' || options.allowWithoutMcp) {
+            response = await connection.request('thread/resume', params);
+            lease.ready = await hasPocketAccess(connection, threadId, endpoint);
+          }
         }
         if (!lease.ready && !options.allowWithoutMcp && describeThread(response.thread).status !== 'active') {
-          throw Object.assign(new Error('原会话尚未接入 Pocket 工作台工具。可在执行环境检查连接，空闲时重启 Codex 后端后重试。'),
-            { code: 'POCKET_MCP_REBIND_REQUIRED' });
+          throw pocketRebindRequired();
         }
       }
     }
@@ -1674,6 +1684,14 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
     const metadata = describeThread(thread, host);
     if (metadata.canAcceptDirectInput === false) throw new Error('This Codex session does not accept direct input.');
+    const pendingDelegation = createDelegation(workDelegation, prompt);
+    const allowWithoutMcp = !linkedChat && !pendingDelegation?.requireNativeTool;
+    if (agentAccess && pendingDelegation?.workspaceId && !allowWithoutMcp &&
+        (metadata.status === 'active' || mode === 'steer' || findRun(host, threadId))) {
+      const existing = threadProfile(connection, threadId).agentMcp;
+      const endpoint = existing?.config['mcp_servers.pocket'].url || await agentEndpoint?.(host, pendingDelegation.workspaceId);
+      if (!await hasPocketAccess(connection, threadId, endpoint)) throw pocketRebindRequired();
+    }
     const clientUserMessageId = randomUUID();
     const retainUnconfirmed = async (error) => {
       if (!connectionFailure(error) && !/request timed out/i.test(error?.message || '')) return false;
@@ -1710,17 +1728,15 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       return { status: 'steered', turnId: result.turnId };
     }
     if (mode !== 'queue') throw new Error('Unknown Codex send mode.');
-    const pendingDelegation = createDelegation(workDelegation, prompt);
     const profile = threadProfile(connection, threadId);
     const prepare = pendingDelegation?.workspaceId && metadata.status !== 'active' && !findRun(host, threadId);
     const existingAccess = profile.agentMcp;
-    const allowWithoutMcp = !linkedChat && !pendingDelegation?.requireNativeTool;
     const lease = prepare ? await existingPocketAccess(connection, { host, delegation: pendingDelegation }, threadId, allowWithoutMcp) : undefined;
-    const currentStatus = metadata.status === 'notLoaded' || lease && (existingAccess !== lease || !lease.ready)
+    const currentStatus = metadata.status === 'notLoaded' || lease && (!allowWithoutMcp || existingAccess !== lease || !lease.ready)
       ? describeThread(await resumeThread(connection, threadId, prepare ? { ...options, agentMcp: lease, allowWithoutMcp } : undefined), host).status
       : metadata.status;
     const pocketToolUnavailable = !!(prepare && agentAccess && !lease?.ready);
-    if (pocketToolUnavailable && !allowWithoutMcp) throw busySession();
+    if (pocketToolUnavailable && !allowWithoutMcp) throw pocketRebindRequired();
     if (hasSettings) {
       if (currentStatus === 'active' || findRun(host, threadId)) throw new Error('A busy Codex session uses its existing settings for queued messages.');
       await applyThreadSettings(connection, host, threadId, patch);

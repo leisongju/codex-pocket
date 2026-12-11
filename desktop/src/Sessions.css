@@ -526,11 +526,47 @@ button.session-catalog-section:hover { color: var(--session-text); background: v
   outline-offset: 2px;
 }
 .session-composer-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; margin: 0 6px; padding: 3px 1px 6px; }
-.session-work-target { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; margin: 7px 9px 0; color: var(--session-muted); }
+.session-composer-header { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; padding: 8px 9px 0; min-width: 0; }
+.session-work-target { min-width: 0; max-width: 100%; color: var(--session-muted); }
 .session-work-target label { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding-inline-start: 6px; border-radius: var(--radius-control, 6px); background: var(--session-surface); }
 .session-work-target label svg { flex: 0 0 auto; }
 .session-work-target select { min-width: 0; max-width: min(100%, 240px); padding: 3px 5px; border: 0; background: transparent; color: inherit; text-overflow: ellipsis; font-size: var(--text-micro, 11px); }
-.session-work-target small { padding-inline: 3px; }
+.session-work-target-error { flex-basis: 100%; color: var(--session-muted); }
+.session-image-attachments { display: flex; flex: 1 1 76px; flex-wrap: wrap; gap: 6px; min-width: 0; align-items: center; }
+.session-image-attachments small { color: var(--session-muted); }
+.session-attachment-thumbnail {
+  position: relative;
+  width: clamp(68px, 12cqi, 104px);
+  max-width: 100%;
+  aspect-ratio: 1;
+  border: 1px solid var(--session-border);
+  border-radius: 8px;
+  background: var(--session-surface);
+}
+.session-attachment-thumbnail :is(.inline-artifact-image, .inline-artifact-image-open, .inline-artifact-image-loader, img) {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border-radius: inherit;
+}
+.session-attachment-thumbnail img { object-fit: cover; object-position: center; }
+.session-attachment-thumbnail .inline-artifact-image-loader { display: grid; }
+.session-attachment-thumbnail .inline-artifact-image-fallback { padding: 6px; overflow: auto; font-size: var(--text-micro, 11px); }
+.session-attachment-remove {
+  position: absolute;
+  inset: 3px 3px auto auto;
+  display: grid;
+  place-items: center;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  color: var(--session-text);
+  background: var(--session-panel);
+  border: 1px solid var(--session-border);
+  border-radius: 50%;
+}
+.session-attachment-remove:hover { background: var(--session-surface); }
 .session-goal-button,
 .session-task-button,
 .session-compact-button {

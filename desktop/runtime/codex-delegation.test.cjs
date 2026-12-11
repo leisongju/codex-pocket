@@ -27,7 +27,7 @@ test('work context carries task instructions only, without a tool schema or fall
   assert.deepEqual(contextFor({ fallback: false }, { toolAvailable: false }), {});
 });
 
-function fixture(context, handle, agentAccess, { keepLoaded = false } = {}) {
+function fixture(context, handle, agentAccess, { active = false, cannotUnsubscribe = false, endpoint, alreadyUnsubscribed = false } = {}) {
   const requests = [];
   const messages = [];
   const events = [];
@@ -37,7 +37,7 @@ function fixture(context, handle, agentAccess, { keepLoaded = false } = {}) {
   let mcpConfig;
   let unloaded;
   const started = new Promise((resolve) => { resolveTurn = resolve; });
-  const thread = (id) => ({ id, cwd, status: { type: 'idle' } });
+  const thread = (id) => ({ id, cwd, status: { type: active ? 'active' : 'idle' } });
   const publish = (method, params, id) => notify({ method, params, ...(id != null ? { id } : {}) }, connection);
   const connection = {
     mode: 'shared',
@@ -52,9 +52,9 @@ function fixture(context, handle, agentAccess, { keepLoaded = false } = {}) {
         return { thread: thread(params.threadId) };
       }
       if (method === 'thread/unsubscribe') {
-        if (keepLoaded) return { status: 'notSubscribed' };
+        if (cannotUnsubscribe) throw Object.assign(new Error('Method not found'), { code: -32601 });
         unloaded = true;
-        return { status: 'unsubscribed' };
+        return { status: alreadyUnsubscribed ? 'notSubscribed' : 'unsubscribed' };
       }
       if (method === 'mcpServerStatus/list') return { data: mcpConfig ? [{ httpOrigin: new URL(mcpConfig.url).origin,
         tools: { pocket_workspace: {} } }] : [] };
@@ -80,6 +80,7 @@ function fixture(context, handle, agentAccess, { keepLoaded = false } = {}) {
   const runtime = createCodexRuntime({
     onEvent: (event) => events.push(event),
     agentAccess,
+    agentEndpoint: endpoint && (async () => endpoint),
     connect: async (_host, listener) => { notify = listener; return connection; },
   });
   context.after(() => runtime.shutdown());
@@ -307,7 +308,7 @@ test('a loaded legacy thread reconnects with the native tool and without prompt 
 
 test('a warm idle thread without Pocket MCP still receives an ordinary message on its original chat', async context => {
   const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
-  const f = fixture(context, undefined, async () => ({ config, isConnected: () => true, dispose() {} }), { keepLoaded: true });
+  const f = fixture(context, undefined, async () => ({ config, isConnected: () => true, dispose() {} }), { cannotUnsubscribe: true });
   const workDelegation = { toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output };
   const run = f.start('existing', { workDelegation });
   const { turn, params } = await f.started;
@@ -322,23 +323,36 @@ test('a warm idle thread without Pocket MCP still receives an ordinary message o
   const strict = f.start('existing', { workDelegation: { ...workDelegation, requireNativeTool: true } });
   const result = await strict.completion;
   assert.equal(result.status, 'failed');
-  assert.match(result.error, /重启 Codex 后端/);
+  assert.equal(result.code, 'POCKET_MCP_REBIND_REQUIRED');
   assert.equal(f.requests.filter(({ method }) => method === 'turn/start').length, 1);
 });
 
-test('a linked SSH attempt can continue on a warm original thread with a durable report path', async context => {
+test('a linked SSH attempt attaches MCP before using the original thread and durable report path', async context => {
   const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
-  const f = fixture(context, undefined, async () => ({ config, isConnected: () => true, dispose() {} }), { keepLoaded: true });
+  const f = fixture(context, undefined, async () => ({ config, isConnected: () => true, dispose() {} }), { alreadyUnsubscribed: true });
   const instructions = 'Save the acceptance report on the execution host.';
   const run = f.start('existing', { trackWorkTurn: true, workDelegation: {
-    toolName: 'pocket_workspace', schema, workspaceId: 'personal', fileReport: true, instructions, handle: () => output,
+    toolName: 'pocket_workspace', schema, workspaceId: 'personal', instructions, handle: () => output,
   } });
   const { turn, params } = await f.started;
   assert.equal(params.threadId, 'existing');
   assert.equal(params.additionalContext['codex-pocket-work-board'].value, instructions);
   assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork'));
+  assert(f.requests.some(({ method }) => method === 'thread/unsubscribe'));
   f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
   assert.equal((await run.completion).status, 'succeeded');
+});
+
+test('an active legacy thread cannot accept linked work before MCP is available', async context => {
+  const endpoint = 'http://127.0.0.1:23456/agent';
+  const f = fixture(context, undefined, async () => assert.fail('Do not replace a live MCP lease'), { active: true, endpoint });
+  for (const mode of ['queue', 'steer']) {
+    await assert.rejects(f.runtime.enqueueTurn({ id: 'existing', host, prompt, mode, linkedChat: {},
+      workDelegation: { toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output } }),
+    { code: 'POCKET_MCP_REBIND_REQUIRED' });
+  }
+  assert(f.requests.some(({ method }) => method === 'mcpServerStatus/list'));
+  assert(!f.requests.some(({ method }) => method === 'thread/queue/add' || method === 'turn/steer'));
 });
 
 test('opening an existing chat attaches native tools without sending a turn', async context => {

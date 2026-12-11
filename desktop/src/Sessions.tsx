@@ -1161,6 +1161,7 @@ function HostSessions({
   const transcript = useRef<HTMLDivElement>(null)
   const transcriptInner = useRef<HTMLDivElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
+  const promptHistory = useRef<{ key: string; entries: string[]; index: number }>(undefined)
   const listSearch = useRef<HTMLInputElement>(null)
   const listToggle = useRef<HTMLButtonElement>(null)
   const selectionCallback = useRef(onSelectionChange)
@@ -1605,6 +1606,7 @@ function HostSessions({
 
   const select = useCallback((id: string) => {
     if (selection.current === id) return
+    promptHistory.current = undefined
     if (dictationDraft.current) {
       dictationDraft.current = ''
       setDictation(null)
@@ -1811,7 +1813,34 @@ function HostSessions({
     setDownload(event.status === 'completed' ? null : event)
   }), [])
 
-  const setDraft = (value: string) => setDrafts(old => ({ ...old, [draftKey]: value }))
+  const setDraft = (value: string) => {
+    promptHistory.current = undefined
+    setDrafts(old => ({ ...old, [draftKey]: value }))
+  }
+
+  function recallPrompt(input: HTMLTextAreaElement, direction: 1 | -1) {
+    const { value, selectionStart, selectionEnd } = input
+    if (input.readOnly || selectionStart !== selectionEnd || (selectionStart !== 0 && selectionStart !== value.length)) return false
+    const history = promptHistory.current
+    const browsing = history?.key === draftKey && history.entries[history.index] === value ? history : undefined
+    if (!browsing && (value || direction < 0)) return false
+
+    let entries = browsing?.entries
+    if (!entries) {
+      entries = []
+      for (let i = allMessages.length - 1; i >= 0; i--) {
+        const message = allMessages[i]
+        if (message.role !== 'user' || !message.text.trim() || entries[entries.length - 1] === message.text) continue
+        entries.push(message.text)
+      }
+    }
+    const index = (browsing?.index ?? -1) + direction
+    if (index >= entries.length) return !!browsing
+    promptHistory.current = index < 0 ? undefined : { key: draftKey, entries, index }
+    const text = index < 0 ? '' : entries[index]
+    setDrafts(old => ({ ...old, [draftKey]: text }))
+    return true
+  }
   const supportsLocalCommand = (text: string) => {
     const command = /^\/(task|tasks|agent|workflow|skills)(?:$|\s)/i.exec(text.trim())?.[1].toLowerCase()
     return command === 'task' && !!onCreateWork || command === 'tasks' && !!onPlanWork ||
@@ -2381,6 +2410,7 @@ function HostSessions({
       images: images.map(source => ({ source, kind: source.startsWith('data:') ? 'url' : 'local' })) }
     const clearSubmitted = () => {
       const input = composer.current
+      if (idOnStart === selection.current) promptHistory.current = undefined
       if (idOnStart === selection.current && input?.getClientRects().length &&
           (input.form?.contains(document.activeElement) || document.activeElement === document.body)) {
         input.focus({ preventScroll: true })
@@ -3608,7 +3638,7 @@ function HostSessions({
             </label>
             {workTargetError && <small role="status">{workTargetError}可切换为普通聊天。</small>}
           </div>}
-          <textarea aria-label="消息" ref={composer} rows={3} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : targetTask ? '给 ' + targetTask.label + ' 补充执行要求…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
+          <textarea aria-label="消息" aria-keyshortcuts="ArrowUp ArrowDown" ref={composer} rows={3} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : targetTask ? '给 ' + targetTask.label + ' 补充执行要求…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
             readOnly={thread?.canAcceptDirectInput === false} value={draft}
             onPaste={event => {
               if (!canControl) return
@@ -3618,8 +3648,13 @@ function HostSessions({
               void importImages(files)
             }}
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
-              if (event.key !== 'Enter' || event.shiftKey || event.defaultPrevented ||
-                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+                if (!event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey &&
+                    recallPrompt(event.currentTarget, event.key === 'ArrowUp' ? 1 : -1)) event.preventDefault()
+                return
+              }
+              if (event.key !== 'Enter' || event.shiftKey) return
               const allowed = event.altKey
                 ? canSteer && !event.metaKey && !event.ctrlKey
                 : canSubmit && hasDraft || !importingImages[draftKey] && supportsLocalCommand(draft)

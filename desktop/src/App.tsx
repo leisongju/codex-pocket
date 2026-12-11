@@ -1933,6 +1933,7 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
   const [confirmRestart, setConfirmRestart] = useState(false)
   const [restarting, setRestarting] = useState(false)
   const [restartError, setRestartError] = useState('')
+  const [restartMessage, setRestartMessage] = useState('')
   const [checking, setChecking] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
   const [saveError, setSaveError] = useState('')
@@ -1959,6 +1960,7 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
       setShowDiagnosticCopy(false)
       setConfirmRestart(false)
       setRestartError('')
+      setRestartMessage('')
       if (host.id === activeHost) onRefresh(result.connection)
     } catch (error) { notify(errorText(error)) }
     finally { setChecking((current) => { const next = new Set(current); next.delete(host.id); return next }) }
@@ -1967,6 +1969,7 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
   async function restart(host: HostProfile) {
     setRestarting(true)
     setRestartError('')
+    setRestartMessage('')
     try {
       const result = await pocket.restartCodexBackend({ hostId: host.id })
       setStatus(previous => ({ ...previous, [host.id]: result }))
@@ -1977,6 +1980,7 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
         return
       }
       await check(host)
+      setRestartMessage('Codex 后端已重启并重新连接。')
     } catch (error) { setRestartError(errorText(error)) }
     finally { setRestarting(false) }
   }
@@ -2038,6 +2042,7 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
         }}>编辑路径</button>}
       </div>)}
         {restartError && <p role="alert" className="check-error">{restartError}</p>}
+        {restartMessage && <p role="status" className="check-ok">{restartMessage}</p>}
         {confirmRestart ? <>
           <p>将重启「{diagnostics.host.name}」的 Codex 后端。检测到有会话正在运行时会阻止重启。</p>
           <div className="form-actions">
@@ -2045,7 +2050,7 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
             <button type="button" className="button primary" disabled={restarting} onClick={() => void restart(diagnostics.host)}>{restarting ? '正在重启…' : '确认重启'}</button>
           </div>
         </> : <div className="form-actions">
-          {diagnostics.host.alias !== demoHost.alias && <button type="button" className="button secondary push-left" disabled={restarting} onClick={() => { setConfirmRestart(true); setRestartError('') }}>重启 Codex 后端</button>}
+          {diagnostics.host.alias !== demoHost.alias && <button type="button" className="button secondary push-left" disabled={restarting} onClick={() => { setConfirmRestart(true); setRestartError(''); setRestartMessage('') }}>重启 Codex 后端</button>}
           <button type="button" className="button secondary" onClick={() => setShowDiagnosticCopy(!showDiagnosticCopy)}>{showDiagnosticCopy ? '收起诊断文本' : '预览脱敏诊断'}</button>
           <button type="button" className="button primary" onClick={() => void pocket.copyText(diagnosticCopy).catch(error => notify(errorText(error)))}>复制脱敏诊断</button>
         </div>}

@@ -19,6 +19,7 @@ const {
 } = require('./codex-delegation.cjs');
 const { createBoardQueues, turnEnded } = require('./codex-board-queue.cjs');
 const { createSessionTitles } = require('./codex-session-titles.cjs');
+const { restartSharedDaemon } = require('./codex-daemon.cjs');
 
 const turnHistoryFreshMs = 8_000;
 const turnHistoryCapacity = 24;
@@ -159,7 +160,7 @@ async function confirmDaemonUnavailable(target, proxyError) {
 }
 
 function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () => {}, onUserTurn, onQueueDiscarded, onExternalTurnCompleted,
-  connect = null, restartDaemon = target => runCodexCommand(target, ['app-server', 'daemon', 'restart'], 45_000) } = {}) {
+  connect = null, restartDaemon = restartSharedDaemon } = {}) {
   const connections = new Map();
   const restartingHosts = new Set();
   const launches = new Map();
@@ -738,40 +739,58 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     if (occupied()) throw busy();
     const pending = acquire(host);
     restartingHosts.add(host);
+    let shared;
+    let restart;
     try {
       const connection = await pending;
-      if (connection.mode === 'shared') {
-        const cursors = new Set();
-        let cursor;
-        do {
-          const page = verifyPage(await connection.request('thread/loaded/list', { limit: 50, cursor }, 8_000), 'thread/loaded/list');
-          for (let offset = 0; offset < page.data.length; offset += 6) {
-            const threads = await Promise.all(page.data.slice(offset, offset + 6).map(async (id) => {
-              try {
-                const { thread } = await connection.request('thread/read', { threadId: requireThreadId(id), includeTurns: false }, 8_000);
-                if (!thread?.status) throw new Error('无法确认已加载会话的状态，暂不能重启。');
-                return describeThread(thread).status;
-              }
-              catch (error) { if (!missingThread(error)) throw error; return null; }
-            }));
-            if (threads.includes('active')) throw busy();
-            if (threads.some(state => state && !['idle', 'notLoaded', 'systemError'].includes(state))) {
-              throw new Error('无法确认已加载会话的状态，暂不能重启。');
-            }
-          }
-          cursor = page.nextCursor || undefined;
-          if (cursor && (cursors.has(cursor) || cursors.size >= 20)) throw new Error('无法完整核对已加载会话，暂不能重启。');
-          if (cursor) cursors.add(cursor);
-        } while (cursor);
-        if (occupied()) throw busy();
-        await restartDaemon(connection.target || await commandFor(host, await getConfig()));
+      shared = connection.mode === 'shared';
+      if (shared) {
+        const config = await getConfig();
+        const checkIdle = async () => {
+          await checkSharedBackendIdle(connection, busy);
+          if (occupied()) throw busy();
+        };
+        await checkIdle();
+        restart = await restartDaemon(connection.target || await commandFor(host, config),
+          { host, sshConfigPath: config?.sshConfigPath, checkIdle });
       } else if (occupied()) throw busy();
       connection.close();
       versions.delete(host);
     } finally {
       restartingHosts.delete(host);
     }
-    return status({ host });
+    const result = await status({ host });
+    if (shared && result.mode !== 'shared') {
+      return { ...result, available: false, error: result.error || '重启后未能重新连接共享 Codex 后端。' };
+    }
+    return { ...result, ...(restart && { restart }) };
+  }
+
+  async function checkSharedBackendIdle(connection, busy) {
+    const cursors = new Set();
+    let cursor;
+    do {
+      const page = verifyPage(await connection.request('thread/loaded/list', { limit: 50, cursor }, 8_000), 'thread/loaded/list');
+      for (let offset = 0; offset < page.data.length; offset += 6) {
+        const states = await Promise.all(page.data.slice(offset, offset + 6).map(async (id) => {
+          try {
+            const { thread } = await connection.request('thread/read', { threadId: requireThreadId(id), includeTurns: false }, 8_000);
+            if (!thread?.status) throw new Error('无法确认已加载会话的状态，暂不能重启。');
+            return describeThread(thread).status;
+          } catch (error) {
+            if (!missingThread(error)) throw error;
+            return null;
+          }
+        }));
+        if (states.includes('active')) throw busy();
+        if (states.some(state => state && !['idle', 'notLoaded', 'systemError'].includes(state))) {
+          throw new Error('无法确认已加载会话的状态，暂不能重启。');
+        }
+      }
+      cursor = page.nextCursor || undefined;
+      if (cursor && (cursors.has(cursor) || cursors.size >= 20)) throw new Error('无法完整核对已加载会话，暂不能重启。');
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
   }
 
   async function diagnose({ host: rawHost, cwd } = {}) {

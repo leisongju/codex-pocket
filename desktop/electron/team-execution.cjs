@@ -229,7 +229,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         comments: (item.comments || []).slice(-12), deliverables: item.deliverables }
     }
     if (request.action === 'comment') {
-      work.discuss({ id, workspaceId: scope.workspaceId, entryId: randomUUID(), action: 'comment', body: request.body })
+      work.discuss({ id, workspaceId: scope.workspaceId, entryId: source.receiptId || randomUUID(), action: 'comment', body: request.body })
     } else if (request.action === 'deliver') {
       const deliverables = mergeReportedFiles(item, { hostId: scope.hostId, directory: scope.directory, sessionId: source.sessionId }, [request.file])
       if (deliverables === item.deliverables || !deliverables?.length) throw new Error('请输入有效的交付路径。')
@@ -495,6 +495,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const scope = { workspaceId: item.workspaceId, projectId: item.projectId, hostId: host.id, directory }
     return {
       fallback: false,
+      fileReport: !!reportReceiptId,
       description: '查看或记录当前 Pocket 任务的进展。',
       requiredToolFields: planSubmission ? ['plan'] : expectsReport ? ['report'] : [],
       schema: { type: 'object', properties: {
@@ -543,6 +544,26 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         return boardAction(scope, { ...request, cardId: request.cardId || item.id }, event, item)
       },
     }
+  }
+
+  function recoveredBoardTool({ workspaceId, host, threadId, turnId }) {
+    const matches = work.load().items.flatMap(item => {
+      if (item.workspaceId !== workspaceId || !workRunOwnsCard(item, item.runId)) return []
+      const attempt = item.attempts?.find(entry => entry.id === item.runId)
+      return attempt?.hostId === host.id && attempt.sessionId === threadId && attempt.turnId === turnId ? [{ item, attempt }] : []
+    })
+    if (matches.length > 1) throw new Error('有多个任务与当前会话轮次匹配，请检查任务绑定。')
+    if (!matches.length) return
+    const { item, attempt } = matches[0]
+    const state = team.load()
+    const agent = state.agents.find(entry => entry.id === attempt.agentId)
+    const squad = agent && state.squads.find(entry => entry.id === attempt.squadId)
+    const planSubmission = attempt.squadPhase === 'planning' ? squadPlanSubmission(item, {
+      squadId: attempt.squadId, generation: attempt.squadGeneration,
+    }) : undefined
+    return { item, board: workTool(item, agent && { agent, squad }, host, attempt.directory || item.directory, {
+      expectsReport: !!attempt.reportChannel, planSubmission,
+    }) }
   }
 
   function successfulWorkStatus(item, attempt, report) {
@@ -2201,7 +2222,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       workspaceId, projectId: rule?.projectId, prompt: contextPrompt(workspaceId, null, prompt) }))
   }
 
-  return { launchAgent, launchAgentChat, planWork, previewWorkPlan, executeWorkPlan, getPlanningChat, delegationRoster, delegateFromChat, boardAction, readChatPlan, projectFactContext, reconcileWork,
+  return { launchAgent, launchAgentChat, planWork, previewWorkPlan, executeWorkPlan, getPlanningChat, delegationRoster, delegateFromChat, boardAction, recoveredBoardTool, readChatPlan, projectFactContext, reconcileWork,
     enqueueWork, handoffWork, bindWorkChat, workBindingOptions, setWorkPlanPaused, previewWorkMoves,
     launchWork, launchAutomation, dispatchBlock, stopWork, saveWorkEdit, refreshTracking, retryAttempt, replanSquad, previewWork, consultWork, steerWork, handoffDirect, manageWorktree, planRemoteBoard, applyRemoteBoard, chatWork }
 }

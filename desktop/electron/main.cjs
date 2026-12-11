@@ -1,6 +1,6 @@
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, shell, Tray } = require('electron')
 const { execFile, spawn } = require('node:child_process')
-const { randomUUID } = require('node:crypto')
+const { createHash, randomUUID } = require('node:crypto')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { promisify } = require('node:util')
@@ -37,6 +37,7 @@ const { createViewerActions } = require('./viewer-actions.cjs')
 const { readArtifactPdfLocation } = require('./artifact-pdf.cjs')
 const { createDemoRuntime, demoHost } = require('../runtime/demo.cjs')
 const { createCodexRuntime } = require('../runtime/codex.cjs')
+const { routedDelegation, boardWriteKey } = require('../runtime/codex-delegation.cjs')
 const { listSshHosts } = require('../runtime/ssh-config.cjs')
 const execFileAsync = promisify(execFile)
 
@@ -111,6 +112,7 @@ let assistantSessions
 let tray
 const inboxNotifications = new Set()
 let quitting = false
+let drainedMcp = false
 const publishCodex = (event) => {
   openChatHistory?.observe(event)
   const completion = (event.type === 'status' && event.status !== 'running') ||
@@ -119,7 +121,7 @@ const publishCodex = (event) => {
   broadcast('codex:event', windowKey ? { ...event, unreadWindowKey: windowKey } : event)
 }
 const codex = createCodexRuntime({
-  agentAccess: (host, call) => workMcp.agentAccess(host, call),
+  agentAccess: (host, call, scope) => workMcp.agentAccess(host, call, scope),
   onEvent: publishCodex,
   onUserTurn: event => execution?.chatWork.acceptedUser(event),
   onQueueDiscarded: event => execution?.chatWork.discardedSubmission(event),
@@ -874,6 +876,7 @@ function registerHandlers() {
         work.load(), state, scopeId, profile.id, threadId, linkedChat?.scope.parentId, !!linkedChat?.reportInstructions)
       if (context) workDelegation.instructions += '\n\n' + context
       if (linkedChat?.reportInstructions) workDelegation.instructions += '\n\n' + linkedChat.reportInstructions
+      if (linkedChat?.fileReport) workDelegation.fileReport = true
     }
     if (workDelegation && profile) {
       workDelegation = withWorkspaceTool(workDelegation, assistant.forChat({
@@ -1458,7 +1461,8 @@ if (!app.requestSingleInstanceLock()) {
       apply: execution.applyRemoteBoard, prepareAgent: prepareBackgroundAgent })
     workDispatcher = createWorkDispatcher({ work, launchWork: execution.launchWork, dispatchBlock: execution.dispatchBlock })
     workDispatcher.schedule()
-    workTrackingTimer = setInterval(execution.refreshTracking, 12_000)
+    const restoreMcpLinks = () => { void workMcp?.restoreAgentLinks().catch(error => console.warn('Pocket MCP reconnect:', error.message)) }
+    workTrackingTimer = setInterval(() => { void execution.refreshTracking(); restoreMcpLinks() }, 12_000)
     workTrackingTimer.unref()
     void execution.refreshTracking()
     webhook = createAutomationWebhook({
@@ -1482,12 +1486,36 @@ if (!app.requestSingleInstanceLock()) {
     assistantSessions = assistantChats(path.join(userData, 'workspace-assistant.json'))
     assistant = createWorkspaceAssistant({ team, workspace, work, execution, knowledge, automations, codex, startWorkflow: startLinkedWorkflow,
       onKnowledgeChanged: (change) => broadcast('knowledge:changed', change) })
+    async function recoverAgentCall({ workspaceId, host: alias, threadId, background }, args) {
+      const host = workspace.load().hosts.find(entry => entry.alias === alias)
+      if (!host) throw new Error('执行环境已移除。')
+      const access = location => assistant.forChat({ workspaceId, home: host, internal: true, location })
+      if (background) return access({ hostId: host.id }).handle(args)
+      const turnId = await codex.liveTurn({ id: threadId, host: alias })
+      if (!turnId) throw new Error('原会话的执行轮次已结束。')
+      const bound = execution.recoveredBoardTool({ workspaceId, host, threadId, turnId })
+      const cwd = bound?.item.attempts?.find(entry => entry.id === bound.item.runId)?.directory ||
+        (await codex.readThread({ id: threadId, host: alias, limit: 1 })).thread.cwd
+      const projectId = bound?.item.projectId ?? projectAt(team.load().projects, workspaceId, host, cwd)?.id
+      const workAccess = access({ hostId: host.id, projectId, taskId: bound?.item.id })
+      if (args.area !== 'board' && args.area) return workAccess.handle(args)
+      const board = bound?.board || createChatDelegation({
+        options: { host: alias, cwd, workContext: { workspaceId, hostId: host.id } },
+        team, workspace, execution, publish: event => broadcast('codex:event', event),
+      })
+      const route = routedDelegation(withWorkspaceTool(board, workAccess), 'pocket_workspace', args)
+      if (!route.delegation) throw new Error('没有找到当前会话的工作台权限。')
+      const write = boardWriteKey(route.args)
+      const receiptId = write && 'mcp-' + createHash('sha256').update(JSON.stringify([threadId, turnId, write])).digest('hex')
+      return route.delegation.handle(route.args, { host: alias, sessionId: threadId, turnId, rootTurnId: turnId, cwd, receiptId })
+    }
     workMcp = createWorkMcp({ filename: path.join(userData, 'work-mcp.json'), work, getTeam: team.load,
-      getHosts: () => workspace.load().hosts, appVersion: app.getVersion(),
+      getHosts: () => workspace.load().hosts, appVersion: app.getVersion(), recoverAgentCall,
       workspaceAccess: (workspaceId, host, internal) => assistant.forChat({
         workspaceId, home: host || workspace.load().hosts.find(entry => entry.id === 'local'), internal,
       }) })
     await workMcp.start()
+    restoreMcpLinks()
     automations.observeWork(work.load())
     automations.observeWorkspace(workspace.load())
     automations.refresh()
@@ -1497,6 +1525,7 @@ if (!app.requestSingleInstanceLock()) {
       automations.refresh()
       void automations.refreshRemote()
       void execution.refreshTracking()
+      restoreMcpLinks()
       openChatHistory?.resume()
       broadcast('window:resume', null)
     })
@@ -1576,8 +1605,17 @@ if (!app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin' && !tray) app.quit()
   })
-  app.on('before-quit', () => {
+  app.on('before-quit', event => {
     if (quitting) return
+    if (!drainedMcp) {
+      const pending = workMcp?.drain()
+      if (pending) {
+        event.preventDefault()
+        drainedMcp = true
+        void pending.finally(() => app.quit())
+        return
+      }
+    }
     quitting = true
     if (hasWorkbenchWindows()) saveOpenWindows()
     tray?.destroy()

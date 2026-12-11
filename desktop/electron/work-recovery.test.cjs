@@ -98,6 +98,28 @@ test('a finished turn survives an external Markdown edit and keeps the exact bin
   assert.deepEqual(work.executionCompletions(), [])
 })
 
+test('an active SSH turn can submit its original task receipt through a reopened board', async context => {
+  const { open, team, workspace, hosts, draft } = fixture(context)
+  const initial = open()
+  const [criterion] = acceptanceCriteria('核对斜率图。')
+  const card = initial.save({ ...draft, hostId: 'ssh', directory: '/srv/repo', acceptance: criterion.criterion })
+  initial.save({ id: card.id, status: 'running', runId: 'active-run', sessionId: 'native-thread', sessionHostId: 'ssh',
+    attempts: [{ id: 'active-run', status: 'running', reportChannel: 'tool', sessionId: 'native-thread',
+      hostId: 'ssh', turnId: 'native-turn', directory: '/srv/repo' }] }, true)
+  initial.shutdown()
+  const work = open()
+  const execution = createTeamExecution({ team, workspace, work, codex: {} })
+  const scope = { workspaceId: 'personal', host: hosts[1], threadId: 'native-thread', turnId: 'native-turn' }
+  assert.equal(execution.recoveredBoardTool({ ...scope, turnId: 'other-turn' }), undefined)
+  const { board } = execution.recoveredBoardTool(scope)
+  const report = { outcome: 'completed', summary: '已复核', checks: [{
+    criterion: criterion.criterion, criterionId: criterion.id, evidence: '斜率与预期一致', evidenceRef: 'results.md', passed: true,
+  }], deliverables: [] }
+  const receipt = await board.handle({ action: 'submit_report', report }, { sessionId: scope.threadId, turnId: scope.turnId })
+  assert.deepEqual(receipt, { received: true })
+  assert.equal(work.get(card.id).attempts[0].submittedReport?.summary, report.summary)
+})
+
 test('unknown recovery does not indefinitely hold capacity, while an exact receipt still settles the task', async (context) => {
   const { open, team, workspace, draft } = fixture(context)
   let work = open()

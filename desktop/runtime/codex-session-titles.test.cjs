@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
 const { describeThread } = require('./codex-presentation.cjs');
+const { createSessionTitles, nativeTitle } = require('./codex-session-titles.cjs');
 
 test('catalog rows preserve native sub-agent identity and compact the visible preview', () => {
   const source = { subAgent: { thread_spawn: { parent_thread_id: 'parent', agent_nickname: 'Mira', agent_role: 'reviewer' } } };
@@ -184,4 +185,32 @@ test('only board continuity replaces an archived or missing worker thread before
       ]);
     }
   } finally { runtime.shutdown(); }
+});
+
+const taskTitle = 'V27 斜面标签线性度诊断与斜率图';
+const preview = taskTitle + '\n\nCP-15 · 卡片 ID b2d66a27-6c0d-4186-a6b9-3b37c84a1ed5\n\n开始执行';
+
+test('a task briefing does not expose its card ID as the title', () => {
+  assert.equal(nativeTitle({ name: null, preview }), taskTitle);
+  assert.equal(nativeTitle({ name: null, preview: '# ' + preview }), taskTitle);
+  assert.equal(nativeTitle({ name: '自定义标题', preview }), '自定义标题');
+  assert.equal(nativeTitle({ preview: '编辑任务卡 · 卡片 ID 示例' }), '编辑任务卡 · 卡片 ID 示例');
+});
+
+test('the first task turn saves a native title and respects an existing name', async () => {
+  const writes = [];
+  const titles = createSessionTitles({ onTitle: (...fields) => writes.push(fields) });
+  let name;
+  const connection = {
+    request(method, params) {
+      if (method === 'thread/read') return { thread: { name } };
+      assert.equal(method, 'thread/name/set');
+      name = params.name;
+    },
+  };
+  const parameters = { connection, host: 'wgc', sessionId: 'native-task', taskTitle };
+  await titles.generate(parameters);
+  await titles.generate({ ...parameters, taskTitle: '不得覆盖已保存标题' });
+  assert.equal(name, taskTitle);
+  assert.deepEqual(writes, [['wgc', 'native-task', taskTitle]]);
 });

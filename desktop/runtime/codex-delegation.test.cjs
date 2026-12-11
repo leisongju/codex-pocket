@@ -326,6 +326,21 @@ test('a warm idle thread without Pocket MCP still receives an ordinary message o
   assert.equal(f.requests.filter(({ method }) => method === 'turn/start').length, 1);
 });
 
+test('a linked SSH attempt can continue on a warm original thread with a durable report path', async context => {
+  const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
+  const f = fixture(context, undefined, async () => ({ config, isConnected: () => true, dispose() {} }), { keepLoaded: true });
+  const instructions = 'Save the acceptance report on the execution host.';
+  const run = f.start('existing', { trackWorkTurn: true, workDelegation: {
+    toolName: 'pocket_workspace', schema, workspaceId: 'personal', fileReport: true, instructions, handle: () => output,
+  } });
+  const { turn, params } = await f.started;
+  assert.equal(params.threadId, 'existing');
+  assert.equal(params.additionalContext['codex-pocket-work-board'].value, instructions);
+  assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork'));
+  f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
+  assert.equal((await run.completion).status, 'succeeded');
+});
+
 test('restart checks every page of shared sessions before restarting only the selected host', async context => {
   const remoteRestarts = [];
   const closed = [];

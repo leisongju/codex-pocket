@@ -15,7 +15,15 @@ function limitTitle(text, length = titleLength) {
 }
 
 function nativeTitle(thread) {
-  return thread.name || (typeof thread.preview === 'string' && limitTitle(thread.preview)) || legacyTitle;
+  return thread.name || briefingTitle(thread.preview) ||
+    (typeof thread.preview === 'string' && limitTitle(thread.preview)) || legacyTitle;
+}
+
+function briefingTitle(preview) {
+  if (typeof preview !== 'string') return;
+  const lines = preview.trimStart().split(/\r?\n/u, 4);
+  if (lines[1] !== '' || !/^(?:[A-Z][A-Z0-9]{0,7}-\d+|#\d+) · 卡片 ID [\w-]+(?:$|\s)/u.test(lines[2] || '')) return;
+  return limitTitle(lines[0].replace(/^#\s+/u, '')) || undefined;
 }
 
 function parseTitle(output) {
@@ -88,9 +96,9 @@ function createSessionTitles({ onTitle }) {
     };
   }
 
-  async function generate({ connection, host, sessionId, cwd, model, prompt }) {
+  async function generate({ connection, host, sessionId, cwd, model, prompt, taskTitle }) {
     const source = typeof prompt === 'string' ? titleInput(prompt) : '';
-    if (!source) return;
+    if (!source && !taskTitle) return;
     const key = keyFor(host, sessionId);
     if (pending.has(key)) return;
     const state = { connection, canceled: false };
@@ -98,6 +106,12 @@ function createSessionTitles({ onTitle }) {
     try {
       const { thread: existing } = await connection.request('thread/read', { threadId: sessionId, includeTurns: false });
       if (existing?.name || state.canceled) return;
+      if (taskTitle) {
+        const title = limitTitle(taskTitle);
+        await connection.request('thread/name/set', { threadId: sessionId, name: title });
+        if (!state.canceled) onTitle(host, sessionId, title);
+        return;
+      }
       const { config } = await connection.request('config/read', { cwd, includeLayers: false });
       if (!config || state.canceled) return;
       const mcpServers = Object.fromEntries(Object.keys(config.mcp_servers || {}).map((name) => [name, { enabled: false }]));
@@ -174,4 +188,4 @@ function createSessionTitles({ onTitle }) {
   return { generate, handle, forget, disconnected };
 }
 
-module.exports = { createSessionTitles, nativeTitle };
+module.exports = { createSessionTitles, nativeTitle, briefingTitle };

@@ -18,7 +18,7 @@ const {
   toolName, createDelegation, boardWriteKey, delegationFor, routedDelegation, contextFor, structuredTrailer, visibleDelegationText,
 } = require('./codex-delegation.cjs');
 const { createBoardQueues, turnEnded } = require('./codex-board-queue.cjs');
-const { createSessionTitles } = require('./codex-session-titles.cjs');
+const { createSessionTitles, briefingTitle } = require('./codex-session-titles.cjs');
 const { restartSharedDaemon } = require('./codex-daemon.cjs');
 
 const turnHistoryFreshMs = 8_000;
@@ -363,7 +363,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
         const routed = routedDelegation(owner.delegation, 'pocket_workspace', args);
         if (!routed.delegation) throw new Error('此会话没有工作台工具。');
         return submitDelegation(owner, routed.args, randomUUID(), turnId, routed.delegation);
-      }));
+      }, { workspaceId, threadId }));
+      if (threadId) await lease.bind?.(threadId);
     } catch (error) {
       throw new Error('未能连接 Pocket 的 Codex MCP 服务。' + (run.host ? '请核对 SSH 转发后重试。' : ''), { cause: error });
     }
@@ -385,8 +386,9 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     publish({ type: 'sessionChanged', host, sessionId, method: 'thread/pocket-tools/unavailable' });
   }
 
-  function rememberPocketAccess(connection, id, lease) {
+  async function rememberPocketAccess(connection, id, lease) {
     if (!lease) return;
+    if (!lease.threadId) await lease.bind?.(id);
     lease.threadId = id;
     threadProfile(connection, id).agentMcp = lease;
   }
@@ -1098,7 +1100,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
           run.previousSessionId = parentSessionId;
           run.continuity = (options.forkAgentChat ? '已从负责人的会话 ' : '智能体环境变量有变更，已从会话 ') + parentSessionId + ' 分支并继承历史。';
         } else {
-          const allowWithoutMcp = !run.trackWorkTurn && !options.planning && !run.delegation?.requireNativeTool;
+          const allowWithoutMcp = (!run.trackWorkTurn || run.delegation?.fileReport) && !options.planning && !run.delegation?.requireNativeTool;
           lease = await existingPocketAccess(connection, run, run.sessionId, allowWithoutMcp);
           thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease, allowWithoutMcp, canceled: () => run.cancelRequested });
           pocketToolUnavailable = !!(agentAccess && run.delegation?.workspaceId && !lease?.ready);
@@ -1129,7 +1131,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       if (lease) lease.ready = true;
     }
     run.sessionId = thread.id;
-    rememberPocketAccess(connection, thread.id, lease);
+    await rememberPocketAccess(connection, thread.id, lease);
     run.cwd = thread.cwd || run.cwd;
     emit(run, { type: 'thread', thread: describeConnectionThread(thread, run.host, connection), ...(run.continuity ? { continuity: run.continuity, previousSessionId: run.previousSessionId } : {}) });
     if (run.cancelRequested) return finish(run, 'canceled');
@@ -1161,9 +1163,10 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     if (pocketToolUnavailable && turn?.id) publishPocketToolUnavailable(run.host, run.sessionId);
     replayEarlyTurnEvents(run);
     if (runs.has(run.id) && run.cancelRequested) await interrupt(run);
-    else if (newThread && !thread.name && !options.ephemeral) {
-      void titles.generate({ connection, host: run.host, sessionId: thread.id, cwd: run.cwd,
-        model: options.model || thread.model, prompt: options.titleText || input.find((part) => part.type === 'text')?.text });
+    else if (!thread.name && !options.ephemeral) {
+      const taskTitle = (run.trackWorkTurn && options.titleText) || briefingTitle(thread.preview);
+      if (newThread || taskTitle) void titles.generate({ connection, host: run.host, sessionId: thread.id, cwd: run.cwd,
+        model: options.model || thread.model, prompt: options.titleText || input.find((part) => part.type === 'text')?.text, taskTitle });
     }
   }
 
@@ -1371,7 +1374,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     try { thread = await startThread(connection, directory, { model, effort, tier, agentMcp: lease }); }
     catch (error) { lease?.dispose(); throw error; }
     if (lease) { lease.goal = delegation; lease.ready = true; }
-    rememberPocketAccess(connection, thread.id, lease);
+    await rememberPocketAccess(connection, thread.id, lease);
     const metadata = describeConnectionThread(thread, host, connection);
     try {
       const result = await connection.request('thread/goal/set', {
@@ -2109,6 +2112,10 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     listThreads,
     listSkills,
     readThread,
+    liveTurn: async ({ id, host }) => {
+      const connection = await acquire(normalizeHost(host));
+      return activeTurn(connection, requireThreadId(id));
+    },
     readRunDetails,
     inspectExecution,
     readRateLimits,

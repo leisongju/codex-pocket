@@ -10,6 +10,7 @@ const { assistantTool, assistantSchema, assistantDescription } = require('./work
 const { createBoardQueues } = require('../runtime/codex-board-queue.cjs');
 const { boardWriteKey } = require('../runtime/codex-delegation.cjs');
 const { runSshScript } = require('../runtime/codex-transport.cjs');
+const { createWorkMcpLinks } = require('./work-mcp-links.cjs');
 
 const loopback = '127.0.0.1';
 const supportedVersions = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
@@ -144,7 +145,7 @@ async function readRequest(request) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, appVersion = '0.1.0' }) {
+function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, recoverAgentCall, appVersion = '0.1.0' }) {
   let state;
   let server;
   let transition = Promise.resolve();
@@ -154,6 +155,9 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
   const agentLeases = new Map();
   const tunnels = new Map();
   const backgroundAgents = new Map();
+  const links = recoverAgentCall && createWorkMcpLinks(filename + '.agents.json');
+  const liveCalls = new Set();
+  let draining = false;
   let agentServer;
   let startingAgents;
   const workspaceFor = (id) => getTeam().workspaces.find((entry) => entry.id === id);
@@ -197,11 +201,13 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
         request.headers.origin && request.headers.origin !== 'http://' + requestedHost) {
       return send(response, 403, { error: 'Application endpoint only accepts its own loopback origin.' });
     }
+    if (request.method === 'GET' && request.url === '/agent-health') return send(response, draining ? 503 : 204);
     const agentRoute = request.url === '/agent';
     if (request.url !== '/mcp' && !agentRoute) return send(response, 404);
     const token = agentRoute && request.headers.authorization?.match(/^Bearer ([a-zA-Z0-9_-]{43})$/)?.[1];
     const lease = token && agentLeases.get(token);
-    if (agentRoute ? !lease : !authorized(request, state)) return send(response, 401, { error: 'Bearer token required.' });
+    const recovered = !lease && links && await links.find(token);
+    if (agentRoute ? !lease && !recovered : !authorized(request, state)) return send(response, 401, { error: 'Bearer token required.' });
     if (request.method !== 'POST') return send(response, 405);
     if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) return send(response, 415);
     let packet;
@@ -209,7 +215,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     catch (error) { if (!response.destroyed) send(response, error.tooLarge ? 413 : 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: error.tooLarge ? error.message : 'Invalid JSON.' } }); return; }
     const active = state;
     const workspace = active && workspaceFor(active.workspaceId);
-    if (agentRoute ? agentLeases.get(token) !== lease : !workspace || !authorized(request, active)) {
+    if (agentRoute ? lease && agentLeases.get(token) !== lease : !workspace || !authorized(request, active)) {
       return send(response, 401, { error: 'Connection authorization changed.' });
     }
     if (!packet || packet.jsonrpc !== '2.0' || typeof packet.method !== 'string') {
@@ -222,14 +228,21 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
       capabilities: { tools: {} }, serverInfo: { name: 'codex-pocket-workspace', version: appVersion },
     });
     if (packet.method === 'ping') return reply({});
-    if (packet.method === 'tools/list') return reply({ tools: lease ? [{ ...managementTool, inputSchema: assistantSchema }]
+    if (packet.method === 'tools/list') return reply({ tools: agentRoute ? [{ ...managementTool, inputSchema: assistantSchema }]
       : workspaceAccess ? [managementTool] : tools });
     if (packet.method === 'tools/call') {
       try {
+        if (draining && agentRoute) {
+          response.setHeader('X-Pocket-Not-Dispatched', '1');
+          return send(response, 503);
+        }
         const { name, arguments: args } = packet.params || {};
-        if (lease && name !== assistantTool) throw new Error('未知的 Pocket 工作台工具。');
-        const result = lease ? await lease.call(args || {})
-          : name === assistantTool ? await manageRequest(active, args) : callTool({ workspace, work, getTeam }, name, args);
+        if (agentRoute && name !== assistantTool) throw new Error('未知的 Pocket 工作台工具。');
+        const pending = lease ? Promise.resolve().then(() => lease.call(args || {}))
+          : recovered ? requests.add(recovered, args?.area === 'board' && args?.action === 'submit_report', () => recoverAgentCall(recovered, args || {}))
+            : Promise.resolve(name === assistantTool ? manageRequest(active, args) : callTool({ workspace, work, getTeam }, name, args));
+        liveCalls.add(pending);
+        const result = await pending.finally(() => liveCalls.delete(pending));
         return reply({ content: [{ type: 'text', text: JSON.stringify(result) }] });
       } catch (error) { return reply({ content: [{ type: 'text', text: error.message }], isError: true }); }
     }
@@ -287,7 +300,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     return tunnel.port;
   }
 
-  async function agentAccess(host, call) {
+  async function agentPort(host, durable) {
     startingAgents ||= createListener(0).then(listener => (agentServer = listener)).catch(error => {
       startingAgents = undefined;
       throw error;
@@ -295,9 +308,28 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     const localPort = (await startingAgents).address().port;
     const port = host ? await remotePort(host, localPort) : localPort;
     const tunnel = host && tunnels.get(host);
-    const token = randomBytes(32).toString('base64url');
+    if (!tunnel || !durable) return { port, tunnel };
+    tunnel.relay ||= links.relayPort(host, port).catch(error => {
+      tunnel.relay = undefined;
+      throw error;
+    });
+    return { port: await tunnel.relay, tunnel };
+  }
+
+  async function restoreAgentLinks() {
+    if (!links || draining) return;
+    const configured = new Set(getHosts().map(({ alias }) => alias));
+    const restorable = (await links.hosts()).filter(host => configured.has(host));
+    await Promise.allSettled(restorable.map(host => agentPort(host, true)));
+  }
+
+  async function agentAccess(host, call, identity) {
+    const durable = !!(links && host && identity?.workspaceId);
+    const { port, tunnel } = await agentPort(host, durable);
+    const token = durable ? await links.token({ ...identity, host }) : randomBytes(32).toString('base64url');
     const url = 'http://' + loopback + ':' + port + '/agent';
-    agentLeases.set(token, { call });
+    const record = { call };
+    agentLeases.set(token, record);
     return {
       config: { 'mcp_servers.pocket': {
         url,
@@ -305,8 +337,12 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
         startup_timeout_sec: 5, tool_timeout_sec: 240,
       } },
       isConnected: () => agentServer?.listening === true && (!host || tunnels.get(host) === tunnel),
+      bind(threadId) {
+        if (durable) return links.remember({ workspaceId: identity.workspaceId, host, threadId,
+          ...(identity.background && { background: true }) }, token);
+      },
       dispose() {
-        agentLeases.delete(token);
+        if (agentLeases.get(token) === record) agentLeases.delete(token);
       },
     };
   }
@@ -324,7 +360,9 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
     }
     const pending = (async () => {
       const access = { workspaceId, host, agent: true };
-      const lease = await agentAccess(host.alias, (args) => manageRequest(access, args));
+      const threadId = 'background:' + workspaceId;
+      const lease = await agentAccess(host.alias, (args) => manageRequest(access, args), { workspaceId, threadId, background: true });
+      await lease.bind(threadId);
       const { url, http_headers: headers } = lease.config['mcp_servers.pocket'];
       try {
         await runSshScript(host.alias, 'umask 077; dir="$HOME/.local/state/codex-pocket/agent-access"; mkdir -p -- "$dir" && tmp=$(mktemp "$dir/.lease.XXXXXXXX") && cat > "$tmp" && mv -- "$tmp" "$dir/$1.json"', [key], {
@@ -422,7 +460,13 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, app
 
   return {
     start() { transition = start(); return transition; },
-    status: ({ workspaceId } = {}) => status(workspaceId), configure, commands, agentAccess, syncBackgroundAgent,
+    status: ({ workspaceId } = {}) => status(workspaceId), configure, commands, agentAccess, syncBackgroundAgent, restoreAgentLinks,
+    drain() {
+      draining = true;
+      if (!liveCalls.size) return;
+      const timeout = AbortSignal.timeout(10_000);
+      return Promise.race([Promise.allSettled(liveCalls), new Promise(resolve => timeout.addEventListener('abort', resolve, { once: true }))]);
+    },
     shutdown() {
       state = undefined;
       requests.cancel();

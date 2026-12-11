@@ -346,7 +346,11 @@ test('restart checks every page of shared sessions before restarting only the se
         close() { this.closed = true; closed.push(alias); },
       };
     },
-    async restartDaemon(target) { remoteRestarts.push(target.alias); },
+    async restartDaemon(target) {
+      remoteRestarts.push(target.alias);
+      const queued = runtime.startRun({ host: target.alias, prompt }).completion;
+      assert.equal((await queued).code, 'POCKET_OFFLINE_BEFORE_SUBMISSION');
+    },
   });
   context.after(() => runtime.shutdown());
   assert((await runtime.status({ host: 'other-host' })).available);

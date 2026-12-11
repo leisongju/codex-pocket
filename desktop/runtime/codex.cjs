@@ -693,7 +693,9 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
 
   async function acquire(host) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
-    if (restartingHosts.has(host)) throw new Error('此执行环境的 Codex 后端正在重启。');
+    if (restartingHosts.has(host)) {
+      throw Object.assign(new Error('此执行环境的 Codex 后端正在重启。'), { code: 'POCKET_OFFLINE_BEFORE_SUBMISSION' });
+    }
     const existing = connections.get(host);
     if (existing && !existing.closed) return existing;
     if (!launches.has(host)) {
@@ -1154,7 +1156,6 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     parentTurnId, rootTurnId, environment, forkEnvironment, forkAgentChat, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
-    if (restartingHosts.has(host)) throw new Error('此执行环境的 Codex 后端正在重启。');
     const input = normalizeInputs(prompt, images, skills);
     const parent = parentTurnId ? requireThreadId(parentTurnId) : undefined;
     const root = rootTurnId && parent ? requireThreadId(rootTurnId) : undefined;

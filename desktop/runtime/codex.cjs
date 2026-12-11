@@ -160,7 +160,7 @@ async function confirmDaemonUnavailable(target, proxyError) {
   throw new Error(proxyError || '无法确认共享 Codex 服务的状态。');
 }
 
-function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint, onEvent = () => {}, onUserTurn, onQueueDiscarded, onExternalTurnCompleted,
+function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint, onEvent = () => {}, onHistoryItem, onUserTurn, onQueueDiscarded, onExternalTurnCompleted,
   connect = null, restartDaemon = restartSharedDaemon } = {}) {
   const connections = new Map();
   const restartingHosts = new Set();
@@ -561,6 +561,10 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       publish({ type: 'sessionChanged', method, sessionId: threadId, host, turnId: params.turn.id,
         params: { status: params.turn.status }, ...describeTurnTimes(params.turn) });
       if (method === 'turn/completed') notifyTask(onExternalTurnCompleted, { host, sessionId: threadId, turnId: params.turn.id });
+      return;
+    }
+    if (!run && threadId && method === 'item/completed' && ['userMessage', 'agentMessage'].includes(params.item?.type)) {
+      onHistoryItem?.({ host, sessionId: threadId });
       return;
     }
     if (!run && threadId && (method === 'item/started' || method === 'item/completed') &&

@@ -270,11 +270,18 @@ export default function App() {
     if (!windowContext) return
     const chats: Parameters<typeof pocket.watchOpenChats>[0] = JSON.parse(watchedChats)
     const update = () => {
-      void pocket.watchOpenChats(document.hidden ? chats.map(chat => ({ ...chat, foreground: false })) : chats).catch(() => {})
+      const foreground = !document.hidden && document.hasFocus()
+      void pocket.watchOpenChats(foreground ? chats : chats.map(chat => ({ ...chat, foreground: false }))).catch(() => {})
     }
     update()
     document.addEventListener('visibilitychange', update)
-    return () => document.removeEventListener('visibilitychange', update)
+    window.addEventListener('focus', update)
+    window.addEventListener('blur', update)
+    return () => {
+      document.removeEventListener('visibilitychange', update)
+      window.removeEventListener('focus', update)
+      window.removeEventListener('blur', update)
+    }
   }, [windowContext?.id, watchedChats])
   const unreadChats = useMemo(() => new Set(unread.map(entry => chatActivityKey(entry.host, entry.id))), [unread])
   const announceUnread = useCallback((entry: UnreadChat) => {

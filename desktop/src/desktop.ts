@@ -909,6 +909,7 @@ export interface PocketAPI {
   readRunDetails(args: ThreadArgs & { turnId: string; cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null; status?: string }>
   readRateLimits(args?: HostArgs): Promise<{ limits: { id: string; name?: string; primary?: CodexRateWindow; secondary?: CodexRateWindow }[] }>
   onCodexEvent(listener: (event: CodexEvent) => void): () => void
+  onChatHistoryUpdated(listener: (update: { id: string; hostId: string; host?: string; readStartedAt: number }) => void): () => void
 }
 
 declare global {

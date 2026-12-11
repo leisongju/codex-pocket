@@ -217,4 +217,5 @@ contextBridge.exposeInMainWorld('pocket', {
   onWork: (listener) => listen('work:changed', listener),
   onAutomations: (listener) => listen('automation:changed', listener),
   onCodexEvent: (listener) => listen('codex:event', listener),
+  onChatHistoryUpdated: (listener) => listen('chat-history:updated', listener),
 })

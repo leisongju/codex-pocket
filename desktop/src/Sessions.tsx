@@ -1485,15 +1485,19 @@ function HostSessions({
     })
   }, [])
 
-  const refreshHistory = useCallback(async function requestHistory(id: string, older?: string, followUp = false, restoreCached = false) {
+  const refreshHistory = useCallback(async function requestHistory(id: string, older?: string, followUp = false,
+    restoreCached: boolean | { backgroundReadAt: number } = false) {
     if (selection.current !== id || older && olderLoading.current) return
+    const backgroundReadAt = typeof restoreCached === 'object' ? restoreCached.backgroundReadAt : undefined
+    const background = backgroundReadAt !== undefined
+    if (background && latestHistoryLoaded.current && latestHistoryAt.current >= backgroundReadAt) return
     const readingStarted = performance.now()
     const readStartedAt = Date.now()
     const generation = historyGeneration.current
     const cacheVersion = cacheGeneration.current
     const pending = latestHistoryRequest.current
     const pendingLatest = !older && pending?.generation === generation ? pending : undefined
-    const latest = older || pendingLatest ? undefined : { generation, followUp: false }
+    const latest = older || pendingLatest || background ? undefined : { generation, followUp: false }
     if (latest) latestHistoryRequest.current = latest
     if (older) { olderLoading.current = true; setHistoryBusy(true) }
     const currentRead = () => generation === historyGeneration.current && selection.current === id
@@ -1501,11 +1505,12 @@ function HostSessions({
     let authoritative = false
     let hydrated = false
     let cachedIds = new Set<string>()
-    const apply = (result: HistorySnapshot, fromCache = false) => {
+    const apply = (result: HistorySnapshot, source: 'server' | 'cache' | 'background' = 'server') => {
       if (!currentRead()) return
-      const observedAt = fromCache ? result.readStartedAt ?? result.cachedAt ?? 0 : readStartedAt
+      const fromCache = source === 'cache'
+      const observedAt = source === 'server' ? readStartedAt : result.readStartedAt ?? result.cachedAt ?? 0
       if (!older && latestHistoryLoaded.current && (observedAt < latestHistoryAt.current ||
-          fromCache && observedAt === latestHistoryAt.current)) return
+          source !== 'server' && observedAt === latestHistoryAt.current)) return
       let messages = uniqueMessages(result.messages)
       if (!fromCache) {
         const native = new Map(messages.map(message => [message.id, message]))
@@ -1543,9 +1548,10 @@ function HostSessions({
         setCacheDate(fromCache ? result.cachedAt : undefined)
       }
       if (!fromCache && !older) {
-        activityObserver.current?.(alias, [result.thread], readingStarted)
+        activityObserver.current?.(alias, [result.thread], readingStarted - Math.max(0, readStartedAt - observedAt))
         setConnectionError('')
         setHistoryError(undefined)
+        historyReadFailed.current = false
       }
       if (!fromCache && !older && result.nextCursor) {
         setArtifactCursor(previous => previous || result.nextCursor || undefined)
@@ -1575,7 +1581,8 @@ function HostSessions({
           return retainHistoryRows(current, uniqueMessages([...(overlap < 0 ? current : current.slice(0, overlap)), ...messages]))
         })
       }
-      if (fromCache && !older && !olderLoading.current) setHistoryBusy(false)
+      if (source !== 'server' && !older && !olderLoading.current) setHistoryBusy(false)
+      if (source === 'background') setHistorySettled(true)
       return messages
     }
     // Background downloads can be newer than the history already in this pane.
@@ -1583,9 +1590,11 @@ function HostSessions({
       if (authoritative || cacheVersion !== cacheGeneration.current || !currentRead() || !value) return
       const snapshot = value as HistorySnapshot
       if (snapshot.thread?.id !== id || !Array.isArray(snapshot.messages)) return
+      if (background && (snapshot.readStartedAt ?? 0) < backgroundReadAt) return
       hydrated = true
-      apply(snapshot, true)
+      apply(snapshot, background ? 'background' : 'cache')
     }, () => {}) : undefined
+    if (background) { await cached; return }
     if (pendingLatest) {
       pendingLatest.followUp ||= followUp
       await cached
@@ -1631,6 +1640,15 @@ function HostSessions({
       }
     }
   }, [alias, host.id])
+
+  useEffect(() => {
+    if (!selectedId) return
+    return pocket.onChatHistoryUpdated(({ id, hostId, host: sourceHost, readStartedAt }) => {
+      if (id === selectedId && hostId === host.id && sourceHost === alias) {
+        void refreshHistory(id, undefined, false, { backgroundReadAt: readStartedAt })
+      }
+    })
+  }, [alias, host.id, refreshHistory, selectedId])
 
   const select = useCallback((id: string) => {
     if (selection.current === id) return

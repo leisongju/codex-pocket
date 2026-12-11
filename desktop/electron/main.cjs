@@ -124,6 +124,7 @@ const codex = createCodexRuntime({
   agentAccess: (host, call, scope) => workMcp.agentAccess(host, call, scope),
   agentEndpoint: (host, workspaceId) => workMcp.agentEndpoint(host, workspaceId),
   onEvent: publishCodex,
+  onHistoryItem: ({ host, sessionId }) => openChatHistory?.observe({ type: 'sessionChanged', method: 'thread/history/changed', host, sessionId }),
   onUserTurn: event => execution?.chatWork.acceptedUser(event),
   onQueueDiscarded: event => execution?.chatWork.discardedSubmission(event),
   onExternalTurnCompleted: event => execution?.chatWork.completedTurn(event),
@@ -1266,7 +1267,7 @@ function registerHandlers() {
       openChatHistory.watch(record.window.id, chats.flatMap(chat => {
         const profile = hosts.get(chat?.hostId)
         if (!profile || profile.alias === demoHost || typeof chat.id !== 'string' || !chat.id) return []
-        return [{ id: chat.id, host: profile.alias || undefined, cacheHost: profile.id + ':' + (profile.alias || ''),
+        return [{ id: chat.id, hostId: profile.id, host: profile.alias || undefined, cacheHost: profile.id + ':' + (profile.alias || ''),
           foreground: chat.foreground === true }]
       }))
     },
@@ -1554,7 +1555,8 @@ if (!app.requestSingleInstanceLock()) {
       broadcast('window:resume', null)
     })
     cache = createCache(path.join(app.getPath('userData'), 'cache'))
-    openChatHistory = createOpenChatHistory({ read: codex.readThread, write: cache.write })
+    openChatHistory = createOpenChatHistory({ read: codex.readThread, write: cache.write,
+      updated: (id, update) => send(windows.get(id), 'chat-history:updated', update) })
     downloads = createDownloads({
       codex: {
         fileInfo: (options) => codex.fileInfo({ ...options, referencedFile: true }),

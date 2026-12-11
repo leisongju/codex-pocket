@@ -1,15 +1,16 @@
 const { createHash } = require('node:crypto')
 
-const activeInterval = 8_000
-const idleInterval = 30_000
-const eventDelay = 600
+const activeInterval = 3_000
+const idleInterval = 15_000
+const retryInterval = 8_000
+const eventDelay = 400
 const requestSpacing = 200
 const readLimit = 2
 
 const chatKey = (host, id) => JSON.stringify([host || '', id])
 const isActive = (status) => status === 'active' || status?.type === 'active'
 
-function createOpenChatHistory({ read, write, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
+function createOpenChatHistory({ read, write, updated = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
   const windows = new Map()
   const loading = new Set()
   let entries = new Map()
@@ -26,7 +27,7 @@ function createOpenChatHistory({ read, write, now = Date.now, setTimer = setTime
       for (const chat of chats) {
         const key = chatKey(chat.cacheHost, chat.id)
         const existing = wanted.get(key)
-        wanted.set(key, { ...chat, foreground: chat.foreground || !!existing?.foreground })
+        wanted.set(key, { ...chat, foreground: chat.foreground && (existing?.foreground ?? true) })
       }
     }
     const next = new Map()
@@ -69,12 +70,14 @@ function createOpenChatHistory({ read, write, now = Date.now, setTimer = setTime
       if (digest !== entry.digest) {
         write({ host: entry.cacheHost, id: entry.id, kind: 'history', value: { ...page, readStartedAt, cachedAt: now() } })
         entry.digest = digest
+        const subscribers = [...windows].filter(([, chats]) => chats.some(chat => chatKey(chat.cacheHost, chat.id) === key))
+        for (const [windowId] of subscribers) updated(windowId, { id: entry.id, hostId: entry.hostId, host: entry.host, readStartedAt })
       }
     } catch {
       entry.failures += 1
     } finally {
       loading.delete(key)
-      const interval = entry.failures ? Math.min(idleInterval * 2, activeInterval * 2 ** entry.failures)
+      const interval = entry.failures ? Math.min(60_000, retryInterval * 2 ** entry.failures)
         : entry.active ? activeInterval : idleInterval
       entry.nextAt = Math.min(entry.nextAt, now() + interval)
       schedule()
@@ -85,11 +88,12 @@ function createOpenChatHistory({ read, write, now = Date.now, setTimer = setTime
     if (!event.sessionId) return
     let active
     if (event.type === 'status' && !event.connectionLost && event.turnId) active = event.status === 'running'
+    else if (event.type === 'userMessage' || event.type === 'message' && event.final) active = true
     else if (event.type === 'sessionChanged') {
       if (event.method === 'turn/started') active = true
       if (event.method === 'turn/completed') active = false
       if (event.method === 'thread/status/changed') active = isActive(event.params?.status)
-      if (active === undefined && !['thread/name/updated', 'thread/compacted'].includes(event.method)) return
+      if (active === undefined && !['thread/name/updated', 'thread/compacted', 'thread/history/changed'].includes(event.method)) return
     } else return
     for (const entry of entries.values()) {
       if (entry.id !== event.sessionId || (entry.host || '') !== (event.host || '')) continue

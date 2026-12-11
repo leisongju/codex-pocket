@@ -2168,12 +2168,12 @@ function HostSessions({
   }
 
   useLayoutEffect(() => {
-    if (!visible || !focusTaskComposer || !openRequestId || !selectedId || selectedId !== openThreadId || evidence ||
+    if (!visible || !activePane || !focusTaskComposer || !openRequestId || !selectedId || selectedId !== openThreadId || evidence ||
         focusedTaskRequest.current === openRequestId || !composer.current) return
     focusedTaskRequest.current = openRequestId
     jumpToLatest()
     composer.current.focus({ preventScroll: true })
-  }, [visible, focusTaskComposer, openRequestId, openThreadId, selectedId, evidence])
+  }, [visible, activePane, focusTaskComposer, openRequestId, openThreadId, selectedId, evidence])
 
   function jumpPrompt(view: HTMLDivElement, direction: number) {
     const prompts = [...view.querySelectorAll<HTMLElement>('.session-message-user')]

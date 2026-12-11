@@ -26,6 +26,7 @@ const { assistantId, assistantName, assistantChats, createWorkspaceAssistant, wi
 const { createWorkItems, workStatusLabels, finishLinkedWorkflow } = require('./work-items.cjs')
 const { taskCode } = require('./task-code.cjs')
 const { createWorkMcp } = require('./work-mcp.cjs')
+const { readAcceptanceReport } = require('./work-report-recovery.cjs')
 const { createWorkDispatcher } = require('./work-dispatcher.cjs')
 const { shareMobileBoard } = require('./mobile-board.cjs')
 const { createTaskWorktree } = require('./task-worktree.cjs')
@@ -1431,6 +1432,7 @@ if (!app.requestSingleInstanceLock()) {
     })
     execution = createTeamExecution({ codex, team, work, workspace, projectMemory, prepareWorktree: createTaskWorktree(path.join(userData, 'worktrees')),
       workspaceAccess: (context) => assistant.forChat({ ...context, internal: true }),
+      readWorkReport: readAcceptanceReport,
       remoteOwnsHost: (id) => remoteBoard?.ownsHost(id, workspace.load().hosts.find((host) => host.id === id)?.alias),
       remoteOwnsCard: (id) => remoteBoard?.owned(id),
       stopRemoteCard: (target) => remoteBoard?.cancelCard(target),

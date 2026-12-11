@@ -17,8 +17,8 @@ function acceptanceReferences(criteria, acceptance) {
   return [...notes, '验收条目与固定 ID', ...criteria.map(({ id, criterion }) => id + ' · ' + criterion)].join('\n')
 }
 
-function continuationReportInstructions(criteria, acceptance) {
-  return [workerReportInstructions, acceptanceReferences(criteria, acceptance)].filter(Boolean).join('\n\n')
+function continuationReportInstructions(criteria, acceptance, submission = workerReportInstructions) {
+  return [submission, acceptanceReferences(criteria, acceptance)].filter(Boolean).join('\n\n')
 }
 
 function acceptanceCriteria(acceptance) {
@@ -44,8 +44,7 @@ function coversAcceptance(report, acceptance) {
     (!Object.hasOwn(check, 'criterionId') || check.criterionId === id && !!check.evidenceRef?.trim())))
 }
 
-function storeSubmittedReport(work, item, attempt, rawReport) {
-  if (!attempt || attempt.status !== 'running' || attempt.reportChannel !== 'tool') throw new Error('当前轮次未接受看板验收报告。')
+function validateSubmittedReport(item, attempt, rawReport) {
   const report = parseWorkerResult(rawReport)
   if (!report || Buffer.byteLength(JSON.stringify(report)) > 256 * 1024) throw new Error('请填写有效的验收项、证据和交付路径。')
   const acceptance = attempt.acceptanceAtStart ?? item.acceptance
@@ -59,9 +58,15 @@ function storeSubmittedReport(work, item, attempt, rawReport) {
         report.checks.some((check) => check.criterionId === id && check.evidenceRef?.trim() && check.passed)))) {
     throw new Error('请逐项填写对应的验收 ID 和可复核的证据出处。')
   }
+  return report
+}
+
+function storeSubmittedReport(work, item, attempt, rawReport) {
+  if (!attempt || attempt.status !== 'running' || attempt.reportChannel !== 'tool') throw new Error('当前轮次未接受看板验收报告。')
+  const report = validateSubmittedReport(item, attempt, rawReport)
   work.save({ id: item.id, attempts: item.attempts.map((row) => row.id === attempt.id ? { ...row, submittedReport: report } : row) }, true)
   return { received: true }
 }
 
 module.exports = { acceptanceCriteria, acceptanceReferences, continuationReportInstructions, coversAcceptance, workerReportInstructions,
-  legacyReportInstructions, storeSubmittedReport }
+  legacyReportInstructions, storeSubmittedReport, validateSubmittedReport }

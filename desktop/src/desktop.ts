@@ -396,6 +396,7 @@ export interface WorkAttempt {
   source?: 'chat-follow-up'
   structuredReport?: boolean
   reportChannel?: 'tool' | 'file'
+  reportReceiptId?: string
   acceptanceAtStart?: string
   squadPhase?: 'planning' | 'synthesis'
   squadGeneration?: number

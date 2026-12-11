@@ -1,6 +1,8 @@
+const { randomUUID } = require('node:crypto')
 const { deliveryAttempt, workRunOwnsCard } = require('./work-items.cjs')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
 const { acceptanceCriteria, continuationReportInstructions, storeSubmittedReport } = require('./work-acceptance.cjs')
+const { remoteReportInstructions } = require('./work-report-recovery.cjs')
 
 const terminal = new Set(['succeeded', 'failed', 'canceled'])
 const pendingLimit = 40
@@ -71,7 +73,8 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       return
     }
     const previous = deliveryAttempt(item)
-    const { prompt, instructions, skills, model, effort, tier, reportSchemaVersion, reportChannel, acceptanceAtStart, criteria, squadId, squadGeneration } = intent
+    const { prompt, instructions, skills, model, effort, tier, reportSchemaVersion, reportChannel, reportReceiptId,
+      acceptanceAtStart, criteria, squadId, squadGeneration } = intent
     const startedAt = event.startedAt || Date.now()
     const accepted = work.save({ id: item.id, status: 'running', runId: event.id, startedAt, sessionId: event.sessionId, sessionHostId: host.id,
       tracking: external ? 'monitoring' : undefined, error: undefined, queueReason: undefined, workflowRunId: undefined, automationId: undefined,
@@ -80,7 +83,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       attempts: updateAttempt(item, event.id, { source: 'chat-follow-up', status: 'running', startedAt, hostId: host.id, sessionId: event.sessionId,
         turnId: event.turnId, directory: event.cwd || previous?.directory || intent.directory, agentId: previous?.agentId,
         workScope: previous?.workScope, directoryKey: previous?.directoryKey, acceptanceAtStart: acceptanceAtStart ?? (item.acceptance || ''),
-        structuredReport: !!(reportChannel || reportSchemaVersion), reportChannel, reportSchemaVersion, acceptanceCriteria: criteria,
+        structuredReport: !!(reportChannel || reportSchemaVersion), reportChannel, reportReceiptId, reportSchemaVersion, acceptanceCriteria: criteria,
         ...(squadId && { squadId, squadGeneration, squadPhase: 'synthesis' }),
         prompt, instructions, skills, model, effort, tier }),
     }, true)
@@ -94,7 +97,10 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     if (!attempt) return
     if (workRunOwnsCard(item, runId)) {
       if (result.connectionLost) work.save({ id: item.id, tracking: 'reconnecting', error: result.error || '已失去连接，正在核对原会话。' }, true)
-      else if (terminal.has(result.status)) finishWork(item, result)
+      else if (terminal.has(result.status)) {
+        const settled = finishWork(item, result)
+        if (settled?.then) return settled.finally(onAvailable)
+      }
     } else if (!result.connectionLost && terminal.has(result.status)) {
       work.save({ id: item.id, attempts: updateAttempt(item, runId, { status: result.status, finishedAt: Date.now(),
         summary: result.output?.slice(0, 32000), error: result.error, usage: result.usage }) }, true)
@@ -139,10 +145,11 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     const acceptanceAtStart = item.acceptance || ''
     const reportExpected = !!(squad || item.planRequest?.separateWorkers || acceptanceAtStart || item.reviewRequired)
     const structured = direct && reportExpected
+    const reportReceiptId = host.alias && reportExpected && input.mode !== 'steer' ? randomUUID() : undefined
     const criteria = reportExpected ? acceptanceCriteria(acceptanceAtStart) : undefined
     const intent = { workId: item.id, hostId: host.id, alias: host.alias, sessionId, revision: revision(item), directory,
       prompt: typeof prompt === 'string' && prompt.trim() ? prompt : '', instructions: prior?.instructions, skills, model, effort, tier,
-      acceptanceAtStart, criteria, reportChannel: structured ? 'tool' : undefined,
+      acceptanceAtStart, criteria, reportReceiptId, reportChannel: structured ? 'tool' : reportReceiptId ? 'file' : undefined,
       ...(squad && { squadId: squad.squadId, squadGeneration: squad.generation || 1 }) }
     const reservation = Symbol(item.id)
     preparing.set(reservation, intent)
@@ -158,7 +165,8 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
     return {
       scope: { workspaceId: item.workspaceId, projectId: item.projectId, parentId: item.id, hostId: host.id,
         agentId: prior?.agentId },
-      reportInstructions: structured ? continuationReportInstructions(criteria, acceptanceAtStart) : undefined,
+      reportInstructions: structured || reportReceiptId ? continuationReportInstructions(criteria, acceptanceAtStart,
+        reportReceiptId ? remoteReportInstructions(reportReceiptId) : undefined) : undefined,
       submitReport: structured ? (report, event) => {
         const current = work.get(item.id)
         const attempt = current?.attempts?.find((entry) => entry.id === current.runId)
@@ -178,7 +186,8 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
         if (event.turnAccepted) {
           try { accept(intent, { ...event, id, startedAt: event.turnStartedAt }, false) }
           finally { release() }
-          if (terminal.has(event.status)) settle(item.id, id, event)
+          if (terminal.has(event.status)) void Promise.resolve(settle(item.id, id, event)).catch(error =>
+            console.warn('Could not settle the linked Codex turn:', error.message))
         } else if (event.connectionLost && event.sessionId === intent.sessionId && (event.host || '') === (intent.alias || '')) {
           const latest = work.get(item.id)
           if (latest && revision(latest) === intent.revision && !executionBlock(latest, host, sessionId)) remember(latest, id, event.cwd)
@@ -230,7 +239,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
         entry.sessionId === sessionId && entry.turnId === turnId && matchingHost(host, entry.hostId))
       if (attempt) void probe(attempt.id, async () => {
         const result = await codex.inspectExecution({ id: sessionId, host, turnId, executionId: attempt.id })
-        if (terminal.has(result.status)) settle(item.id, attempt.id, result)
+        if (terminal.has(result.status)) await settle(item.id, attempt.id, result)
       })
     }
   }
@@ -272,7 +281,7 @@ function createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlo
       if (!result.turnId || result.status !== 'running' && !terminal.has(result.status)) return
       const accepted = accept(entry, { id: entry.id, host: entry.alias, sessionId: entry.sessionId,
         turnId: result.turnId, cwd: result.cwd }, true)
-      if (accepted && terminal.has(result.status)) settle(item.id, entry.id, result)
+      if (accepted && terminal.has(result.status)) await settle(item.id, entry.id, result)
     })))
   }
 

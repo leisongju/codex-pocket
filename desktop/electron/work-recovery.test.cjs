@@ -7,6 +7,8 @@ const { createWorkItems } = require('./work-items.cjs')
 const { createTeamExecution } = require('./team-execution.cjs')
 const { createProjectMemory } = require('./work-collaboration.cjs')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
+const { acceptanceCriteria } = require('./work-acceptance.cjs')
+const { readAcceptanceReport } = require('./work-report-recovery.cjs')
 
 function fixture(context) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-work-recovery-'))
@@ -117,6 +119,89 @@ test('unknown recovery does not indefinitely hold capacity, while an exact recei
   await execution.reconcileWork({ id: item.id, runId: 'unknown-run', acknowledgeInterrupted: true })
   assert.equal(work.get(item.id).status, 'done')
   assert.equal(work.get(item.id).summary, 'Verified result')
+})
+
+test('an SSH turn publishes its acceptance on disk and is settled after the desktop reconnects', async (context) => {
+  const { open, team, workspace, draft } = fixture(context)
+  let work = open()
+  const item = work.save({ ...draft, hostId: 'ssh', directory: '/srv/repo', acceptance: '保留原始数据。', reviewRequired: true })
+  const runId = 'disconnected-report-run'
+  let launched
+  const original = createTeamExecution({ team, workspace, work, codex: { startRun(options) {
+    launched = options
+    return { id: runId, completion: Promise.resolve({
+      status: 'failed', connectionLost: true, sessionId: 'remote-report-chat', turnId: 'remote-report-turn',
+    }) }
+  } } })
+  await original.launchWork(item.id).completion
+  const saved = work.get(item.id)
+  const receiptId = saved.attempts[0].reportReceiptId
+  assert.ok(receiptId)
+  assert.ok(launched.workDelegation.instructions.includes(receiptId + '.json'))
+  assert.equal(saved.tracking, 'reconnecting')
+  work.shutdown()
+  work = open()
+
+  const [{ id, criterion }] = acceptanceCriteria(item.acceptance)
+  const report = { outcome: 'completed', summary: '已核验。', checks: [
+    { criterion, criterionId: id, evidence: '校验和一致', evidenceRef: '/srv/data/checks.json', passed: true },
+  ], deliverables: [{ path: '/srv/data/checks.json' }] }
+  const readCalls = []
+  const reopened = createTeamExecution({ team, workspace, work, codex: {
+    inspectExecution: async () => ({ status: 'succeeded', output: '验证完毕', turnId: 'remote-report-turn' }),
+  }, readWorkReport: (host, task, attempt, source) => readAcceptanceReport(host, task, attempt, source, async (alias, script, args) => {
+    readCalls.push({ alias, args })
+    assert.match(script, /\$HOME\/.local\/state\/codex-pocket\/reports/)
+    assert.equal(task.id, item.id)
+    return JSON.stringify(report)
+  }) })
+  await reopened.refreshTracking()
+  await reopened.refreshTracking()
+  const settled = work.get(item.id)
+  assert.deepEqual(readCalls, [{ alias: 'test-ssh', args: ['receipt', receiptId, '262145'] }])
+  assert.equal(settled.status, 'review')
+  assert.equal(settled.attempts[0].turnId, 'remote-report-turn')
+  assert.equal(settled.attempts[0].report.checks[0].criterionId, id)
+  assert.equal(settled.deliverables[0].hostId, 'ssh')
+  assert.deepEqual(work.executionCompletions(), [])
+})
+
+test('the original successful turn supplies its archived report without superseding an operator change', async (context) => {
+  const { open, team, workspace, draft } = fixture(context)
+  const work = open()
+  function reviewed(name) {
+    const card = work.save({ ...draft, title: name, hostId: 'ssh', directory: '/srv/repo', acceptance: '保留原始数据。', reviewRequired: true })
+    const summary = '交付归档 [验收提交材料](/srv/out/acceptance-submission.json)'
+    return work.save({ id: card.id, status: 'review', runId: name, summary, sessionId: 'session-' + name, sessionHostId: 'ssh',
+      attempts: [{ id: name, status: 'succeeded', finishedAt: 5123, hostId: 'ssh', directory: '/srv/repo',
+        sessionId: 'session-' + name, turnId: 'turn-' + name, reportChannel: 'tool', acceptanceAtStart: card.acceptance, summary }] }, true)
+  }
+  const eligible = reviewed('existing')
+  const edited = reviewed('edited')
+  const mismatched = reviewed('foreign')
+  const [{ id, criterion }] = acceptanceCriteria(eligible.acceptance)
+  let allowEdited
+  const editDeferred = new Promise(resolve => { allowEdited = resolve })
+  const execution = createTeamExecution({ team, workspace, work, codex: {
+    startRun() { assert.fail('an archived report must not launch another turn') },
+  }, readWorkReport: (host, card, attempt, source) => readAcceptanceReport(host, card, attempt, source, async (_alias, _script, args) => {
+    assert.deepEqual(args, ['archive', '/srv/out/acceptance-submission.json', '262145'])
+    if (card.id === edited.id) await editDeferred
+    return JSON.stringify({ cardId: card.id === mismatched.id ? 'wrong-card' : card.id, status: 'completed', summary: '数据已验收',
+      acceptanceItems: [{ id, text: criterion, status: 'pass', evidence: ['逐项验证', '哈希一致'],
+        deliveryPaths: ['/srv/out/proof.json'] }] })
+  }) })
+  const recovery = execution.refreshTracking()
+  work.save({ id: edited.id, status: 'done' }, true)
+  allowEdited()
+  await recovery
+  const result = work.get(eligible.id)
+  assert.equal(result.status, 'review')
+  assert.equal(result.attempts[0].finishedAt, 5123)
+  assert.equal(result.attempts[0].report.checks[0].evidence, '逐项验证\n哈希一致')
+  assert.equal(result.deliverables[0].path, '/srv/out/proof.json')
+  assert.equal(work.get(edited.id).attempts[0].report, undefined)
+  assert.equal(work.get(mismatched.id).attempts[0].report, undefined)
 })
 
 test('binding an existing execution only accepts the selected project directory and a free chat', async (context) => {

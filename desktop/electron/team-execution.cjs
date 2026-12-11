@@ -11,6 +11,7 @@ const { createWorkBriefing, publicDiscussion } = require('./work-briefing.cjs')
 const { createWorkChatExecution } = require('./work-chat-execution.cjs')
 const { formatWorkerReport } = require('../runtime/work-report.cjs')
 const { acceptanceCriteria, acceptanceReferences, coversAcceptance, legacyReportInstructions, storeSubmittedReport, workerReportInstructions } = require('./work-acceptance.cjs')
+const { remoteReportInstructions, reportSource } = require('./work-report-recovery.cjs')
 const { createChatDelegation, projectAt, findDelegationPeople } = require('./chat-delegation.cjs')
 const { nextHandoff, recordConsultation, recordSteering } = require('./work-collaboration.cjs')
 const { currentExecutionChat } = require('../runtime/work-chat-binding.cjs')
@@ -40,12 +41,15 @@ function workExecutionProfile(override, agent, defaults) {
   }
 }
 
-function createTeamExecution({ codex, team, work, workspace, prepareWorktree, projectMemory, workspaceAccess, remoteOwnsHost = () => false, remoteOwnsCard = () => false, stopRemoteCard, refreshRemoteCard, onAvailable = () => {} }) {
+function createTeamExecution({ codex, team, work, workspace, prepareWorktree, projectMemory, workspaceAccess, readWorkReport,
+  remoteOwnsHost = () => false, remoteOwnsCard = () => false, stopRemoteCard, refreshRemoteCard, onAvailable = () => {} }) {
   const workRunning = new Map()
   const stoppingForEdit = new Set()
   const plansRunning = new Map()
   const plannerTurns = new Map()
   const recoveryChecks = new Map()
+  const reportReads = new Map()
+  const reportRetries = new Map()
   let refreshing = false
   const chatWork = createWorkChatExecution({ codex, team, work, workspace, prerequisiteBlock, remoteOwnsHost, remoteOwnsCard,
     admissionBlock: chatAdmissionBlock, locallyRunning: id => workRunning.has(id), updateAttempt, finishWork: settleWork, onAvailable })
@@ -485,7 +489,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     return merged
   }
 
-  function workTool(item, selected, host, directory, { expectsReport, planSubmission } = {}) {
+  function workTool(item, selected, host, directory, { expectsReport, reportReceiptId, planSubmission } = {}) {
     const squadId = selected?.squad?.id || item.squadOriginId || item.planRequest?.squadId
     const own = team.load().squads.find((entry) => entry.id === squadId)
     const scope = { workspaceId: item.workspaceId, projectId: item.projectId, hostId: host.id, directory }
@@ -504,7 +508,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       instructions: [
         taskCode(item) + '。省略 cardId 可操作本卡。',
         planSubmission && '用 board 区域的 create 提交分工。',
-        expectsReport && workerReportInstructions,
+        expectsReport && (reportReceiptId ? remoteReportInstructions(reportReceiptId) : workerReportInstructions),
         !planSubmission && own && '可按需查询同队成员并用 consult 请其复核。',
         !planSubmission && own?.directHandoff && 'relay 指定接手成员及交接说明。',
       ].filter(Boolean).join('\n\n'),
@@ -541,6 +545,28 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     }
   }
 
+  function successfulWorkStatus(item, attempt, report) {
+    if (report && (report.outcome === 'blocked' || report.checks.some((check) => !check.passed))) return 'blocked'
+    const synthesis = attempt?.squadPhase === 'synthesis'
+    const planned = item.planRequest?.separateWorkers || synthesis
+    const acceptanceChanged = attempt?.acceptanceAtStart !== undefined && (item.acceptance || '') !== attempt.acceptanceAtStart
+    const review = synthesis && !item.planRequest?.autoAcceptSynthesis || item.reviewRequired || acceptanceChanged ||
+      (planned ? !report || !coversAcceptance(report, item.acceptance) : item.acceptance)
+    return review ? 'review' : 'done'
+  }
+
+  function deliveredReport(item, attempt, report) {
+    return {
+      outcome: report.outcome,
+      checks: report.checks.map(({ criterion, criterionId, evidence, evidenceRef, passed }) => ({
+        criterion: criterion.slice(0, 2000), evidence: evidence.slice(0, 3000), passed,
+        ...(criterionId !== undefined && { criterionId }), ...(evidenceRef !== undefined && { evidenceRef: evidenceRef?.slice(0, 3000) || null }),
+      })),
+      deliverables: report.deliverables.map((file) => ({ ...file, hostId: attempt?.hostId,
+        directory: attempt?.directory, sessionId: attempt?.sessionId || item.sessionId })),
+    }
+  }
+
   function finishWork(item, result, remoteStatus) {
     const attempt = item.attempts?.find((entry) => entry.id === item.runId)
     if (attempt?.squadPhase === 'planning' && result.status === 'succeeded') {
@@ -559,12 +585,8 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       : typeof result.output === 'string' ? result.output : '').trim().slice(0, 32000)
     const preserveSummary = attempt?.source === 'chat-follow-up' && !report && item.summary && item.attempts.some((other) =>
       other.id !== attempt.id && other.status === 'succeeded' && other.report?.outcome === 'completed')
-    const blocked = report && (report.outcome === 'blocked' || report.checks.some((check) => !check.passed))
-    const acceptanceChanged = attempt?.acceptanceAtStart !== undefined && (item.acceptance || '') !== attempt.acceptanceAtStart
-    const review = synthesis && !item.planRequest?.autoAcceptSynthesis || item.reviewRequired || acceptanceChanged ||
-      (planned ? !report || !coversAcceptance(report, item.acceptance) : item.acceptance)
     const status = remoteStatus && remoteStatus !== 'done' ? remoteStatus
-      : result.status === 'succeeded' ? (blocked ? 'blocked' : review ? 'review' : 'done')
+      : result.status === 'succeeded' ? successfulWorkStatus(item, attempt, report)
         : result.status === 'canceled' ? 'canceled' : 'failed'
     const error = result.status === 'succeeded' ? result.error : result.error || 'Codex 执行未完成。'
     const relay = item.nextRelay?.runId === item.runId && item.nextRelay
@@ -573,15 +595,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       ...(summary && !preserveSummary ? { summary } : {}),
       ...(report?.deliverables?.length ? { deliverables: mergeReportedFiles(item, attempt, report.deliverables) } : {}),
       attempts: updateAttempt(item, item.runId, { status: result.status, error, finishedAt: Date.now(), submittedReport: undefined,
-        ...(report ? { report: {
-          outcome: report.outcome,
-          checks: report.checks.map(({ criterion, criterionId, evidence, evidenceRef, passed }) => ({
-            criterion: criterion.slice(0, 2000), evidence: evidence.slice(0, 3000), passed,
-            ...(criterionId !== undefined && { criterionId }), ...(evidenceRef !== undefined && { evidenceRef: evidenceRef?.slice(0, 3000) || null }),
-          })),
-          deliverables: report.deliverables.map((file) => ({ ...file, hostId: attempt?.hostId,
-            directory: attempt?.directory, sessionId: attempt?.sessionId || item.sessionId })),
-        } } : {}),
+        ...(report ? { report: deliveredReport(item, attempt, report) } : {}),
         ...(result.usage ? { usage: result.usage } : {}),
         ...(result.turnId ? { turnId: result.turnId } : {}), ...(summary ? { summary } : {}) }),
     }
@@ -605,7 +619,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     return result
   }
 
-  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel,
+  function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel, reportReceiptId,
     workId, projectId, workspaceId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened, onTurnStarted, forkAgentChat, prerequisiteBriefings }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
@@ -663,7 +677,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         sessionId, sessionHostId: sessionId ? host.id : undefined,
         attempts: updateAttempt(work.get(workId), run.id, { status: 'running', agentId: agent?.id, ...(squadId ? { squadId, squadPhase, squadGeneration } : {}), startedAt, sessionId, workScope,
           hostId: host.id, directory, directoryKey, prompt, instructions, toolInstructions: workDelegation?.instructions, model, effort, tier, skills,
-          acceptanceAtStart, structuredReport: !!reportChannel, reportChannel,
+          acceptanceAtStart, structuredReport: !!reportChannel, reportChannel, reportReceiptId,
           ...(prerequisiteBriefings?.length && { prerequisiteBriefings }) }),
       }, true)
     } catch (error) {
@@ -671,7 +685,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       throw error
     }
 
-    const completion = run.completion.catch((error) => ({ status: 'failed', error: error.message })).then((result) => {
+    const completion = run.completion.catch((error) => ({ status: 'failed', error: error.message })).then(async (result) => {
       const now = Date.now()
       const item = workId && work.get(workId)
       if (workRunOwnsCard(item, run.id)) {
@@ -696,7 +710,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
             retryAfter: Date.now() + 12_000,
             attempts: (item.attempts || []).filter((attempt) => attempt.id !== run.id),
           }, true)
-        } else result = settleWork(item, { ...result, ...(result.sessionId ? { hostId: host.id } : {}) })
+        } else result = await settleWork(item, { ...result, ...(result.sessionId ? { hostId: host.id } : {}) })
       } else if (item?.attempts?.some((attempt) => attempt.id === run.id && attempt.status === 'running')) {
         work.saveExecutionCompletion?.(item.id, run.id, result.connectionLost ? { ...result, status: 'interrupted' } : result)
         applyWorkCompletion(item.id, run.id, result.connectionLost ? { ...result, status: 'interrupted' } : result)
@@ -1828,10 +1842,11 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       const planning = coordination?.phase === 'planning'
       const planSubmission = planning ? squadPlanSubmission(item, coordination) : undefined
       const expectsReport = !planning && !!(coordination?.phase === 'synthesis' || structuredReport)
+      const reportReceiptId = expectsReport && host.alias ? randomUUID() : undefined
       const { prompt, instructions: workInstructions, prerequisiteBriefings } = briefingFor(item, selected, project, extraPrompt, continuity, expectsReport)
       const sourceTurnId = !sessionId && !retry && item.planRequest?.sourceTurnId || undefined
       const run = execute({ host, directory: cwd, workId: id, workScope, agent: selected?.agent, squadId: selected?.squad?.id,
-        workDelegation: workTool(item, selected, host, cwd, { planSubmission, expectsReport }),
+        workDelegation: workTool(item, selected, host, cwd, { planSubmission, expectsReport, reportReceiptId }),
         automationId: automationId || item.automationId, automationChain: automationChain || item.automationChain,
         projectId: project?.id, directoryKey: execution.directoryKey, titleText: item.title,
         sessionId, forkAgentChat, replaceMissingWorkThread: !!forkAgentChat || !!sessionId && !retry && !!item.attempts?.length,
@@ -1843,7 +1858,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
         squadPhase: coordination?.phase, squadGeneration: coordination?.generation,
         acceptanceAtStart,
         prerequisiteBriefings: retry ? retry.prerequisiteBriefings : prerequisiteBriefings,
-        reportChannel: expectsReport ? 'tool' : undefined,
+        reportChannel: expectsReport ? 'tool' : undefined, reportReceiptId,
         prompt: retry?.prompt || prompt })
       execution.nativeId = run.id
       void run.completion.then(release, release)
@@ -1984,8 +1999,62 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   function settleWork(item, result) {
+    const pending = reportReads.get(item.runId)
+    if (pending) return pending
     work.saveExecutionCompletion?.(item.id, item.runId, result)
-    return applyWorkCompletion(item.id, item.runId, result)
+    return applyRecordedCompletion(item.id, item.runId, result)
+  }
+
+  function applyRecordedCompletion(id, runId, result) {
+    const pending = reportReads.get(runId)
+    if (pending) return pending
+    const item = work.get(id)
+    const attempt = workRunOwnsCard(item, runId) && item.attempts?.find(entry => entry.id === runId)
+    const source = result.status === 'succeeded' && !result.report && attempt && !attempt.submittedReport &&
+      reportSource({ ...attempt, status: result.status, turnId: result.turnId || attempt.turnId, summary: result.output })
+    const host = source && workspace.load().hosts.find(({ id }) => id === attempt.hostId)
+    if (!source || !host?.alias || !readWorkReport) return applyWorkCompletion(id, runId, result)
+    const operation = readWorkReport(host, item, attempt, source).catch(() => undefined).then(report => {
+      const received = work.get(id)?.attempts?.find(entry => entry.id === runId)?.submittedReport || report
+      const completed = received ? { ...result, report: received } : result
+      if (received) work.saveExecutionCompletion?.(id, runId, completed)
+      return applyWorkCompletion(id, runId, completed)
+    }).finally(() => reportReads.delete(runId))
+    reportReads.set(runId, operation)
+    return operation
+  }
+
+  async function recoverReviewReports() {
+    if (!readWorkReport) return
+    const hosts = new Map(workspace.load().hosts.map(host => [host.id, host]))
+    const candidates = work.load().items.flatMap(item => {
+      if (item.status !== 'review' || item.remoteBoard || item.dispatchRequestedAt) return []
+      const attempt = item.attempts?.find(entry => entry.id === item.runId)
+      if (!attempt || attempt.status !== 'succeeded' || !attempt.turnId || attempt.report) return []
+      const host = hosts.get(attempt.hostId)
+      const source = host?.alias && reportSource(attempt)
+      return source ? [{ item, attempt, host, source }] : []
+    })
+    const ids = new Set(candidates.map(({ attempt }) => attempt.id))
+    for (const id of reportRetries.keys()) if (!ids.has(id)) reportRetries.delete(id)
+    const now = Date.now()
+    await Promise.allSettled(candidates.filter(({ attempt }) => (reportRetries.get(attempt.id) || 0) <= now).slice(0, 3)
+      .map(async ({ item, attempt, host, source }) => {
+        reportRetries.set(attempt.id, now + 120_000)
+        const report = await readWorkReport(host, item, attempt, source)
+        if (!report) return
+        const current = work.get(item.id)
+        const verified = current?.attempts?.find(entry => entry.id === attempt.id)
+        if (!current || current.status !== 'review' || current.stageRevision !== item.stageRevision || current.remoteBoard ||
+            current.runId !== attempt.id || current.dispatchRequestedAt || verified?.status !== 'succeeded' ||
+            verified.sessionId !== attempt.sessionId || verified.turnId !== attempt.turnId || verified.report) return
+        work.save({ id: current.id, status: successfulWorkStatus(current, verified, report),
+          attempts: updateAttempt(current, verified.id, { report: deliveredReport(current, verified, report) }),
+          deliverables: mergeReportedFiles(current, verified, report.deliverables),
+          ...(current.summary === verified.summary && { summary: formatWorkerReport(report).slice(0, 32000) }),
+        }, true)
+        onAvailable()
+      }))
   }
 
   async function verifyExecution(item, force = false) {
@@ -2000,7 +2069,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const current = work.get(item.id)
     if (!workRunOwnsCard(current, item.runId) || !current.tracking) return undefined
     if (['succeeded', 'canceled', 'failed'].includes(result.status)) {
-      const settled = settleWork(current, result)
+      const settled = await settleWork(current, result)
       if (attempt?.agentId && team.load().runs.some((run) => run.id === item.runId)) {
         team.recordRun({ id: item.runId, status: settled.status, finishedAt: Date.now(), error: settled.error,
           ...(settled.usage ? { usage: settled.usage } : {}) })
@@ -2048,13 +2117,13 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     const candidates = work.load().items.filter((item) => item.tracking && !item.remoteBoard && item.status === 'running' &&
       (typeof id === 'string' ? item.id === id : (recoveryChecks.get(item.runId)?.nextAt || 0) <= Date.now()))
     const recovery = async () => {
-      for (const receipt of work.executionCompletions?.() || []) {
-        try { applyWorkCompletion(receipt.id, receipt.runId, receipt.result) }
+      const receipts = (work.executionCompletions?.() || []).map(async receipt => {
+        try { await applyRecordedCompletion(receipt.id, receipt.runId, receipt.result) }
         catch (error) { console.warn('Could not recover the Codex task result:', error.message) }
-      }
+      })
       const active = new Set(work.load().items.filter((item) => item.tracking).map((item) => item.runId))
       for (const runId of recoveryChecks.keys()) if (!active.has(runId)) recoveryChecks.delete(runId)
-      return Promise.allSettled([chatWork.refresh(), recoverPlanningSubmissions(), ...(codex.inspectExecution ? candidates.filter((item) => active.has(item.runId))
+      return Promise.allSettled([...receipts, chatWork.refresh(), recoverPlanningSubmissions(), recoverReviewReports(), ...(codex.inspectExecution ? candidates.filter((item) => active.has(item.runId))
         .map((item) => verifyExecution(item, typeof id === 'string')) : [])])
     }
     refreshing = recovery().finally(() => { refreshing = false })

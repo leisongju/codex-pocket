@@ -1210,11 +1210,12 @@ function registerHandlers() {
             linkedChat.onRun(event)
             if (event.type === 'status' && event.turnAccepted) accepted.resolve()
           })
-          // Keep the composer's draft until Codex acknowledges the task turn.
-          await Promise.race([accepted.promise, run.completion.then(result => {
+          const status = await Promise.race([accepted.promise, run.completion.then(async result => {
+            if (!result.turnAccepted && result.connectionLost &&
+                await runtime.retainUnconfirmedTurn({ ...input, id: run.id })) return 'uncertain'
             if (!result.turnAccepted) throw new Error(result.error || '消息尚未发出。')
           })]).finally(linkedChat.release)
-          return { id: run.id }
+          return { id: run.id, ...(status && { status }) }
         }
         const run = input.agentId ? execution.launchAgentChat(input)
           : runtime.startRun(input, followUp?.onEvent)

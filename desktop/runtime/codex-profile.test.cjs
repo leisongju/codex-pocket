@@ -341,6 +341,34 @@ test('editing queued input preserves Skills and the confirmed backup until the d
   assert.deepEqual((await runtime.listQueue(args)).items, []);
 });
 
+test('a task message with a lost receipt stays in recovery until its native message ID is observed', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-send-receipt-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const id = 'receipt-fixture';
+  const sessionId = 'fixture-thread';
+  const host = 'fixture';
+  let accepted = false;
+  const runtime = createCodexRuntime({ getConfig: () => ({ queueRecoveryDirectory: directory }), connect: async () => ({
+    mode: 'shared',
+    async request(method) {
+      if (method === 'thread/queue/list') return { data: [] };
+      if (method === 'thread/items/list') return { data: accepted ? [{ item: { type: 'userMessage', clientUserMessageId: id } }] : [] };
+      assert.fail('Must not resubmit: ' + method);
+    },
+    close() {},
+  }) });
+  context.after(() => runtime.shutdown());
+  assert(await runtime.retainUnconfirmedTurn({ id, sessionId, host, prompt: 'Receipt test' }));
+  const pending = (await runtime.listQueue({ id: sessionId, host })).items;
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].id, 'held:' + id);
+  assert.equal(pending[0].uncertain, true);
+  accepted = true;
+  assert.deepEqual((await runtime.listQueue({ id: sessionId, host })).items, []);
+  accepted = false;
+  assert.deepEqual((await runtime.listQueue({ id: sessionId, host })).items, []);
+});
+
 test('rollout token accounting uses the full exact turn and omits truncated turns', () => {
   const event = (type, payload) => JSON.stringify({ type: 'event_msg', payload: { type, ...payload } });
   const token = (total, last) => event('token_count', { info: {

@@ -320,10 +320,11 @@ test('a warm idle thread without Pocket MCP still receives an ordinary message o
   f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
   assert.equal((await run.completion).sessionId, 'existing');
 
-  const strict = f.start('existing', { workDelegation: { ...workDelegation, requireNativeTool: true } });
+  const strict = f.start('existing', { trackWorkTurn: true, workDelegation: { ...workDelegation, requireNativeTool: true } });
   const result = await strict.completion;
   assert.equal(result.status, 'failed');
   assert.equal(result.code, 'POCKET_MCP_REBIND_REQUIRED');
+  assert.equal(result.beforeTurn, true);
   assert.equal(f.requests.filter(({ method }) => method === 'turn/start').length, 1);
 });
 
@@ -339,6 +340,7 @@ test('a linked SSH attempt attaches MCP before using the original thread and dur
   assert.equal(params.additionalContext['codex-pocket-work-board'].value, instructions);
   assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork'));
   assert(f.requests.some(({ method }) => method === 'thread/unsubscribe'));
+  assert(f.events.some(event => event.sendStage === 'workspace' && !event.turnAccepted));
   f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
   assert.equal((await run.completion).status, 'succeeded');
 });
@@ -370,10 +372,12 @@ test('opening an existing chat attaches native tools without sending a turn', as
   assert.equal(await f.runtime.prepareAgentChat(options), true);
   assert.equal(leases, 1);
   assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork' || method === 'turn/start'));
-  const run = f.start('existing', { workDelegation });
+  const resumeCount = f.requests.filter(({ method }) => method === 'thread/resume').length;
+  const run = f.start('existing', { workDelegation, trackWorkTurn: true });
   const { turn, params } = await f.started;
   assert.equal(leases, 1);
   assert.equal(params.threadId, 'existing');
+  assert.equal(f.requests.filter(({ method }) => method === 'thread/resume').length, resumeCount);
   f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
   assert.equal((await run.completion).sessionId, 'existing');
 });

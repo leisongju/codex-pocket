@@ -35,7 +35,8 @@ const requestMethods = new Set([
 ]);
 
 function missingMethod(error) {
-  return error.code === -32601 || /method not found|unknown method/i.test(error.message);
+  return error.code === -32601 ||
+    /method not found|unknown method|^thread\/(?:items|turns)\/list is not supported yet$/i.test(error.message);
 }
 
 function missingThread(error) {
@@ -243,6 +244,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       ...(phase ? { phase } : {}),
       turnId: run.turnId,
       ...(run.turnAcknowledged ? { turnAccepted: true } : {}),
+      ...(run.trackWorkTurn && !run.turnAcknowledged ? { beforeTurn: true } : {}),
       ...run.turnTimes,
       startedAt: run.startedAt,
       completedAt: new Date().toISOString(),
@@ -502,6 +504,10 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     if (threadId) {
       const turnId = params.turnId || params.turn?.id;
       const profile = threadProfile(connection, threadId);
+      if (method === 'thread/closed' || method === 'thread/status/changed' && params.status?.type === 'notLoaded') {
+        profile.subscribed = false;
+        if (profile.agentMcp) profile.agentMcp.ready = false;
+      }
       if (profile.historyPages?.size) profile.historyRevision = (profile.historyRevision || 0) + 1;
       if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/status/changed' || method === 'thread/compacted') {
         turnHistories.get(connection)?.delete(threadId);
@@ -692,10 +698,11 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     }
     const items = method === 'turn/started' ? params.turn.items : (method === 'item/started' || method === 'item/completed') ? [params.item] : [];
     for (const item of items || []) {
-      if (item?.type !== 'userMessage' || !item.clientId) continue;
-      const saved = queuedDelegations.get(item.clientId);
+      const id = item?.type === 'userMessage' && (item.clientId || item.clientUserMessageId);
+      if (!id) continue;
+      const saved = queuedDelegations.get(id);
       if (saved?.host !== host || saved?.sessionId !== threadId || saved.connection !== connection) continue;
-      queuedDelegations.delete(item.clientId);
+      queuedDelegations.delete(id);
       if (!queuedDelegationTurns.has(queueKey)) {
         queuedDelegationTurns.set(queueKey, { ...saved, turnId, rootTurnId: rootTurnId || turnId, queueKey });
         if (queuedDelegationTurns.size > 128) forgetDelegationTurn(queuedDelegationTurns.keys().next().value);
@@ -751,17 +758,18 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     return launches.get(host);
   }
 
-  async function status({ host: rawHost } = {}) {
+  async function status({ host: rawHost, refreshVersion = false } = {}) {
     let host;
     try {
       host = normalizeHost(rawHost);
       const connection = await acquire(host);
       const location = connection.target?.binary || 'codex';
       const known = versions.get(host);
-      const version = known?.connection === connection ? known.version :
+      const version = !refreshVersion && known?.connection === connection ? known.version :
         connection.target ? await versionFor(connection.target).catch(() => connection.info?.userAgent ?? null) : null;
       versions.set(host, { connection, version });
-      return { available: true, host, version, path: location, mode: connection.mode };
+      const daemonVersion = /\/(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?:\s|$)/.exec(connection.info?.userAgent || '')?.[1];
+      return { available: true, host, version, path: location, mode: connection.mode, ...(daemonVersion && { daemonVersion }) };
     } catch (error) {
       return { available: false, host, version: null, path: null, mode: null, error: error.message };
     }
@@ -798,6 +806,10 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     const result = await status({ host });
     if (shared && result.mode !== 'shared') {
       return { ...result, available: false, error: result.error || '重启后未能重新连接共享 Codex 后端。' };
+    }
+    const cliVersion = /^codex-cli\s+(\S+)$/.exec(result.version || '')?.[1];
+    if (shared && cliVersion && result.daemonVersion && result.daemonVersion !== cliVersion) {
+      return { ...result, available: false, error: '重启后的 Codex 后端仍为 ' + result.daemonVersion + '，已安装 CLI 为 ' + cliVersion + '。' };
     }
     return { ...result, ...(restart && { restart }) };
   }
@@ -839,7 +851,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       catch (error) { result.push({ id, status: 'failed', error: error.message }); return false; }
     };
     if (host) await check('ssh', () => runSshScript(host, 'printf ok', [], { timeout: 8000 }));
-    const connection = await status({ host });
+    const connection = await status({ host, refreshVersion: true });
     result.push({ id: 'codex', status: connection.available ? 'ok' : 'failed', error: connection.error || undefined });
     if (connection.available) await check('threads', () => listThreads({ host, limit: 1 }));
     else result.push({ id: 'threads', status: 'skipped' });
@@ -1105,12 +1117,19 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       await chatPreparations.get(chatPreparationKey(run.host, sourceThreadId))?.catch(() => {});
       requireControl(run.host, connection, sourceThreadId);
       try {
-        const known = await connection.request('thread/read', { threadId: sourceThreadId, includeTurns: false }).catch((error) => {
+        const profile = threadProfile(connection, sourceThreadId);
+        const prepared = profile.agentMcp;
+        const usePrepared = run.trackWorkTurn && profile.subscribed && prepared?.ready &&
+          prepared.workspaceId === run.delegation?.workspaceId && prepared.isConnected?.() &&
+          !options.instructions && !options.planning && !options.environment?.length && !options.forkEnvironment && !options.forkAgentChat;
+        const read = connection.request('thread/read', { threadId: sourceThreadId, includeTurns: false }).catch((error) => {
           // A cold thread can still have a persisted rollout. Let resume read
           // that rollout before classifying the work session as missing.
           if (/^thread not loaded: [\w:-]+$/i.test(error.message || '')) return;
           throw error;
         });
+        const [known, toolReady] = await Promise.all([read, usePrepared &&
+          hasPocketAccess(connection, sourceThreadId, prepared.config['mcp_servers.pocket'].url)]);
         const archived = (value) => value?.archived === true || value?.path?.split(/[\\/]/).includes('archived_sessions');
         if ((options.planning || options.replaceMissingWorkThread) && archived(known?.thread)) {
           throw Object.assign(new Error('Codex thread is archived.'), { code: 'POCKET_THREAD_MISSING' });
@@ -1134,10 +1153,16 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
           rememberSettings(connection, thread.id, response);
           run.previousSessionId = parentSessionId;
           run.continuity = (options.forkAgentChat ? '已从负责人的会话 ' : '智能体环境变量有变更，已从会话 ') + parentSessionId + ' 分支并继承历史。';
+        } else if (toolReady && metadata?.status === 'idle' && profile.subscribed && profile.agentMcp === prepared) {
+          lease = prepared;
+          thread = known.thread;
         } else {
           const allowWithoutMcp = !run.trackWorkTurn && !options.planning && !run.delegation?.requireNativeTool;
           lease = await existingPocketAccess(connection, run, run.sessionId, allowWithoutMcp);
-          thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease, allowWithoutMcp, canceled: () => run.cancelRequested });
+          thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease, allowWithoutMcp,
+            canceled: () => run.cancelRequested, onWorkspaceWait: () =>
+              emit(run, { type: 'status', status: 'running', sendStage: 'workspace' }),
+          });
           pocketToolUnavailable = !!(agentAccess && run.delegation?.workspaceId && !lease?.ready);
         }
         if (!known && archived(thread)) throw Object.assign(new Error('Codex thread is archived.'), { code: 'POCKET_THREAD_MISSING' });
@@ -1337,6 +1362,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
   }
 
   function unsubscribeThread(connection, threadId) {
+    threadProfile(connection, threadId).subscribed = false;
     return connection.request('thread/unsubscribe', { threadId }, 5_000).catch(error => {
       if (!missingMethod(error) && !missingThread(error)) throw error;
       return null;
@@ -1356,7 +1382,12 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     };
     const lease = options?.agentMcp;
     const endpoint = lease?.config['mcp_servers.pocket'].url;
-    let response = await connection.request('thread/resume', params);
+    const resume = async () => {
+      const response = await connection.request('thread/resume', params);
+      threadProfile(connection, threadId).subscribed = true;
+      return response;
+    };
+    let response = await resume();
     if (lease && (!lease.ready || !options.allowWithoutMcp) && describeThread(response.thread).status !== 'active') {
       lease.ready = await hasPocketAccess(connection, threadId, endpoint);
       if (!lease.ready && !options.canceled?.()) {
@@ -1366,6 +1397,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
         // Opening a chat must not keep resubscribing to the old instance.
         // The visible chat checks again after Codex has had time to unload it.
         if (detached && !options.prepareOnly) {
+          if (!options.allowWithoutMcp && detached.status !== 'notLoaded') options.onWorkspaceWait?.();
           const deadline = Date.now() + (options.allowWithoutMcp ? 1_800 : 65_000);
           let status = detached.status;
           while (['unsubscribed', 'notSubscribed', 'idle', 'systemError'].includes(status) && Date.now() < deadline) {
@@ -1381,7 +1413,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
           if (options.canceled?.()) return response.thread;
           if (status === 'active' && !options.allowWithoutMcp) throw busySession();
           if (status === 'notLoaded' || options.allowWithoutMcp) {
-            response = await connection.request('thread/resume', params);
+            response = await resume();
             lease.ready = await hasPocketAccess(connection, threadId, endpoint);
           }
         }
@@ -1406,6 +1438,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     });
     const { thread } = response;
     (connection.ownedThreads ??= new Set()).add(thread.id);
+    threadProfile(connection, thread.id).subscribed = true;
     rememberSettings(connection, thread.id, response);
     return thread;
   }
@@ -1784,6 +1817,13 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     return queueRecovery((await getConfig())?.queueRecoveryDirectory, host, threadId);
   }
 
+  async function retainUnconfirmedTurn({ id, sessionId, host, prompt, images = [], skills = [] }) {
+    const recovery = await recoveryFor(normalizeHost(host), requireThreadId(sessionId));
+    if (!recovery) return false;
+    await recovery.retain({ id, input: normalizeInputs(prompt, images, skills), clientUserMessageId: id, submissionUnconfirmed: true });
+    return true;
+  }
+
   async function queuePage(connection, threadId, limit, cursor) {
     return verifyPage(await connection.request('thread/queue/list', {
       threadId, limit, ...(cursor ? { cursor } : {}),
@@ -1811,7 +1851,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     let accepted = new Set();
     try {
       const result = await connection.request('thread/items/list', { threadId, limit: 100, sortDirection: 'desc' });
-      accepted = new Set((result.data ?? []).map(({ item }) => item?.type === 'userMessage' ? item.clientId : null));
+      accepted = new Set((result.data ?? []).map(({ item }) => item?.type === 'userMessage'
+        ? item.clientId || item.clientUserMessageId : null));
     } catch {
       // Keep unconfirmed input visible when history is temporarily unavailable.
     }
@@ -2183,6 +2224,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     listSkills,
     readThread,
     prepareAgentChat,
+    retainUnconfirmedTurn,
     liveTurn: async ({ id, host }) => {
       const connection = await acquire(normalizeHost(host));
       return activeTurn(connection, requireThreadId(id));

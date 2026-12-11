@@ -27,7 +27,8 @@ async function restartSharedDaemon(target, { host, sshConfigPath, checkIdle, run
     }
     const script = await readFile(path.join(__dirname, 'codex-daemon-restart.py'), 'utf8');
     await checkIdle?.();
-    const receipt = JSON.parse(await ssh(host, 'exec python3 - "$1"', [info.socketPath], {
+    const receipt = JSON.parse(await ssh(host,
+      'PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; exec python3 - "$1"', [info.socketPath], {
       input: script, sshConfigPath, timeout: 40_000,
     }));
     if (!Number.isSafeInteger(receipt.previousPid) || receipt.previousPid < 2 ||

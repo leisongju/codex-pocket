@@ -163,7 +163,7 @@ function describeItem(item, envelope = {}) {
     return {
       ...base,
       role: 'user',
-      clientId: item.clientId ?? null,
+      clientId: item.clientId ?? item.clientUserMessageId ?? null,
       text: parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n'),
       images: parts.filter((part) => part.type === 'image' || part.type === 'localImage')
         .map((part) => imageReference(part.path || part.url)).filter(Boolean),

@@ -1987,8 +1987,12 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
 
   const phases = { ssh: 'SSH 登录', codex: 'Codex 服务', threads: '会话目录', directory: '工作目录' }
   const phaseStatus = { ok: '可用', failed: '失败', skipped: '待前一步通过' }
+  const cliVersion = diagnostics?.value.connection.version?.match(/^codex-cli\s+(\S+)$/)?.[1]
+  const daemonVersion = diagnostics?.value.connection.daemonVersion
+  const versions = cliVersion && daemonVersion ? 'CLI ' + cliVersion + ' · 运行中的后端 ' + daemonVersion : ''
   const diagnosticCopy = diagnostics ? ['Codex Pocket 连接诊断', new Date(diagnostics.value.checkedAt).toLocaleString('zh-CN'),
-    diagnostics.host.alias ? 'SSH 执行环境' : '本机执行环境', ...diagnostics.value.checks.map(item => `${phases[item.id]} ${phaseStatus[item.status]}`)].join('\n') : ''
+    diagnostics.host.alias ? 'SSH 执行环境' : '本机执行环境', versions,
+    ...diagnostics.value.checks.map(item => `${phases[item.id]} ${phaseStatus[item.status]}`)].filter(Boolean).join('\n') : ''
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -2042,6 +2046,8 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
         }}>编辑路径</button>}
       </div>)}
         {restartError && <p role="alert" className="check-error">{restartError}</p>}
+        {versions && <p className="quiet">{versions}</p>}
+        {cliVersion && daemonVersion && cliVersion !== daemonVersion && <p className="quiet">CLI 已更新，重启 Codex 后端可使用已安装的版本。</p>}
         {restartMessage && <p role="status" className="check-ok">{restartMessage}</p>}
         {confirmRestart ? <>
           <p>将重启「{diagnostics.host.name}」的 Codex 后端。检测到有会话正在运行时会阻止重启。</p>

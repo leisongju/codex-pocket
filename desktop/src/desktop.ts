@@ -75,6 +75,7 @@ export interface Workspace {
 export interface CodexStatus {
   available: boolean
   version?: string
+  daemonVersion?: string
   path?: string
   mode?: string
   error?: string
@@ -880,7 +881,7 @@ export interface PocketAPI {
   readThread(args: ThreadArgs & { cursor?: string; limit?: number; deferProfile?: boolean }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
   listModels(args?: HostArgs): Promise<CodexModel[]>
   getCodexDefaults(args?: HostArgs & { cwd?: string }): Promise<WorkExecutionSettings>
-  startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string }>
+  startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string; status?: 'uncertain' }>
   cancelRun(id: string): Promise<boolean>
   respondToRequest(args: HostArgs & { id: string | number; response: Record<string, unknown> }): Promise<unknown>
   startGoal(args: HostArgs & { cwd: string; objective: string; tokenBudget?: number | null; model?: string; effort?: string; tier?: string; workContext?: ChatWorkContext }): Promise<{ thread: CodexThread; goal: CodexGoal | null; error?: string }>

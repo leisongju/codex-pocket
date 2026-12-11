@@ -61,12 +61,13 @@ type Run = {
   id: string; threadId?: string; status: RunStatus; messages: Message[]; requests: Request[]
   prompt?: Message; previousSessionId?: string; continuity?: string; turnId?: string | null; confirmedIds?: Set<string>; pendingNew?: boolean; error?: string
   timing?: RunTiming
+  sendStage?: 'workspace'
 }
 type Event = {
   runId?: string | null; sessionId?: string | null; host?: string | null; type: string; thread?: Thread
   continuity?: string; previousSessionId?: string
   item?: Record<string, unknown>; itemId?: string; text?: string; delta?: string | boolean; final?: boolean
-  status?: RunStatus; error?: string; output?: string; id?: string | number; method?: string
+  status?: RunStatus; error?: string; output?: string; id?: string | number; method?: string; sendStage?: Run['sendStage']; beforeTurn?: boolean
   params?: Record<string, unknown>; phase?: string
   contextUsage?: ContextUsage | null
   settings?: ModelSettings
@@ -515,6 +516,7 @@ function updateRun(previous: Run, event: Event): Run {
   if (event.type === 'status' && event.status) {
     run.status = event.status
     run.error = event.error
+    run.sendStage = event.sendStage
     if (event.status !== 'running') run.requests = []
     if (event.output && event.itemId) {
       run.messages = upsertMessage(run.messages, { id: event.itemId, role: 'assistant', text: event.output, phase: event.phase, streaming: false, ...time })
@@ -833,8 +835,9 @@ type TranscriptFiles = {
   attachedImages: (message: Message) => Image[] | undefined
 }
 
-const TranscriptMessage = memo(function TranscriptMessage({ message, rowId, inProcess, streaming, focused, actor, turn, files }: {
+const TranscriptMessage = memo(function TranscriptMessage({ message, rowId, inProcess, streaming, focused, actor, turn, files, sending }: {
   message: Message; rowId?: string; inProcess: boolean; streaming: boolean; focused: boolean; actor: ChatActor; turn?: TurnTiming; files: TranscriptFiles
+  sending?: string
 }) {
   const user = message.role === 'user'
   const open = (path: string) => files.openFile(path, message.cwd)
@@ -850,13 +853,15 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, rowId, inPr
       <MessageImages images={files.attachedImages(message)} openFile={open} imageSource={path => files.imageSource(path, message.cwd)} onFileContextMenu={context} />
     </div>
     {user ? <footer className="session-message-actions">
+      {sending ? <span className="session-working" role="status"><LoaderCircle size={12} className="session-spin" aria-hidden="true" />{sending}</span> : <>
       <TranscriptClock timestamp={message.startedAt ?? message.completedAt ?? message.turnStartedAt}
         label={message.startedAt || message.completedAt ? '消息时间' : '轮次开始'} />
       {!!message.text.trim() && <CopyButton value={message.text} title="复制提示" />}
+      </>}
     </footer> : !inProcess && <ReplyFooter message={message} streaming={streaming} turn={turn} />}
   </article>
 }, (before, next) => before.message === next.message && before.rowId === next.rowId && before.inProcess === next.inProcess &&
-  before.streaming === next.streaming && before.focused === next.focused && before.actor === next.actor && before.files === next.files &&
+  before.streaming === next.streaming && before.focused === next.focused && before.actor === next.actor && before.files === next.files && before.sending === next.sending &&
   before.turn?.active === next.turn?.active && before.turn?.completedAt === next.turn?.completedAt &&
   before.turn?.durationSeconds === next.turn?.durationSeconds && before.turn?.hasProcess === next.turn?.hasProcess)
 
@@ -1100,7 +1105,8 @@ function HostSessions({
   const [workComposerBusy, setWorkComposerBusy] = useState(false)
   const [catalogVersion, setCatalogVersion] = useState(0)
   const [runs, setRuns] = useState<Record<string, Run>>({})
-  const [launching, setLaunching] = useState(false)
+  const [pendingSend, setPendingSend] = useState<{ key: string; message: Message; queue: boolean }>()
+  const launching = !!pendingSend
   const submittingMessage = useRef(false)
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [queuePending, setQueuePending] = useState<string>()
@@ -1227,6 +1233,7 @@ function HostSessions({
   const evidenceText = evidenceFeedback?.threadId === selectedId ? evidenceFeedback.text
     : evidence && (evidenceSearch.current?.key !== evidence.key || !evidenceSearch.current.done) ? '正在定位聊天记录…' : undefined
   const draftKey = selectedId || 'new'
+  const sending = pendingSend?.key === draftKey ? pendingSend : undefined
   const draft = drafts[draftKey] || ''
   const preparationWorkspace = workContext?.workspaceId
   const preparationLocation = workContext?.assistantLocation
@@ -1283,6 +1290,7 @@ function HostSessions({
   const streamingIds = useMemo(() => new Set(running?.messages.filter(message => message.streaming).map(message => message.id)), [running])
   const externalActive = isActive(thread?.status)
   const currentTurnId = running?.turnId || thread?.activeTurnId
+  const processing = externalActive || !!running?.turnId || host.id === 'demo' && !!running
   const busy = !!running || launching || externalActive
   const selectedActivity = selectedId ? chatActivity?.get(chatActivityKey(alias, selectedId)) : undefined
   const showRunning = selectedActivity ?? (externalActive || !!running?.turnId)
@@ -1338,7 +1346,7 @@ function HostSessions({
     return () => document.removeEventListener('selectionchange', updateQuote)
   }, [selectedId])
 
-  const latestRunError = openRuns.at(-1)?.error
+  const latestRunError = sending ? undefined : openRuns.at(-1)?.error
   const reportTextCache = useRef(new WeakMap<Message, Message>())
   const reportTurns = selectedId ? reportTurnsBySession?.get(workReportSessionKey(host.id, selectedId)) : undefined
   const allMessages = useMemo(() => {
@@ -1364,11 +1372,11 @@ function HostSessions({
     }
     return buildTurnTimeline(allMessages, {
       activeTurnId: running?.turnId || (externalActive ? thread?.activeTurnId : undefined),
-      running: !!running || externalActive,
+      running: processing,
       terminalTurnIds,
       turnTimes,
     }).map(row => row.kind === 'process' ? { ...row, steps: buildProcessTimeline(row.messages) } : row)
-  }, [allMessages, openRuns, running, externalActive, thread?.activeTurnId])
+  }, [allMessages, openRuns, running, externalActive, processing, thread?.activeTurnId])
   const nativeAgentNames = useMemo(() => {
     const names = new Map<string, string>()
     for (const thread of threads) {
@@ -2042,6 +2050,12 @@ function HostSessions({
     const id = incoming.runId
     const known = runBook.current[id]
     const incomingThread = incoming.sessionId || incoming.thread?.id
+    if (incoming.type === 'status' && incoming.beforeTurn && submittingMessage.current && incomingThread === selection.current) {
+      delete runBook.current[id]
+      earlyEvents.current.delete(id)
+      setRuns({ ...runBook.current })
+      return
+    }
     if (!known && (!incomingThread || incomingThread !== selection.current)) {
       if (submittingMessage.current) {
         const buffered = earlyEvents.current.get(id) || []
@@ -2421,13 +2435,16 @@ function HostSessions({
     }
     if (!cwd && !selectedId) { openDialog('directory', directory); return }
     submittingMessage.current = true
-    setLaunching(true)
     setChatError('')
     setNotice(current => current === pocketToolUnavailable ? '' : current)
     const idOnStart = selection.current
     const sendWorkContext = workContext && { ...workContext, hostId: host.id, executionWorkId: workTargetId }
     const promptItem: Message = { id: 'draft-' + crypto.randomUUID(), role: 'user', text: prompt,
       images: images.map(source => ({ source, kind: source.startsWith('data:') ? 'url' : 'local' })) }
+    const throughQueue = !!idOnStart && (busy || queueOnly || mode === 'queue' && queue.some(item => !item.uncertain))
+    const pendingQueueSend = throughQueue && (queueOnly || mode === 'queue')
+    setPendingSend({ key: draftKey, message: promptItem, queue: pendingQueueSend })
+    jumpToLatest()
     const clearSubmitted = () => {
       const input = composer.current
       if (idOnStart === selection.current) promptHistory.current = undefined
@@ -2446,8 +2463,7 @@ function HostSessions({
       }
     }
     try {
-      const waiting = mode === 'queue' && queue.some(item => !item.uncertain)
-      if ((busy || queueOnly || waiting) && idOnStart) {
+      if (throughQueue) {
         const receipt = await pocket.enqueueTurn({ id: idOnStart, host: alias, prompt, images, skills, mode: queueOnly ? 'queue' : mode,
           expectedTurnId: mode === 'steer' ? currentTurnId || undefined : undefined,
           cwd, agentId: agent?.id, workContext: sendWorkContext })
@@ -2462,6 +2478,13 @@ function HostSessions({
       const nextSettings = idOnStart ? {} : { model: model || undefined, effort: effort || undefined, tier: tier || undefined }
       const result = await pocket.startRun({ prompt, cwd, sessionId: idOnStart || undefined, host: alias, ...nextSettings, images, skills, agentId: agent?.id,
         workContext: sendWorkContext })
+      if (result.status === 'uncertain' && idOnStart) {
+        clearSubmitted()
+        if (selection.current === idOnStart) setNotice('消息接收状态待核对，内容已保存在发送队列。')
+        void refreshQueue(idOnStart)
+        void refreshHistory(idOnStart)
+        return
+      }
       submitted.current.set(result.id, { id: result.id, text: draftText, attachments: attached, skills,
         references: chosenReferences.map(({ id }) => id) })
       const known = runBook.current[result.id]
@@ -2482,7 +2505,7 @@ function HostSessions({
       setChatError(errorText(error))
     } finally {
       submittingMessage.current = false
-      setLaunching(false)
+      setPendingSend(undefined)
     }
   }
 
@@ -3400,6 +3423,13 @@ function HostSessions({
             </div>)}
           <ChatTranscriptRows rows={transcriptRows} actor={replyActor} names={nativeAgentNames} streamingIds={streamingIds}
             focusMessage={matchingMessageId || focusMessage} revealMessage={revealMessage} files={transcriptFiles} openRelated={openTranscriptAgent} />
+          {sending && <TranscriptMessage message={sending.message} actor={replyActor} files={transcriptFiles}
+            inProcess={false} streaming={false} focused={false}
+            sending={running?.sendStage === 'workspace' ? '正在接入工作台…' : sending.queue ? '正在加入队列…' : '正在发送…'} />}
+          {!sending && running && !processing && <div className="session-working" role="status">
+            <LoaderCircle size={15} className="session-spin" aria-hidden="true" />
+            {running.sendStage === 'workspace' ? '正在接入工作台…' : '正在发送…'}
+          </div>}
           {requests.map(request => <RequestCard key={request.id} request={request} reply={async response => {
             await pocket.respondToRequest({ host: alias, id: request.id, response })
             const run = Object.values(runBook.current).find(item => item.requests.some(entry => entry.id === request.id))
@@ -3414,7 +3444,7 @@ function HostSessions({
                   composer.current?.focus()
                 } else void submit(undefined, sendMode, text)
               }}>{action}</button>)}</div>}
-          {busy && (!historyBusy || allMessages.length > 0) && !historyError && !connectionError && (requests.length > 0 || !transcriptRows.some(row => row.kind === 'process' && row.active)) &&
+          {processing && (!historyBusy || allMessages.length > 0) && !historyError && !connectionError && (requests.length > 0 || !transcriptRows.some(row => row.kind === 'process' && row.active)) &&
             <div className="session-working"><LoaderCircle size={15} className="session-spin" /> {requests.length ? 'Codex 等待你的输入' : 'Codex 正在处理'}</div>}
           {latestRunError && <button className="session-inline-link" type="button" onClick={() => { if (errorRow.current) { errorRow.current.open = true; errorRow.current.scrollIntoView({ block: 'nearest' }) } }}>查看执行错误</button>}
         </div>
@@ -3594,13 +3624,13 @@ function HostSessions({
             {dictation.state === 'review' && <button type="button" className="session-primary" disabled={!dictation.text.trim()} onClick={() => endVoice(true)}>加入草稿</button>}
           </div>
         </div>}
-        <form className="session-composer" data-image-drop={imageDrag || undefined} onSubmit={event => void submit(event)}
+        <form className="session-composer" data-image-drop={imageDrag || undefined} aria-busy={!!sending} onSubmit={event => void submit(event)}
           onDragOver={event => {
             if (!event.dataTransfer.types.includes('Files')) return
             event.preventDefault()
             event.stopPropagation()
-            event.dataTransfer.dropEffect = canControl ? 'copy' : 'none'
-            setImageDrag(canControl)
+            event.dataTransfer.dropEffect = canControl && !sending ? 'copy' : 'none'
+            setImageDrag(canControl && !sending)
           }}
           onDragLeave={event => {
             if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setImageDrag(false)
@@ -3610,7 +3640,7 @@ function HostSessions({
             event.preventDefault()
             event.stopPropagation()
             setImageDrag(false)
-            if (!canControl) return
+            if (!canControl || sending) return
             const files = Array.from(event.dataTransfer.files).filter(file => file.type.startsWith('image/'))
             if (!files.length) { setChatError('请拖入图片文件。'); return }
             composer.current?.focus({ preventScroll: true })
@@ -3620,7 +3650,7 @@ function HostSessions({
             {agent.starters.map((starter) => <button className="session-quiet" type="button" key={starter.label}
               title={starter.prompt} onClick={() => { setDraft([draft, starter.prompt].filter(Boolean).join('\n\n')); composer.current?.focus() }}>{starter.label}</button>)}
           </div>}
-          {(chosenReferences.length > 0 || skills.length > 0) && <details className="session-reference-review">
+          {!sending && (chosenReferences.length > 0 || skills.length > 0) && <details className="session-reference-review">
             <summary>本轮引用预览</summary>
             {chosenReferences.map(reference => <section key={reference.id}>
               <strong>{reference.label}</strong><button type="button" className="session-inline-link" onClick={() =>
@@ -3629,14 +3659,14 @@ function HostSessions({
             </section>)}
             {skills.map(skill => <p key={skill.path}>Skill · {skill.name} <code>{skill.path}</code></p>)}
           </details>}
-          {!!chosenReferences.length && <div className="session-attachments">{chosenReferences.map((reference) => <span key={reference.id} title={reference.text}>
+          {!sending && !!chosenReferences.length && <div className="session-attachments">{chosenReferences.map((reference) => <span key={reference.id} title={reference.text}>
             <FileText size={13} />{reference.label}<button className="session-icon-button" type="button" aria-label={'移除 ' + reference.label}
               onClick={() => setReferenceIds((previous) => ({ ...previous, [draftKey]: (previous[draftKey] || []).filter((id) => id !== reference.id) }))}><X size={13} /></button>
           </span>)}</div>}
-          {!!skills.length && <div className="session-attachments">{skills.map((skill) => <span key={skill.path} title={skill.path}>
+          {!sending && !!skills.length && <div className="session-attachments">{skills.map((skill) => <span key={skill.path} title={skill.path}>
             <FileText size={13} /> ${skill.name}<button className="session-icon-button" type="button" aria-label={'移除 Skill ' + skill.name}
               onClick={() => setDraftSkills((old) => ({ ...old, [draftKey]: (old[draftKey] || []).filter((item) => item.path !== skill.path) }))}><X size={13} /></button></span>)}</div>}
-          {(!!taskTargets.length || workTargetId || !!attached.length || !!importingImages[draftKey]) && <div className="session-composer-header">
+          {(!!taskTargets.length || workTargetId || !sending && (!!attached.length || !!importingImages[draftKey])) && <div className="session-composer-header">
             {(!!taskTargets.length || workTargetId) && <div className="session-work-target">
               <label title={targetTask?.title || '选择这条消息是否继续看板任务'}>
                 <ClipboardPlus size={14} aria-hidden="true" />
@@ -3652,7 +3682,7 @@ function HostSessions({
                 </select>
               </label>
             </div>}
-            {(!!attached.length || !!importingImages[draftKey]) && <div className="session-image-attachments" role="group" aria-label="待发送图片">
+            {!sending && (!!attached.length || !!importingImages[draftKey]) && <div className="session-image-attachments" role="group" aria-label="待发送图片">
               {attached.map((item, index) => {
                 const source: ArtifactSource = { path: item.source, cwd, cacheHost: 'local', kind: 'image' }
                 return <div className="session-attachment-thumbnail" key={index}>
@@ -3667,9 +3697,9 @@ function HostSessions({
             {workTargetError && <small className="session-work-target-error" role="status">{workTargetError}可切换为普通聊天。</small>}
           </div>}
           <textarea aria-label="消息" aria-keyshortcuts="ArrowUp ArrowDown" ref={composer} rows={3} data-expanded={expandedComposer} placeholder={thread?.canAcceptDirectInput === false ? '此子代理会话可查看历史' : queueOnly ? '输入文字，加入远端 Codex 队列…' : busy ? '输入下一条消息…' : targetTask ? '给 ' + targetTask.label + ' 补充执行要求…' : followUp ? '继续追问这项任务…' : '给 ' + replyActor.name + ' 发消息…'}
-            readOnly={thread?.canAcceptDirectInput === false} value={draft}
+            readOnly={!!sending || thread?.canAcceptDirectInput === false} value={sending ? '' : draft}
             onPaste={event => {
-              if (!canControl) return
+              if (!canControl || sending) return
               const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'))
               if (!files.length) return
               if (!event.clipboardData.getData('text/plain')) event.preventDefault()
@@ -3690,7 +3720,7 @@ function HostSessions({
               event.preventDefault()
               void submit(undefined, event.altKey ? 'steer' : sendMode)
             }} />
-          <KnowledgeMention key={draftKey} value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />
+          {!sending && <KnowledgeMention key={draftKey} value={draft} change={setDraft} workspaceId={workContext?.workspaceId} hostId={host.id} directory={thread?.cwd || directory} />}
           <div className="session-composer-controls">
             <button type="button" className="session-icon-button session-tools-trigger" title="附件与更多操作"
               aria-label="附件与更多操作" popoverTarget={composerToolsId}><Plus size={18} /></button>
@@ -3759,9 +3789,9 @@ function HostSessions({
               </button>
               {busy && !queueOnly && <button className="session-send session-stop" type="button" title="停止本轮" aria-label="停止本轮"
                 disabled={!running && !externalActive} onClick={stop}><Square size={14} fill="currentColor" /></button>}
-              <button className="session-send" type="submit" title={offersQueue ? modeLabel + ' · Enter' : '发送 · Enter'}
-                aria-label="发送" aria-keyshortcuts={canSteer ? 'Enter Alt+Enter' : 'Enter'}
-                disabled={!canSubmit || !hasDraft}><ArrowUp size={18} /></button>
+              <button className="session-send" type="submit" title={sending ? '正在发送' : offersQueue ? modeLabel + ' · Enter' : '发送 · Enter'}
+                aria-label={sending ? '正在发送' : '发送'} aria-keyshortcuts={canSteer ? 'Enter Alt+Enter' : 'Enter'}
+                disabled={!canSubmit || !hasDraft}>{sending ? <LoaderCircle size={17} className="session-spin" /> : <ArrowUp size={18} />}</button>
             </div>
           </div>
         </form>

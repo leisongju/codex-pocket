@@ -103,6 +103,7 @@ function createChatDelegation({ options, team, workspace, execution, publish, bi
   const canReadLegacy = alternateDispatch !== undefined && typeof execution.readChatPlan === 'function'
   return {
     schema: submitReport ? reportSchema : schema,
+    requireNativeTool: planning,
     requiredToolFields: ['dispatch'],
     fallback: false,
     ...(canReadLegacy && {

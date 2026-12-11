@@ -27,7 +27,7 @@ test('work context carries task instructions only, without a tool schema or fall
   assert.deepEqual(contextFor({ fallback: false }, { toolAvailable: false }), {});
 });
 
-function fixture(context, handle, agentAccess) {
+function fixture(context, handle, agentAccess, { keepLoaded = false } = {}) {
   const requests = [];
   const messages = [];
   const events = [];
@@ -51,7 +51,11 @@ function fixture(context, handle, agentAccess) {
         unloaded = false;
         return { thread: thread(params.threadId) };
       }
-      if (method === 'thread/unsubscribe') { unloaded = true; return { status: 'unsubscribed' }; }
+      if (method === 'thread/unsubscribe') {
+        if (keepLoaded) return { status: 'notSubscribed' };
+        unloaded = true;
+        return { status: 'unsubscribed' };
+      }
       if (method === 'mcpServerStatus/list') return { data: mcpConfig ? [{ httpOrigin: new URL(mcpConfig.url).origin,
         tools: { pocket_workspace: {} } }] : [] };
       if (method === 'turn/start') {
@@ -299,6 +303,61 @@ test('a loaded legacy thread reconnects with the native tool and without prompt 
   assert.equal(result.output, plain);
   assert.equal(result.sessionId, 'existing');
   assert.equal(describeItem(item).text, plain);
+});
+
+test('a warm idle thread without Pocket MCP still receives an ordinary message on its original chat', async context => {
+  const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
+  const f = fixture(context, undefined, async () => ({ config, isConnected: () => true, dispose() {} }), { keepLoaded: true });
+  const workDelegation = { toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output };
+  const run = f.start('existing', { workDelegation });
+  const { turn, params } = await f.started;
+  assert.equal(params.threadId, 'existing');
+  assert.equal(params.input[0].text, prompt);
+  assert.equal(f.requests.filter(({ method }) => method === 'turn/start').length, 1);
+  assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork'));
+  assert(f.events.some(event => event.method === 'thread/pocket-tools/unavailable' && event.sessionId === 'existing'));
+  f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
+  assert.equal((await run.completion).sessionId, 'existing');
+
+  const strict = f.start('existing', { workDelegation: { ...workDelegation, requireNativeTool: true } });
+  const result = await strict.completion;
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /重启 Codex 后端/);
+  assert.equal(f.requests.filter(({ method }) => method === 'turn/start').length, 1);
+});
+
+test('restart checks every page of shared sessions before restarting only the selected host', async context => {
+  const remoteRestarts = [];
+  const closed = [];
+  let connected = 0;
+  let active = true;
+  const runtime = createCodexRuntime({
+    async connect(alias) {
+      connected++;
+      return {
+        mode: 'shared',
+        target: { binary: '/usr/bin/false', alias },
+        async request(method, params) {
+          if (method === 'thread/loaded/list') return params.cursor ? { data: ['second'] } : { data: ['first'], nextCursor: 'next' };
+          if (method === 'thread/read') return { thread: { id: params.threadId,
+            status: { type: params.threadId === 'second' && active ? 'active' : 'idle' } } };
+          assert.fail('Unexpected method: ' + method);
+        },
+        close() { this.closed = true; closed.push(alias); },
+      };
+    },
+    async restartDaemon(target) { remoteRestarts.push(target.alias); },
+  });
+  context.after(() => runtime.shutdown());
+  assert((await runtime.status({ host: 'other-host' })).available);
+  await assert.rejects(runtime.restartBackend({ host }), /有会话正在运行/);
+  assert.deepEqual(remoteRestarts, []);
+  assert.deepEqual(closed, []);
+  active = false;
+  assert((await runtime.restartBackend({ host })).available);
+  assert.deepEqual(remoteRestarts, [host]);
+  assert.deepEqual(closed, [host]);
+  assert.equal(connected, 3);
 });
 
 test('a trailer copied from an earlier turn or emitted by an interrupted turn creates no work', async (context) => {

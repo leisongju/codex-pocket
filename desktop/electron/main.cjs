@@ -1221,6 +1221,17 @@ function registerHandlers() {
     },
     'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
     'codex:active-runs': () => [...codex.activeRuns(), ...demo.activeRuns()],
+    'codex:restart-backend': ({ hostId } = {}) => {
+      const host = workspace.load().hosts.find(item => item.id === hostId)
+      if (!host || host.alias === demoHost) throw new Error('请选择要重启的执行环境。')
+      const busy = work.load().items.some(item => {
+        if (item.status !== 'running') return false
+        const attempt = item.attempts?.find(entry => entry.id === item.runId)
+        return (attempt?.hostId || item.sessionHostId || item.hostId) === host.id
+      })
+      if (busy) throw new Error('该执行环境有看板任务正在运行，暂不能重启 Codex 后端。')
+      return codex.restartBackend({ host: host.alias || undefined })
+    },
     'codex:watch-open-chats': (chats, record) => {
       if (!Array.isArray(chats)) throw new Error('会话列表无效。')
       const hosts = new Map(workspace.load().hosts.map(host => [host.id, host]))

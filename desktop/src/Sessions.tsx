@@ -80,6 +80,7 @@ type SessionReference = { id: string; label: string; text: string }
 type ScrollPosition = { row?: string; offset: number; pages: number; scrollTop?: number }
 const LIVE_END_TOLERANCE = 4
 const MAX_EVIDENCE_PAGES = 40
+const pocketToolUnavailable = '消息已发到原会话。Pocket 工作台工具本轮暂不可用，可在执行环境检查连接。'
 
 type Question = { id: string; header?: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] }
 type SessionSelection = { id: string; directory: string; title?: string }
@@ -1958,6 +1959,9 @@ function HostSessions({
         refreshCatalog()
       }
       if (!visible || !incoming.sessionId || selection.current !== incoming.sessionId) return
+      if (incoming.method === 'thread/pocket-tools/unavailable') {
+        setNotice(pocketToolUnavailable)
+      }
       if (incoming.method === 'thread/tokenUsage/updated' && incoming.contextUsage !== undefined) {
         observeThread(incoming.sessionId, { contextUsage: incoming.contextUsage })
       }
@@ -2370,6 +2374,7 @@ function HostSessions({
     submittingMessage.current = true
     setLaunching(true)
     setChatError('')
+    setNotice(current => current === pocketToolUnavailable ? '' : current)
     const idOnStart = selection.current
     const sendWorkContext = workContext && { ...workContext, hostId: host.id, executionWorkId: workTargetId }
     const promptItem: Message = { id: 'draft-' + crypto.randomUUID(), role: 'user', text: prompt,

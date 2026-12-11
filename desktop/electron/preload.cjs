@@ -150,6 +150,7 @@ const requests = {
   status: 'codex:status',
   listThreads: 'codex:list-threads',
   diagnoseCodex: 'codex:diagnose',
+  restartCodexBackend: 'codex:restart-backend',
   readThread: 'codex:read-thread',
   listModels: 'codex:list-models',
   getCodexDefaults: 'codex:get-defaults',

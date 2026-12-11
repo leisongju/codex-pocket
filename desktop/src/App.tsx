@@ -1930,6 +1930,9 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
   const [status, setStatus] = useState<Record<string, CodexStatus>>({})
   const [diagnostics, setDiagnostics] = useState<{ host: HostProfile; value: CodexDiagnostics }>()
   const [showDiagnosticCopy, setShowDiagnosticCopy] = useState(false)
+  const [confirmRestart, setConfirmRestart] = useState(false)
+  const [restarting, setRestarting] = useState(false)
+  const [restartError, setRestartError] = useState('')
   const [checking, setChecking] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
   const [saveError, setSaveError] = useState('')
@@ -1954,9 +1957,28 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
       setStatus((previous) => ({ ...previous, [host.id]: result.connection }))
       setDiagnostics({ host, value: result })
       setShowDiagnosticCopy(false)
+      setConfirmRestart(false)
+      setRestartError('')
       if (host.id === activeHost) onRefresh(result.connection)
     } catch (error) { notify(errorText(error)) }
     finally { setChecking((current) => { const next = new Set(current); next.delete(host.id); return next }) }
+  }
+
+  async function restart(host: HostProfile) {
+    setRestarting(true)
+    setRestartError('')
+    try {
+      const result = await pocket.restartCodexBackend({ hostId: host.id })
+      setStatus(previous => ({ ...previous, [host.id]: result }))
+      if (host.id === activeHost) onRefresh(result)
+      setConfirmRestart(false)
+      if (!result.available) {
+        setRestartError(result.error || 'Codex 后端已重启，暂时未能重新连接。')
+        return
+      }
+      await check(host)
+    } catch (error) { setRestartError(errorText(error)) }
+    finally { setRestarting(false) }
   }
 
   const phases = { ssh: 'SSH 登录', codex: 'Codex 服务', threads: '会话目录', directory: '工作目录' }
@@ -2008,15 +2030,25 @@ function Hosts({ hosts, activeHost, hostCountLabel, onSelect, notify, onRefresh,
       </article>)}
     </div>
 
-    {diagnostics && <Dialog title={'连接诊断 · ' + diagnostics.host.name} onClose={() => setDiagnostics(undefined)}>
+    {diagnostics && <Dialog title={'连接诊断 · ' + diagnostics.host.name} onClose={() => { if (!restarting) setDiagnostics(undefined) }}>
       <div className="form-stack">{diagnostics.value.checks.map(item => <div className="setting-row" key={item.id}>
         <strong>{phases[item.id]}</strong><span className={item.status === 'failed' ? 'check-error' : 'quiet'} title={item.error}>{phaseStatus[item.status]}</span>
         {item.status === 'failed' && item.id === 'directory' && <button className="button secondary compact" type="button" onClick={() => {
           setEditing(diagnostics.host); setDiagnostics(undefined)
         }}>编辑路径</button>}
       </div>)}
-        <div className="form-actions"><button type="button" className="button secondary" onClick={() => setShowDiagnosticCopy(!showDiagnosticCopy)}>{showDiagnosticCopy ? '收起诊断文本' : '预览脱敏诊断'}</button>
-          <button type="button" className="button primary" onClick={() => void pocket.copyText(diagnosticCopy).catch(error => notify(errorText(error)))}>复制脱敏诊断</button></div>
+        {restartError && <p role="alert" className="check-error">{restartError}</p>}
+        {confirmRestart ? <>
+          <p>将重启「{diagnostics.host.name}」的 Codex 后端。检测到有会话正在运行时会阻止重启。</p>
+          <div className="form-actions">
+            <button type="button" className="button secondary" disabled={restarting} onClick={() => { setConfirmRestart(false); setRestartError('') }}>取消</button>
+            <button type="button" className="button primary" disabled={restarting} onClick={() => void restart(diagnostics.host)}>{restarting ? '正在重启…' : '确认重启'}</button>
+          </div>
+        </> : <div className="form-actions">
+          {diagnostics.host.alias !== demoHost.alias && <button type="button" className="button secondary push-left" disabled={restarting} onClick={() => { setConfirmRestart(true); setRestartError('') }}>重启 Codex 后端</button>}
+          <button type="button" className="button secondary" onClick={() => setShowDiagnosticCopy(!showDiagnosticCopy)}>{showDiagnosticCopy ? '收起诊断文本' : '预览脱敏诊断'}</button>
+          <button type="button" className="button primary" onClick={() => void pocket.copyText(diagnosticCopy).catch(error => notify(errorText(error)))}>复制脱敏诊断</button>
+        </div>}
         {showDiagnosticCopy && <pre>{diagnosticCopy}</pre>}
       </div>
     </Dialog>}

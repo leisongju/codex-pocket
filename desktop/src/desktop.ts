@@ -873,6 +873,7 @@ export interface PocketAPI {
   copyText(text: string): Promise<void>
   status(args?: HostArgs): Promise<CodexStatus>
   diagnoseCodex(args: HostArgs & { cwd?: string }): Promise<CodexDiagnostics>
+  restartCodexBackend(args: { hostId: string }): Promise<CodexStatus>
   listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string; archived?: boolean }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   watchOpenChats(chats: { id: string; hostId: string; foreground: boolean }[]): Promise<void>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number; deferProfile?: boolean }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>

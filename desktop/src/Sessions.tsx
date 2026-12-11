@@ -1228,6 +1228,14 @@ function HostSessions({
     : evidence && (evidenceSearch.current?.key !== evidence.key || !evidenceSearch.current.done) ? '正在定位聊天记录…' : undefined
   const draftKey = selectedId || 'new'
   const draft = drafts[draftKey] || ''
+  const preparationWorkspace = workContext?.workspaceId
+  const preparationLocation = workContext?.assistantLocation
+  useEffect(() => {
+    if (!visible || !activePane || !selectedId || !preparationWorkspace) return
+    void pocket.prepareCodexChat({ id: selectedId, host: alias, agentId: agent?.id, workContext: {
+      workspaceId: preparationWorkspace, hostId: host.id, assistantLocation: preparationLocation,
+    } }).catch(() => {})
+  }, [visible, activePane, selectedId, preparationWorkspace, preparationLocation, alias, agent?.id, host.id])
   useEffect(() => {
     if (!visible || !activePane || !selectedId) return
     const focusDraft = (event: Event) => {
@@ -3450,7 +3458,8 @@ function HostSessions({
           setMessageMenu(undefined)
           setForking(true)
           try {
-            const fork = await pocket.forkThreadAtTurn({ host: alias, id: threadId, turnId: message.turnId })
+            const fork = await pocket.forkThreadAtTurn({ host: alias, id: threadId, turnId: message.turnId,
+              workContext: workContext && { workspaceId: workContext.workspaceId, hostId: host.id } })
             const next = [{ from: { id: threadId, cwd, title }, to: { id: fork.id, cwd: fork.cwd || cwd, title: fork.title } }, ...branches].slice(0, 200)
             saveLocalWork(branchKey, next)
             setBranches(next)

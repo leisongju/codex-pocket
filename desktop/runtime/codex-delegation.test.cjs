@@ -341,6 +341,26 @@ test('a linked SSH attempt can continue on a warm original thread with a durable
   assert.equal((await run.completion).status, 'succeeded');
 });
 
+test('opening an existing chat attaches native tools without sending a turn', async context => {
+  const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
+  let leases = 0;
+  const f = fixture(context, undefined, async () => {
+    leases++;
+    return { config, isConnected: () => true, dispose() {} };
+  });
+  const workDelegation = { toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output };
+  const options = { host, id: 'existing', workDelegation };
+  assert.deepEqual(await Promise.all([f.runtime.prepareAgentChat(options), f.runtime.prepareAgentChat(options)]), [true, true]);
+  assert.equal(leases, 1);
+  assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork' || method === 'turn/start'));
+  const run = f.start('existing', { workDelegation });
+  const { turn, params } = await f.started;
+  assert.equal(leases, 1);
+  assert.equal(params.threadId, 'existing');
+  f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
+  assert.equal((await run.completion).sessionId, 'existing');
+});
+
 test('restart checks every page of shared sessions before restarting only the selected host', async context => {
   const remoteRestarts = [];
   const closed = [];

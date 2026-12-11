@@ -164,6 +164,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
   const connections = new Map();
   const restartingHosts = new Set();
   const launches = new Map();
+  const chatPreparations = new Map();
+  const chatPreparationKey = (host, threadId) => JSON.stringify([host, threadId]);
   const versions = new Map();
   const modelReads = new WeakMap();
   const turnHistories = new WeakMap();
@@ -380,6 +382,35 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     } catch (error) {
       if (!allowWithoutMcp) throw error;
     }
+  }
+
+  function prepareAgentChat({ id, host: rawHost, workDelegation } = {}) {
+    if (!agentAccess || !workDelegation?.workspaceId) return Promise.resolve(false);
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    if (findRun(host, threadId)) return Promise.resolve(false);
+    const key = chatPreparationKey(host, threadId);
+    const previous = chatPreparations.get(key);
+    if (previous) return previous;
+    const pending = (async () => {
+      const connection = await acquire(host);
+      if (threadAccess(host, connection, threadId) === 'queueOnly') return false;
+      const existing = threadProfile(connection, threadId).agentMcp;
+      if (existing?.workspaceId === workDelegation.workspaceId && existing.ready && existing.isConnected?.()) return true;
+      const known = await connection.request('thread/read', { threadId, includeTurns: false }).catch(error => {
+        if (!/^thread not loaded:/i.test(error.message || '')) throw error;
+      });
+      if (known?.thread) {
+        const thread = describeThread(known.thread, host);
+        if (thread.archived || thread.status === 'active' || thread.canAcceptDirectInput === false) return false;
+      }
+      // A send that starts during this read waits for the lease already being prepared.
+      const lease = await pocketAccess(connection, { host, delegation: workDelegation }, threadId);
+      await resumeThread(connection, threadId, { agentMcp: lease, allowWithoutMcp: true });
+      return lease.ready === true;
+    })().finally(() => chatPreparations.delete(key));
+    chatPreparations.set(key, pending);
+    return pending;
   }
 
   function publishPocketToolUnavailable(host, sessionId) {
@@ -1068,6 +1099,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     let pocketToolUnavailable = false;
     let thread;
     if (sourceThreadId) {
+      await chatPreparations.get(chatPreparationKey(run.host, sourceThreadId))?.catch(() => {});
       requireControl(run.host, connection, sourceThreadId);
       try {
         const known = await connection.request('thread/read', { threadId: sourceThreadId, includeTurns: false }).catch((error) => {
@@ -1389,6 +1421,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
   async function loadedThreadRequest(method, { id, host: rawHost } = {}, extras, { idleOnly = false, resume = true, delegation } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
+    await chatPreparations.get(chatPreparationKey(host, threadId))?.catch(() => {});
     const connection = await acquire(host);
     requireControl(host, connection, threadId);
     const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
@@ -1464,14 +1497,25 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     return { model, effort, tier, ...(activeTurnUpdate ? { activeTurnUpdate } : {}) };
   }
 
-  async function forkThreadAtTurn({ id, host: rawHost, turnId } = {}) {
+  async function forkThreadAtTurn({ id, host: rawHost, turnId, workDelegation } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const lastTurnId = requireThreadId(turnId);
     const connection = await acquire(host);
     requireControl(host, connection, threadId);
-    const { thread } = await connection.request('thread/fork', { threadId, lastTurnId, excludeTurns: true });
-    if (!thread?.id || thread.id === threadId) throw new Error('Codex did not confirm a separate conversation.');
+    const lease = await pocketAccess(connection, { host, delegation: workDelegation });
+    let thread;
+    try {
+      ({ thread } = await connection.request('thread/fork', { threadId, lastTurnId, excludeTurns: true,
+        ...(lease && runConfig({ agentMcp: lease })),
+      }));
+      if (!thread?.id || thread.id === threadId) throw new Error('Codex did not confirm a separate conversation.');
+      await rememberPocketAccess(connection, thread.id, lease);
+      if (lease) lease.ready = true;
+    } catch (error) {
+      lease?.dispose();
+      throw error;
+    }
     const metadata = describeThread(thread, host);
     publish({ type: 'sessionChanged', method: 'thread/started', sessionId: thread.id, host });
     return metadata;
@@ -1601,6 +1645,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
   async function enqueueTurn({ id, host: rawHost, prompt, images = [], skills = [], mode = 'queue', workDelegation, linkedChat, expectedTurnId: requestedTurnId, ...options } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
+    await chatPreparations.get(chatPreparationKey(host, threadId))?.catch(() => {});
     if (mode === 'steer' && pendingQueueInterruptions.has(queueThreadKey(host, threadId))) throw new Error('正在停止本轮并处理队首消息。');
     const input = normalizeInputs(prompt, images, skills);
     const patch = settingsPatch(options);
@@ -2112,6 +2157,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     listThreads,
     listSkills,
     readThread,
+    prepareAgentChat,
     liveTurn: async ({ id, host }) => {
       const connection = await acquire(normalizeHost(host));
       return activeTurn(connection, requireThreadId(id));

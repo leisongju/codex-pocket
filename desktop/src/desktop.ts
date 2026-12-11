@@ -876,6 +876,7 @@ export interface PocketAPI {
   restartCodexBackend(args: { hostId: string }): Promise<CodexStatus>
   listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string; archived?: boolean }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   watchOpenChats(chats: { id: string; hostId: string; foreground: boolean }[]): Promise<void>
+  prepareCodexChat(args: ThreadArgs & { agentId?: string; workContext: ChatWorkContext }): Promise<boolean>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number; deferProfile?: boolean }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
   listModels(args?: HostArgs): Promise<CodexModel[]>
   getCodexDefaults(args?: HostArgs & { cwd?: string }): Promise<WorkExecutionSettings>
@@ -894,7 +895,7 @@ export interface PocketAPI {
   activeRuns(): Promise<ActiveCodexRun[]>
   updateThreadSettings(args: ThreadArgs & { model?: string; effort?: string; tier?: string; expectedTurnId?: string }): Promise<
     CodexThreadSettings & { activeTurnUpdate?: 'applied' | 'unavailable' | 'futureOnly' }>
-  forkThreadAtTurn(args: ThreadArgs & { turnId: string }): Promise<CodexThread>
+  forkThreadAtTurn(args: ThreadArgs & { turnId: string; workContext?: ChatWorkContext }): Promise<CodexThread>
   enqueueTurn(args: ThreadArgs & { prompt: string; images?: string[]; mode?: 'queue' | 'steer'; expectedTurnId?: string; model?: string; effort?: string; tier?: string; skills?: SkillReference[]; cwd?: string; agentId?: string; workContext?: ChatWorkContext }): Promise<{ id?: string; turnId?: string; status: 'queued' | 'steered' | 'started' | 'uncertain' }>
   interruptAndStartQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId: string }): Promise<{ status: 'started' | 'queued' | 'left' | 'uncertain'; turnId?: string; note?: string }>
   promoteQueued(args: ThreadArgs & { queuedSubmissionId: string; expectedTurnId?: string }): Promise<{ status: 'started' | 'steered' | 'uncertain'; turnId?: string; note?: string }>

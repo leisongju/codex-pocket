@@ -170,6 +170,7 @@ const requests = {
   deleteThread: 'codex:delete-thread',
   activeRuns: 'codex:active-runs',
   watchOpenChats: 'codex:watch-open-chats',
+  prepareCodexChat: 'codex:prepare-chat',
   enqueueTurn: 'codex:enqueue-turn',
   listQueue: 'codex:list-queue',
   reorderQueued: 'codex:reorder-queued',

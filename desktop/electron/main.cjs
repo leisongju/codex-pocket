@@ -1224,6 +1224,16 @@ function registerHandlers() {
     },
     'codex:cancel-run': async (id) => await codex.cancelRun(id) || demo.cancelRun(id),
     'codex:active-runs': () => [...codex.activeRuns(), ...demo.activeRuns()],
+    'codex:prepare-chat': (options, record) => {
+      if (runtimeFor(options) !== codex) return false
+      const builtIn = assistantContext(options)
+      const input = builtIn?.input || withChatDelegation(options, record)
+      return codex.prepareAgentChat(input)
+    },
+    'codex:fork-thread-at-turn': (options, record) => {
+      if (runtimeFor(options) !== codex) throw new Error('当前执行环境不支持此操作。')
+      return codex.forkThreadAtTurn({ ...options, workDelegation: withChatDelegation(options, record).workDelegation })
+    },
     'codex:restart-backend': ({ hostId } = {}) => {
       const host = workspace.load().hosts.find(item => item.id === hostId)
       if (!host || host.alias === demoHost) throw new Error('请选择要重启的执行环境。')
@@ -1255,7 +1265,6 @@ function registerHandlers() {
     'codex:get-defaults': 'getCodexDefaults',
     'codex:list-skills': 'listSkills',
     'codex:update-thread-settings': 'updateThreadSettings',
-    'codex:fork-thread-at-turn': 'forkThreadAtTurn',
     'codex:respond': 'respondToRequest',
     'codex:set-goal': 'setGoal',
     'codex:get-goal': 'getGoal',

@@ -398,15 +398,18 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
       const existing = threadProfile(connection, threadId).agentMcp;
       if (existing?.workspaceId === workDelegation.workspaceId && existing.ready && existing.isConnected?.()) return true;
       const known = await connection.request('thread/read', { threadId, includeTurns: false }).catch(error => {
-        if (!/^thread not loaded:/i.test(error.message || '')) throw error;
+        if (!missingThread(error)) throw error;
       });
-      if (known?.thread) {
-        const thread = describeThread(known.thread, host);
-        if (thread.archived || thread.status === 'active' || thread.canAcceptDirectInput === false) return false;
-      }
+      const thread = known?.thread && describeThread(known.thread, host);
+      if (thread?.archived || thread?.status === 'active' || thread?.canAcceptDirectInput === false) return false;
       // A send that starts during this read waits for the lease already being prepared.
       const lease = await pocketAccess(connection, { host, delegation: workDelegation }, threadId);
-      await resumeThread(connection, threadId, { agentMcp: lease, allowWithoutMcp: true });
+      if (thread && thread.status !== 'notLoaded') {
+        lease.ready = await hasPocketAccess(connection, threadId, lease);
+        if (!lease.ready) await unsubscribeThread(connection, threadId);
+      } else {
+        await resumeThread(connection, threadId, { agentMcp: lease, allowWithoutMcp: true, prepareOnly: true });
+      }
       return lease.ready === true;
     })().finally(() => chatPreparations.delete(key));
     chatPreparations.set(key, pending);
@@ -1320,6 +1323,24 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     return Object.keys(config).length ? { config } : {};
   }
 
+  async function hasPocketAccess(connection, threadId, lease) {
+    const origin = new URL(lease.config['mcp_servers.pocket'].url).origin;
+    try {
+      const list = await connection.request('mcpServerStatus/list', { threadId, serverName: 'pocket', detail: 'toolsAndAuthOnly' }, 5_000);
+      return list?.data?.some(server => server.httpOrigin === origin && server.tools?.pocket_workspace) === true;
+    } catch (error) {
+      if (connectionFailure(error)) throw error;
+      return false;
+    }
+  }
+
+  function unsubscribeThread(connection, threadId) {
+    return connection.request('thread/unsubscribe', { threadId }, 5_000).catch(error => {
+      if (!missingMethod(error) && !missingThread(error)) throw error;
+      return null;
+    });
+  }
+
   async function resumeThread(connection, threadId, options) {
     const params = {
       threadId, excludeTurns: true, ...nativeInstructions(options?.instructions), ...runConfig(options || {}),
@@ -1328,26 +1349,14 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
     const lease = options?.agentMcp;
     let response = await connection.request('thread/resume', params);
     if (lease && !lease.ready && describeThread(response.thread).status !== 'active') {
-      const origin = new URL(lease.config['mcp_servers.pocket'].url).origin;
-      const connected = async () => {
-        try {
-          const list = await connection.request('mcpServerStatus/list', { threadId, serverName: 'pocket', detail: 'toolsAndAuthOnly' }, 5_000);
-          return list?.data?.some(server => server.httpOrigin === origin && server.tools?.pocket_workspace) === true;
-        } catch (error) {
-          if (connectionFailure(error)) throw error;
-          return false;
-        }
-      };
-      lease.ready = await connected();
+      lease.ready = await hasPocketAccess(connection, threadId, lease);
       if (!lease.ready && !options.canceled?.()) {
         // A loaded thread keeps its MCP configuration. Unsubscribe and wait for
         // the idle thread to unload before reloading the same saved history.
-        const detached = await connection.request('thread/unsubscribe', { threadId }, 5_000)
-          .catch(error => {
-            if (!missingMethod(error)) throw error;
-            return null;
-          });
-        if (detached) {
+        const detached = await unsubscribeThread(connection, threadId);
+        // Opening a chat must not keep resubscribing to the old instance.
+        // The visible chat checks again after Codex has had time to unload it.
+        if (detached && !options.prepareOnly) {
           // The default idle unload delay is 60 seconds. Ordinary chats
           // can continue sooner if this existing thread keeps its old config.
           const deadline = Date.now() + (options.allowWithoutMcp ? 1_800 : 65_000);
@@ -1363,7 +1372,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, onEvent = () 
           }
           if (options.canceled?.()) return response.thread;
           response = await connection.request('thread/resume', params);
-          lease.ready = await connected();
+          lease.ready = await hasPocketAccess(connection, threadId, lease);
         }
         if (!lease.ready && !options.allowWithoutMcp && describeThread(response.thread).status !== 'active') {
           throw Object.assign(new Error('原会话尚未接入 Pocket 工作台工具。可在执行环境检查连接，空闲时重启 Codex 后端后重试。'),

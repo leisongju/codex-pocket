@@ -350,7 +350,10 @@ test('opening an existing chat attaches native tools without sending a turn', as
   });
   const workDelegation = { toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output };
   const options = { host, id: 'existing', workDelegation };
-  assert.deepEqual(await Promise.all([f.runtime.prepareAgentChat(options), f.runtime.prepareAgentChat(options)]), [true, true]);
+  assert.deepEqual(await Promise.all([f.runtime.prepareAgentChat(options), f.runtime.prepareAgentChat(options)]), [false, false]);
+  assert.equal(f.requests.filter(({ method }) => method === 'thread/unsubscribe').length, 1);
+  assert(!f.requests.some(({ method }) => method === 'thread/resume'), 'Do not keep the old thread loaded');
+  assert.equal(await f.runtime.prepareAgentChat(options), true);
   assert.equal(leases, 1);
   assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork' || method === 'turn/start'));
   const run = f.start('existing', { workDelegation });

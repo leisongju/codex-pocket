@@ -1230,12 +1230,24 @@ function HostSessions({
   const draft = drafts[draftKey] || ''
   const preparationWorkspace = workContext?.workspaceId
   const preparationLocation = workContext?.assistantLocation
+  const canPrepareChat = !thread?.archived && thread?.canAcceptDirectInput !== false && thread?.status !== 'active'
   useEffect(() => {
-    if (!visible || !activePane || !selectedId || !preparationWorkspace) return
-    void pocket.prepareCodexChat({ id: selectedId, host: alias, agentId: agent?.id, workContext: {
+    if (!visible || !activePane || !selectedId || !preparationWorkspace || !canPrepareChat) return
+    const options = { id: selectedId, host: alias, agentId: agent?.id, workContext: {
       workspaceId: preparationWorkspace, hostId: host.id, assistantLocation: preparationLocation,
-    } }).catch(() => {})
-  }, [visible, activePane, selectedId, preparationWorkspace, preparationLocation, alias, agent?.id, host.id])
+    } }
+    let disposed = false
+    let timer: number | undefined
+    const prepare = async () => {
+      const ready = await pocket.prepareCodexChat(options).catch(() => false)
+      if (!disposed && !ready) timer = window.setTimeout(prepare, 15_000)
+    }
+    void prepare()
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+    }
+  }, [visible, activePane, selectedId, preparationWorkspace, preparationLocation, alias, agent?.id, host.id, canPrepareChat])
   useEffect(() => {
     if (!visible || !activePane || !selectedId) return
     const focusDraft = (event: Event) => {

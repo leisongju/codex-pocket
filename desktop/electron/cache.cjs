@@ -13,6 +13,8 @@ function hash(value) {
 }
 
 function createCache(root) {
+  const latestHistoryWrites = new Map()
+
   function scoped(kind, host, id) {
     if (!kinds.includes(kind)) throw new Error('缓存类型无效。')
     if (id && !host) throw new Error('请选择缓存所属环境。')
@@ -32,6 +34,9 @@ function createCache(root) {
 
   function write(args) {
     const filename = entry(args)
+    const latest = (args.kind || 'history') === 'history' && (!args.key || args.key === 'latest')
+    const startedAt = latest ? args.value?.readStartedAt : undefined
+    if (Number.isFinite(startedAt) && startedAt < (latestHistoryWrites.get(filename) ?? -Infinity)) return false
     const contents = JSON.stringify(args.value)
     if (contents === undefined) throw new Error('缓存缺少内容。')
     fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
@@ -39,6 +44,11 @@ function createCache(root) {
     try {
       fs.writeFileSync(temporary, contents, { mode: 0o600, flag: 'wx' })
       fs.renameSync(temporary, filename)
+      if (Number.isFinite(startedAt)) {
+        latestHistoryWrites.delete(filename)
+        latestHistoryWrites.set(filename, startedAt)
+        if (latestHistoryWrites.size > historyPages) latestHistoryWrites.delete(latestHistoryWrites.keys().next().value)
+      }
     } finally {
       fs.rmSync(temporary, { force: true })
     }
@@ -73,6 +83,10 @@ function createCache(root) {
 
   function clear({ host, id } = {}) {
     for (const kind of kinds) fs.rmSync(scoped(kind, host, id), { recursive: true, force: true })
+    const historyPrefix = scoped('history', host, id) + path.sep
+    for (const filename of latestHistoryWrites.keys()) {
+      if (filename.startsWith(historyPrefix)) latestHistoryWrites.delete(filename)
+    }
     return stats({ host, id })
   }
 

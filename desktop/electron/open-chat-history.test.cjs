@@ -1,5 +1,9 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
+const { mkdtempSync, rmSync } = require('node:fs')
+const { tmpdir } = require('node:os')
+const path = require('node:path')
+const { createCache } = require('./cache.cjs')
 const { createOpenChatHistory } = require('./open-chat-history.cjs')
 
 const chat = (id, foreground = false) => ({ id, hostId: 'remote', host: 'ssh', cacheHost: 'remote:ssh', foreground })
@@ -131,4 +135,18 @@ test('an open chat is shared by background and visible views without duplicating
   await Promise.resolve()
   assert.deepEqual(updates.map(update => update.windowId), [1, 2, 3])
   sync.shutdown()
+})
+
+test('an earlier foreground request cannot overwrite a fresher background snapshot', (context) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pocket-fresh-history-'))
+  context.after(() => rmSync(root, { recursive: true, force: true }))
+  const cache = createCache(root)
+  const identity = { host: 'remote:ssh', id: 'thread', kind: 'history' }
+  const store = (text, readStartedAt) => cache.write({ ...identity,
+    value: { ...page('thread', text), readStartedAt } })
+  assert.equal(store('newest', 200), true)
+  assert.equal(store('slow response', 100), false)
+  assert.equal(cache.read(identity).messages[0].text, 'newest')
+  cache.clear(identity)
+  assert.equal(store('after clearing', 100), true)
 })

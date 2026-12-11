@@ -121,14 +121,20 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, prepareAgent, run
     async run(rule, runId) { return request(rule, 'manual', { runId }); },
     async remove(rule) { return request(rule, 'remove'); },
     async listScripts(hostId) { return requestHost(sshHost(hostId).alias, 'list-scripts', 'catalog'); },
-    async observeService(hostId, { name, unit, cwd, reportPath, sessionId }, registeredId, source) {
+    async observeService(hostId, { name, unit, pid, cwd, scriptPath, description, reportPath, heartbeatSeconds, heartbeatField, sessionId }, registeredId, source, workspaceId) {
       const host = sshHost(hostId).alias;
-      if (typeof unit !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]{0,239}\.service$/.test(unit)) {
+      const observer = pid === undefined ? 'systemd' : 'process';
+      if (observer === 'systemd' && (typeof unit !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]{0,239}\.service$/.test(unit))) {
         throw new Error('请输入完整的 systemd 用户服务名。');
       }
-      const id = registeredId || 'service-' + createHash('sha256').update(host + '\0' + unit).digest('hex').slice(0, 24);
-      return requestHost(host, 'script-put', id, { id, name, cwd, entry: unit, reportPath, wakeSessionId: sessionId, observer: 'systemd',
-        ...scriptSource(source) });
+      if (observer === 'process' && (!Number.isSafeInteger(pid) || pid < 1 || !path.posix.isAbsolute(scriptPath || ''))) {
+        throw new Error('请填写进程 PID 和脚本的绝对路径。');
+      }
+      const key = observer === 'systemd' ? unit : pid + '\0' + scriptPath;
+      const id = registeredId || (observer === 'systemd' ? 'service-' : 'process-') +
+        createHash('sha256').update(host + '\0' + key).digest('hex').slice(0, 24);
+      return requestHost(host, 'script-put', id, { id, name, cwd, entry: observer === 'systemd' ? unit : scriptPath, pid, scriptPath, description,
+        reportPath, heartbeatSeconds, heartbeatField, wakeSessionId: sessionId, observer, workspaceId, ...scriptSource(source) });
     },
     async installScriptCLI(hostId) { return requestHost(sshHost(hostId).alias, 'install-cli', 'catalog'); },
   };

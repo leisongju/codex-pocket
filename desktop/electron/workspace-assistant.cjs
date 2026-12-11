@@ -38,12 +38,12 @@ const commands = {
     edit_comment: 'data.entryId、body、expectedBody，编辑留言', remove_comment: 'data.entryId 和 expectedBody，移除留言',
   },
   automations: {
-    list: '查规则和启用状态', read: '查看触发条件、动作和近期运行',
+    list: '查规则和启用状态。data.view 可选 monitors（已登记监视器）或 batches（实验批次）', read: '查看触发条件、动作和近期运行',
     create: 'data: name, description, kind (automation/wake), enabled, projectId, runner (desktop/ssh), execution (run/task), schedule, action。定时类型 manual、interval {minutes}、daily {time,timezone}、weekly {days,time,timezone}、cron {expression,timezone}、once {at:毫秒时间戳}。事件触发可用 work-item-completion {workId,status}、work-field {workId,field,value}、work-due {workId,offsetMinutes}、subtasks-completion {workId}、workflow-completion {workflowId,status}、task-completion {workflowId,taskId,status}。多触发器用 triggers [{schedule,enabled}]。动作可用 codex {hostId,prompt,cwd,sessionId?}、workflow {workflowId,taskId?}、work {workId,prompt?} 或 SSH Python script {hostId,cwd,entry,args}。需要启用时显式 enabled:true',
     update: '只传修改字段；schedule 和 action 作为完整对象提供',
     enable: '启用规则', pause: '暂停规则', run: '运行一次', remove: '移除规则', replay_webhook: '重放上次处理的 Webhook',
     sync_scripts: 'data.hostId 可选，从 SSH 同步已经注册的脚本',
-    observe_service: 'data.hostId 和 service，注册监控 SSH 服务',
+    observe_service: '登记已启动的监视器或调度器。data.hostId 可省略为当前 SSH 主机，data.service 填 name、description、cwd、unit（systemd 用户服务）或 pid + scriptPath（绝对路径），可带 reportPath、heartbeatSeconds、heartbeatField、sessionId（唤醒目标）。自动绑定来源会话，默认唤醒同一会话。不重启原进程',
   },
   workflows: {
     list: '查看工作流', read: '查看步骤、依赖和近期运行',
@@ -100,7 +100,7 @@ const schema = {
   },
   additionalProperties: false,
 }
-const assistantDescription = '按用户授权操作 Codex Pocket。空调用查看区域，用 area + action=describe 按需查参数。可用 data.operation 指定操作。'
+const assistantDescription = '按用户授权操作 Codex Pocket。空调用查看区域，按需用 area + action=describe 查参数。启动后台监视器或调度器时，用 automations.observe_service 登记并绑定当前会话。'
 
 function clipped(value, offset = 0) {
   const start = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0
@@ -289,17 +289,28 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
         sessionId: event.sessionId, hostId: originHost.id, directory: event.cwd || originHost.cwd,
       }
       if (action === 'list') {
-        const results = search(rules(), query, row => [row.id, row.name, row.description])
+        const matching = rules().filter(row => data.view === 'batches' ? row.observer === 'nnpd' :
+          row.observer !== 'nnpd' && (data.view !== 'monitors' || row.action.type === 'script' &&
+            (row.observer === 'systemd' || row.observer === 'process' || row.action.wakeSessionId)))
+        const results = search(matching, query, row => [row.id, row.name, row.description])
         return { ...results, matches: results.matches.map(ruleLabel) }
       }
       if (action === 'sync_scripts' || action === 'observe_service') {
-        const hosts = (data.hostId ? [host(data.hostId)] : workspace.load().hosts).filter(entry => entry.alias)
+        const hostId = data.hostId || (action === 'observe_service' ? originHost?.id || defaultHost.id : undefined)
+        const hosts = (hostId ? [host(hostId)] : workspace.load().hosts).filter(entry => entry.alias)
         if (data.hostId && !hosts.length) throw new Error('请选择 SSH 环境。')
-        if (action === 'sync_scripts') await automations.syncScripts({ workspaceId, hosts, refresh: !!data.hostId })
-        else {
-          if (!data.hostId) throw new Error('请选择 SSH 环境。')
-          await automations.observeService({ workspaceId, host: hosts[0], service: data.service, source })
+        if (action === 'observe_service') {
+          if (!hosts[0] || !object(data.service)) throw new Error('请提供 SSH 主机和已运行的服务或进程。')
+          const service = { ...data.service, cwd: data.service.cwd || (source?.hostId === hosts[0].id && source.directory) || hosts[0].cwd,
+            sessionId: data.service.sessionId ?? (source?.hostId === hosts[0].id ? source.sessionId : undefined) }
+          const result = await automations.observeService({ workspaceId, host: hosts[0], service, source })
+          const observed = result.automations.find(entry => entry.workspaceId === workspaceId && entry.action?.hostId === hosts[0].id &&
+            (service.pid === undefined ? entry.observer === 'systemd' && entry.action.entry === service.unit
+              : entry.observer === 'process' && entry.pid === service.pid && entry.action.entry === service.scriptPath))
+          if (!observed) throw new Error('服务尚未出现在自动化看板。')
+          return { ...ruleLabel(observed), source: observed.source, wakeSessionId: observed.action.wakeSessionId }
         }
+        await automations.syncScripts({ workspaceId, hosts, refresh: !!hostId })
         return rules().filter(entry => entry.observer).slice(0, 40).map(ruleLabel)
       }
       const current = action === 'create' ? undefined : rule(id || context.rule?.id)

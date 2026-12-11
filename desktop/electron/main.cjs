@@ -830,6 +830,13 @@ function registerHandlers() {
     if (result.error) throw new Error(result.error)
     return result
   }
+  function chatDelivery(runtime, run, input, accepted) {
+    return Promise.race([accepted, run.completion.then(async result => {
+      if (!result.turnAccepted && result.connectionLost &&
+          await runtime.retainUnconfirmedTurn({ ...input, id: run.id })) return 'uncertain'
+      if (!result.turnAccepted) throw new Error(result.error || '消息尚未发出。')
+    })]).then(status => ({ id: run.id, ...(status && { status }) }))
+  }
   const assistantStarting = new Set()
   function assistantTarget({ workspaceId, hostId } = {}) {
     if (!team.load().workspaces.some(row => row.id === workspaceId)) throw new Error('请选择工作区。')
@@ -856,7 +863,7 @@ function registerHandlers() {
     const { prompt, cwd, model, effort, tier, images, skills, mode, expectedTurnId } = options
     return { workspaceId: selected, host, input: { id: thread, sessionId: thread, host: host.alias || undefined,
       cwd: target.directory || cwd, prompt, model, effort, tier, images, skills, mode, expectedTurnId, workDelegation, planning: true,
-      instructions: '你是 Pocket 内置的工作台 Agent。', resumeColdThread: true, replaceMissingWorkThread: true,
+      replaceMissingWorkThread: true,
       titleText: assistantName } }
   }
   function withChatDelegation(options, record, linkedChat) {
@@ -1184,14 +1191,16 @@ function registerHandlers() {
         if (!input.sessionId && assistantStarting.has(workspaceId)) throw new Error('工作台 Agent 正在打开会话，请稍后再发送。')
         if (!input.sessionId) assistantStarting.add(workspaceId)
         try {
+          const accepted = Promise.withResolvers()
           const run = codex.startRun(input, (event) => {
+            if (event.type === 'status' && event.turnAccepted) accepted.resolve()
             if (event.type !== 'thread' || event.sessionId === input.sessionId) return
             const chat = assistantSessions.save(workspaceId, { hostId: host.id, sessionId: event.sessionId,
               directory: event.thread?.cwd || input.cwd })
             broadcast('workspace-assistant:changed', { workspaceId, chat })
           })
           void run.completion.finally(() => assistantStarting.delete(workspaceId))
-          return { id: run.id }
+          return await chatDelivery(codex, run, input, accepted.promise)
         } catch (error) { assistantStarting.delete(workspaceId); throw error }
       }
       const runtime = runtimeFor(options)
@@ -1211,12 +1220,7 @@ function registerHandlers() {
             linkedChat.onRun(event)
             if (event.type === 'status' && event.turnAccepted) accepted.resolve()
           })
-          const status = await Promise.race([accepted.promise, run.completion.then(async result => {
-            if (!result.turnAccepted && result.connectionLost &&
-                await runtime.retainUnconfirmedTurn({ ...input, id: run.id })) return 'uncertain'
-            if (!result.turnAccepted) throw new Error(result.error || '消息尚未发出。')
-          })]).finally(linkedChat.release)
-          return { id: run.id, ...(status && { status }) }
+          return await chatDelivery(runtime, run, input, accepted.promise).finally(linkedChat.release)
         }
         const run = input.agentId ? execution.launchAgentChat(input)
           : runtime.startRun(input, followUp?.onEvent)
@@ -1523,7 +1527,8 @@ if (!app.requestSingleInstanceLock()) {
         (await codex.readThread({ id: threadId, host: alias, limit: 1 })).thread.cwd
       const projectId = bound?.item.projectId ?? projectAt(team.load().projects, workspaceId, host, cwd)?.id
       const workAccess = access({ hostId: host.id, projectId, taskId: bound?.item.id })
-      if (args.area !== 'board' && args.area) return workAccess.handle(args)
+      const event = { host: alias, sessionId: threadId, turnId, rootTurnId: turnId, cwd }
+      if (args.area !== 'board' && args.area) return workAccess.handle(args, event)
       const board = bound?.board || createChatDelegation({
         options: { host: alias, cwd, workContext: { workspaceId, hostId: host.id } },
         team, workspace, execution, publish: event => broadcast('codex:event', event),
@@ -1532,7 +1537,7 @@ if (!app.requestSingleInstanceLock()) {
       if (!route.delegation) throw new Error('没有找到当前会话的工作台权限。')
       const write = boardWriteKey(route.args)
       const receiptId = write && 'mcp-' + createHash('sha256').update(JSON.stringify([threadId, turnId, write])).digest('hex')
-      return route.delegation.handle(route.args, { host: alias, sessionId: threadId, turnId, rootTurnId: turnId, cwd, receiptId })
+      return route.delegation.handle(route.args, { ...event, receiptId })
     }
     workMcp = createWorkMcp({ filename: path.join(userData, 'work-mcp.json'), work, getTeam: team.load,
       getHosts: () => workspace.load().hosts, appVersion: app.getVersion(), recoverAgentCall,

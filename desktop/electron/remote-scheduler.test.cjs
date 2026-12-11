@@ -85,7 +85,12 @@ test('Python rules from the desktop and CLI share the SSH scheduler and history 
   const bin = path.join(home, 'bin');
   await fs.mkdir(bin);
   await fs.writeFile(path.join(bin, 'loginctl'), '#!/bin/sh\nprintf "yes\\n"\n', { mode: 0o700 });
-  await fs.writeFile(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  await fs.writeFile(path.join(bin, 'systemctl'), [
+    '#!/bin/sh',
+    'case "$*" in',
+    "  *fixture-observer.service) printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nExecMainStartTimestamp=@123\\n' ;;",
+    'esac',
+  ].join('\n') + '\n', { mode: 0o700 });
   const script = path.join(home, 'monitor.py');
   await fs.writeFile(script, [
     'import os, sys', 'print("monitor:", sys.argv[1], os.environ.get("CODEX_THREAD_ID"))',
@@ -183,6 +188,23 @@ test('Python rules from the desktop and CLI share the SSH scheduler and history 
   const observed = desktop.load().runs.find(run => run.triggerDetail === 'series');
   assert.equal(observed.status, 'succeeded');
   assert.equal(observed.reportPath, await fs.realpath(plan));
+  const source = { sessionId: wakeSessionId, hostId: host.id, directory: cwd };
+  const watched = { name: 'Fixture observer', cwd, unit: 'fixture-observer.service', scriptPath: script,
+    description: 'Wake the original chat on an alert', reportPath: statusFile, heartbeatSeconds: 45,
+    heartbeatField: 'checked_utc', sessionId: wakeSessionId };
+  const observedHeartbeat = Date.now() - 2000;
+  await fs.writeFile(statusFile, JSON.stringify({ checked_utc: new Date(observedHeartbeat).toISOString() }));
+  await desktop.observeService({ workspaceId: 'personal', host, service: watched, source });
+  await desktop.observeService({ workspaceId: 'personal', host, service: watched, source });
+  const imported = desktop.load().automations.filter(row => row.observer === 'systemd');
+  assert.equal(imported.length, 1);
+  assert.deepEqual(imported[0].source, source);
+  assert.equal(imported[0].heartbeatAt, observedHeartbeat);
+  assert.equal(imported[0].scriptPath, script);
+  assert.equal(desktop.load().runs.find(row => row.automationId === imported[0].id).status, 'running');
+  const elsewhere = createAutomationScheduler({ filename: path.join(home, 'other-desktop.json'), remoteScheduler: remote });
+  scope.after(() => elsewhere.shutdown());
+  assert(!(await elsewhere.syncScripts({ workspaceId: 'other', hosts: [host] })).automations.some(row => row.id === imported[0].id));
   assert.equal(observed.resultSummary, '待人审阅 · E05 20000/20000 步 · 已提交会话唤醒');
   assert.equal(observed.sessionId, 'a1111111-1111-4111-8111-111111111111');
 });

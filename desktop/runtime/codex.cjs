@@ -1123,9 +1123,9 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       try {
         const profile = threadProfile(connection, sourceThreadId);
         const prepared = profile.agentMcp;
-        const usePrepared = run.trackWorkTurn && profile.subscribed && prepared?.ready &&
+        const usePrepared = (run.trackWorkTurn || run.delegation?.requireNativeTool) && profile.subscribed && prepared?.ready &&
           prepared.workspaceId === run.delegation?.workspaceId && prepared.isConnected?.() &&
-          !options.instructions && !options.planning && !options.environment?.length && !options.forkEnvironment && !options.forkAgentChat;
+          !options.instructions && !options.environment?.length && !options.forkEnvironment && !options.forkAgentChat;
         const read = connection.request('thread/read', { threadId: sourceThreadId, includeTurns: false }).catch((error) => {
           // A cold thread can still have a persisted rollout. Let resume read
           // that rollout before classifying the work session as missing.
@@ -1164,7 +1164,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
           const allowWithoutMcp = !run.trackWorkTurn && !options.planning && !run.delegation?.requireNativeTool;
           lease = await existingPocketAccess(connection, run, run.sessionId, allowWithoutMcp);
           thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease, allowWithoutMcp,
-            canceled: () => run.cancelRequested, onWorkspaceWait: () =>
+            status: metadata?.status, canceled: () => run.cancelRequested, onWorkspaceWait: () =>
               emit(run, { type: 'status', status: 'running', sendStage: 'workspace' }),
           });
           pocketToolUnavailable = !!(agentAccess && run.delegation?.workspaceId && !lease?.ready);
@@ -1192,12 +1192,14 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       if (run.cancelRequested) return finish(run, 'canceled');
       lease = await pocketAccess(connection, run);
       thread = await startThread(connection, run.cwd, { ...options, agentMcp: lease });
-      if (lease) lease.ready = true;
+      if (lease) lease.ready = !run.delegation?.requireNativeTool ||
+        await hasPocketAccess(connection, thread.id, lease.config['mcp_servers.pocket'].url);
     }
     run.sessionId = thread.id;
     await rememberPocketAccess(connection, thread.id, lease);
     run.cwd = thread.cwd || run.cwd;
     emit(run, { type: 'thread', thread: describeConnectionThread(thread, run.host, connection), ...(run.continuity ? { continuity: run.continuity, previousSessionId: run.previousSessionId } : {}) });
+    if (agentAccess && run.delegation?.requireNativeTool && !lease?.ready) throw pocketRebindRequired();
     if (run.cancelRequested) return finish(run, 'canceled');
 
     run.starting = true;
@@ -1374,9 +1376,29 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
   }
 
   function pocketRebindRequired() {
-    return Object.assign(new Error('原会话尚未接入 Pocket 工作台工具。等会话空闲后，Pocket 会自动重新连接。'), {
+    return Object.assign(new Error('原会话仍保留旧的工具配置。Pocket 会在 Codex 释放会话后重新接入。'), {
       code: 'POCKET_MCP_REBIND_REQUIRED',
     });
+  }
+
+  async function waitForPocketReload(connection, threadId, options) {
+    const detached = await unsubscribeThread(connection, threadId);
+    if (!detached || options.prepareOnly) return false;
+    if (!options.allowWithoutMcp && detached.status !== 'notLoaded') options.onWorkspaceWait?.();
+    const deadline = Date.now() + (options.allowWithoutMcp ? 1800 : 65_000);
+    let status = detached.status;
+    while (['unsubscribed', 'notSubscribed', 'idle', 'systemError'].includes(status) && Date.now() < deadline) {
+      if (options.canceled?.()) return false;
+      if (options.allowWithoutMcp && detached.status === 'notSubscribed') break;
+      status = await connection.request('thread/read', { threadId, includeTurns: false }, 5000)
+        .then(result => describeThread(result.thread).status, error => {
+          if (missingThread(error)) return 'notLoaded';
+          throw error;
+        });
+      if (status === 'idle' || status === 'systemError') await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    if (status === 'active' && !options.allowWithoutMcp) throw busySession();
+    return !options.canceled?.() && (status === 'notLoaded' || options.allowWithoutMcp);
   }
 
   async function resumeThread(connection, threadId, options) {
@@ -1391,36 +1413,26 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       threadProfile(connection, threadId).subscribed = true;
       return response;
     };
+    if (lease && !options.allowWithoutMcp && ['idle', 'systemError'].includes(options.status)) {
+      // Resuming a loaded thread renews its subscription, even when Codex
+      // ignores the replacement config. Let the old runtime unload first.
+      lease.ready = await hasPocketAccess(connection, threadId, endpoint);
+      if (!lease.ready && !await waitForPocketReload(connection, threadId, options)) {
+        if (options.canceled?.()) return { id: threadId };
+        throw pocketRebindRequired();
+      }
+    }
     let response = await resume();
     if (lease && (!lease.ready || !options.allowWithoutMcp) && describeThread(response.thread).status !== 'active') {
       lease.ready = await hasPocketAccess(connection, threadId, endpoint);
       if (!lease.ready && !options.canceled?.()) {
         // A loaded thread keeps its MCP configuration. Unsubscribe and wait for
         // the idle thread to unload before reloading the same saved history.
-        const detached = await unsubscribeThread(connection, threadId);
-        // Opening a chat must not keep resubscribing to the old instance.
-        // The visible chat checks again after Codex has had time to unload it.
-        if (detached && !options.prepareOnly) {
-          if (!options.allowWithoutMcp && detached.status !== 'notLoaded') options.onWorkspaceWait?.();
-          const deadline = Date.now() + (options.allowWithoutMcp ? 1_800 : 65_000);
-          let status = detached.status;
-          while (['unsubscribed', 'notSubscribed', 'idle', 'systemError'].includes(status) && Date.now() < deadline) {
-            if (options.canceled?.()) return response.thread;
-            if (options.allowWithoutMcp && detached.status === 'notSubscribed') break;
-            status = await connection.request('thread/read', { threadId, includeTurns: false }, 5_000)
-              .then(result => describeThread(result.thread).status, error => {
-                if (missingThread(error)) return 'notLoaded';
-                throw error;
-              });
-            if (status === 'idle' || status === 'systemError') await new Promise(resolve => setTimeout(resolve, 500));
-          }
-          if (options.canceled?.()) return response.thread;
-          if (status === 'active' && !options.allowWithoutMcp) throw busySession();
-          if (status === 'notLoaded' || options.allowWithoutMcp) {
-            response = await resume();
-            lease.ready = await hasPocketAccess(connection, threadId, endpoint);
-          }
+        if (await waitForPocketReload(connection, threadId, options)) {
+          response = await resume();
+          lease.ready = await hasPocketAccess(connection, threadId, endpoint);
         }
+        if (options.canceled?.()) return response.thread;
         if (!lease.ready && !options.allowWithoutMcp && describeThread(response.thread).status !== 'active') {
           throw pocketRebindRequired();
         }
@@ -1770,7 +1782,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     const existingAccess = profile.agentMcp;
     const lease = prepare ? await existingPocketAccess(connection, { host, delegation: pendingDelegation }, threadId, allowWithoutMcp) : undefined;
     const currentStatus = metadata.status === 'notLoaded' || lease && (!allowWithoutMcp || existingAccess !== lease || !lease.ready)
-      ? describeThread(await resumeThread(connection, threadId, prepare ? { ...options, agentMcp: lease, allowWithoutMcp } : undefined), host).status
+      ? describeThread(await resumeThread(connection, threadId, prepare
+        ? { ...options, status: metadata.status, agentMcp: lease, allowWithoutMcp } : undefined), host).status
       : metadata.status;
     const pocketToolUnavailable = !!(prepare && agentAccess && !lease?.ready);
     if (pocketToolUnavailable && !allowWithoutMcp) throw pocketRebindRequired();

@@ -90,6 +90,15 @@ function monitorStatus(rule: AutomationDefinition, now: number) {
   return '等待首个心跳'
 }
 
+function isMonitor(rule: AutomationDefinition) {
+  return rule.action.type === 'script' && rule.observer !== 'nnpd' &&
+    (rule.observer === 'systemd' || rule.observer === 'process' || !!rule.action.wakeSessionId)
+}
+
+function ruleView(rule: AutomationDefinition) {
+  return rule.kind === 'wake' ? 'wakes' : rule.observer === 'nnpd' ? 'batches' : 'all'
+}
+
 function pythonMonitorReceiver(rule: AutomationDefinition, rules: AutomationDefinition[]) {
   const action = rule.action
   if (action.type !== 'script' || !action.wakeSessionId) return undefined
@@ -288,7 +297,7 @@ function Status({ status }: { status: AutomationRun['status'] }) {
 }
 
 export function Automations({ tab = 'all', initialWorkId, initialRunId, initialRuleId, notify, onOpenThread, onOpenWorkflow, onOpenWork, onOpenReport, onSelection, ...inputs }: AutomationProps) {
-  const [mode, setMode] = useState(tab)
+  const [mode, setMode] = useState<'all' | 'wakes' | 'monitors' | 'batches'>(tab)
   const kind: AutomationKind = mode === 'wakes' ? 'wake' : 'automation'
   const [state, setState] = useState<AutomationState>(emptyState)
   const [loading, setLoading] = useState(true)
@@ -350,7 +359,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     setRunUntil('')
     setDeliveryRule('')
     setSelectedId('')
-  }, [kind, inputs.workspaceId])
+  }, [inputs.workspaceId])
 
   useEffect(() => {
     const sync = () => { if (!document.hidden) void pocket.syncScriptAutomations({ workspaceId: inputs.workspaceId }).catch(() => {}) }
@@ -363,7 +372,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
   useEffect(() => {
     if (!initialRuleId) routedRule.current = undefined
     if (!routedDefinition || routedRule.current === routedDefinition.id) return
-    const nextMode = routedDefinition.kind === 'wake' ? 'wakes' : 'all'
+    const nextMode = ruleView(routedDefinition)
     if (nextMode !== mode) { setMode(nextMode); return }
     routedRule.current = routedDefinition.id
     setScreen('definitions')
@@ -371,13 +380,15 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     setTriggerFilter('')
     setQuery('')
     setSelectedId(routedDefinition.id)
-  }, [initialRuleId, mode, routedDefinition?.id, routedDefinition?.kind])
+  }, [initialRuleId, mode, routedDefinition])
 
-  const routedKind = state.runs.find(({ id, workspaceId }) => id === initialRunId && (workspaceId || 'personal') === inputs.workspaceId)?.kind
+  const routedRunRow = state.runs.find(({ id, workspaceId }) => id === initialRunId && (workspaceId || 'personal') === inputs.workspaceId)
+  const routedRunRule = state.automations.find(rule => rule.id === routedRunRow?.automationId)
+  const routedRunMode = routedRunRule ? ruleView(routedRunRule) : routedRunRow?.kind === 'wake' ? 'wakes' : 'all'
   useEffect(() => {
-    if (!initialRunId || !routedKind || routedRun.current === initialRunId) return
-    if ((routedKind === 'wake' ? 'wakes' : 'all') !== mode) {
-      setMode(routedKind === 'wake' ? 'wakes' : 'all')
+    if (!initialRunId || !routedRunRow || routedRun.current === initialRunId) return
+    if (routedRunMode !== mode) {
+      setMode(routedRunMode)
       return
     }
     routedRun.current = initialRunId
@@ -385,7 +396,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     setScreen('runs')
     setQuery('')
     setRunFilter('all')
-  }, [initialRunId, mode, routedKind])
+  }, [initialRunId, mode, routedRunRow, routedRunMode])
 
   useEffect(() => {
     if (kind !== 'wake' || !initialWorkId || initialWork.current === initialWorkId) return
@@ -393,11 +404,16 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     setEditor({ workId: initialWorkId })
   }, [kind, initialWorkId])
 
-  const definitions = useMemo(() => state.automations.filter((entry) => (entry.workspaceId || 'personal') === inputs.workspaceId &&
-    (entry.kind || 'automation') === kind), [state.automations, inputs.workspaceId, kind])
+  const workspaceRules = useMemo(() => state.automations.filter(entry => (entry.workspaceId || 'personal') === inputs.workspaceId),
+    [state.automations, inputs.workspaceId])
+  const monitors = useMemo(() => workspaceRules.filter(isMonitor), [workspaceRules])
+  const batchIds = useMemo(() => new Set(workspaceRules.filter(rule => rule.observer === 'nnpd').map(rule => rule.id)), [workspaceRules])
+  const definitions = useMemo(() => mode === 'monitors' ? monitors : workspaceRules.filter(entry => ruleView(entry) === mode),
+    [workspaceRules, mode, monitors])
   const ruleNames = useMemo(() => new Map(definitions.map((rule) => [rule.id, rule.name])), [definitions])
   const runs = useMemo(() => state.runs.filter((run) => ruleNames.has(run.automationId) ||
-    (run.workspaceId === inputs.workspaceId && run.kind === kind)), [state.runs, ruleNames, inputs.workspaceId, kind])
+    ((mode === 'all' || mode === 'wakes') && !batchIds.has(run.automationId) && run.workspaceId === inputs.workspaceId && run.kind === kind)),
+    [state.runs, ruleNames, batchIds, inputs.workspaceId, kind, mode])
   const clockNeeded = !!pauseRule || (screen === 'definitions' && definitions.some(rule =>
     rule.pauseUntil || (rule.action.type === 'script' && rule.enabled && rule.heartbeatSeconds)))
   useEffect(() => {
@@ -447,7 +463,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     ? 'ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:' + webhookAddress.port + ':127.0.0.1:' + webhookAddress.port + ' -- ' + "'" + selectedSsh.alias.replaceAll("'", "'\\''") + "'"
     : ''
   const latest = selected ? runs.filter((run) => run.automationId === selected.id).slice(0, 4) : []
-  const observedRun = selected?.observer === 'systemd' ? latest[0] : undefined
+  const observedRun = selected && isMonitor(selected) ? latest[0] : undefined
   const [selectedDelivery, setSelectedDelivery] = useState<string>()
   const deliveries = (state.deliveries || []).filter(({ workspaceId, event, action, automationId }) =>
     workspaceId === inputs.workspaceId && (!deliveryRule || deliveryRule === automationId) && (!term || [event, action, state.automations.find(({ id }) => id === automationId)?.name]
@@ -468,9 +484,11 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
   }
 
   function openRun(id: string) {
-    const kind = state.runs.find((entry) => entry.id === id)?.kind
-    if (kind && (kind === 'wake' ? 'wakes' : 'all') !== mode) {
-      setMode(kind === 'wake' ? 'wakes' : 'all')
+    const row = state.runs.find(entry => entry.id === id)
+    const runRule = state.automations.find(rule => rule.id === row?.automationId)
+    const destination = runRule ? ruleView(runRule) : row?.kind === 'wake' ? 'wakes' : 'all'
+    if (row && destination !== mode && !ruleNames.has(row.automationId)) {
+      setMode(destination)
       // Set the destination after the tab reset on mode change.
       requestAnimationFrame(() => setScreen('runs'))
     } else setScreen('runs')
@@ -502,6 +520,10 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
       <nav className="automation-tabs" aria-label="自动化视图">
         <button type="button" className={screen === 'definitions' && mode === 'all' ? 'active' : ''} aria-pressed={screen === 'definitions' && mode === 'all'}
           onClick={() => { setMode('all'); setScreen('definitions') }}>全部自动化</button>
+        <button type="button" className={screen === 'definitions' && mode === 'monitors' ? 'active' : ''} aria-pressed={screen === 'definitions' && mode === 'monitors'}
+          onClick={() => { setMode('monitors'); setScreen('definitions') }}>后台监视器{monitors.length > 0 && ' ' + monitors.length}</button>
+        {batchIds.size > 0 && <button type="button" className={screen === 'definitions' && mode === 'batches' ? 'active' : ''} aria-pressed={screen === 'definitions' && mode === 'batches'}
+          onClick={() => { setMode('batches'); setScreen('definitions') }}>实验批次</button>}
         <button type="button" className={screen === 'definitions' && mode === 'wakes' ? 'active' : ''} aria-pressed={screen === 'definitions' && mode === 'wakes'}
           onClick={() => { setMode('wakes'); setScreen('definitions') }}>任务唤醒</button>
         <button type="button" className={screen === 'pending' ? 'active' : ''} onClick={() => setScreen('pending')}>待唤醒与接力</button>
@@ -567,28 +589,32 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
             {visible.map((rule) => <button className={'automation-row' + (selected?.id === rule.id ? ' selected' : '')} type="button"
               key={rule.id} aria-pressed={selected?.id === rule.id} onClick={() => setSelectedId(rule.id)}>
               <span className="automation-name">{rule.action.type === 'script' ? <Terminal size={16} /> : <TriggerIcon schedule={rule.schedule} />}<strong title={rule.name}>{rule.name}</strong></span>
-              <span title={rule.observer ? '由原脚本触发' : scheduleText(rule.schedule, inputs)}>{rule.observer ? '外部调度' : rule.triggers ? rule.triggers.filter(t => t.enabled).length + ' 个触发器' : triggerNames[rule.schedule.type]}</span>
+              <span title={rule.observer ? '由原脚本触发' : scheduleText(rule.schedule, inputs)}>{rule.observer === 'nnpd' ? '实验队列' : rule.observer ? '外部调度' : rule.triggers ? rule.triggers.filter(t => t.enabled).length + ' 个触发器' : triggerNames[rule.schedule.type]}</span>
               <span>{date(rule.nextRunAt ?? rule.nextAt)}</span>
               <span className={rule.remoteError || !rule.enabled || Number(rule.pauseUntil) > now ? 'automation-paused' : 'automation-enabled'}><i />
-                {rule.remoteError ? '待同步' : activeRules.has(rule.id) ? '运行中 · ' + activeRules.get(rule.id) :
+                {rule.remoteError ? '待同步' : activeRules.has(rule.id) ? isMonitor(rule) ? '运行中' : '运行中 · ' + activeRules.get(rule.id) :
                   Number(rule.pauseUntil) > now ? '限时暂停' : rule.action.type === 'script' ? monitorStatus(rule, now) : rule.enabled ? '已启用' : '已暂停'}</span>
             </button>)}
           </div>
           {selected && <aside className="automation-inspector" aria-label="规则详情">
             <div className="automation-detail-title"><h2>{selected.name}</h2>{!selected.observer && <button type="button" className="icon-button" aria-label="编辑规则"
               title="编辑规则" onClick={() => setEditor({ definition: selected })}><Pencil size={15} /></button>}</div>
+            {selected.description && <p>{selected.description}</p>}
             <dl className="automation-details">
-              <div><dt>触发方式</dt><dd>{selected.observer === 'systemd' ? '原 systemd 用户服务' : selected.observer ? '由原脚本触发' : selected.triggers?.map((t, i) => <div key={i}>{scheduleText(t.schedule, inputs)}{!t.enabled && ' · 已暂停'}</div>) ?? scheduleText(selected.schedule, inputs)}</dd></div>
+              <div><dt>触发方式</dt><dd>{selected.observer === 'systemd' ? '原 systemd 用户服务' : selected.observer === 'process' ? '现有后台进程' : selected.observer ? '由原脚本触发' : selected.triggers?.map((t, i) => <div key={i}>{scheduleText(t.schedule, inputs)}{!t.enabled && ' · 已暂停'}</div>) ?? scheduleText(selected.schedule, inputs)}</dd></div>
               {'timezone' in selected.schedule && selected.schedule.timezone && <div><dt>时区</dt><dd>{selected.schedule.timezone}</dd></div>}
               {isRepeatable(selected.schedule.type) && <div><dt>重复</dt><dd>{(selected.repeatEvents ?? selected.kind !== 'wake') ? '每次状态变化均触发' : '首次匹配后关闭规则'}</dd></div>}
               <div><dt>执行目标</dt><dd>{actionText(selected.action, inputs)}</dd></div>
               <div><dt>调度位置</dt><dd>{selected.observer ? 'SSH 主机 · 只读观察' : selected.runner === 'ssh' ? 'SSH 主机 · 常驻' : '桌面应用'}</dd></div>
               {selected.action.type === 'script' && <>
                 <div><dt>{selected.observer === 'systemd' ? '服务' : '入口'}</dt><dd><code>{selected.action.entry}</code></dd></div>
+                {selected.observer === 'systemd' && selected.scriptPath && <div><dt>脚本</dt><dd><code>{selected.scriptPath}</code></dd></div>}
+                {selected.pid && <div><dt>进程 PID</dt><dd><code>{selected.pid}</code></dd></div>}
                 <div><dt>目录</dt><dd><code>{selected.action.cwd}</code></dd></div>
                 {!!selected.action.args.length && <div><dt>参数</dt><dd><code>{JSON.stringify(selected.action.args)}</code></dd></div>}
                 <div><dt>监控状态</dt><dd>{monitorStatus(selected, now)}{selected.heartbeatAt ? ' · 最后心跳 ' + date(selected.heartbeatAt) :
                   latest[0] ? ' · 最近事件 ' + date(latest[0].startedAt || latest[0].scheduledAt) : ' · 暂无已接收事件'}</dd></div>
+                {selected.heartbeatSeconds && <div><dt>检查间隔</dt><dd>{selected.heartbeatSeconds} 秒</dd></div>}
                 {selected.action.wakeSessionId && <div><dt>唤醒会话</dt><dd>{onOpenThread
                   ? <button type="button" className="button secondary compact" onClick={() => {
                     if (selected.action.type === 'script' && selected.action.wakeSessionId) onOpenThread(selected.action.wakeSessionId, selected.action.hostId, selected.action.cwd)
@@ -644,7 +670,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
                   setDeliveryRule(selected.id); setSelectedDelivery(undefined); setQuery(''); setScreen('deliveries')
                 }}>查看此规则的投递</button>
               </>}
-              {selected.action.type === 'script' && <button type="button" className="button secondary compact"
+              {selected.action.type === 'script' && !selected.observer && <button type="button" className="button secondary compact"
                 onClick={() => void pocket.copyText(pythonMonitorExample(selected, state.automations)).then(() => notify('已复制 Python 监控接入示例'), error => notify(errorText(error)))}>
                 <Copy size={13} />复制 Python 接入示例</button>}
               {monitorReceiver && <button type="button" className="button secondary compact" onClick={() => {
@@ -686,7 +712,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
     {scriptSetup && <ScriptSetup hosts={sshHosts} workspaceId={inputs.workspaceId} onClose={() => setScriptSetup(false)}
       onObserved={(data, id) => {
         setState(data)
-        setMode('all')
+        setMode('monitors')
         setScreen('definitions')
         setQuery('')
         setFilter('all')
@@ -711,6 +737,7 @@ function ScriptSetup({ hosts, workspaceId, onClose, onObserved }: {
   onObserved: (data: AutomationState, id: string) => void
 }) {
   const [hostId, setHostId] = useState(hosts[0]?.id || '')
+  const [target, setTarget] = useState<'service' | 'process'>('service')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState('')
   const [failure, setFailure] = useState('')
@@ -734,16 +761,21 @@ function ScriptSetup({ hosts, workspaceId, onClose, onObserved }: {
     const form = new FormData(event.currentTarget)
     const value = (field: string) => String(form.get(field) || '').trim()
     const unit = value('unit')
+    const scriptPath = value('scriptPath')
+    const pid = target === 'process' ? Number(value('pid')) : undefined
     setBusy(true)
     setStatus('')
     setFailure('')
     try {
       const data = await pocket.observeAutomationService({ workspaceId, hostId, service: {
-        name: value('name'), unit, cwd: value('cwd'), sessionId: value('sessionId') || undefined,
+        name: value('name'), cwd: value('cwd'), sessionId: value('sessionId') || undefined,
+        ...(target === 'service' ? { unit } : { pid, scriptPath }),
         reportPath: value('reportPath') || undefined,
+        description: value('description') || undefined,
       } })
-      const rule = data.automations.find(rule => rule.workspaceId === workspaceId && rule.observer === 'systemd' &&
-        rule.action.type === 'script' && rule.action.hostId === hostId && rule.action.entry === unit)
+      const rule = data.automations.find(rule => rule.workspaceId === workspaceId && rule.action.type === 'script' &&
+        rule.action.hostId === hostId && (target === 'service' ? rule.observer === 'systemd' && rule.action.entry === unit
+          : rule.observer === 'process' && rule.pid === pid && rule.action.entry === scriptPath))
       if (!rule) throw new Error('服务已登记，当前工作区尚未同步。')
       onObserved(data, rule.id)
     } catch (error) { setFailure(errorText(error)) }
@@ -755,14 +787,21 @@ function ScriptSetup({ hosts, workspaceId, onClose, onObserved }: {
       <label>SSH 主机<select value={hostId} onChange={event => { setHostId(event.target.value); setStatus(''); setFailure('') }}>
         {hosts.map(host => <option key={host.id} value={host.id}>{host.name}</option>)}
       </select></label>
-      <details className="automation-observe-service"><summary>观察已有 systemd 用户服务</summary>
+      <details className="automation-observe-service"><summary>登记正在运行的监视器或调度器</summary>
         <form className="form-stack" onSubmit={event => void observe(event)}>
+          <label>运行方式<select value={target} onChange={event => setTarget(event.target.value === 'process' ? 'process' : 'service')}>
+            <option value="service">systemd 用户服务</option><option value="process">Python 后台进程</option>
+          </select></label>
           <label>显示名称<input name="name" required maxLength={200} placeholder="Blender 生产监控" /></label>
-          <label>服务名<input name="unit" required maxLength={248} placeholder="blender-monitor.service" /></label>
+          {target === 'service' ? <label>服务名<input name="unit" required maxLength={248} placeholder="blender-monitor.service" /></label> : <>
+            <label>进程 PID<input name="pid" required type="number" min={1} max={2147483647} /></label>
+            <label>脚本绝对路径<input name="scriptPath" required placeholder="/path/to/monitor.py" /></label>
+          </>}
+          <label>用途（可选）<input name="description" maxLength={1000} /></label>
           <label>项目目录<input name="cwd" required placeholder="/path/to/project" /></label>
           <label>关联会话 ID（可选）<input name="sessionId" maxLength={128} /></label>
           <label>远端状态文件（可选）<input name="reportPath" placeholder="/path/to/status.json" /></label>
-          <button type="submit" className="button primary" disabled={busy || !hostId}>添加观察</button>
+          <button type="submit" className="button primary" disabled={busy || !hostId}>登记到看板</button>
         </form>
       </details>
       <p>Agent 可以用下面的命令登记调度，或将已运行的服务作为只读观察登记到同一列表。</p>

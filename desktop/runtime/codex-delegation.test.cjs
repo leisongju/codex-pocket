@@ -339,10 +339,27 @@ test('a linked SSH attempt attaches MCP before using the original thread and dur
   assert.equal(params.threadId, 'existing');
   assert.equal(params.additionalContext['codex-pocket-work-board'].value, instructions);
   assert(!f.requests.some(({ method }) => method === 'thread/start' || method === 'thread/fork'));
-  assert(f.requests.some(({ method }) => method === 'thread/unsubscribe'));
+  assert(f.requests.findIndex(({ method }) => method === 'thread/unsubscribe') <
+    f.requests.findIndex(({ method }) => method === 'thread/resume'));
   assert(f.events.some(event => event.sendStage === 'workspace' && !event.turnAccepted));
   f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
   assert.equal((await run.completion).status, 'succeeded');
+});
+
+test('the built-in workspace agent sends on its prepared original thread', async context => {
+  const config = { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } };
+  const f = fixture(context, undefined, async () => ({ config, isConnected: () => true, dispose() {} }));
+  const workDelegation = { toolName: 'pocket_workspace', schema, workspaceId: 'personal', requireNativeTool: true, handle: () => output };
+  const options = { host, id: 'existing', workDelegation };
+  assert.equal(await f.runtime.prepareAgentChat(options), false);
+  assert.equal(await f.runtime.prepareAgentChat(options), true);
+  const calls = f.requests.length;
+  const run = f.start('existing', { workDelegation, planning: true });
+  const { turn, params } = await f.started;
+  assert.equal(params.threadId, 'existing');
+  assert.deepEqual(f.requests.slice(calls).map(({ method }) => method), ['thread/read', 'mcpServerStatus/list', 'turn/start']);
+  f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
+  assert.equal((await run.completion).turnAccepted, true);
 });
 
 test('an active legacy thread cannot accept linked work before MCP is available', async context => {

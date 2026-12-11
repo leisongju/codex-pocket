@@ -226,6 +226,18 @@ def register_script(data, source, expected_key=None):
                         python=python, wakeSessionId=wake_session, enabled=enabled, revision=revision)
     runner = Schedule(key)
     previous = read_json(runner.config, {})
+    description = data.get("description", previous.get("registration", {}).get("description"))
+    if description:
+        if not isinstance(description, str) or len(description) > 1000:
+            raise ValueError("用途说明最多 1000 字。")
+        registration["description"] = description
+    workspace_id = data.get("workspaceId", previous.get("registration", {}).get("workspaceId"))
+    if workspace_id:
+        if not isinstance(workspace_id, str) or not re.fullmatch(r"[\w:-]{1,128}", workspace_id, re.ASCII):
+            raise ValueError("工作区 ID 无效。")
+        if previous.get("registration", {}).get("workspaceId") not in (None, workspace_id):
+            raise ValueError("此监控器已经登记在其他工作区。")
+        registration["workspaceId"] = workspace_id
     for field, value in (("sourceSessionId", source_session), ("sourceMessageId", source_message),
                          ("sourceHostId", source_host), ("sourceDirectory", source_directory), ("heartbeatSeconds", heartbeat_seconds)):
         value = value if value is not None else previous.get("registration", {}).get(field)
@@ -234,27 +246,42 @@ def register_script(data, source, expected_key=None):
     if previous and (not previous.get("registration") or previous.get("observer") != observer):
         raise ValueError("此 ID 已由其他自动化使用，请另选 ID。")
     if observer:
-        if observer not in ("nnpd", "json", "systemd") or schedule["type"] != "manual":
+        if observer not in ("nnpd", "json", "systemd", "process") or schedule["type"] != "manual":
             raise ValueError("现有后台任务只能注册为只读观察。")
         if observer == "json" and not absolute(entry):
             raise ValueError("状态 JSON 必须使用远端绝对路径。")
         if observer == "nnpd" and not (Path(cwd) / "agent/manage.py").is_file():
             raise ValueError("未找到 NNPD 实验调度入口 agent/manage.py。")
-        if observer == "systemd":
-            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,239}\.service", entry):
+        if observer in ("systemd", "process"):
+            if observer == "systemd" and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,239}\.service", entry):
                 raise ValueError("请输入完整的 systemd 用户服务名，例如 blender-monitor.service。")
-            if data.get("reportPath") and not absolute(data["reportPath"]):
-                raise ValueError("状态文件必须使用远端绝对路径。")
-            report_path = data.get("reportPath", previous.get("registration", {}).get("reportPath"))
-            if report_path:
-                registration["reportPath"] = report_path
-            runs = observe_systemd(registration)
+            former = previous.get("registration", {})
+            for field in ("reportPath", "scriptPath"):
+                value = data.get(field, former.get(field))
+                if value and not absolute(value):
+                    raise ValueError("状态文件和脚本必须使用远端绝对路径。")
+                if value:
+                    registration[field] = value
+            heartbeat_field = data.get("heartbeatField", former.get("heartbeatField"))
+            if heartbeat_field:
+                if not registration.get("reportPath") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", heartbeat_field):
+                    raise ValueError("请填写状态 JSON 中的心跳字段名。")
+                registration["heartbeatField"] = heartbeat_field
+            if observer == "process":
+                pid = data.get("pid")
+                if type(pid) is not int or not 1 <= pid <= 2**31 - 1 or not absolute(entry):
+                    raise ValueError("请填写进程 PID 和脚本的绝对路径。")
+                identity = process_identity(pid, entry)
+                if not identity:
+                    raise ValueError("该 PID 未运行已指定的脚本。")
+                registered = former.get("processRegisteredAt") if former.get("processIdentity") == identity else None
+                registration.update(pid=pid, processIdentity=identity, processRegisteredAt=registered or timestamp())
         registration["observer"] = observer
+        config = dict(cwd=cwd, observer=observer, registration=registration, revision=revision)
+        runs = observe_script(config)
         runner.folder.mkdir(parents=True, exist_ok=True)
-        write_json(runner.config, dict(cwd=cwd, observer=observer, registration=registration, revision=revision))
-        if observer == "systemd":
-            return dict(installed=True, revision=revision, registration=registration, runs=runs)
-        return runner.status()
+        write_json(runner.config, config)
+        return dict(installed=True, revision=revision, registration=registration, runs=runs, **report_heartbeat(registration))
     if not entry.startswith("-m ") and not (Path(cwd) / entry).is_file():
         raise ValueError("远端目录中找不到 Python 脚本。")
     return runner.put(dict(enabled=enabled, calendar=calendar, timing=timing, once=schedule["type"] == "once",
@@ -339,6 +366,48 @@ def observe_nnpd(config):
     return rows
 
 
+def report_heartbeat(registration):
+    if not registration.get("heartbeatField"):
+        return {}
+    report = read_small_json(Path(registration["reportPath"]), {})
+    value = report.get(registration["heartbeatField"]) if isinstance(report, dict) else None
+    if type(value) is int and 0 < value <= timestamp() + 60000:
+        return {"heartbeatAt": value}
+    if isinstance(value, str) and len(value) <= 48:
+        try:
+            checked = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            at = int(checked.timestamp() * 1000) if checked.tzinfo is not None else None
+            if at and 0 < at <= timestamp() + 60000:
+                return {"heartbeatAt": at}
+        except (ValueError, OverflowError):
+            pass
+    return {}
+
+
+def process_identity(pid, script):
+    proc = Path("/proc") / str(pid)
+    try:
+        stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        executable = (proc / "exe").resolve(strict=True).name
+        if stat[0] in ("Z", "X") or proc.stat().st_uid != os.getuid() or not re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", executable):
+            return None
+        cwd = (proc / "cwd").resolve(strict=True)
+        arguments = (proc / "cmdline").read_bytes().split(b"\0")
+        if not any(argument and (cwd / os.fsdecode(argument)).resolve() == Path(script).resolve() for argument in arguments[1:]):
+            return None
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return f"{boot}:{stat[19]}"
+    except (OSError, IndexError, RuntimeError):
+        return None
+
+
+def observed_row(registration, **details):
+    for src, dest in (("wakeSessionId", "sessionId"), ("reportPath", "reportPath")):
+        if registration.get(src):
+            details[dest] = registration[src]
+    return [details]
+
+
 def observe_systemd(registration):
     unit = registration["entry"]
     fields = "LoadState,ActiveState,SubState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp,ExecMainStatus"
@@ -363,10 +432,7 @@ def observe_systemd(registration):
         exit_status = state.get("ExecMainStatus", "")
         if exit_status.isdecimal():
             row["exitCode"] = int(exit_status)
-    for src, dest in (("wakeSessionId", "sessionId"), ("reportPath", "reportPath")):
-        if registration.get(src):
-            row[dest] = registration[src]
-    return [row]
+    return observed_row(registration, **row)
 
 
 def observe_script(config):
@@ -374,6 +440,12 @@ def observe_script(config):
         return observe_nnpd(config)
     if config["observer"] == "systemd":
         return observe_systemd(config["registration"])
+    if config["observer"] == "process":
+        record = config["registration"]
+        running = record["processIdentity"] == process_identity(record["pid"], record["entry"])
+        return observed_row(record, id="process", status="running" if running else "interrupted",
+                            startedAt=record["processRegisteredAt"], triggerDetail=f"PID {record['pid']}",
+                            resultSummary="监视器正在运行" if running else "已登记的进程已退出")
     report = read_small_json(Path(config["registration"]["entry"]), None)
     if report is None and not Path(config["registration"]["entry"]).exists():
         return []
@@ -407,7 +479,8 @@ class Schedule:
         heartbeat = read_json(self.folder / "heartbeat.json", {}).get("at")
         metadata = {"heartbeatAt": heartbeat} if type(heartbeat) is int else {}
         if config.get("observer"):
-            return {**metadata, "installed": True, "revision": config.get("revision"), "registration": registration, "runs": observe_script(config)}
+            return {**metadata, **report_heartbeat(registration), "installed": True, "revision": config.get("revision"),
+                    "registration": registration, "runs": observe_script(config)}
         runs = read_json(self.history, [])
         active = self.active() if running is None and config and any(run["status"] == "running" for run in runs) else running
         for run in runs:

@@ -632,7 +632,10 @@ export interface AutomationDefinition {
   execution?: 'run' | 'task'
   runner?: 'desktop' | 'ssh'
   remoteError?: string
-  observer?: 'json' | 'nnpd' | 'systemd'
+  observer?: 'json' | 'nnpd' | 'systemd' | 'process'
+  description?: string
+  scriptPath?: string
+  pid?: number
   source?: { sessionId: string; hostId: string; directory: string; messageId?: string }
   heartbeatSeconds?: number
   heartbeatAt?: number
@@ -799,7 +802,8 @@ export interface PocketAPI {
   syncScriptAutomations(options: { workspaceId: string; hostId?: string }): Promise<AutomationState>
   installScriptAutomationCLI(options: { hostId: string }): Promise<{ filename: string }>
   observeAutomationService(options: { workspaceId: string; hostId: string;
-    service: { name: string; unit: string; cwd: string; sessionId?: string; reportPath?: string } }): Promise<AutomationState>
+    service: { name: string; unit?: string; pid?: number; cwd: string; scriptPath?: string; sessionId?: string; reportPath?: string;
+      description?: string; heartbeatSeconds?: number; heartbeatField?: string } }): Promise<AutomationState>
   listAutomations(): Promise<AutomationState>
   saveAutomation(draft: AutomationDraft): Promise<AutomationState>
   removeAutomation(id: string): Promise<AutomationState>

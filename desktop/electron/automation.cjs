@@ -298,7 +298,7 @@ function publicRun({ pendingWork, workDispatch, ...run }) {
 function registeredScript(record, hostId) {
   if (!record || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/.test(record.id) ||
       !Number.isSafeInteger(record.revision) || record.revision < 0) throw new Error('远端脚本登记无效。');
-  const observer = ['json', 'nnpd', 'systemd'].includes(record.observer) ? record.observer : undefined;
+  const observer = ['json', 'nnpd', 'systemd', 'process'].includes(record.observer) ? record.observer : undefined;
   const source = typeof record.sourceSessionId === 'string' && /^[\w:-]{1,128}$/.test(record.sourceSessionId) ? {
     sessionId: record.sourceSessionId,
     hostId: typeof record.sourceHostId === 'string' && /^[\w:-]{1,128}$/.test(record.sourceHostId) ? record.sourceHostId : hostId,
@@ -310,6 +310,9 @@ function registeredScript(record, hostId) {
   return {
     id: record.id, name: requiredString(record.name, '脚本名称'), schedule: normalizeSchedule(record.schedule),
     enabled: record.enabled !== false, updatedAt: record.revision, observer, source, heartbeatSeconds,
+    description: typeof record.description === 'string' ? record.description.slice(0, 1000) : undefined,
+    scriptPath: typeof record.scriptPath === 'string' && path.posix.isAbsolute(record.scriptPath) ? record.scriptPath : undefined,
+    pid: observer === 'process' && Number.isSafeInteger(record.pid) ? record.pid : undefined,
     action: normalizeAction({ ...record, type: 'script', hostId }),
   };
 }
@@ -616,7 +619,9 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
     clearTimeout(remoteTimer);
     if (closed || !remoteScheduler || !state.automations.some((rule) => rule.runner === 'ssh')) return;
     const pending = state.runs.some((run) => run.runner === 'ssh' && !run.python && activeStatuses.has(run.status));
-    remoteTimer = setTimeout(refreshRemote, pending ? 3_000 : minuteMs);
+    const heartbeatPoll = state.automations.reduce((interval, rule) => rule.runner === 'ssh' && rule.enabled && rule.heartbeatSeconds
+      ? Math.min(interval, Math.max(15_000, rule.heartbeatSeconds * 500)) : interval, minuteMs);
+    remoteTimer = setTimeout(refreshRemote, pending ? 3_000 : heartbeatPoll);
     remoteTimer.unref();
   }
 
@@ -653,14 +658,15 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   }
 
   async function observeService({ workspaceId, host, service, source }) {
-    const registered = state.automations.find(rule => rule.observer === 'systemd' &&
-      rule.remoteHostId === host.id && rule.action.entry === service?.unit);
+    const observer = service?.pid === undefined ? 'systemd' : 'process';
+    const registered = state.automations.find(rule => rule.observer === observer && rule.remoteHostId === host.id &&
+      (observer === 'systemd' ? rule.action.entry === service?.unit : rule.pid === service.pid && rule.action.entry === service.scriptPath));
     if (registered && registered.workspaceId !== workspaceId) throw new Error('此服务已经登记在其他工作区。');
-    const snapshot = await remoteScheduler.observeService(host.id, service, registered?.id, registered?.source || source);
+    const snapshot = await remoteScheduler.observeService(host.id, service, registered?.id, registered?.source || source, workspaceId);
     if (closed) return load();
     const script = registeredScript(snapshot.registration, host.id);
     const existing = state.automations.find(rule => rule.id === script.id);
-    if (existing && (existing.workspaceId !== workspaceId || existing.remoteHostId !== host.id || existing.observer !== 'systemd')) {
+    if (existing && (existing.workspaceId !== workspaceId || existing.remoteHostId !== host.id || existing.observer !== observer)) {
       throw new Error('此服务已经登记在其他工作区。');
     }
     const rule = existing || attachScript(script, host, workspaceId);
@@ -679,6 +685,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
         const records = await remoteScheduler.listScripts(host.id);
         if (closed) return;
         for (const record of records || []) {
+          if (record?.workspaceId && record.workspaceId !== workspaceId) continue;
           let script;
           try { script = registeredScript(record, host.id); } catch { continue; }
           if (state.automations.some(rule => rule.id === script.id)) continue;

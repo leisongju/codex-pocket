@@ -9,7 +9,7 @@ const { Duplex, Readable } = require('node:stream');
 const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
 const { gunzip } = require('node:zlib');
-const { clientControl } = require('./ssh-control.cjs');
+const { clientControl, waitForControl } = require('./ssh-control.cjs');
 
 const execFileAsync = promisify(execFile);
 const gunzipAsync = promisify(gunzip);
@@ -77,6 +77,7 @@ async function resolveSshExecutable({ platform = process.platform, env = process
 
 async function sshTarget(host, config = {}) {
   const sshConfig = config.sshConfigPath;
+  if (!sshConfig) await waitForControl(host);
   return {
     command: await resolveSshExecutable(),
     args: [...(sshConfig ? ['-F', sshConfig] : clientControl(host)), ...sshOptions, '--', host],

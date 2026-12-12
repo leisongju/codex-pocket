@@ -1,7 +1,6 @@
 'use strict';
 
 const { createHash, randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
-const { spawn } = require('node:child_process');
 const { createServer } = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -10,7 +9,7 @@ const { assistantTool, assistantSchema, assistantDescription } = require('./work
 const { createBoardQueues } = require('../runtime/codex-board-queue.cjs');
 const { boardWriteKey } = require('../runtime/codex-delegation.cjs');
 const { runSshScript } = require('../runtime/codex-transport.cjs');
-const { tunnelControl } = require('../runtime/ssh-control.cjs');
+const { createAgentTunnels } = require('./work-mcp-tunnel.cjs');
 const { createWorkMcpLinks } = require('./work-mcp-links.cjs');
 
 const loopback = '127.0.0.1';
@@ -154,9 +153,18 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
   const requests = createBoardQueues();
   const receipts = new Map();
   const agentLeases = new Map();
-  const tunnels = new Map();
   const backgroundAgents = new Map();
   const links = recoverAgentCall && createWorkMcpLinks(filename + '.agents.json');
+  const tunnels = createAgentTunnels({
+    relayPort: links?.relayPort,
+    onDisconnect(host) {
+      // Repair the stable endpoint for turns still running on the server,
+      // even if no chat tab is open. The periodic restore remains a fallback.
+      setTimeout(() => {
+        if (!draining && getHosts().some(entry => entry.alias === host)) void agentPort(host, true).catch(() => {});
+      }, 500).unref();
+    },
+  });
   const liveCalls = new Set();
   let draining = false;
   let agentServer;
@@ -271,52 +279,13 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
     return server.address().port;
   }
 
-  function remotePort(host, localPort) {
-    const existing = tunnels.get(host);
-    if (existing) return existing.port;
-    if (typeof host !== 'string' || !/^[A-Za-z0-9_.][A-Za-z0-9_.@:-]*$/.test(host)) throw new Error('SSH 主机名无效。');
-    const control = tunnelControl(host);
-    const child = spawn(process.platform === 'darwin' ? '/usr/bin/ssh' : 'ssh', [
-      '-v', '-N', '-o', 'BatchMode=yes', ...control.args,
-      '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=5',
-      '-o', 'ServerAliveInterval=20', '-o', 'ServerAliveCountMax=2',
-      '-R', loopback + ':0:' + loopback + ':' + localPort, '--', host,
-    ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-    const tunnel = { child, control };
-    tunnel.port = new Promise((resolve, reject) => {
-      let last = '';
-      const fail = () => {
-        control.close();
-        if (tunnels.get(host) === tunnel) tunnels.delete(host);
-        reject(new Error('无法为 Agent 接入 Pocket 的 SSH 转发。'));
-      };
-      const timeout = setTimeout(() => { fail(); child.kill(); }, 8_000);
-      child.on('error', () => { clearTimeout(timeout); fail(); });
-      child.on('close', () => { clearTimeout(timeout); fail(); });
-      child.stderr.on('data', chunk => {
-        last = (last + chunk).slice(-2048);
-        const match = /Allocated port (\d+) for remote forward/.exec(last);
-        if (match) { clearTimeout(timeout); control.ready(); resolve(Number(match[1])); }
-      });
-    });
-    tunnels.set(host, tunnel);
-    return tunnel.port;
-  }
-
   async function agentPort(host, durable) {
     startingAgents ||= createListener(0).then(listener => (agentServer = listener)).catch(error => {
       startingAgents = undefined;
       throw error;
     });
     const localPort = (await startingAgents).address().port;
-    const port = host ? await remotePort(host, localPort) : localPort;
-    const tunnel = host && tunnels.get(host);
-    if (!tunnel || !durable) return { port, tunnel };
-    tunnel.relay ||= links.relayPort(host, port).catch(error => {
-      tunnel.relay = undefined;
-      throw error;
-    });
-    return { port: await tunnel.relay, tunnel };
+    return host ? tunnels.connect(host, localPort, durable) : { port: localPort };
   }
 
   async function restoreAgentLinks() {
@@ -344,7 +313,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
         http_headers: { Authorization: 'Bearer ' + token },
         startup_timeout_sec: 5, tool_timeout_sec: 240,
       } },
-      isConnected: () => agentServer?.listening === true && (!host || tunnels.get(host) === tunnel),
+      isConnected: () => agentServer?.listening === true && (!host || tunnels.connected(host, tunnel)),
       bind(threadId) {
         if (durable) return links.remember({ workspaceId: identity.workspaceId, host, threadId,
           ...(identity.background && { background: true }) }, token);
@@ -476,13 +445,13 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
       return Promise.race([Promise.allSettled(liveCalls), new Promise(resolve => timeout.addEventListener('abort', resolve, { once: true }))]);
     },
     shutdown() {
+      draining = true;
       state = undefined;
       requests.cancel();
       receipts.clear();
       agentLeases.clear();
       backgroundAgents.clear();
-      for (const { child, control } of tunnels.values()) { control.close(); child.kill(); }
-      tunnels.clear();
+      tunnels.close();
       agentServer?.close();
       agentServer?.closeAllConnections();
       void close();

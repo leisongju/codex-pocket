@@ -3619,10 +3619,10 @@ function HostSessions({
             focusMessage={matchingMessageId || focusMessage} revealMessage={revealMessage} files={transcriptFiles} openRelated={openTranscriptAgent} />
           {sending && <TranscriptMessage message={sending.message} actor={replyActor} files={transcriptFiles}
             inProcess={false} streaming={false} focused={false}
-            sending={running?.sendStage === 'workspace' ? '正在接入工作台…' : sending.queue ? '正在加入队列…' : '正在发送…'} />}
+            sending={running?.sendStage === 'workspace' ? '正在连接工作台，连接后自动发送…' : sending.queue ? '正在加入队列…' : '正在发送…'} />}
           {!sending && running && !processing && <div className="session-working" role="status">
             <LoaderCircle size={15} className="session-spin" aria-hidden="true" />
-            {running.sendStage === 'workspace' ? '正在接入工作台…' : '正在发送…'}
+            {running.sendStage === 'workspace' ? '正在连接工作台，连接后自动发送…' : '正在发送…'}
           </div>}
           {requests.map(request => <RequestCard key={request.id} request={request} reply={async response => {
             await pocket.respondToRequest({ host: alias, id: request.id, response })

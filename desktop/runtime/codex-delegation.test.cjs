@@ -478,3 +478,82 @@ test('delegated worker turns carry native ancestry without changing the chat inp
   f.publish('turn/completed', { threadId: 'existing', turn: { ...turn, status: 'completed' } });
   await run.completion;
 });
+
+test('linked chat waits for a reconnect shared with prewarming and sends exactly once on the original thread', { timeout: 5000 }, async context => {
+  const gate = Promise.withResolvers();
+  let leases = 0;
+  const workDelegation = { toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output };
+  const f = fixture(context, undefined, async () => {
+    leases++;
+    await gate.promise;
+    return { config: { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } }, isConnected: () => true, dispose() {} };
+  });
+  const preparing = f.runtime.prepareAgentChat({ host, id: 'existing', workDelegation });
+  const run = f.start('existing', { trackWorkTurn: true, workDelegation });
+  await new Promise(resolve => setTimeout(resolve, 720));
+  assert(f.events.some(e => e.sendStage === 'workspace'));
+  assert(!f.requests.some(({method}) => method === 'turn/start'));
+  assert.throws(() => f.start('existing', { trackWorkTurn: true, workDelegation }), { code: 'POCKET_SESSION_BUSY' });
+  gate.resolve();
+  await preparing;
+  const { turn, params } = await f.started;
+  assert.equal(leases, 1);
+  assert.equal(params.threadId, 'existing');
+  assert.equal(params.clientUserMessageId, run.id);
+  assert.equal(f.requests.filter(r => r.method === 'turn/start').length, 1);
+  f.publish('turn/completed', { threadId: params.threadId, turn: { ...turn, status: 'completed' } });
+  assert.equal((await run.completion).turnAccepted, true);
+});
+
+test('cancel during a workbench reconnect cannot submit a delayed task message', async context => {
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const f = fixture(context, undefined, async () => {
+    started.resolve();
+    await gate.promise;
+    return { config: { 'mcp_servers.pocket': { url: 'http://127.0.0.1:23456/agent' } }, isConnected: () => true, dispose() {} };
+  });
+  const run = f.start('existing', { trackWorkTurn: true, workDelegation: {
+    toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output,
+  } });
+  await started.promise;
+  await f.runtime.cancelRun(run.id);
+  gate.resolve();
+  const result = await run.completion;
+  assert.equal(result.status, 'canceled');
+  assert.equal(result.beforeTurn, true);
+  assert.deepEqual(f.requests.map(r => r.method), ['thread/read']);
+});
+
+test('unavailable MCP never silently turns a linked message into untracked chat', async context => {
+  const f = fixture(context, undefined, async () => {
+    throw Object.assign(new Error('工作台 SSH 连接被中断。'), { code: 'POCKET_MCP_TUNNEL', retryable: true });
+  });
+  const run = f.start('existing', { trackWorkTurn: true, workDelegation: {
+    toolName: 'pocket_workspace', schema, workspaceId: 'personal', handle: () => output,
+  } });
+  const result = await run.completion;
+  assert.equal(result.beforeTurn, true);
+  assert.equal(result.code, 'POCKET_OFFLINE_BEFORE_SUBMISSION');
+  assert(!result.turnAccepted && !result.connectionLost);
+  assert.deepEqual(f.requests.map(r => r.method), ['thread/read']);
+});
+
+test('retry a reset establishing the Codex proxy but never replay a lost turn/start acknowledgement', async context => {
+  let attempts = 0;
+  let starts = 0;
+  const runtime = createCodexRuntime({ connect: async () => {
+    if (++attempts === 1) throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+    return { mode: 'shared', close() {}, async request(method) {
+      if (method === 'thread/start') return { thread: { id: 'fresh', cwd, status: { type: 'idle' } } };
+      assert.equal(method, 'turn/start');
+      starts++;
+      throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+    } };
+  } });
+  context.after(() => runtime.shutdown());
+  const result = await runtime.startRun({ host, cwd, prompt }).completion;
+  assert.equal(result.connectionLost, true);
+  assert.equal(attempts, 2);
+  assert.equal(starts, 1);
+});

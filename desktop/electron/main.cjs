@@ -840,6 +840,9 @@ function registerHandlers() {
     return Promise.race([accepted, run.completion.then(async result => {
       if (!result.turnAccepted && result.connectionLost &&
           await runtime.retainUnconfirmedTurn({ ...input, id: run.id })) return 'uncertain'
+      if (!result.turnAccepted && ['POCKET_MCP_TUNNEL', 'POCKET_OFFLINE_BEFORE_SUBMISSION'].includes(result.code)) {
+        throw new Error('消息未发送，草稿已保留。' + result.error)
+      }
       if (!result.turnAccepted) throw new Error(result.error || '消息尚未发出。')
     })]).then(status => ({ id: run.id, ...(status && { status }) }))
   }

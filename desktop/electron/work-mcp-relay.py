@@ -130,6 +130,17 @@ def healthy(port):
 def configure(port):
     with (root / "launch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # Don't replace a working route with a port that SSH allocated but
+        # cannot actually forward back to the new Pocket process.
+        client = HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            client.request("GET", "/agent-health")
+            if client.getresponse().status != 204:
+                raise OSError("Pocket is not ready")
+        except (OSError, HTTPException):
+            sys.exit("POCKET_FORWARD_UNAVAILABLE")
+        finally:
+            client.close()
         store(target, port)
         listener = int(endpoint.read_text(encoding="ascii")) if endpoint.exists() else 0
         if listener and healthy(listener):

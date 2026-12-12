@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { stat } = require('node:fs/promises');
 const { homedir } = require('node:os');
+const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
 const {
   CodexConnection, commandFor, normalizeHost, versionFor, runCodexCommand,
@@ -371,7 +372,13 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       }, { workspaceId, threadId }));
       if (threadId) await lease.bind?.(threadId);
     } catch (error) {
-      throw new Error('未能连接 Pocket 的 Codex MCP 服务。' + (run.host ? '请核对 SSH 转发后重试。' : ''), { cause: error });
+      lease.dispose?.();
+      if (error.code === 'POCKET_MCP_TUNNEL') throw error;
+      throw new Error('工作台工具接入失败。', { cause: error });
+    }
+    if (connection.closed) {
+      lease.dispose();
+      throw new Error('Codex app-server disconnected.');
     }
     former?.dispose();
     if (profile) profile.agentMcp = lease;
@@ -385,6 +392,17 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     } catch (error) {
       if (!allowWithoutMcp) throw error;
     }
+  }
+
+  async function preparingWorkspace(run, pending) {
+    if (!pending || !run.host || !run.delegation?.workspaceId) return pending;
+    const timer = setTimeout(() => {
+      if (runs.has(run.id) && !run.cancelRequested && !run.starting) {
+        emit(run, { type: 'status', status: 'running', sendStage: 'workspace' });
+      }
+    }, 650);
+    try { return await pending; }
+    finally { clearTimeout(timer); }
   }
 
   function prepareAgentChat({ id, host: rawHost, workDelegation } = {}) {
@@ -727,6 +745,9 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       const details = connection?.stderr.trim() || error.message;
       connection?.close(error);
       if (shuttingDown) throw error;
+      if (host && /kex_exchange_identification|connection reset|socket hang up|broken pipe/i.test(details)) {
+        throw Object.assign(new Error('Codex 的 SSH 连接在建立时中断。'), { code: 'ECONNRESET', cause: error });
+      }
       if (host) await confirmDaemonUnavailable(target, details);
     }
     connection = new CodexConnection(target, 'isolated', (value, origin) => notify(host, value, origin),
@@ -740,6 +761,20 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     }
   }
 
+  async function connectBeforeUse(host) {
+    // A reset while opening the shared proxy is safe to retry. Once acquired,
+    // a failed request may have reached Codex and must not be replayed.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await (connect ? connect(host, (value, origin) => notify(host, value, origin)) : openConnection(host));
+      } catch (error) {
+        if (!host || attempt >= 2 || shuttingDown || !['ECONNRESET', 'EPIPE'].includes(error.code)) throw error;
+        await delay(attempt === 0 ? 450 : 1200);
+        if (shuttingDown || restartingHosts.has(host)) throw error;
+      }
+    }
+  }
+
   async function acquire(host) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     if (restartingHosts.has(host)) {
@@ -748,7 +783,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     const existing = connections.get(host);
     if (existing && !existing.closed) return existing;
     if (!launches.has(host)) {
-      const launch = (connect ? connect(host, (value, origin) => notify(host, value, origin)) : openConnection(host))
+      const launch = connectBeforeUse(host)
         .then((connection) => {
           if (shuttingDown) {
             connection.close();
@@ -1185,12 +1220,13 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
   }
 
   function offlineBeforeSubmission(error) {
-    return connectionFailure(error) ? Object.assign(new Error(error.message), { code: 'POCKET_OFFLINE_BEFORE_SUBMISSION' }) : error;
+    const offline = connectionFailure(error) || error.code === 'POCKET_MCP_TUNNEL' && error.retryable;
+    return offline ? Object.assign(new Error(error.message), { code: 'POCKET_OFFLINE_BEFORE_SUBMISSION' }) : error;
   }
 
   async function beginRun(run, input, options) {
     if (run.cancelRequested) return finish(run, 'canceled');
-    const connection = await acquire(run.host);
+    const connection = await preparingWorkspace(run, acquire(run.host));
     if (!runs.has(run.id)) return;
     run.connection = connection;
     if (!run.host && run.cwd && !(await stat(run.cwd)).isDirectory()) {
@@ -1204,7 +1240,10 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     let pocketToolUnavailable = false;
     let thread;
     if (sourceThreadId) {
-      await chatPreparations.get(chatPreparationKey(run.host, sourceThreadId))?.catch(() => {});
+      await preparingWorkspace(run, chatPreparations.get(chatPreparationKey(run.host, sourceThreadId))?.catch(error => {
+        if (error.code === 'POCKET_MCP_TUNNEL' && (run.trackWorkTurn || run.delegation?.requireNativeTool || options.planning)) throw error;
+      }));
+      if (run.cancelRequested || !runs.has(run.id)) return finish(run, 'canceled');
       requireControl(run.host, connection, sourceThreadId);
       try {
         const profile = threadProfile(connection, sourceThreadId);
@@ -1230,7 +1269,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
         if (run.cancelRequested) return finish(run, 'canceled');
         if (options.forkEnvironment || options.forkAgentChat) {
           const parentSessionId = sourceThreadId;
-          lease = await pocketAccess(connection, run);
+          lease = await preparingWorkspace(run, pocketAccess(connection, run));
+          if (run.cancelRequested || !runs.has(run.id)) return finish(run, 'canceled');
           const response = await connection.request('thread/fork', {
             threadId: parentSessionId, excludeTurns: true,
             ...runConfig({ ...options, environment: options.environment || [], agentMcp: lease }),
@@ -1248,7 +1288,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
           thread = known.thread;
         } else {
           const allowWithoutMcp = !run.trackWorkTurn && !options.planning && !run.delegation?.requireNativeTool;
-          lease = await existingPocketAccess(connection, run, run.sessionId, allowWithoutMcp);
+          lease = await preparingWorkspace(run, existingPocketAccess(connection, run, run.sessionId, allowWithoutMcp));
+          if (run.cancelRequested || !runs.has(run.id)) return finish(run, 'canceled');
           thread = await resumeThread(connection, run.sessionId, { ...options, agentMcp: lease, allowWithoutMcp,
             status: metadata?.status, canceled: () => run.cancelRequested, onWorkspaceWait: () =>
               emit(run, { type: 'status', status: 'running', sendStage: 'workspace' }),
@@ -1276,7 +1317,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     }
     if (newThread) {
       if (run.cancelRequested) return finish(run, 'canceled');
-      lease = await pocketAccess(connection, run);
+      lease = await preparingWorkspace(run, pocketAccess(connection, run));
+      if (run.cancelRequested || !runs.has(run.id)) return finish(run, 'canceled');
       thread = await startThread(connection, run.cwd, { ...options, agentMcp: lease });
       if (lease) lease.ready = !run.delegation?.requireNativeTool ||
         await hasPocketAccess(connection, thread.id, lease.config['mcp_servers.pocket'].url);
@@ -1286,7 +1328,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     run.cwd = thread.cwd || run.cwd;
     emit(run, { type: 'thread', thread: describeConnectionThread(thread, run.host, connection), ...(run.continuity ? { continuity: run.continuity, previousSessionId: run.previousSessionId } : {}) });
     if (agentAccess && run.delegation?.requireNativeTool && !lease?.ready) throw pocketRebindRequired();
-    if (run.cancelRequested) return finish(run, 'canceled');
+    if (run.cancelRequested || !runs.has(run.id)) return finish(run, 'canceled');
 
     run.starting = true;
     const patch = settingsPatch(options);
@@ -1824,7 +1866,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     if (agentAccess && pendingDelegation?.workspaceId && !allowWithoutMcp &&
         (metadata.status === 'active' || mode === 'steer' || findRun(host, threadId))) {
       const existing = threadProfile(connection, threadId).agentMcp;
-      const endpoint = existing?.config['mcp_servers.pocket'].url || await agentEndpoint?.(host, pendingDelegation.workspaceId);
+      const cached = existing?.workspaceId === pendingDelegation.workspaceId && existing.isConnected?.();
+      const endpoint = cached ? existing.config['mcp_servers.pocket'].url : await agentEndpoint?.(host, pendingDelegation.workspaceId);
       if (!await hasPocketAccess(connection, threadId, endpoint)) throw pocketRebindRequired();
     }
     const clientUserMessageId = randomUUID();

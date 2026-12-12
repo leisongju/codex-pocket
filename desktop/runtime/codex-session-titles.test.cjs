@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createCodexRuntime } = require('./codex.cjs');
 const { describeThread } = require('./codex-presentation.cjs');
-const { createSessionTitles, nativeTitle } = require('./codex-session-titles.cjs');
+const { createSessionTitles, nativeTitle, sessionTitlePrompt } = require('./codex-session-titles.cjs');
 
 test('catalog rows preserve native sub-agent identity and compact the visible preview', () => {
   const source = { subAgent: { thread_spawn: { parent_thread_id: 'parent', agent_nickname: 'Mira', agent_role: 'reviewer' } } };
@@ -21,14 +21,15 @@ test('catalog rows preserve native sub-agent identity and compact the visible pr
 
 const taskTitle = 'V27 斜面标签线性度诊断与斜率图';
 const preview = taskTitle + '\n\nCP-15 · 卡片 ID b2d66a27-6c0d-4186-a6b9-3b37c84a1ed5\n\n开始执行';
-for (const [kind, options, source, expected] of [
-  ['chat', { prompt: '完整原始提示词'.repeat(20) + '，检查 Blender 渲染输出，记录检查结果。' }, null, '检查渲染输出'],
-  ['board', { prompt: '执行简报', trackWorkTurn: true, titleTaskCode: 'CP-21B', titleText: '完成全部 Blender 写实场景建模、渲染与逐眼验收' },
-    '完成全部 Blender 写实场景建模、渲染与逐眼验收', 'CP-21B · 检查渲染输出'],
-  ['briefing', { prompt: preview, trackWorkTurn: true }, taskTitle, 'CP-15 · 检查渲染输出'],
-  ['workflow', { prompt: '工作流的完整上下文', titleText: '检查渲染', titleTaskCode: 'CP-20' }, '检查渲染', 'CP-20 · 检查渲染输出'],
-  ['goal', { objective: '检查十景的渲染输出' }, '检查十景的渲染输出', '检查渲染输出'],
+for (const [kind, options, source] of [
+  ['chat', { prompt: '完整原始提示词'.repeat(20) + '，检查 Blender 渲染输出，记录检查结果。' }, null],
+  ['board', { prompt: '执行简报', trackWorkTurn: true, titleText: 'CP-21B · 完成全部 Blender 写实场景建模、渲染与逐眼验收' },
+    '完成全部 Blender 写实场景建模、渲染与逐眼验收'],
+  ['briefing', { prompt: preview, trackWorkTurn: true }, taskTitle],
+  ['workflow', { prompt: '工作流的完整上下文', titleText: '检查渲染' }, '检查渲染'],
+  ['goal', { objective: '检查十景的渲染输出' }, '检查十景的渲染输出'],
 ]) test('a new ' + kind + ' gets a native title from an ephemeral structured turn', async () => {
+  const expected = '检查渲染输出';
   const calls = [];
   const events = [];
   let receive;
@@ -53,7 +54,7 @@ for (const [kind, options, source, expected] of [
         if (threadId === 'title-helper') {
           completeTitle = () => {
             send('item/completed', { threadId, turnId: turn.id, item: {
-              id: 'title', type: 'agentMessage', text: JSON.stringify({ title: '检查渲染输出' }),
+              id: 'title', type: 'agentMessage', text: JSON.stringify({ title: expected }),
             } });
             send('turn/completed', { threadId, turn });
           };
@@ -96,7 +97,8 @@ for (const [kind, options, source, expected] of [
     const titleTurn = calls.find(({ method, params }) => method === 'turn/start' && params.threadId === 'title-helper');
     assert.equal(titleTurn.params.outputSchema.type, 'object');
     assert.equal(titleTurn.params.input[0].text, source || args.prompt);
-    assert.match(helper.developerInstructions, /10–18 characters/);
+    assert.match(helper.developerInstructions, /Omit task numbers/);
+    assert.doesNotMatch(helper.developerInstructions, /Pocket adds|CP-\d+/);
     assert.equal((await runtime.listThreads({ host: 'renderer-test' })).threads[0].title, expected);
     existingName = undefined;
     await start();
@@ -207,16 +209,29 @@ test('only board continuity replaces an archived or missing worker thread before
 });
 
 test('a task briefing does not expose its card ID as the title', () => {
-  assert.equal(nativeTitle({ name: null, preview }), 'CP-15 · ' + taskTitle);
-  assert.equal(nativeTitle({ name: null, preview: '# ' + preview }), 'CP-15 · ' + taskTitle);
-  assert.equal(nativeTitle({ preview: 'CP-21B · 卡片 ID abc-123\r\n\r\n多场景验收' }), 'CP-21B · 多场景验收');
-  assert.equal(nativeTitle({ preview: '渲染验证\n\n#7 · 卡片 ID abc-123' }), '#7 · 渲染验证');
-  assert.equal(nativeTitle({ preview: 'CP-15 · ' + preview }), 'CP-15 · ' + taskTitle);
-  assert.equal(nativeTitle({ name: '自定义标题', preview }), '自定义标题');
+  assert.equal(nativeTitle({ name: null, preview }), taskTitle);
+  assert.equal(nativeTitle({ name: null, preview: '# ' + preview }), taskTitle);
+  assert.equal(nativeTitle({ preview: 'CP-21B · 卡片 ID abc-123\r\n\r\n多场景验收' }), '多场景验收');
+  assert.equal(nativeTitle({ preview: '渲染验证\n\n#7 · 卡片 ID abc-123' }), '渲染验证');
+  assert.equal(nativeTitle({ preview: 'CP-15 · ' + preview }), taskTitle);
+  assert.equal(nativeTitle({ preview: 'CP-15：' + preview }), taskTitle);
+  assert.equal(nativeTitle({ preview: 'CP-15 · 卡片 ID abc' }), '未命名会话');
+  assert.equal(nativeTitle({ preview: 'GPT-4 模型检查\n\nCP-15 · 卡片 ID abc' }), 'GPT-4 模型检查');
+  assert.equal(nativeTitle({ name: 'CP-15 · 自定义标题', preview }), 'CP-15 · 自定义标题');
   assert.equal(nativeTitle({ preview: '编辑任务卡 · 卡片 ID 示例' }), '编辑任务卡 · 卡片 ID 示例');
 });
 
-async function generateTitle(outputs, { taskCode, names = [] } = {}) {
+test('only the subject of a task briefing reaches the ordinary chat title generator', () => {
+  const prompt = '继续核查';
+  assert.equal(sessionTitlePrompt({ newThread: false, prompt }), undefined);
+  assert.equal(sessionTitlePrompt({ newThread: false, preview, prompt }), taskTitle);
+  assert.equal(sessionTitlePrompt({ newThread: true, prompt: preview, titleText: 'CP-15：' + taskTitle }), taskTitle);
+  assert.equal(sessionTitlePrompt({ newThread: true, prompt: '#7 · 卡片 ID abc\n\n#7 渲染验证' }), '渲染验证');
+  assert.equal(sessionTitlePrompt({ newThread: true, prompt: 'GPT-4 性能如何' }), 'GPT-4 性能如何');
+  assert.equal(sessionTitlePrompt({ newThread: true, prompt: 'CP-15 · 卡片 ID abc' }), '');
+});
+
+async function generateTitle(outputs, { names = [] } = {}) {
   const writes = [];
   const calls = [];
   const titles = createSessionTitles({ onTitle: (...fields) => writes.push(fields) });
@@ -241,38 +256,37 @@ async function generateTitle(outputs, { taskCode, names = [] } = {}) {
       return {};
     },
   };
-  await titles.generate({ connection, host: 'wgc', sessionId: 'target', taskTitle, taskCode });
+  await titles.generate({ connection, host: 'wgc', sessionId: 'target', prompt: taskTitle });
   const saved = calls.filter(c => c.method === 'thread/name/set').map(c => c.params.name);
   assert.deepEqual(writes, saved.map(name => ['wgc', 'target', name]));
   return { saved, calls: calls.map(c => c.method) };
 }
 
-test('save a single task prefix and never replace pre-existing or concurrently set names', async () => {
-  const taskCode = 'CP-21B';
+test('automatic titles omit the label and never replace pre-existing or concurrently set names', async () => {
   const short = '纹理泄露与多样场景';
-  const named = await generateTitle(['“CP-21B：' + short + '”'], { taskCode });
-  assert.deepEqual(named.saved, ['CP-21B · ' + short]);
-  const existing = await generateTitle([short], { taskCode, names: ['用户保留的完整名称'.repeat(10)] });
+  const named = await generateTitle(['“CP-21B · ' + short + '”']);
+  assert.deepEqual(named.saved, [short]);
+  const existing = await generateTitle([short], { names: ['用户保留的完整名称'.repeat(10)] });
   assert.deepEqual(existing.calls, ['thread/read']);
-  const renamed = await generateTitle([short], { taskCode, names: [null, '另一个设备已改名'] });
+  const renamed = await generateTitle([short], { names: [null, '另一个设备已改名'] });
   assert.deepEqual(renamed.saved, []);
 });
 
 test('oversized output gets one rewrite in the same helper, never a persisted ellipsis', async () => {
   const long = '传感器采样、噪声与读出退化研究及实拍验证'.repeat(3);
   const short = 'RAW 传感器退化仿真';
-  const { saved, calls } = await generateTitle([long, short], { taskCode: 'SDP-9' });
-  assert.deepEqual(saved, ['SDP-9 · ' + short]);
+  const { saved, calls } = await generateTitle([long, short]);
+  assert.deepEqual(saved, [short]);
   assert.equal(calls.filter(m => m === 'thread/start').length, 1);
   assert.equal(calls.filter(m => m === 'turn/start').length, 2);
   assert.equal(calls.filter(m => m === 'thread/unsubscribe').length, 1);
   assert.equal(calls.includes('turn/interrupt'), false);
-  for (const invalid of ['不完整…', '截断...', 'CP-21 · 编号不匹配', '卡片 ID 123', long, '', null]) {
-    const result = await generateTitle([invalid, invalid], { taskCode: 'SDP-9' });
+  for (const invalid of ['不完整…', '截断...', 'CP-21 · ', '卡片 ID 123', long, '', null]) {
+    const result = await generateTitle([invalid, invalid]);
     assert.deepEqual(result.saved, []);
     assert.equal(result.calls.filter(m => m === 'turn/start').length, 2);
   }
-  const failed = await generateTitle([new Error('offline')], { taskCode: 'SDP-9' });
+  const failed = await generateTitle([new Error('offline')]);
   assert.deepEqual(failed.saved, []);
   assert.equal(failed.calls.filter(m => m === 'turn/start').length, 1);
 });

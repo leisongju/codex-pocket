@@ -640,7 +640,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
   }
 
   function execute({ host, prompt, directory, sessionId, model, effort, tier, skills, images, instructions, planning, agent, squadId, squadPhase, squadGeneration, workDelegation, workScope, acceptanceAtStart, reportChannel, reportReceiptId,
-    workId, projectId, workspaceId, directoryKey, chat, chatScope, title, titleText, titleTaskCode, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened, onTurnStarted, forkAgentChat, prerequisiteBriefings }) {
+    workId, projectId, workspaceId, directoryKey, chat, chatScope, title, titleText, parentTurnId, rootTurnId, automationId, automationChain, dispatchRequestedAt, retryAttemptId, retryNewSession, replaceMissingWorkThread, linkedChat, planningScope, onSessionOpened, onTurnStarted, forkAgentChat, prerequisiteBriefings }) {
     let ready
     const opened = new Promise((resolve) => { ready = resolve })
     const startedAt = Date.now()
@@ -659,7 +659,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     }))
     const run = codex.startRun({
       host: host.alias || undefined, cwd: directory, prompt, sessionId, model, effort, tier, skills, images, instructions, planning,
-      workDelegation, titleText, titleTaskCode, parentTurnId, rootTurnId, replaceMissingWorkThread, resumeColdThread: !!chat,
+      workDelegation, titleText, parentTurnId, rootTurnId, replaceMissingWorkThread, resumeColdThread: !!chat,
       environment: agent?.environment, forkEnvironment, forkAgentChat,
       trackWorkTurn: !!linkedChat || !!workId || !!onTurnStarted,
     }, (event) => {
@@ -1804,7 +1804,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
     try {
       const { prompt, instructions } = briefingFor(item, { agent, squad }, project)
       const run = execute({ host, directory, agent, squadId, model: agent.model, effort: agent.effort, tier: agent.tier, projectId: project?.id, titleText: '会诊 · ' + item.title,
-        titleTaskCode: item.taskCode, prompt: prompt + '\n\n咨询问题\n' + message,
+        prompt: prompt + '\n\n咨询问题\n' + message,
         instructions: [instructions, '本轮提供咨询意见和可核对依据。'].filter(Boolean).join('\n\n'), planning: true })
       const result = await run.completion
       recordConsultation(work, id, { ...entry, sessionId: result.sessionId, status: result.status,
@@ -1868,7 +1868,7 @@ function createTeamExecution({ codex, team, work, workspace, prepareWorktree, pr
       const run = execute({ host, directory: cwd, workId: id, workScope, agent: selected?.agent, squadId: selected?.squad?.id,
         workDelegation: workTool(item, selected, host, cwd, { planSubmission, expectsReport, reportReceiptId }),
         automationId: automationId || item.automationId, automationChain: automationChain || item.automationChain,
-        projectId: project?.id, directoryKey: execution.directoryKey, titleText: item.title, titleTaskCode: item.taskCode,
+        projectId: project?.id, directoryKey: execution.directoryKey, titleText: item.title,
         sessionId, forkAgentChat, replaceMissingWorkThread: !!forkAgentChat || !!sessionId && !retry && !!item.attempts?.length,
         dispatchRequestedAt: item.dispatchRequestedAt, retryAttemptId: item.retryAttemptId, retryNewSession: item.retryNewSession,
         parentTurnId: sourceTurnId, rootTurnId: sourceTurnId && (item.planRequest.sourceRootTurnId || sourceTurnId),

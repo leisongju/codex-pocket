@@ -26,8 +26,7 @@ test('a task follow-up links the accepted turn once without changing execution o
   const { work, options, draft } = fixture(t)
   const card = work.save({ ...draft, hostId: 'local', sessionId: 'original', status: 'done', summary: '已保留的结论' }, true)
   const context = { workspaceId: 'personal', continueWorkId: card.id, previousThreadId: card.sessionId }
-  const { onEvent: notify, instructions, titleTaskCode } = work.prepareFollowUp(context, '')
-  assert.equal(titleTaskCode, card.taskCode)
+  const { onEvent: notify, instructions } = work.prepareFollowUp(context, '')
   assert.match(instructions, /已保留的结论/)
   const event = { type: 'status', status: 'running', sessionId: 'follow-up', turnId: 'accepted', cwd: '/demo' }
   notify({ ...event, turnId: null })

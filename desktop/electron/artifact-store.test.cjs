@@ -5,9 +5,50 @@ const fs = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
+const { setTimeout: delay } = require('node:timers/promises');
 const test = require('node:test');
 const { transformSync } = require('esbuild');
 const { artifactCacheName, createArtifactStore, resolveReference } = require('./artifact-store.cjs');
+const { createDownloads } = require('./downloads.cjs');
+
+test('an interrupted SSH download resumes the same file from the bytes already saved', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-download-resume-'));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const staging = path.join(directory, 'partial');
+  const destination = path.join(directory, 'report.md');
+  const bytes = Buffer.from('original report bytes');
+  const offsets = [];
+  const statuses = [];
+  let metadataReads = 0;
+  const downloads = createDownloads({ directory: staging, emit(event) { statuses.push(event.status); }, codex: {
+    async fileInfo(options) {
+      metadataReads++;
+      return { path: options.path, size: bytes.length, modifiedAt: 1234, fileIdentity: 'report' };
+    },
+    async streamFile({ offset }) {
+      offsets.push(offset);
+      const first = offsets.length === 1;
+      const stream = Readable.from([first ? bytes.subarray(0, 8) : bytes.subarray(offset)]);
+      const completion = first ? (async () => {
+        const filename = (await fs.readdir(staging)).find(name => name.endsWith('.part'));
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if ((await fs.stat(path.join(staging, filename))).size === 8) {
+            throw Object.assign(new Error('SSH disconnected'), { code: 'POCKET_REMOTE_FILE_INTERRUPTED' });
+          }
+          await delay(10);
+        }
+        assert.fail('First chunk was never saved');
+      })() : Promise.resolve();
+      return { stream, completion, cancel: () => stream.destroy() };
+    },
+  } });
+  assert.equal(await downloads.start({ transferId: 'fixture', host: 'fixture', path: '/reports/report.md', destination }), true);
+  assert.deepEqual(offsets, [0, 8]);
+  assert.equal(metadataReads, 3);
+  assert.equal(statuses.at(-1), 'completed');
+  assert(!statuses.includes('failed'));
+  assert.deepEqual(await fs.readFile(destination), bytes);
+});
 
 async function rendererPaths() {
   const source = await fs.readFile(path.join(__dirname, '../src/artifactPaths.ts'), 'utf8');

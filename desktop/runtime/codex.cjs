@@ -2171,7 +2171,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     return true;
   }
 
-  async function remoteFileLocation({ host: rawHost, path: source, cwd, referencedArtifact = false, referencedFile = false } = {}) {
+  async function remoteFileLocation({ host: rawHost, path: source, cwd, referencedArtifact = false, referencedFile = false, signal } = {}) {
     const host = normalizeHost(rawHost);
     if (!host) throw new Error('A remote host is required.');
     if (typeof source !== 'string' || !source || source.includes('\0') || Buffer.byteLength(source) > 4096) {
@@ -2194,10 +2194,9 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
         !/\.(?:png|gif|jpe?g|webp|bmp)$/i.test(absolute)) {
       throw new Error('The file is outside the selected workspace.');
     }
-    return {
-      host, cwd: root, absolute, referencedArtifact: allowOutside, config: await getConfig(),
-      codexHome: connections.get(host)?.info?.codexHome,
-    };
+    const connection = connections.get(host);
+    return { host, cwd: root, absolute, referencedArtifact: allowOutside, config: await getConfig(),
+      connection, codexHome: connection?.info?.codexHome, signal };
   }
 
   async function readFile(options) {
@@ -2210,11 +2209,11 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
   }
 
   async function streamFile(options = {}) {
-    const { offset = 0 } = options;
+    const { offset = 0, size } = options;
     if (!Number.isSafeInteger(offset) || offset < 0 || offset === Number.MAX_SAFE_INTEGER) {
       throw new Error('Invalid remote file offset.');
     }
-    return streamRemoteFile(await remoteFileLocation(options), offset);
+    return streamRemoteFile(await remoteFileLocation(options), offset, size);
   }
 
   function shutdown() {

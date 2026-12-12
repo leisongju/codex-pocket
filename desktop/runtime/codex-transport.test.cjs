@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
-const { resolveSshExecutable, resolveWindowsCodex } = require('./codex-transport.cjs');
+const { remoteFileInfo, resolveSshExecutable, resolveWindowsCodex, streamRemoteFile } = require('./codex-transport.cjs');
 
 const win = path.win32;
 const home = 'C:\\Users\\Developer';
@@ -18,6 +18,29 @@ function knownFiles(...names) {
   const files = new Set(names.map((name) => win.normalize(name).toLowerCase()));
   return async (name) => files.has(win.normalize(name).toLowerCase());
 }
+
+test('small remote files reuse the shared Codex connection with bounded guarded reads', async () => {
+  const contents = Buffer.from([0, 10, 42, 255]);
+  const location = { host: 'fixture', absolute: "/reports/it's a report.md", referencedArtifact: true };
+  const calls = [];
+  location.connection = { mode: 'shared', async request(method, params) {
+    assert.equal(method, 'command/exec');
+    assert.equal(params.command[5], location.absolute);
+    assert.match(params.command[2], /realpath/);
+    calls.push(params);
+    return { exitCode: 0, stdout: calls.length === 1 ? '4 1780000000 2:123:time\n' : contents.toString('base64') };
+  } };
+  const info = await remoteFileInfo(location);
+  assert.equal(info.size, contents.length);
+  const source = await streamRemoteFile(location, 1, info.size);
+  const chunks = [];
+  for await (const chunk of source.stream) chunks.push(chunk);
+  await source.completion;
+  assert.deepEqual(Buffer.concat(chunks), contents.subarray(1));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].command[7], '5');
+  assert(calls[1].outputBytesCap < 1024);
+});
 
 test('Windows resolves a native Codex executable and passes arguments without shell quoting', async () => {
   const codex = 'C:\\Program Files\\Codex CLI\\codex.exe';

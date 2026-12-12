@@ -4,6 +4,7 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const { Transform } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
+const { setTimeout: delay } = require('node:timers/promises')
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
@@ -57,7 +58,7 @@ async function transferSource(codex, options, info, partial, state, onProgress) 
   const signal = state.abort.signal
   let source
   if (options.host) {
-    source = await codex.streamFile({ ...options, offset: partial.size })
+    source = await codex.streamFile({ ...options, offset: partial.size, size: info.size, signal })
   } else {
     const stream = createReadStream(info.path, {
       start: partial.size,
@@ -126,7 +127,7 @@ function createDownloads({ codex, emit, directory }) {
 
   async function sourceInfo(options, signal) {
     if (options.host) {
-      return withAbort(codex.fileInfo(options), signal)
+      return withAbort(codex.fileInfo({ ...options, signal }), signal)
     }
     const stats = await fs.lstat(options.path)
     if (!stats.isFile()) throw new Error('下载来源不是普通文件。')
@@ -185,6 +186,15 @@ function createDownloads({ codex, emit, directory }) {
         ...(metadata.changedAt == null ? [] : [metadata.changedAt]),
       ])
       const signature = signatureFor(info)
+      async function verifySource() {
+        const current = await sourceInfo(options, signal)
+        if (signatureFor(current) !== signature) {
+          await removePartial(partial)
+          partial = undefined
+          throw new Error('源文件在下载过程中发生变化，请重新下载。')
+        }
+        return current
+      }
       partial = await openPartial(directory, key, signature, info.size)
       state.received = partial.size
       state.total = info.size
@@ -192,17 +202,25 @@ function createDownloads({ codex, emit, directory }) {
 
       signal.throwIfAborted()
       if (partial.size < state.total || (host && state.total > 0)) {
-        await transferSource(codex, options, info, partial, state, progress)
+        const waits = [400, 1000, 2400]
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await transferSource(codex, options, info, partial, state, progress)
+            break
+          } catch (error) {
+            if (!host || error.code !== 'POCKET_REMOTE_FILE_INTERRUPTED' || attempt === waits.length) throw error
+            await delay(waits[attempt], undefined, { signal })
+            await verifySource()
+            partial.size = (await fs.stat(partial.filename)).size
+            state.received = partial.size
+            if (partial.size === state.total) break
+          }
+        }
       }
       const staged = await fs.stat(partial.filename)
       state.received = staged.size
       if (staged.size !== state.total) throw new Error('下载尚未完成，可再次下载以继续。')
-      const current = await sourceInfo(options, signal)
-      if (signatureFor(current) !== signature) {
-        await removePartial(partial)
-        partial = undefined
-        throw new Error('源文件在下载过程中发生变化，请重新下载。')
-      }
+      const current = await verifySource()
       signal.throwIfAborted()
       await commit(partial, destination, originalDestination, state)
       await removePartial(partial)

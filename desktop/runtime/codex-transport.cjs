@@ -5,7 +5,8 @@ const { constants } = require('node:fs');
 const { access, stat } = require('node:fs/promises');
 const { homedir } = require('node:os');
 const path = require('node:path');
-const { Duplex } = require('node:stream');
+const { Duplex, Readable } = require('node:stream');
+const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
 
 const execFileAsync = promisify(execFile);
@@ -117,56 +118,108 @@ const remoteFileGuard = [
     'if [ "$allowed" = false ]; then printf "%s\\n" "The file is outside the selected workspace." >&2; exit 3; fi',
 ].join('\n');
 
-async function remoteFileCommand({host, cwd, absolute, codexHome, config, referencedArtifact}, operation, value = '') {
-  const { command, args } = await sshTarget(host, config);
+function remoteFileInvocation({ cwd, absolute, codexHome, referencedArtifact }, operation, value = '') {
   const script = remoteFileGuard + '\n' + operation;
-  const remote = ['sh', '-c', script, 'codex-pocket-file', cwd || '', absolute, codexHome || '', String(value),
-    referencedArtifact ? 'referenced' : 'workspace']
-    .map(shellWord).join(' ');
-  return { command, args: [...args, remote] };
+  return ['sh', '-c', script, 'codex-pocket-file', cwd || '', absolute, codexHome || '', String(value),
+    referencedArtifact ? 'referenced' : 'workspace'];
+}
+
+async function remoteFileCommand(location, operation, value) {
+  const { command, args } = await sshTarget(location.host, location.config);
+  return { command, args: [...args, remoteFileInvocation(location, operation, value).map(shellWord).join(' ')] };
+}
+
+function remoteFileError(code, detail, fallback, cause) {
+  const message = detail?.toString('utf8').trim().slice(0, 1200);
+  if (code === 255 && /connection (?:reset|closed|timed out|refused)|broken pipe|operation timed out|timed out during banner exchange|ssh_dispatch_run_fatal:.*timeout/i.test(message || '')) {
+    return Object.assign(new Error('SSH 连接中断。连接恢复后可重试此附件。', { cause: cause || new Error(message) }),
+      { code: 'POCKET_REMOTE_FILE_INTERRUPTED' });
+  }
+  return new Error(message || fallback, { cause });
+}
+
+async function readThroughSsh(location, operation, value, options) {
+  const { command, args } = await remoteFileCommand(location, operation, value);
+  const waits = [350, 850, 1700, 2800];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return (await execFileAsync(command, args, { windowsHide: true, signal: location.signal, ...options })).stdout;
+    } catch (error) {
+      if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+      location.signal?.throwIfAborted();
+      const failure = remoteFileError(error.code, error.stderr, '无法读取远端文件。', error);
+      if (failure.code !== 'POCKET_REMOTE_FILE_INTERRUPTED' || attempt === waits.length) throw failure;
+      await delay(waits[attempt], undefined, { signal: location.signal });
+    }
+  }
+}
+
+async function readThroughCodex(location, operation, outputBytesCap, value) {
+  const connection = location.connection;
+  if (connection?.mode !== 'shared' || connection.closed) return;
+  location.signal?.throwIfAborted();
+  let response;
+  try {
+    const command = remoteFileInvocation(location, operation, value);
+    command[0] = '/bin/sh';
+    response = await connection.request('command/exec', { command, timeoutMs: 8000, outputBytesCap }, 10_000);
+  } catch {
+    // Older app servers and disconnected sessions can still use SSH.
+    return;
+  }
+  location.signal?.throwIfAborted();
+  if (typeof response?.stdout !== 'string' || !Number.isInteger(response.exitCode)) return;
+  if (response.exitCode !== 0) throw remoteFileError(response.exitCode, response.stderr, '无法读取远端文件。');
+  return response.stdout;
 }
 
 async function readRemoteFile(location) {
   const maxBytes = 8 * 1024 * 1024;
-  const { command, args } = await remoteFileCommand(location, 'exec head -c "$4" "$file"', maxBytes + 1);
   let contents;
   try {
-    ({ stdout: contents } = await execFileAsync(command, args, {
-      encoding: 'buffer', timeout: 25_000, maxBuffer: maxBytes + 1, windowsHide: true,
-    }));
+    contents = await readThroughSsh(location, 'exec head -c "$4" "$file"', maxBytes + 1, {
+      encoding: 'buffer', timeout: 25_000, maxBuffer: maxBytes + 1,
+    });
   } catch (error) {
     if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Remote previews support files up to 8 MB.');
-    throw new Error(error.stderr?.toString('utf8').trim().slice(0, 1200) || 'Could not read the remote file.');
+    throw error;
   }
   if (contents.length > maxBytes) throw new Error('Remote previews support files up to 8 MB.');
   return contents;
 }
 
 async function remoteFileInfo(location) {
-  const { command, args } = await remoteFileCommand(location, [
+  const operation = [
     'LC_ALL=C TZ=UTC0; export LC_ALL TZ',
     'if [ "$(uname -s)" = Linux ]; then',
     '  exec stat -c "%s %Y %d:%i:%y:%z" "$file"',
     'else',
     '  exec stat -f "%z %m %d:%i:%.9Fm:%.9Fc" "$file"',
     'fi',
-  ].join('\n'));
-  try {
-    const { stdout } = await execFileAsync(command, args, { timeout: 20_000, maxBuffer: 16_384, windowsHide: true });
-    const match = /^(\d+) (-?\d+) (\d+:\d+:.+)$/.exec(stdout.trim());
-    if (!match) throw new Error('The remote file metadata could not be read.');
-    const size = Number(match[1]);
-    const modifiedAt = Number(match[2]) * 1000;
-    if (!Number.isSafeInteger(size) || !Number.isSafeInteger(modifiedAt)) {
-      throw new Error('Invalid remote file metadata.');
-    }
-    return { path: location.absolute, size, modifiedAt, fileIdentity: match[3] };
-  } catch (error) {
-    throw new Error(error.stderr?.trim().slice(0, 1200) || error.message);
+  ].join('\n');
+  const stdout = await readThroughCodex(location, operation, 16_384) ??
+    await readThroughSsh(location, operation, undefined, { timeout: 20_000, maxBuffer: 16_384 });
+  const match = /^(\d+) (-?\d+) (\d+:\d+:.+)$/.exec(stdout.trim());
+  if (!match) throw new Error('The remote file metadata could not be read.');
+  const size = Number(match[1]);
+  const modifiedAt = Number(match[2]) * 1000;
+  if (!Number.isSafeInteger(size) || !Number.isSafeInteger(modifiedAt)) {
+    throw new Error('Invalid remote file metadata.');
   }
+  return { path: location.absolute, size, modifiedAt, fileIdentity: match[3] };
 }
 
-async function streamRemoteFile(location, offset) {
+async function streamRemoteFile(location, offset, size) {
+  if (Number.isSafeInteger(size) && offset <= size && size <= 1024 * 1024) {
+    // A bounded read keeps small reports on the existing Codex connection.
+    const encoded = await readThroughCodex(location, 'head -c "$4" "$file" | base64', Math.ceil((size + 1) * 1.4) + 512, size + 1);
+    if (encoded !== undefined) {
+      const contents = Buffer.from(encoded, 'base64');
+      if (contents.length !== size) throw new Error('源文件大小已变化，请重新下载。');
+      const stream = Readable.from([contents.subarray(offset)]);
+      return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+    }
+  }
   const { command, args } = await remoteFileCommand(location, 'exec tail -c "+$4" "$file"', offset + 1);
   const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stderr = '';
@@ -176,7 +229,7 @@ async function streamRemoteFile(location, offset) {
     child.once('error', reject);
     child.once('close', (code) => {
       if (code === 0) resolve();
-      else reject(new Error(stderr.trim() || 'Remote transfer was interrupted.'));
+      else reject(remoteFileError(code, stderr, '远端文件传输中断。'));
     });
   });
   return { stream: child.stdout, completion, cancel: () => child.kill() };

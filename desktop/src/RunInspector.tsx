@@ -5,6 +5,7 @@ import { Dialog, errorText } from './components'
 import { pocket } from './desktop'
 import type { CodexMessage, CodexRunUsage, HostProfile } from './desktop'
 import { Markdown } from './Sessions'
+import { createArtifactSource } from './sessionArtifacts'
 import { taskReportText } from './workReportPresentation'
 import './RunInspector.css'
 
@@ -23,6 +24,9 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
   onOpenSession: (id: string, hostId: string, directory: string, focus?: RunFocus) => void
 }) {
   const host = hosts.find((item) => item.id === target.hostId)
+  const visualizationSource = useCallback((path: string, cwd?: string) => host && createArtifactSource(path, {
+    cwd: cwd || target.directory || host.cwd, host: host.alias || undefined, cacheHost: host.id, id: target.sessionId,
+  }), [host, target.directory, target.sessionId])
   const [messages, setMessages] = useState<CodexMessage[]>([])
   const [cursor, setCursor] = useState<string | null>()
   const [busy, setBusy] = useState(false)
@@ -119,10 +123,11 @@ export function RunInspector({ target, hosts, onClose, onOpenSession }: {
         <small>{message.role === 'assistant' && target.agentId && <AgentAvatar identity={target.agentId} icon={target.agentIcon} size={16} />}{message.role === 'user' ? '任务输入' : message.role === 'assistant' ? target.agentName || 'Codex' : message.kind === 'commandExecution' ? '命令' : '活动'}</small>
         <NativeAgentBadges agents={message.nativeAgents} />
         {message.role === 'activity' ? <pre>{[message.text, (message as CodexMessage & { detail?: string }).detail].filter(Boolean).join('\n\n')}</pre>
-          : <div className="session-message-body"><Markdown text={taskReportText(message, !!target.structuredReport)} /></div>}
+          : <div className="session-message-body"><Markdown text={taskReportText(message, !!target.structuredReport)}
+            visualizationSource={message.role === 'assistant' ? visualizationSource : undefined} imageDirectory={message.cwd} /></div>}
       </article>)}
       {!messages.length && target.summary && <article className="run-inspector-event"><small>已记录的结论</small>
-        <div className="session-message-body"><Markdown text={target.summary} /></div>
+        <div className="session-message-body"><Markdown text={target.summary} visualizationSource={visualizationSource} /></div>
       </article>}
       {busy && !messages.length && <p role="status"><LoaderCircle className="session-spin" size={15} /> 正在读取本次执行</p>}
       {!busy && !failure && !messages.length && <p>{target.turnId ? '本轮暂无可显示的记录。' : '此历史执行未记录原生轮次。'}</p>}

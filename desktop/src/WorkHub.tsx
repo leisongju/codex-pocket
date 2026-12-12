@@ -1911,7 +1911,7 @@ export const WorkHub = memo(function WorkHub({
         </section>}
         {!!detail.summary && <section className="work-detail-section" data-work-section="summary" tabIndex={-1}>
           <h3><FileText size={15} /> 交付摘要</h3>
-          <div className="session-message-body"><Markdown text={detail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
+          <div className="session-message-body"><Markdown text={detail.summary} visualizationSource={taskFileSource} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div>
         </section>}
         <WorkExecutionPrompt key={detail.id + '-execution-prompt'} item={detail} hidden={hidden} hostId={needsActiveHost(detail) ? activeHost?.id : undefined} notify={notify} />
         <WorkCollaboration key={detail.id + '-collaboration'} item={detail} team={team} hosts={hosts} onOpenThread={onOpenThread} />
@@ -2123,7 +2123,7 @@ export const WorkHub = memo(function WorkHub({
         {storedDetail.acceptance && <section className="work-detail-section"><h3><ClipboardCheck size={15} />验收标准</h3>
           <div className="session-message-body"><Markdown text={storedDetail.acceptance} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div></section>}
         {storedDetail.summary && <section className="work-detail-section"><h3><FileText size={15} />交付摘要</h3>
-          <div className="session-message-body"><Markdown text={storedDetail.summary} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div></section>}
+          <div className="session-message-body"><Markdown text={storedDetail.summary} visualizationSource={taskFileSource} openFile={openTaskFile} onFileContextMenu={fileActions.showMenu} /></div></section>}
         {storedDetail.mergedInto && <section className="work-detail-section"><h3>合并到</h3>{linkedTask(storedDetail.mergedInto)}</section>}
         {storedDetail.parentId && <section className="work-detail-section"><h3>父任务</h3>{linkedTask(storedDetail.parentId)}</section>}
         {!!storedDetail.dependencies?.length && <section className="work-detail-section"><h3>前置任务</h3>{storedDetail.dependencies.map((id) => linkedTask(id))}</section>}

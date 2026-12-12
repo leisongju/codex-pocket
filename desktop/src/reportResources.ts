@@ -21,10 +21,15 @@ function relativeUrl(path: string) {
 // Leave embedded images intact. Relative URLs resolve inside a per-report
 // directory in the sandbox, never against the app or an arbitrary file URL.
 export async function prepareReport(input: string, source: ArtifactSource, absolute: string, interactive: boolean,
-  positionKey: string, retry: string[], signal: AbortSignal) {
+  positionKey: string, retry: string[], signal: AbortSignal, widget?: { style: string; script: string }) {
   const nonce = crypto.randomUUID()
   const markup = document.createElement('template')
   markup.innerHTML = input
+  if (widget) {
+    if (markup.content.querySelector('script[src]')) throw new Error('图表依赖外部脚本，聊天预览仅支持内嵌脚本。')
+    // Keep the controls, without enabling form submissions.
+    for (const form of markup.content.querySelectorAll('form')) form.replaceWith(...form.childNodes)
+  }
   const images = new Set<string>()
   const missing = new Set<string>()
   const directory = artifactDirectory(absolute, source.host) || source.cwd
@@ -82,7 +87,7 @@ export async function prepareReport(input: string, source: ArtifactSource, absol
   const scriptPolicy = interactive ? "'unsafe-inline'" : "'nonce-" + nonce + "'"
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptPolicy}; style-src 'unsafe-inline'; img-src data: pocket-artifact://reports; font-src data:; form-action 'none'; base-uri 'none'">
-    <style>::highlight(artifact-match){background:#ffe488;color:#17120b}::highlight(artifact-match-active){background:#eea84a;color:#17120b}</style>
-    <script nonce="${nonce}">${htmlSearchBridge(positionKey)}</script>${markup.innerHTML}`
+    <style>${widget?.style ?? '::highlight(artifact-match){background:#ffe488;color:#17120b}::highlight(artifact-match-active){background:#eea84a;color:#17120b}'}</style>
+    <script nonce="${nonce}">${widget?.script ?? htmlSearchBridge(positionKey)}</script>${markup.innerHTML}`
   return { markup: html, images: [...images], missing: [...missing] }
 }

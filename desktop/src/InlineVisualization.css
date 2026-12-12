@@ -1,0 +1,21 @@
+.inline-visualization {
+  width: 100%;
+  max-width: 768px;
+  margin: 1em 0;
+  padding: 0 14px 14px;
+  border: 1px solid var(--session-border, var(--border));
+  border-radius: 12px;
+  background: var(--session-panel, var(--panel));
+}
+.inline-visualization[data-wide] { max-width: 1056px; }
+.inline-visualization figcaption, .inline-visualization-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--session-muted, var(--muted));
+  font-size: var(--text-caption, 12px);
+}
+.inline-visualization figcaption { min-height: 38px; margin-right: -6px; }
+.inline-visualization figcaption > span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.inline-visualization iframe { display: block; width: 100%; border: 0; }
+.inline-visualization-status { justify-content: center; min-height: 84px; flex-wrap: wrap; }

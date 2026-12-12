@@ -30,8 +30,10 @@ import type { CodexContextUsage as ContextUsage, CodexThreadSettings as ModelSet
 import { useFollowUpMode } from './useFollowUpMode'
 import { useResizableSidebar } from './ResizableSidebar'
 import { artifactDirectory, artifactKind, isInlineArtifactReference, isInlineImageData, localReferencePath } from './artifactPaths'
-import { invalidateArtifactPrefetch, useSessionArtifacts } from './sessionArtifacts'
+import { artifactKey, invalidateArtifactPrefetch, useSessionArtifacts } from './sessionArtifacts'
 import { InlineArtifactImage, LinkedImageContext } from './InlineArtifactImage'
+import { InlineVisualization } from './InlineVisualization'
+import { remarkVisualizations, visualizationMarker } from './visualization'
 import { buildTurnTimeline, type TurnTimelineRow, type TurnTiming } from './turnTimeline'
 import { buildProcessTimeline, type ProcessActionKind } from './processTimeline'
 import { taskReportText, workReportSessionKey } from './workReportPresentation'
@@ -580,16 +582,28 @@ function remarkMathDelimiters(this: Processor) {
   }
 }
 
-export function Markdown({ text, openFile, onFileContextMenu, imageSource, imageDirectory, changedLines, sourcePositions, tableTools }: {
+export function Markdown({ text, openFile, onFileContextMenu, imageSource, imageDirectory, visualizationSource, changedLines, sourcePositions, tableTools }: {
   text: string; openFile?: (path: string) => void; onFileContextMenu?: FileContextMenu; imageSource?: ImageSource;
-  imageDirectory?: string; changedLines?: number[]; sourcePositions?: boolean; tableTools?: boolean
+  imageDirectory?: string; visualizationSource?: ImageSource; changedLines?: number[]; sourcePositions?: boolean; tableTools?: boolean
 }) {
   const openReference = useRef(openFile)
   openReference.current = openFile
   const contextReference = useRef(onFileContextMenu)
   contextReference.current = onFileContextMenu
+  const visual = text.includes(visualizationMarker) ? visualizationSource : undefined
+  const visualReference = useRef(visual)
+  visualReference.current = visual
   const canOpenFile = !!openFile
   const components = useMemo<Components>(() => ({
+    figure: ({ node, children }) => {
+      const { dataVisualization: path, dataTitle, dataWide } = node?.properties || {}
+      if (typeof path !== 'string') return <figure>{children}</figure>
+      const source = visualReference.current?.(path, imageDirectory)
+      if (source?.kind !== 'html') return <span>无法定位图表文件</span>
+      return <InlineVisualization key={artifactKey(source)} source={source} title={typeof dataTitle === 'string' ? dataTitle : undefined}
+        wide={dataWide === true} openFile={canOpenFile ? () => openReference.current?.(path) : undefined}
+        context={event => contextReference.current?.(path, event)} />
+    },
     a: ({ children, href, node }) => {
       const linked = <LinkedImageContext.Provider value>{children}</LinkedImageContext.Provider>
       const withImage = node?.children.some(child => child.type === 'element' && child.tagName === 'img')
@@ -657,12 +671,12 @@ export function Markdown({ text, openFile, onFileContextMenu, imageSource, image
     visit(tree as Node)
   } : undefined, [sourcePositions])
   const review = useMemo(() => changedLines?.length ? () => markDocumentChanges(changedLines) : undefined, [changedLines])
-  return useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkMathDelimiters]}
+  return useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, ...(visual ? [remarkVisualizations] : []), remarkMathDelimiters]}
     rehypePlugins={[rehypeMarkdownDetails, ...(positions ? [positions] : []), ...(review ? [review] : []), [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 500 }]]}
     urlTransform={(url, key) => key === 'href' && (resolveKnowledgeHref(url) || resolveChatHref(url)) ? url
       : key === 'src' && isInlineImageData(url) ? url
       : (key === 'href' || key === 'src') && localPath(url) && canOpenFile ? url : defaultUrlTransform(url)}
-    components={components}>{text}</ReactMarkdown>, [canOpenFile, components, positions, review, text])
+    components={components}>{text}</ReactMarkdown>, [canOpenFile, components, positions, review, text, visual])
 }
 
 function ChatCodeBlock({ value, language }: { value: string; language?: string }) {
@@ -867,6 +881,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, rowId, inPr
       <strong>{actor.name}</strong>
     </div>}
     <div className="session-message-body"><Markdown text={message.text || ''} openFile={open}
+      visualizationSource={message.role === 'assistant' ? files.imageSource : undefined}
       imageSource={files.imageSource} imageDirectory={message.cwd} onFileContextMenu={context} />
       <MessageImages images={files.attachedImages(message)} openFile={open} imageSource={path => files.imageSource(path, message.cwd)} onFileContextMenu={context} />
     </div>

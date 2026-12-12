@@ -5,6 +5,7 @@ import { artifactFileName, artifactKind, isAbsoluteArtifactPath, isFileReference
 import { pocket } from './desktop'
 import type { ArtifactSource } from './desktop'
 import { createArtifactHistoryScanner } from './artifactHistoryScanner'
+import { remarkVisualizations, visualizationMarker } from './visualization'
 
 interface ArtifactMessage {
   role: string
@@ -23,17 +24,18 @@ interface ArtifactScope {
 
 type MarkdownNode = {
   type: string
+  data?: { hProperties?: Record<string, unknown> }
   url?: string
   value?: string
   identifier?: string
   children?: MarkdownNode[]
 }
 
-const parser = unified().use(remarkParse)
+const parser = unified().use(remarkParse).use(remarkVisualizations)
 const referenceCache = new Map<string, ReturnType<typeof parseReferences>>()
 const referenceCacheLimit = 2_000_000
 let referenceCacheChars = 0
-const emptyReferences = { links: [] as string[], displayed: [] as string[] }
+const emptyReferences = { links: [] as string[], displayed: [] as string[], visualizations: [] as string[] }
 
 export function artifactKey({ path, cwd, host, cacheHost, id }: ArtifactSource) {
   if (isInlineImageData(path)) return path
@@ -65,9 +67,12 @@ export function createArtifactSource(reference: string, scope: ArtifactScope): A
 function parseReferences(text: string) {
   const links: string[] = []
   const displayed: string[] = []
+  const visualizations: string[] = []
   const definitions = new Map<string, string>()
   const used = new Set<string>()
   function visit(node: MarkdownNode) {
+    const chart = node.data?.hProperties?.dataVisualization
+    if (typeof chart === 'string') visualizations.push(chart)
     if ((node.type === 'link' || node.type === 'image' || node.type === 'definition') && node.url) links.push(node.url)
     if ((node.type === 'image' || node.type === 'link' && !node.children?.some(child => child.type === 'image')) && node.url) displayed.push(node.url)
     if (node.type === 'definition' && node.identifier && node.url && !definitions.has(node.identifier)) definitions.set(node.identifier, node.url)
@@ -80,12 +85,11 @@ function parseReferences(text: string) {
     const link = definitions.get(name)
     if (link) displayed.push(link)
   }
-  return { links, displayed }
+  return { links, displayed, visualizations }
 }
 
 function referencesIn(text: string) {
-  // All supported explicit references use a Markdown link, autolink or code span.
-  if (!/[`[<]/.test(text)) return emptyReferences
+  if (!/[`[<]/.test(text) && !text.includes(visualizationMarker)) return emptyReferences
   const parsed = referenceCache.get(text)
   if (parsed) {
     referenceCache.delete(text)
@@ -108,8 +112,8 @@ function referencesIn(text: string) {
 function messageReferences(message: ArtifactMessage) {
   const images = (message.images ?? []).map(({ source }) => source)
   if (!message.text || message.role === 'activity' && message.kind !== 'plan') return { links: images, displayed: [] }
-  const { links, displayed } = referencesIn(message.text)
-  return { links: [...images, ...links], displayed }
+  const { links, displayed, visualizations } = referencesIn(message.text)
+  return { links: [...images, ...links, ...(message.role === 'assistant' ? visualizations : [])], displayed }
 }
 
 export function artifactSources(text: string, scope: ArtifactScope) {

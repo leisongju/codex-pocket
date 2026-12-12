@@ -217,7 +217,7 @@ function createWorkItems({ directory, getTeam, getHosts, projectForDirectory, au
       write({ ...item, sourceChats: [...prior, chat].slice(-16), updatedAt: Date.now() })
       linked = true
     }
-    return { instructions, onEvent }
+    return { instructions, onEvent, titleTaskCode: card.taskCode || '#' + card.number }
   }
 
   function latestNumber(workspaceId) {

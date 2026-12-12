@@ -6,7 +6,7 @@ const { createCodexRuntime } = require('./codex.cjs');
 
 test('goal budgets preserve omitted values and support explicitly clearing the limit', async (context) => {
   const calls = [];
-  const thread = { id: 'goal-thread', cwd: '/fixture', status: { type: 'idle' } };
+  const thread = { id: 'goal-thread', name: 'Existing goal', cwd: '/fixture', status: { type: 'idle' } };
   const runtime = createCodexRuntime({
     connect: async () => ({
       mode: 'shared',

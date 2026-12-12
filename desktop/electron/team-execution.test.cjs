@@ -94,9 +94,11 @@ test('saved Agents and task workers receive workspace tools without a setting', 
   const workspace = { load: () => ({ hosts: [host], workflows: [] }) }
   const assistant = createWorkspaceAssistant({ team, workspace, work, automations: { load: () => ({ automations: [] }) } })
   const runs = []
+  const titleInputs = []
   const codex = { startRun(options, notify) {
     const id = 'fixture-run-' + (runs.length + 1)
     runs.push(options.workDelegation)
+    titleInputs.push([options.titleTaskCode, options.titleText])
     return { id, completion: Promise.resolve().then(() => {
       notify({ type: 'thread', runId: id, sessionId: id + '-session' })
       return { status: 'succeeded', sessionId: id + '-session', turnId: id + '-turn', output: '测试完成' }
@@ -108,6 +110,8 @@ test('saved Agents and task workers receive workspace tools without a setting', 
   assert.equal(runs[0].handle({ area: 'tasks', action: 'create', data: { title: '执行 Agent 的任务' } }).status, 'backlog')
   const item = work.save({ workspaceId: 'personal', title: '只读核查', hostId: host.id, readOnly: true, directory: host.cwd })
   await execution.launchWork(item.id).completion
+  assert.ok(item.taskCode)
+  assert.deepEqual(titleInputs[1], [item.taskCode, item.title])
   const tool = runs[1].additionalTools.find(entry => entry.toolName === 'pocket_workspace')
   assert.equal(tool.handle({ area: 'tasks', action: 'read' }).id, item.id)
   assert.equal(tool.handle({ area: 'tasks', action: 'create', data: { title: '工作台写入' } }).status, 'backlog')

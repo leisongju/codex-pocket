@@ -412,7 +412,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
     return workspace
   }
 
-  function start({ id, taskId, repeat = false, automationId, automationChain, workId, retry, resumeDownstream, triggerContext, retryBranch }) {
+  function start({ id, taskId, repeat = false, automationId, automationChain, workId, titleTaskCode, retry, resumeDownstream, triggerContext, retryBranch }) {
     reload()
     const workflow = workspace.workflows.find((item) => item.id === id)
     if (!workflow) throw new Error('找不到工作流。')
@@ -518,7 +518,7 @@ function createWorkspace({ directory, filename, codex, events, contextFor = () =
         prompt,
         instructions: agent?.instructions,
         ...(workDelegation && { workDelegation }),
-        titleText: task.title,
+        titleText: task.title, titleTaskCode,
         sessionId: onSameTarget ? task.sessionId : undefined,
         model: task.model || agent?.model,
         effort: agent?.effort,

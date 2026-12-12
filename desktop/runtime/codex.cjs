@@ -19,7 +19,7 @@ const {
   toolName, createDelegation, boardWriteKey, delegationFor, routedDelegation, contextFor, structuredTrailer, visibleDelegationText,
 } = require('./codex-delegation.cjs');
 const { createBoardQueues, turnEnded } = require('./codex-board-queue.cjs');
-const { createSessionTitles, briefingTitle } = require('./codex-session-titles.cjs');
+const { createSessionTitles, taskBriefing } = require('./codex-session-titles.cjs');
 const { restartSharedDaemon } = require('./codex-daemon.cjs');
 
 const turnHistoryFreshMs = 8_000;
@@ -1358,9 +1358,11 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     replayEarlyTurnEvents(run);
     if (runs.has(run.id) && run.cancelRequested) await interrupt(run);
     else if (!thread.name && !options.ephemeral) {
-      const taskTitle = (run.trackWorkTurn && options.titleText) || briefingTitle(thread.preview);
+      const prompt = input.find((part) => part.type === 'text')?.text;
+      const briefing = taskBriefing(thread.preview) || (newThread ? taskBriefing(prompt) : undefined);
+      const taskTitle = ((run.trackWorkTurn || options.titleTaskCode) && options.titleText) || briefing?.title;
       if (newThread || taskTitle) void titles.generate({ connection, host: run.host, sessionId: thread.id, cwd: run.cwd,
-        model: options.model || thread.model, prompt: options.titleText || input.find((part) => part.type === 'text')?.text, taskTitle });
+        model: options.model || thread.model, prompt: options.titleText || prompt, taskTitle, taskCode: options.titleTaskCode || briefing?.code });
     }
   }
 
@@ -1368,7 +1370,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     return Object.assign(new Error('This Codex session is already running.'), { code: 'POCKET_SESSION_BUSY' });
   }
 
-  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, workDelegation, replaceMissingWorkThread, resumeColdThread,
+  function startRun({ prompt, cwd, sessionId, model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, titleTaskCode, workDelegation, replaceMissingWorkThread, resumeColdThread,
     parentTurnId, rootTurnId, environment, forkEnvironment, forkAgentChat, trackWorkTurn, host: rawHost, images = [], skills = [] } = {}, handler) {
     if (shuttingDown) throw new Error('Codex Pocket is closing.');
     const host = normalizeHost(rawHost);
@@ -1392,7 +1394,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     runs.set(id, run);
     queueMicrotask(() => {
       emit(run, { type: 'status', status: 'running', cwd: directory, startedAt: run.startedAt });
-      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, environment, forkEnvironment,
+      beginRun(run, input, { model, effort, tier, instructions, outputSchema, planning, ephemeral, titleText, titleTaskCode, environment, forkEnvironment,
         replaceMissingWorkThread, resumeColdThread, forkAgentChat: forkSource, parentTurnId: parent, rootTurnId: root }).catch((error) =>
         finish(run, run.cancelRequested && !run.turnId ? 'canceled' : 'failed',
           host && !run.starting && !run.turnId ? offlineBeforeSubmission(error) : error));
@@ -1608,6 +1610,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
       const result = await connection.request('thread/goal/set', {
         threadId: thread.id, objective, status: 'active', origin: 'user', ...budget,
       });
+      if (!thread.name) void titles.generate({ connection, host, sessionId: thread.id, cwd: directory, model: model || thread.model, prompt: objective });
       return { thread: metadata, goal: result.goal ?? null };
     } catch (error) {
       return { thread: metadata, goal: null, error: error.message };

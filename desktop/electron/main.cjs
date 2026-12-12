@@ -763,7 +763,7 @@ function startLinkedWorkflow(options) {
     const status = work.getDependency(id)?.status
     return status !== 'done' && !(item.allowCanceledDependencies && status === 'canceled')
   })) throw new Error('等待前置任务完成。')
-  const run = workspace.start({ ...options, repeat: !options.taskId && !options.resumeDownstream })
+  const run = workspace.start({ ...options, titleTaskCode: item.taskCode, repeat: !options.taskId && !options.resumeDownstream })
   try {
     work.save({ id: item.id, status: 'running', tracking: undefined, runId: run.id, workflowId: flow.id, workflowRunId: run.id,
       attempts: [...(item.attempts || []), { id: run.id, startedAt: Date.now(), hostId: flow.hostId, directory: flow.directory, status: 'running' }],
@@ -1204,6 +1204,7 @@ function registerHandlers() {
         if (followUp) {
           if (!input.workDelegation) throw new Error('无法加载任务上下文，请重新打开任务。')
           input.workDelegation.instructions += '\n\n' + followUp.instructions
+          input.titleTaskCode = followUp.titleTaskCode
         }
         if (linkedChat) {
           if (!input.workDelegation) throw new Error('无法加载任务工作台，请从任务卡重新打开会话。')

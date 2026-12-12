@@ -100,7 +100,9 @@ const schema = {
   },
   additionalProperties: false,
 }
-const assistantDescription = '按用户授权操作 Codex Pocket。空调用查看区域，按需用 area + action=describe 查参数。启动后台监视器或调度器时，用 automations.observe_service 登记并绑定当前会话。'
+const assistantDescription = '按用户授权操作 Codex Pocket。空调用查看区域，按需用 area + action=describe 查参数。' +
+  '通过工作台创建任务时由 Pocket 自动命名会话。仅在用户要求时改名。' +
+  '启动后台监视器或调度器时，用 automations.observe_service 登记并绑定当前会话。'
 
 function clipped(value, offset = 0) {
   const start = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0

@@ -150,6 +150,7 @@ type SessionsProps = {
   onCreateWorkflow?: (request: { text: string; directory: string; threadId?: string }) => Promise<boolean> | boolean
 }
 type NativeModel = Awaited<ReturnType<typeof pocket.listModels>>[number]
+const emptyModels: NativeModel[] = []
 type QueueItem = { id: string; text: string; attachmentCount: number; uncertain?: boolean; editable?: boolean }
 type SessionDetails = { id: string; contextUsage?: ContextUsage | null; settings?: ModelSettings }
 type HistorySnapshot = { thread: Thread; messages: Message[]; nextCursor?: string | null; cachedAt?: number; readStartedAt?: number }
@@ -1056,7 +1057,9 @@ function HostSessions({
   const setListView = (view: CatalogView) => updateCatalogNavigation(current => ({ ...current, view }))
   const [catalogTerm, setCatalogTerm] = useState('')
   const [directory, setDirectory] = useState(() => (!openThreadId && !workContext?.continueWorkId ? readPreference(scope, 'directory') : '') || initialDirectory || host.cwd || '')
-  const [models, setModels] = useState<NativeModel[]>([])
+  const [modelCatalog, setModelCatalog] = useState<{ key: string; models: NativeModel[] }>()
+  const modelCatalogKey = JSON.stringify([host.id, alias])
+  const models = modelCatalog?.key === modelCatalogKey ? modelCatalog.models : emptyModels
   const [draftModel, setDraftModel] = useState(agent?.model || '')
   const [draftEffort, setDraftEffort] = useState(agent?.effort || '')
   const [draftTier, setDraftTier] = useState(agent?.tier || '')
@@ -1794,11 +1797,30 @@ function HostSessions({
   }, [catalogKey, catalogVersion, loadThreads, pages, query, receivesCatalog])
 
   useEffect(() => {
-    if (!visible || models.length) return
+    if (!visible || connectionError) return
     let disposed = false
-    void pocket.listModels({ host: alias }).then(result => { if (!disposed) setModels(result) }, () => {})
-    return () => { disposed = true }
-  }, [alias, models.length, visible])
+    let pending = false
+    let requestedAt = -Infinity
+    function refreshModels() {
+      if (document.hidden || pending || Date.now() - requestedAt < 10_000) return
+      requestedAt = Date.now()
+      pending = true
+      void pocket.listModels({ host: alias }).then(result => {
+        if (!disposed) setModelCatalog(current => current?.key === modelCatalogKey &&
+          JSON.stringify(current.models) === JSON.stringify(result) ? current : { key: modelCatalogKey, models: result })
+      }, () => {}).finally(() => { pending = false })
+    }
+    refreshModels()
+    const timer = window.setInterval(refreshModels, 30_000)
+    window.addEventListener('focus', refreshModels)
+    document.addEventListener('visibilitychange', refreshModels)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refreshModels)
+      document.removeEventListener('visibilitychange', refreshModels)
+    }
+  }, [alias, modelCatalogKey, visible, !!connectionError])
 
   useEffect(() => {
     draftStored.current = writePreference(scope, 'drafts', JSON.stringify(drafts))

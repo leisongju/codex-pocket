@@ -1,7 +1,7 @@
 import type { CodexModel } from './desktop'
 
 export const effortLabels: Record<string, string> = {
-  none: '无', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高',
+  none: '无', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高', persistent: '持续推理',
 }
 
 export function tierLabel(id: string, name?: string) {

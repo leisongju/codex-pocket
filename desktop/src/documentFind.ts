@@ -107,6 +107,11 @@ function installHtmlDocumentBridge(key: string, createFinder: typeof createDocum
     post({ match: { ...result, serial: request.serial } })
   }
 
+  addEventListener('error', event => {
+    if (!(event.target instanceof HTMLImageElement)) return
+    const src = event.target.getAttribute('src')
+    if (src && src.length <= 8192 && !src.startsWith('data:')) post({ missingImage: src })
+  }, true)
   addEventListener('message', event => {
     if (event.source !== parent || event.data?.report !== key) return
     const { restore, find } = event.data

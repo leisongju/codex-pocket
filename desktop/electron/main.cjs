@@ -8,6 +8,7 @@ const { createDownloads } = require('./downloads.cjs')
 const { createCache } = require('./cache.cjs')
 const { createOpenChatHistory } = require('./open-chat-history.cjs')
 const { artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference } = require('./artifact-store.cjs')
+const { createReportFrames } = require('./report-frames.cjs')
 const { createVoiceController } = require('./voice.cjs')
 const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
 const { assistantWindowBounds, minWidth: assistantMinWidth, minHeight: assistantMinHeight } = require('./assistant-window-bounds.cjs')
@@ -56,32 +57,15 @@ if (process.env.CODEX_POCKET_DESKTOP_DATA) {
 
 const windows = new Map()
 const assistantWindows = new Map()
-const reportFrames = new Map()
+let reportFrames
 
-function stageReportFrame(markup) {
-  if (typeof markup !== 'string' || Buffer.byteLength(markup) > 4 * 1024 * 1024) throw new Error('报告预览内容过大。')
-  const key = randomUUID()
-  reportFrames.set(key, { markup, size: Buffer.byteLength(markup) })
-  let total = [...reportFrames.values()].reduce((sum, frame) => sum + frame.size, 0)
-  for (const [id, frame] of reportFrames) {
-    if (total <= 32 * 1024 * 1024 && reportFrames.size <= 128) break
-    total -= frame.size
-    reportFrames.delete(id)
-  }
-  return artifactScheme + '://reports/' + key
+function stageReportFrame(options) {
+  return reportFrames.stage({ ...options, source: artifactArgs(options.source) })
 }
 
 function serveArtifact(request) {
-  const url = new URL(request.url)
-  if (url.hostname !== 'reports') return imageWindows.isInlineRequest(request) ? imageWindows.serveInline(request) : artifacts.serve(request)
-  const markup = reportFrames.get(url.pathname.slice(1))?.markup
-  if (request.method !== 'GET' || markup == null) return new Response(null, { status: 404 })
-  return new Response(markup, { headers: {
-    'Content-Type': 'text/html; charset=utf-8',
-    'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'",
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  } })
+  if (new URL(request.url).hostname === 'reports') return reportFrames.serve(request)
+  return imageWindows.isInlineRequest(request) ? imageWindows.serveInline(request) : artifacts.serve(request)
 }
 let lastFocusedId
 let voiceOwnerId
@@ -660,7 +644,7 @@ async function revealArtifact(options) {
 
 async function prepareArtifact(options) {
   const args = { ...artifactArgs(options), refresh: options?.refresh === true }
-  const result = await artifacts.prepare(args)
+  const result = await artifacts.prepare({ ...args, reportPreview: true })
   const quickLookTypes = /\.(?:tiff?|hei[cf]|docx?|xlsx?|pptx?|pages|numbers|key|psd|rtf)$/i
   if (process.platform !== 'darwin' || result.mime !== 'application/octet-stream' ||
       !quickLookTypes.test(result.name) || result.size > 32 * 1024 * 1024) return result
@@ -730,8 +714,7 @@ async function saveArtifactAs(options, window) {
 }
 
 function releaseReportFrame(address) {
-  const prefix = artifactScheme + '://reports/'
-  if (typeof address === 'string' && address.startsWith(prefix)) reportFrames.delete(address.slice(prefix.length))
+  reportFrames.release(address)
 }
 
 function openWebLink(input) {
@@ -1586,6 +1569,7 @@ if (!app.requestSingleInstanceLock()) {
       staging: path.join(app.getPath('userData'), 'artifact-staging'),
     })
     imagePreview = createImagePreview({ artifacts, nativeImage })
+    reportFrames = createReportFrames({ artifacts })
     viewerLibrary = createViewerLibrary({ recentPath: path.join(app.getPath('userData'), 'recent-artifacts.json') })
     viewerActions = createViewerActions({
       dialog, nativeImage, clipboard, openFile: openArtifactExternally, localArtifact,

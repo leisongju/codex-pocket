@@ -11,7 +11,7 @@ contextBridge.exposeInMainWorld('pocket', {
   refreshArtifact: (source) => ipcRenderer.invoke('image-viewer:refresh-file', source),
   chooseArtifactComparison: () => ipcRenderer.invoke('image-viewer:choose-comparison'),
   prefetchArtifacts: (sources) => ipcRenderer.invoke('image-viewer:prefetch', sources),
-  stageReportFrame: (markup) => ipcRenderer.invoke('image-viewer:stage-report', markup),
+  stageReportFrame: (options) => ipcRenderer.invoke('image-viewer:stage-report', options),
   releaseReportFrame: (url) => ipcRenderer.invoke('image-viewer:release-report', url),
   openArtifactExternally: (source) => fileAction('open', source),
   openArtifactWith: (source) => fileAction('openWith', source),

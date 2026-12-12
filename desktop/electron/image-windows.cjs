@@ -348,8 +348,8 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
     if (!Array.isArray(list)) throw new Error('文件列表无效。')
     return documents.prefetch(list.map(source => scopedSource(viewer, source)))
   })
-  viewerHandler('image-viewer:stage-report', (viewer, markup) => {
-    const url = documents.stageReportFrame(markup)
+  viewerHandler('image-viewer:stage-report', (viewer, options) => {
+    const url = documents.stageReportFrame({ ...options, source: scopedSource(viewer, options.source) })
     viewer.frames.add(url)
     return url
   })

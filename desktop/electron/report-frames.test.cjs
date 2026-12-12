@@ -1,0 +1,120 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const test = require('node:test');
+const { createArtifactStore } = require('./artifact-store.cjs');
+const { createReportFrames } = require('./report-frames.cjs');
+
+const source = { host: 'example', cacheHost: 'host', id: 'session', cwd: '/project', path: 'reports/index.html' };
+
+async function fixture(t, files = new Map()) {
+  const dir = await fs.mkdtemp(path.join(tmpdir(), 'report-images-'));
+  const reads = [];
+  const codex = {
+    async fileInfo({ path }) {
+      const data = files.get(path);
+      if (!data) throw new Error('Missing file');
+      return { path, size: data.length, modifiedAt: 10, fileIdentity: 'test' };
+    },
+    async streamFile({ path, offset }) {
+      reads.push(path);
+      const stream = Readable.from([files.get(path).subarray(offset)]);
+      return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+    },
+  };
+  const artifacts = createArtifactStore({ root: path.join(dir, 'cache'), staging: path.join(dir, 'tmp'), codex });
+  t.after(() => { artifacts.shutdown(); return fs.rm(dir, { recursive: true, force: true }); });
+  const frames = createReportFrames({ artifacts });
+  return { artifacts, frames, reads, get: url => frames.serve(new Request(url)) };
+}
+
+test('report loads relative images only on request and reuses downloads across duplicates and Markdown', async t => {
+  const files = new Map();
+  const images = Array.from({ length: 64 }, (_, i) => 'images/' + i + '/左 眼.png');
+  for (const [index, image] of images.entries()) files.set('/project/reports/' + image, Buffer.alloc(40 * 1024, index));
+  const { frames, artifacts, reads, get } = await fixture(t, files);
+  const markup = images.map(src => '<img src="' + src + '">').join('');
+  const url = frames.stage({ markup, source, images });
+  const page = await get(url);
+  assert.equal(await page.text(), markup);
+  assert(page.headers.get('content-security-policy').includes('img-src data: ' + url));
+  assert.equal(reads.length, 0);
+  const results = await Promise.all([...images, images[0], images[63]].map(async image => {
+    const response = await get(url + image);
+    assert.equal(response.headers.get('content-type'), 'image/png');
+    return (await response.bytes())[0];
+  }));
+  assert.deepEqual(results, [...images.keys(), 0, 63]);
+  assert.equal(reads.length, 64);
+  await artifacts.prepare({ ...source, cwd: '/project/reports/', path: images[63] });
+  assert.equal(reads.length, 64);
+  frames.release(url);
+  assert.equal((await get(url + images[0])).status, 404);
+});
+
+test('sandbox resolves only declared raster images and cannot cross report directories', async t => {
+  const { frames, get, reads } = await fixture(t, new Map([['/project/reports/a.png', Buffer.from('a')]]));
+  const url = frames.stage({ source, markup: 'first', images: ['a.png'] });
+  const other = frames.stage({ source, markup: 'second', images: ['x.svg', 'file.png/../a.png', '.dot.png', '/a.png', 'a.css', 'foo:bar.png'] });
+  for (const name of ['a.png', '../a.png', '%2e%2e/a.png', 'x.svg', '.dot.png', '/a.png', 'a.css', 'foo:bar.png', 'a%2fb.png']) {
+    assert.equal((await get(other + name)).status, 404);
+  }
+  assert.equal(reads.length, 0);
+  assert.equal(await (await get(url + 'a.png')).text(), 'a');
+  assert.equal((await get(other + 'a.png')).status, 404);
+  assert.equal((await frames.serve(new Request(url + 'a.png', { method: 'POST' }))).status, 404);
+});
+
+test('missing images can be retried without refreshing working images or missing old dot-prefixed caches', async t => {
+  const files = new Map([['/project/reports/./a.png', Buffer.from('cached')]]);
+  const { artifacts, frames, get, reads } = await fixture(t, files);
+  await artifacts.prepare({ ...source, path: '/project/reports/./a.png' });
+  files.clear();
+  const page = { source, markup: 'report', images: ['a.png', 'b.png'] };
+  const first = frames.stage(page);
+  assert.equal(await (await get(first + 'a.png')).text(), 'cached');
+  assert.equal((await get(first + 'b.png')).status, 404);
+  files.set('/project/reports/b.png', Buffer.from('recovered'));
+  const next = frames.stage({ ...page, retry: ['b.png'] });
+  assert.equal(await (await get(next + 'a.png')).text(), 'cached');
+  assert.equal(await (await get(next + 'b.png')).text(), 'recovered');
+  assert.deepEqual(reads, ['/project/reports/./a.png', '/project/reports/b.png']);
+});
+
+test('large self-contained reports round-trip their embedded bytes offline, even across chunk boundaries', async t => {
+  const header = '<img src="data:image/png;base64,';
+  const start = ' '.repeat(32 * 1024 - header.length + 8);
+  const text = start + header + 'aBc0+/Zx'.repeat(1200000) + '"><p>离线图</p>';
+  const files = new Map([['/project/reports/index.html', Buffer.from(text)]]);
+  const { artifacts, frames, reads, get } = await fixture(t, files);
+  await artifacts.acquire(source);
+  files.clear();
+  const file = await artifacts.prepare({ ...source, reportPreview: true });
+  assert(file.revision && file.text.length < 256 * 1024);
+  const url = frames.stage({ markup: file.text, revision: file.revision, source, images: [] });
+  assert.equal(await (await get(url)).text(), text);
+  assert.deepEqual(reads, ['/project/reports/index.html']);
+});
+
+test('closing a report while loading drops queued transfers and invalidates late responses', async () => {
+  const gate = Promise.withResolvers();
+  let starts = 0;
+  const frames = createReportFrames({ artifacts: {
+    reportBody: text => () => text,
+    async cachedRecord() { return true; },
+    async prepare() { starts++; await gate.promise; return { url: 'pocket-artifact://cache/a' }; },
+  } });
+  const images = Array.from({ length: 40 }, (_, i) => i + '.png');
+  const url = frames.stage({ markup: '', source, images });
+  const jobs = images.map(name => frames.serve(new Request(url + name)));
+  await new Promise(setImmediate);
+  assert.equal(starts, 3);
+  frames.release(url);
+  gate.resolve();
+  for (const result of await Promise.all(jobs)) assert.equal(result.status, 404);
+  assert.equal(starts, 3);
+});

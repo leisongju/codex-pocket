@@ -7,6 +7,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { fileURLToPath } = require('node:url');
 const { createDownloads, identity } = require('./downloads.cjs');
+const { createReportHtml } = require('./report-html.cjs');
 const { artifactType } = require('../runtime/artifact-types.cjs');
 
 const artifactScheme = 'pocket-artifact';
@@ -120,6 +121,7 @@ function rangeFor(header, size) {
 }
 
 function createArtifactStore({ root, staging, codex }) {
+  const reportHtml = createReportHtml();
   const downloaders = new Map();
   const pending = new Map();
   const tokens = new Map();
@@ -338,6 +340,10 @@ function createArtifactStore({ root, staging, codex }) {
     const handle = await fs.open(record.filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const stats = await handle.stat();
+      if (record.mime === 'text/html' && args.reportPreview) {
+        if (stats.size > 256 * 1024 * 1024) throw new Error('HTML 报告超过 256 MiB，请用浏览器打开原文件。');
+        return { ...result, ...await reportHtml.read(handle, record.filename, stats) };
+      }
       const buffer = Buffer.alloc(Math.min(stats.size, maxTextPreview));
       let bytesRead = 0;
       while (bytesRead < buffer.length) {
@@ -518,7 +524,7 @@ function createArtifactStore({ root, staging, codex }) {
     for (const { engine } of downloaders.values()) engine.shutdown();
   }
 
-  return { acquire, cachedRecord, clear, imageUrl, info, prefetch, prepare, refreshMarkdown, serve, shutdown, stats };
+  return { acquire, cachedRecord, clear, imageUrl, info, prefetch, prepare, refreshMarkdown, reportBody: reportHtml.body, serve, shutdown, stats };
 }
 
 function referenceFlags(source) {

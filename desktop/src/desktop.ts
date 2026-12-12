@@ -848,7 +848,7 @@ export interface PocketAPI {
   importImageAttachment(input: { name: string; bytes: Uint8Array }): Promise<{ name: string; source: string; thumbnail: string }>
   previewFile(args: FileArgs): Promise<FilePreview>
   releaseReportFrame(url: string): Promise<void>
-  stageReportFrame(markup: string): Promise<string>
+  stageReportFrame(options: { markup: string; source: ArtifactSource; images: string[]; revision?: string; retry: string[] }): Promise<string>
   prepareArtifact(args: ArtifactSource & { refresh?: boolean }): Promise<ArtifactPreview>
   artifactBookmark(args: { source?: ArtifactSource; bookmark?: ArtifactReadingBookmark }): Promise<ArtifactReadingBookmark | undefined>
   prepareInlineImage(source: ArtifactSource): Promise<{ url: string; width?: number; height?: number }>

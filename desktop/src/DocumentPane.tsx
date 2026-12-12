@@ -1,4 +1,4 @@
-import { loadReportResources, reportResourcePath } from './reportResources'
+import { prepareReport, reportResourcePath } from './reportResources'
 import { PreviewTable } from './SelectablePreviewTable'
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Bookmark, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, X } from 'lucide-react'
@@ -11,7 +11,7 @@ import { Dialog, errorText } from './components'
 import { parsePreviewTable } from './previewTable'
 import { useArtifactContextMenu } from './ArtifactContextMenu'
 import { comparableDocument, DocumentCompare } from './DocumentCompare'
-import { createDocumentFinder, htmlSearchBridge } from './documentFind'
+import { createDocumentFinder } from './documentFind'
 import { useMarkdownAppearance } from './markdownAppearance'
 import { MarkdownThemeSelect } from './MarkdownThemeSelect'
 import { readMarkdownFolds, restoreMarkdownFolds, type MarkdownFoldState } from './markdownFoldState'
@@ -19,43 +19,6 @@ import { captureMarkdownTablePositions, captureReadingPosition, restoreReadingPo
 import './DocumentPane.css'
 import './MarkdownThemes.css'
 import './VSCodeMarkdown.css'
-
-function htmlPreview(input: string, interactive: boolean, positionKey: string,
-  resources?: Awaited<ReturnType<typeof loadReportResources>>['loaded']) {
-  const nonce = crypto.randomUUID()
-
-  const markup = document.createElement('template')
-  markup.innerHTML = input
-  const resourcesByPath = new Map(resources?.map(resource => [resource.path, resource]))
-  for (const link of markup.content.querySelectorAll('link[rel="stylesheet"][href]')) {
-    const resource = resourcesByPath.get(reportResourcePath(link.getAttribute('href') || '') || '')
-    if (!resource || resource.kind !== 'style') continue
-    const style = document.createElement('style')
-    style.textContent = resource.value
-    link.replaceWith(style)
-  }
-  for (const image of markup.content.querySelectorAll('img[src]')) {
-    const resource = resourcesByPath.get(reportResourcePath(image.getAttribute('src') || '') || '')
-    if (resource?.kind === 'image') image.setAttribute('src', resource.value)
-  }
-  for (const node of markup.content.querySelectorAll(`iframe, object, embed, base, meta[http-equiv], form, link, audio, video, source${interactive ? '' : ', script'}`)) {
-    node.remove()
-  }
-  for (const node of markup.content.querySelectorAll('*')) {
-    for (const attr of [...node.attributes]) {
-      if ((!interactive && attr.name.startsWith('on')) || ['srcset', 'ping', 'action', 'formaction', 'xlink:href'].includes(attr.name) ||
-          (attr.name === 'href' && !attr.value.startsWith('#')) ||
-          (attr.name === 'src' && !/^data:image\/(?:png|jpeg|webp|gif|bmp|avif);base64,/i.test(attr.value))) {
-        node.removeAttribute(attr.name)
-      }
-    }
-  }
-  const scriptPolicy = interactive ? "'unsafe-inline'" : "'nonce-" + nonce + "'"
-  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptPolicy}; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">
-    <style>::highlight(artifact-match){background:#ffe488;color:#17120b}::highlight(artifact-match-active){background:#eea84a;color:#17120b}</style>
-    <script nonce="${nonce}">${htmlSearchBridge(positionKey)}</script>${markup.innerHTML}`
-}
 
 interface DocProps {
   initialBookmark?: ArtifactReadingBookmark
@@ -119,9 +82,11 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
   const positionKey = 'pocket-report-position:' + artifactKey({ ...source, id: undefined })
   const body = useRef<HTMLDivElement>(null)
   const frame = useRef<HTMLIFrameElement>(null)
-  const [reportAssets, setReportAssets] = useState<Awaited<ReturnType<typeof loadReportResources>>>()
+  const [missingResources, setMissingResources] = useState<string[]>([])
+  const reportImages = useRef(new Set<string>())
+  const [resourceAttempt, setResourceAttempt] = useState(0)
+  const retryResources = useRef<string[]>([])
   const [loadingResources, setLoadingResources] = useState(false)
-  const resourceRequest = useRef(0)
   const [interactive, setInteractive] = useState(false)
   const [frameUrl, setFrameUrl] = useState<string>()
   const [raw, setRaw] = useState(false)
@@ -266,6 +231,9 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
     previewRef.current = undefined
     pendingPosition.current = undefined
     setPreview(undefined)
+    setMissingResources([])
+    retryResources.current = []
+    setInteractive(false)
     setLoadError('')
     setExternalError('')
     void pocket.prepareArtifact(source).then((file) => {
@@ -368,38 +336,32 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
     return () => { active = false }
   }, [key, infoOpen, preview])
 
-  async function recoverReportAssets(retry = false) {
-    if (source.kind !== 'html' || preview?.text === undefined) return
-    const id = ++resourceRequest.current
+  useEffect(() => {
+    if (source.kind !== 'html' || preview?.text === undefined || preview !== previewRef.current) return
+    const controller = new AbortController()
+    const { signal } = controller
     setLoadingResources(true)
-    try {
-      const assets = await loadReportResources(preview.text, source, preview.path, retry)
-      if (resourceRequest.current === id) setReportAssets(assets)
-    } finally {
-      if (resourceRequest.current === id) setLoadingResources(false)
-    }
-  }
-  useEffect(() => {
-    setReportAssets(undefined)
-    void recoverReportAssets()
-    return () => { resourceRequest.current++ }
-  }, [preview, key])
-  const html = useMemo(() => source.kind === 'html' && preview?.text != null
-    ? htmlPreview(preview.text, interactive, positionKey, reportAssets?.loaded) : undefined,
-    [preview, source.kind, interactive, positionKey, reportAssets])
-  useEffect(() => {
-    if (!html) return
-    let active = true
     frameReady.current = false
     setFrameUrl(undefined)
+    reportImages.current.clear()
+    const retry = retryResources.current
+    retryResources.current = []
     let currentUrl: string | undefined
     const release = (url: string) => { void pocket.releaseReportFrame(url).catch(() => {}) }
-    void pocket.stageReportFrame(html).then(url => {
-      if (active) { currentUrl = url; setFrameUrl(url) }
-      else release(url)
-    }).catch(error => { if (active) setLoadError(errorText(error)) })
-    return () => { active = false; if (currentUrl) release(currentUrl) }
-  }, [html])
+    void prepareReport(preview.text, source, preview.path, interactive, positionKey, retry, signal)
+      .then(async ({ markup, images, missing }) => {
+        if (signal.aborted) return
+        const url = await pocket.stageReportFrame({ markup, source, images, revision: preview.revision, retry })
+        if (signal.aborted) return release(url)
+        currentUrl = url
+        reportImages.current = new Set(images)
+        setMissingResources(missing)
+        setFrameUrl(url)
+      })
+      .catch(error => { if (!signal.aborted) setLoadError(errorText(error)) })
+      .finally(() => { if (!signal.aborted) setLoadingResources(false) })
+    return () => { controller.abort(); if (currentUrl) release(currentUrl) }
+  }, [preview, key, interactive, positionKey, resourceAttempt])
 
   function openFind() {
     setSearchOpen(true)
@@ -446,6 +408,12 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
     function onReportMessage(event: MessageEvent) {
       const current = frame.current?.contentWindow
       if (!current || event.source !== current || event.data?.report !== positionKey) return
+      if (typeof event.data.missingImage === 'string' && event.data.missingImage.length <= 8192) {
+        const path = reportResourcePath(event.data.missingImage)
+        if (path && reportImages.current.has(path)) {
+          setMissingResources(previous => previous.includes(path) ? previous : [...previous, path])
+        }
+      }
       if (event.data.ready === true) {
         frameReady.current = true
         positionWriter.flush()
@@ -739,10 +707,13 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
       <button className="icon-button" type="button" aria-label="关闭查找" title="关闭查找（Esc）"
         onClick={closeFind}><X size={15} /></button>
     </div>}
-    {source.kind === 'html' && !!reportAssets?.missing.length && <details className="artifact-warning">
-      <summary>{reportAssets.missing.length} 个报告资源缺失 · {source.host || '本机'}</summary>
-      <ul>{reportAssets.missing.map(resource => <li key={resource}><code>{resource}</code></li>)}</ul>
-      <button type="button" className="button secondary compact" disabled={loadingResources} onClick={() => void recoverReportAssets(true)}>
+    {source.kind === 'html' && !!missingResources.length && <details className="artifact-warning">
+      <summary>{missingResources.length} 个报告资源缺失 · {source.host || '本机'}</summary>
+      <ul>{missingResources.map(resource => <li key={resource}><code>{resource}</code></li>)}</ul>
+      <button type="button" className="button secondary compact" disabled={loadingResources} onClick={() => {
+        retryResources.current = missingResources
+        setResourceAttempt(value => value + 1)
+      }}>
         {loadingResources ? '正在重新加载…' : '重新加载关联资源'}
       </button>
     </details>}
@@ -805,7 +776,7 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
             <td key={column}>{row[column]}</td>)}</tr>)}</tbody>
         </PreviewTable>
       </> : (source.kind === 'text' || source.kind === 'markdown') ? <pre className={'artifact-text' + (wrap ? ' artifact-text-wrap' : '')}><code>{preview.text || ''}</code></pre> :
-        source.kind === 'html' ? frameUrl && <iframe ref={frame} sandbox="allow-scripts" src={frameUrl} title={title} /> :
+        source.kind === 'html' ? frameUrl && <iframe key={frameUrl} ref={frame} sandbox="allow-scripts" src={frameUrl} title={title} /> :
         source.kind === 'audio' ? <div className="artifact-media"><audio controls preload="metadata" src={preview.url} aria-label={title} />
           <button className="button secondary compact" onClick={() => void openExternally()}>{externalLabel}</button></div> :
         source.kind === 'video' ? <div className="artifact-media"><video controls playsInline preload="metadata" src={preview.url} aria-label={title} />

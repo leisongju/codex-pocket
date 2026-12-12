@@ -1,11 +1,9 @@
 import { pocket, type ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
-import { createArtifactSource } from './sessionArtifacts'
+import { htmlSearchBridge } from './documentFind'
 
-type Resource = { path: string; kind: 'image' | 'style' }
-type Loaded = { path: string; value: string; kind: Resource['kind'] }
 const raster = /\.(?:png|jpe?g|webp|gif|bmp|avif|ico)$/i
-const dataImage = /^data:image\/(?:png|jpeg|webp|gif|bmp|avif);base64,/i
+const dataImage = /^data:image\/(?:png|jpeg|webp|gif|bmp|avif|x-icon);base64,/i
 
 export function reportResourcePath(value: string) {
   try {
@@ -16,61 +14,75 @@ export function reportResourcePath(value: string) {
   } catch { return undefined }
 }
 
-export function reportResources(input: string) {
-  const template = document.createElement('template')
-  template.innerHTML = input
-  const values = new Map<string, Resource>()
-  for (const image of template.content.querySelectorAll('img[src]')) {
-    const path = reportResourcePath(image.getAttribute('src') || '')
-    if (path && raster.test(path)) values.set(path, { path, kind: 'image' })
-  }
-  for (const link of template.content.querySelectorAll('link[rel="stylesheet"][href]')) {
+function relativeUrl(path: string) {
+  return path.split('/').map(encodeURIComponent).join('/')
+}
+
+// Leave embedded images intact. Relative URLs resolve inside a per-report
+// directory in the sandbox, never against the app or an arbitrary file URL.
+export async function prepareReport(input: string, source: ArtifactSource, absolute: string, interactive: boolean,
+  positionKey: string, retry: string[], signal: AbortSignal) {
+  const nonce = crypto.randomUUID()
+  const markup = document.createElement('template')
+  markup.innerHTML = input
+  const images = new Set<string>()
+  const missing = new Set<string>()
+  const directory = artifactDirectory(absolute, source.host) || source.cwd
+  const styles = new Map<string, string>()
+  let styleBudget = 2 * 1024 * 1024
+  for (const link of markup.content.querySelectorAll('link[rel="stylesheet"][href]')) {
     const path = reportResourcePath(link.getAttribute('href') || '')
-    if (path && /\.css$/i.test(path)) values.set(path, { path, kind: 'style' })
-  }
-  return [...values.values()].slice(0, 30)
-}
-
-async function imageData(url: string) {
-  // Decode in the trusted renderer and generate a raster-only data URL for the sandboxed report.
-  const image = new Image()
-  image.crossOrigin = 'anonymous'
-  image.src = url
-  await image.decode()
-  const scale = Math.min(1, 1200 / Math.max(image.naturalWidth, image.naturalHeight))
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
-  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
-  canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height)
-  const value = canvas.toDataURL('image/png')
-  if (!dataImage.test(value)) throw new Error('无法生成安全图片预览。')
-  return value
-}
-
-export async function loadReportResources(input: string, file: ArtifactSource, absolute: string, retry = false) {
-  const directory = artifactDirectory(absolute, file.host) || file.cwd
-  const loaded: Loaded[] = []
-  const missing: string[] = []
-  let budget = 2 * 1024 * 1024
-  for (const resource of reportResources(input)) {
-    try {
-      const target = createArtifactSource('./' + resource.path.split('/').map(encodeURIComponent).join('/'), { ...file, cwd: directory })
-      if (!target) throw new Error('无可用文件路径。')
-      if (retry) await pocket.refreshArtifact(target)
-      let value: string | undefined
-      if (resource.kind === 'image') {
-        const preview = await pocket.prepareInlineImage(target)
-        value = await imageData(preview.url)
-      } else {
-        value = (await pocket.prepareArtifact(target)).text
-        if (value?.length && /<\/style/i.test(value)) throw new Error('该样式包含结束标签。')
+    if (!path || !/\.css$/i.test(path) || missing.has(path)) continue
+    if (!styles.has(path)) {
+      signal.throwIfAborted()
+      try {
+        if (styleBudget <= 0 || styles.size + missing.size >= 30) throw new Error()
+        const file = await pocket.prepareArtifact({ ...source, kind: 'text', cwd: directory, path: './' + path, refresh: retry.includes(path) })
+        if (file.text === undefined || file.truncated || file.text.length > styleBudget || /<\/style/i.test(file.text)) throw new Error()
+        styleBudget -= file.text.length
+        styles.set(path, file.text)
+      } catch {
+        missing.add(path)
+        continue
       }
-      if (value === undefined || value.length > budget) throw new Error('附属资源超过预览预算。')
-      budget -= value.length
-      loaded.push({ ...resource, value })
-    } catch {
-      missing.push(resource.path)
+    }
+    const style = document.createElement('style')
+    style.textContent = styles.get(path)!
+    link.replaceWith(style)
+  }
+  for (const node of markup.content.querySelectorAll(`iframe, object, embed, base, meta[http-equiv], form, link, audio, video, source${interactive ? '' : ', script'}`)) {
+    node.remove()
+  }
+  for (const image of markup.content.querySelectorAll('img[src]')) {
+    const value = image.getAttribute('src') || ''
+    if (dataImage.test(value)) continue
+    const path = reportResourcePath(value)
+    if (!path || !raster.test(path)) {
+      image.removeAttribute('src')
+      continue
+    }
+    images.add(path)
+    image.setAttribute('src', relativeUrl(path))
+    if (!image.hasAttribute('loading')) image.setAttribute('loading', 'lazy')
+  }
+  for (const node of markup.content.querySelectorAll('*')) {
+    for (const attr of [...node.attributes]) {
+      if (attr.name === 'href' && !attr.value.startsWith('#')) {
+        // Interactive galleries build their left/right pairs from the original
+        // anchor path. Only retain links to images already in the manifest.
+        const path = interactive && node.localName === 'a' && reportResourcePath(attr.value)
+        if (path && images.has(path)) node.setAttribute('href', relativeUrl(path))
+        else node.removeAttribute(attr.name)
+      } else if ((!interactive && attr.name.startsWith('on')) || ['autofocus', 'srcset', 'ping', 'action', 'formaction', 'xlink:href'].includes(attr.name) ||
+          (attr.name === 'src' && node.localName !== 'img')) {
+        node.removeAttribute(attr.name)
+      }
     }
   }
-  return { loaded, missing }
+  const scriptPolicy = interactive ? "'unsafe-inline'" : "'nonce-" + nonce + "'"
+  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptPolicy}; style-src 'unsafe-inline'; img-src data: pocket-artifact://reports; font-src data:; form-action 'none'; base-uri 'none'">
+    <style>::highlight(artifact-match){background:#ffe488;color:#17120b}::highlight(artifact-match-active){background:#eea84a;color:#17120b}</style>
+    <script nonce="${nonce}">${htmlSearchBridge(positionKey)}</script>${markup.innerHTML}`
+  return { markup: html, images: [...images], missing: [...missing] }
 }

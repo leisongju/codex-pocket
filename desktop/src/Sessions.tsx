@@ -117,7 +117,7 @@ type SessionsProps = {
   onEvidenceHandled?: (key: string) => void
   onOpenRelatedThread?: (id: string, directory: string) => void
   linkedWork?: (id: string, historyUnavailable: boolean, directory: string, executionWorkId?: string) => ReactNode
-  taskChatChoices?: (id: string) => TaskChatChoice[]
+  taskChatChoices?: (hostId: string, id: string) => TaskChatChoice[]
   nativeRequests?: Event[]
   paneId?: string
   compact?: boolean
@@ -186,7 +186,10 @@ function captureHistoryAnchor(view: HTMLDivElement): HistoryAnchor {
   return { ...anchor, offset: 0 }
 }
 
-type CatalogSnapshot = { threads: Thread[]; nextCursor?: string | null }
+type CatalogSnapshot = { threads: Thread[]; nextCursor?: string | null; verifiedAt?: number }
+type CatalogError = { message: string; after?: string; retryAt?: number }
+const catalogFreshMs = 45_000
+const transientConnection = /connection (?:reset|refused|closed|lost|timed out)|broken pipe|timed? out|network is unreachable|ssh .*disconnected|无法连接共享 Codex|POCKET_CONNECTION_UNAVAILABLE/i
 export type SessionCatalogPages = Map<string, CatalogSnapshot>
 type CatalogView = 'threads' | 'projects'
 export type SessionCatalogNavigation = { view: CatalogView; query: string; expandedProjects: ReadonlySet<string>; openCollapsed?: boolean }
@@ -1102,7 +1105,8 @@ function HostSessions({
   const [catalogSelection, setCatalogSelection] = useState<ReadonlySet<string>>(new Set())
   const lastCatalogPick = useRef<string>(undefined)
   const [closedOpenGroups, setClosedOpenGroups] = useState<ReadonlySet<string>>(new Set())
-  const [catalogError, setCatalogError] = useState('')
+  const [catalogError, setCatalogError] = useState<CatalogError>()
+  const catalogFailures = useRef(0)
   const [chatError, setChatError] = useState('')
   const [notice, setNotice] = useState('')
   const [workComposerBusy, setWorkComposerBusy] = useState(false)
@@ -1219,7 +1223,7 @@ function HostSessions({
   const evidencePinned = useRef(false)
   const historyReadFailed = useRef(false)
   const threadGeneration = useRef(0)
-  const catalogConnected = useRef(false)
+  const connectedCatalog = useRef<string | undefined>(undefined)
   const previewGeneration = useRef(0)
   const cacheGeneration = useRef(0)
   const dictationDraft = useRef('')
@@ -1301,9 +1305,12 @@ function HostSessions({
   const requestedWorkId = selectedId && selectedId === openThreadId ? workContext?.executionWorkId : undefined
   const workTargetKey = JSON.stringify([selectedId, openRequestId, requestedWorkId])
   const [workTarget, setWorkTarget] = useState<{ key: string; id?: string }>()
-  const taskTargets = useMemo(() => selectedId ? taskChatChoices?.(selectedId) || [] : [], [selectedId, taskChatChoices])
+  const taskTargets = useMemo(() => selectedId ? taskChatChoices?.(host.id, selectedId) || [] : [], [host.id, selectedId, taskChatChoices])
   const defaultWorkId = workContext && !queueOnly ? defaultTaskChatTarget(taskTargets, requestedWorkId) : undefined
   const workTargetId = workTarget?.key === workTargetKey ? workTarget.id : defaultWorkId
+  const workLinks = useMemo(() => selectedId && linkedWork?.(selectedId, historyError?.missing === true, cwd, workTargetId),
+    [selectedId, linkedWork, historyError?.missing, cwd, workTargetId])
+  const sessionWakes = useMemo(() => selectedId && wakes?.(selectedId, cwd), [selectedId, wakes, cwd])
   const targetTask = taskTargets.find(task => task.id === workTargetId)
   const workTargetError = workTargetId && (!targetTask ? '原任务已换绑会话。' : queueOnly ? '此连接暂不能跟踪任务执行。' : undefined)
   const canControl = !historyError && thread?.canAcceptDirectInput !== false && !queueOnly
@@ -1394,7 +1401,11 @@ function HostSessions({
   }, [allMessages, threads])
   const catalogAgent = selectedId ? catalogAgents?.get(host.id + ':' + selectedId) : undefined
   const speakingAgent = catalogAgent?.chat && catalogAgent.chat.sessionId === selectedId ? catalogAgent : agent || catalogAgent
-  const replyActor = useMemo(() => chatActor(thread, speakingAgent), [thread, speakingAgent])
+  // Status, usage and model changes don't change the author of the transcript.
+  const replyActor = useMemo(() => chatActor(thread, speakingAgent), [
+    thread?.id, thread?.agentNickname, thread?.agentRole, thread?.parentThreadId,
+    speakingAgent?.name, speakingAgent?.id, speakingAgent?.icon,
+  ])
   const currentFind = find?.threadId === selectedId ? find : undefined
   const matchingMessages = useMemo(() => {
     const query = currentFind?.query.trim().normalize('NFKC').toLocaleLowerCase()
@@ -1738,20 +1749,24 @@ function HostSessions({
     const generation = ++threadGeneration.current
     const cacheVersion = cacheGeneration.current
     const term = query.trim()
-    const earlier = after ? pages.get(catalogKey)?.threads || [] : []
+    const previous = pages.get(catalogKey)
+    const earlier = after ? previous?.threads || [] : []
     const entry: CacheEntry = { host: host.id, id: 'catalog', kind: 'catalog', ...(after ? { key: after } : {}) }
     let authoritative = false
     const apply = (snapshot: CatalogSnapshot) => {
       if (generation !== threadGeneration.current) return
       const threads = appendCatalogThreads(earlier, snapshot.threads)
-      rememberCatalogPage(pages, catalogKey, { ...snapshot, threads })
+      // Preview cached pages without folding unverified rows into the base of a retry.
+      if (authoritative || !after) rememberCatalogPage(pages, catalogKey, {
+        ...snapshot, threads, verifiedAt: authoritative ? Date.now() : undefined,
+      })
       setThreads(threads)
       setThreadCursor(snapshot.nextCursor || null)
       setCatalogTerm(term)
     }
     setCatalogBusy(true)
-    setCatalogError('')
-    const cached = !after || !term ? disk.cacheRead?.(entry).then(value => {
+    setCatalogError(undefined)
+    const cached = (after ? !term : !previous) ? disk.cacheRead?.(entry).then(value => {
       if (!value || authoritative || cacheVersion !== cacheGeneration.current) return
       const snapshot = value as CatalogSnapshot
       if (!Array.isArray(snapshot.threads)) return
@@ -1762,14 +1777,22 @@ function HostSessions({
     try {
       const result = await pocket.listThreads({ host: alias, query: term || undefined, limit: 40, cursor: after })
       authoritative = true
-      if (generation === threadGeneration.current) activityObserver.current?.(alias, result.threads, readingStarted)
+      if (generation === threadGeneration.current) {
+        catalogFailures.current = 0
+        activityObserver.current?.(alias, result.threads, readingStarted)
+      }
       apply(result)
       if (!term && cacheVersion === cacheGeneration.current && generation === threadGeneration.current) {
         void disk.cacheWrite?.({ ...entry, value: result }).catch(() => {})
       }
     } catch (error) {
       await cached
-      if (generation === threadGeneration.current) setCatalogError(errorText(error))
+      if (generation === threadGeneration.current) {
+        const message = errorText(error)
+        const retryAt = transientConnection.test(message)
+          ? Date.now() + Math.min(60_000, 3_000 * 2 ** catalogFailures.current++) : undefined
+        setCatalogError({ message, after, retryAt })
+      }
     } finally {
       if (generation === threadGeneration.current) setCatalogBusy(false)
     }
@@ -1781,20 +1804,40 @@ function HostSessions({
     return page
   }, [alias])
   useEffect(() => {
-    if (!receivesCatalog) { catalogConnected.current = false; return }
-    const restored = !catalogConnected.current && pages.get(catalogKey)
-    catalogConnected.current = true
-    if (restored) {
+    if (!receivesCatalog) { connectedCatalog.current = undefined; return }
+    const returning = connectedCatalog.current === undefined
+    const changed = connectedCatalog.current !== catalogKey
+    const restored = pages.get(catalogKey)
+    connectedCatalog.current = catalogKey
+    catalogFailures.current = 0
+    setCatalogError(undefined)
+    if (changed && restored) {
       setThreads(restored.threads)
       setThreadCursor(restored.nextCursor || null)
       setCatalogTerm(query.trim())
-      setCatalogError('')
       setCatalogBusy(false)
-      return
     }
-    const timer = window.setTimeout(() => { void loadThreads() }, query ? 220 : 0)
+    // Restore immediately. Don't collapse a paginated list on a tab switch.
+    const reuse = returning && restored?.verifiedAt && (restored.threads.length > 40 || Date.now() - restored.verifiedAt < catalogFreshMs)
+    const timer = reuse ? undefined : window.setTimeout(() => { void loadThreads() }, query ? 220 : 0)
     return () => { clearTimeout(timer); threadGeneration.current += 1 }
   }, [catalogKey, catalogVersion, loadThreads, pages, query, receivesCatalog])
+
+  useEffect(() => {
+    if (!receivesCatalog || catalogBusy || !catalogError?.retryAt) return
+    const generation = threadGeneration.current
+    const retry = () => {
+      if (!document.hidden && threadGeneration.current === generation) void loadThreads(catalogError.after)
+    }
+    const timer = window.setTimeout(retry, Math.max(0, catalogError.retryAt - Date.now()))
+    window.addEventListener('online', retry)
+    document.addEventListener('visibilitychange', retry)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('online', retry)
+      document.removeEventListener('visibilitychange', retry)
+    }
+  }, [catalogBusy, catalogError, loadThreads, receivesCatalog])
 
   useEffect(() => {
     if (!visible || connectionError) return
@@ -1805,7 +1848,7 @@ function HostSessions({
       if (document.hidden || pending || Date.now() - requestedAt < 10_000) return
       requestedAt = Date.now()
       pending = true
-      void pocket.listModels({ host: alias }).then(result => {
+      void pocket.listModels({ host: alias, allowCached: true }).then(result => {
         if (!disposed) setModelCatalog(current => current?.key === modelCatalogKey &&
           JSON.stringify(current.models) === JSON.stringify(result) ? current : { key: modelCatalogKey, models: result })
       }, () => {}).finally(() => { pending = false })
@@ -1822,14 +1865,14 @@ function HostSessions({
     }
   }, [alias, modelCatalogKey, visible, !!connectionError])
 
+  const draftIds = useMemo(() => Object.keys(drafts).filter(key => key !== 'new' && drafts[key]?.trim()).sort().join('\n'), [drafts])
   useEffect(() => {
     draftStored.current = writePreference(scope, 'drafts', JSON.stringify(drafts))
-    const next = Object.keys(drafts).filter(key => key !== 'new' && drafts[key]?.trim()).sort().join('\n')
-    if (next !== draftSignature.current) {
-      draftSignature.current = next
+    if (draftIds !== draftSignature.current) {
+      draftSignature.current = draftIds
       window.dispatchEvent(new Event(draftChanged))
     }
-  }, [drafts, scope])
+  }, [drafts, draftIds, scope])
 
   useEffect(() => {
     if (!externalDraft?.text.trim() || appliedExternal.current === externalDraft.id) return
@@ -1918,21 +1961,23 @@ function HostSessions({
     setDirectory(value)
     writePreference(scope, 'directory', value)
   }
-  const streamFrame = useRef(0)
-  useEffect(() => () => cancelAnimationFrame(streamFrame.current), [])
+  // Keep every delta in runBook. Coalesce only React commits, never receipts or final events.
+  const streamTimer = useRef<number | undefined>(undefined)
+  const publishRuns = useCallback(() => {
+    window.clearTimeout(streamTimer.current)
+    streamTimer.current = undefined
+    setRuns({ ...runBook.current })
+  }, [])
+  useLayoutEffect(() => {
+    if (visible && streamTimer.current !== undefined) publishRuns()
+  }, [visible, publishRuns])
+  useEffect(() => () => window.clearTimeout(streamTimer.current), [])
   const saveRun = useCallback((run: Run, defer = false) => {
     runBook.current[run.id] = run
-    const publish = () => {
-      streamFrame.current = 0
-      setRuns({ ...runBook.current })
-    }
-    if (defer) {
-      if (!streamFrame.current) streamFrame.current = requestAnimationFrame(publish)
-    } else {
-      if (streamFrame.current) cancelAnimationFrame(streamFrame.current)
-      publish()
-    }
-  }, [])
+    if (!defer) { publishRuns(); return }
+    const foreground = presentation.current.visible && !document.hidden
+    streamTimer.current ??= window.setTimeout(publishRuns, foreground ? 48 : 250)
+  }, [publishRuns])
 
   const refreshQueue = useCallback(async (id: string) => {
     if (selection.current !== id) return
@@ -2109,7 +2154,8 @@ function HostSessions({
     const base: Run = known || { id, status: 'running', messages: [], requests: [] }
     const run = [...(earlyEvents.current.get(id) || []), incoming].reduce(updateRun, base)
     earlyEvents.current.delete(id)
-    saveRun(run, incoming.type === 'message' && !incoming.final)
+    const continuing = incoming.type === 'message' && !incoming.final && known?.messages.at(-1)?.id === incoming.itemId
+    saveRun(run, continuing)
     if (run.pendingNew && run.threadId && !selection.current) select(run.threadId)
     if (incoming.type === 'thread') {
       refreshCatalog()
@@ -3081,111 +3127,93 @@ function HostSessions({
       dialog === 'clear-queue' ? '清空待发送消息' : dialog === 'image' ? '添加远程图片' : dialog === 'cache' ? '缓存管理' : '重命名会话'
 
   const catalogVisible = externalCatalog ? sidebarHidden !== true : listOpen
-  const openMatches = (openChats || []).filter(tab => !query.trim() || [tab.title, tab.directory, tab.host.name].some(value => value.toLowerCase().includes(query.trim().toLowerCase())))
-  const openHere = new Set(openMatches.filter(tab => tab.host.id === host.id).map(tab => tab.id))
-  const recentThreads = openCollapsed && query.trim() ? threads : threads.filter(item => !openHere.has(item.id))
-  const displayedOpenChats = !openCollapsed && openMatches.length > 0
-  const projectOpenGroups = new Map<string, OpenChatEntry[]>()
-  for (const tab of openMatches) {
-    const key = JSON.stringify([tab.host.id, tab.directory])
-    const group = projectOpenGroups.get(key)
-    if (group) group.push(tab); else projectOpenGroups.set(key, [tab])
-  }
-  const selectableCatalogKeys = [...(!openCollapsed ? openMatches : []).map(tab => chatActivityKey(tab.host.alias, tab.id)),
-    ...recentThreads.map(thread => chatActivityKey(alias, thread.id))]
-  const selectedOpen = openMatches.filter(tab => catalogSelection.has(chatActivityKey(tab.host.alias, tab.id)))
-  function renderCatalogChat(item: Thread, tab?: OpenChatEntry) {
-    const source = tab?.host || host
-    const catalogAgent = catalogAgents?.get(source.id + ':' + item.id)
-    const actor = chatActor(item, catalogAgent)
-    const snippet = [tab && source.id !== host.id ? source.name : '', actor.identity !== 'Codex' ? actor.name : '',
-      item.preview?.trim()].filter(Boolean).join(' · ')
-    const selected = tab ? tab.active : item.id === selectedId
-    const key = chatActivityKey(source.alias, item.id)
-    const running = chatActivity?.get(key) ?? isActive(item.status)
-    const unread = !running && unreadChats?.has(key)
-    const hasStoredDraft = otherDrafts.has(key) || !!drafts[item.id]?.trim() && source.id === host.id
-    return <div className={'session-catalog-row' + (tab ? ' session-open-row' : '')} key={source.id + ':' + item.id}>
-      <button type="button" className={`session-thread session-inbox-row ${selected ? 'selected' : ''}`} title={[item.title, actor.name, item.cwd].filter(Boolean).join(' · ')}
-        aria-current={selected ? 'true' : undefined} aria-label={item.title + (running ? ' · 执行中' : unread ? ' · 未读结果' : '') + (hasStoredDraft ? ' · 有未发送草稿' : '')}
-        data-multi-selected={catalogSelection.has(key) || undefined}
-        onClick={event => {
-          if (onMarkChatsRead && (event.metaKey || event.ctrlKey || event.shiftKey)) {
-            const start = lastCatalogPick.current ? selectableCatalogKeys.indexOf(lastCatalogPick.current) : -1
-            const end = selectableCatalogKeys.indexOf(key)
-            setCatalogSelection(previous => {
-              const next = new Set(previous)
-              if (event.shiftKey && start >= 0 && end >= 0) {
-                for (const entry of selectableCatalogKeys.slice(Math.min(start, end), Math.max(start, end) + 1)) next.add(entry)
-              } else if (next.has(key)) next.delete(key)
-              else next.add(key)
-              return next
-            })
+  // The sidebar only needs to know which chats have drafts, not the text being typed.
+  const { catalogRows, firstMatch } = useMemo(() => {
+    if (!receivesCatalog) return { catalogRows: null, firstMatch: undefined }
+    const localDrafts = new Set(draftIds.split('\n'))
+    const search = query.trim().toLowerCase()
+    const openMatches = (openChats || []).filter(tab => !search || [tab.title, tab.directory, tab.host.name].some(value => value.toLowerCase().includes(search)))
+    const openHere = new Set(openMatches.filter(tab => tab.host.id === host.id).map(tab => tab.id))
+    const recentThreads = openCollapsed && query.trim() ? threads : threads.filter(item => !openHere.has(item.id))
+    const displayedOpenChats = !openCollapsed && openMatches.length > 0
+    const projectOpenGroups = new Map<string, OpenChatEntry[]>()
+    for (const tab of openMatches) {
+      const key = JSON.stringify([tab.host.id, tab.directory])
+      const group = projectOpenGroups.get(key)
+      if (group) group.push(tab); else projectOpenGroups.set(key, [tab])
+    }
+    const selectableCatalogKeys = [...(!openCollapsed ? openMatches : []).map(tab => chatActivityKey(tab.host.alias, tab.id)),
+      ...recentThreads.map(thread => chatActivityKey(alias, thread.id))]
+    const selectedOpen = openMatches.filter(tab => catalogSelection.has(chatActivityKey(tab.host.alias, tab.id)))
+    function renderCatalogChat(item: Thread, tab?: OpenChatEntry) {
+      const source = tab?.host || host
+      const catalogAgent = catalogAgents?.get(source.id + ':' + item.id)
+      const actor = chatActor(item, catalogAgent)
+      const snippet = [tab && source.id !== host.id ? source.name : '', actor.identity !== 'Codex' ? actor.name : '',
+        item.preview?.trim()].filter(Boolean).join(' · ')
+      const selected = tab ? tab.active : item.id === selectedId
+      const key = chatActivityKey(source.alias, item.id)
+      const running = chatActivity?.get(key) ?? isActive(item.status)
+      const unread = !running && unreadChats?.has(key)
+      const hasStoredDraft = otherDrafts.has(key) || localDrafts.has(item.id) && source.id === host.id
+      return <div className={'session-catalog-row' + (tab ? ' session-open-row' : '')} key={source.id + ':' + item.id}>
+        <button type="button" className={`session-thread session-inbox-row ${selected ? 'selected' : ''}`} title={[item.title, actor.name, item.cwd].filter(Boolean).join(' · ')}
+          aria-current={selected ? 'true' : undefined} aria-label={item.title + (running ? ' · 执行中' : unread ? ' · 未读结果' : '') + (hasStoredDraft ? ' · 有未发送草稿' : '')}
+          data-multi-selected={catalogSelection.has(key) || undefined}
+          onClick={event => {
+            if (onMarkChatsRead && (event.metaKey || event.ctrlKey || event.shiftKey)) {
+              const start = lastCatalogPick.current ? selectableCatalogKeys.indexOf(lastCatalogPick.current) : -1
+              const end = selectableCatalogKeys.indexOf(key)
+              setCatalogSelection(previous => {
+                const next = new Set(previous)
+                if (event.shiftKey && start >= 0 && end >= 0) {
+                  for (const entry of selectableCatalogKeys.slice(Math.min(start, end), Math.max(start, end) + 1)) next.add(entry)
+                } else if (next.has(key)) next.delete(key)
+                else next.add(key)
+                return next
+              })
+              lastCatalogPick.current = key
+              return
+            }
+            setCatalogSelection(new Set())
             lastCatalogPick.current = key
-            return
-          }
-          setCatalogSelection(new Set())
-          lastCatalogPick.current = key
-          if (tab) onOpenChatTab?.(tab)
-          else pickThread(item)
-          if (hasStoredDraft) requestAnimationFrame(() => window.dispatchEvent(new CustomEvent('pocket:focus-chat-draft', { detail: { id: item.id, hostId: source.id } })))
-        }}
-        onContextMenu={event => {
-          event.preventDefault()
-          showThreadActions(item, event.currentTarget, event, tab)
-        }}
-        onKeyDown={event => {
-          if (!(event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10')) return
-          event.preventDefault()
-          showThreadActions(item, event.currentTarget, undefined, tab)
-        }}
-        draggable={externalCatalog} onDragStart={event => {
-          event.dataTransfer.effectAllowed = 'copy'
-          event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: source.id }))
-        }}>
-        <span className="session-inbox-avatar" aria-label={actor.name}>
-          <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
-        </span>
-        <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
-        {hasStoredDraft && <Pencil size={12} aria-label="有未发送草稿"><title>有未发送草稿</title></Pencil>}
-        {running ? <ChatActivitySpinner size={16} /> : unread ? <span className="session-result-unread" title="有未读结果" aria-hidden="true" /> : null}
-        {tab?.pinned ? <Pin size={12} aria-label="已固定" /> : !tab && <time>{threadTime(item.updatedAt)}</time>}
-      </button>
-      {!!tab && !tab.pinned && onCloseChatTab ? <button type="button" className="session-icon-button session-catalog-actions"
-        aria-label={'关闭 ' + item.title + ' 标签页'} title="关闭标签页"
-        onClick={() => onCloseChatTab(tab)}><X size={14} /></button> :
-        <button type="button" className="session-icon-button session-catalog-actions"
-        aria-label={item.title + ' · 会话操作'} title="会话操作" aria-haspopup="menu"
-        aria-expanded={contextMenu?.kind === 'chat' && contextMenu.host.id === source.id && contextMenu.thread.id === item.id}
-        onClick={(event) => showThreadActions(item, event.currentTarget, undefined, tab)}><Ellipsis size={15} /></button>}
-    </div>
-  }
-
-  const catalog = <aside className="session-list" id={listId} aria-label="会话列表" onKeyDown={event => {
-      if (overlayList && event.key === 'Escape') { event.stopPropagation(); closeList() }
-    }}>
-      <div className="session-list-heading"><h2>会话</h2>
-        <div className="session-list-actions">
-          <button type="button" className="session-icon-button session-new-icon" title="新建会话" aria-label="新建会话" onClick={launchNew}><Plus size={17} /></button>
-          {overlayList && <button type="button" className="session-icon-button" title="收起列表" aria-label="收起列表" onClick={closeList}><X size={16} /></button>}
-        </div>
+            if (tab) onOpenChatTab?.(tab)
+            else pickThread(item)
+            if (hasStoredDraft) requestAnimationFrame(() => window.dispatchEvent(new CustomEvent('pocket:focus-chat-draft', { detail: { id: item.id, hostId: source.id } })))
+          }}
+          onContextMenu={event => {
+            event.preventDefault()
+            showThreadActions(item, event.currentTarget, event, tab)
+          }}
+          onKeyDown={event => {
+            if (!(event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10')) return
+            event.preventDefault()
+            showThreadActions(item, event.currentTarget, undefined, tab)
+          }}
+          draggable={externalCatalog} onDragStart={event => {
+            event.dataTransfer.effectAllowed = 'copy'
+            event.dataTransfer.setData('application/x-pocket-thread', JSON.stringify({ id: item.id, title: item.title, directory: item.cwd || '', hostId: source.id }))
+          }}>
+          <span className="session-inbox-avatar" aria-label={actor.name}>
+            <AgentAvatar identity={actor.identity} icon={actor.icon} size={26} />
+          </span>
+          <span className="inbox-row-copy"><strong>{item.title}</strong>{snippet && <small>{snippet}</small>}</span>
+          {hasStoredDraft && <Pencil size={12} aria-label="有未发送草稿"><title>有未发送草稿</title></Pencil>}
+          {running ? <ChatActivitySpinner size={16} /> : unread ? <span className="session-result-unread" title="有未读结果" aria-hidden="true" /> : null}
+          {tab?.pinned ? <Pin size={12} aria-label="已固定" /> : !tab && <time>{threadTime(item.updatedAt)}</time>}
+        </button>
+        {!!tab && !tab.pinned && onCloseChatTab ? <button type="button" className="session-icon-button session-catalog-actions"
+          aria-label={'关闭 ' + item.title + ' 标签页'} title="关闭标签页"
+          onClick={() => onCloseChatTab(tab)}><X size={14} /></button> :
+          <button type="button" className="session-icon-button session-catalog-actions"
+          aria-label={item.title + ' · 会话操作'} title="会话操作" aria-haspopup="menu"
+          aria-expanded={contextMenu?.kind === 'chat' && contextMenu.host.id === source.id && contextMenu.thread.id === item.id}
+          onClick={(event) => showThreadActions(item, event.currentTarget, undefined, tab)}><Ellipsis size={15} /></button>}
       </div>
-      <div className="session-search"><Search size={15} /><input ref={listSearch} aria-label="搜索会话" placeholder="搜索会话…" value={query}
-        onChange={event => setQuery(event.target.value)} onKeyDown={event => {
-          if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
-              !query.trim() || catalogBusy || catalogTerm !== query.trim() || listView !== 'threads') return
-          event.preventDefault()
-          if (displayedOpenChats) onOpenChatTab?.(openMatches[0])
-          else if (recentThreads.length) pickThread(recentThreads[0])
-        }} />
-        {query && <button type="button" className="session-icon-button" title="清除会话搜索" aria-label="清除会话搜索"
-          onClick={() => { setQuery(''); listSearch.current?.focus() }}><X size={13} /></button>}
-      </div>
-      <div className="session-list-tabs">
-        <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => setListView('threads')}>最近</button>
-        <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => setListView('projects')}>项目</button>
-      </div>
-      <div className="session-list-scroll">
+    }
+    const firstMatch = displayedOpenChats ? () => onOpenChatTab?.(openMatches[0])
+      : recentThreads.length ? () => pickThread(recentThreads[0]) : undefined
+    const catalogRows = <>
         {catalogSelection.size > 0 && <div className="session-catalog-batch" role="group" aria-label="会话批量操作">
           <small>{catalogSelection.size} 项已选</small>
           <button type="button" className="session-inline-link" onClick={() => { onMarkChatsRead?.(catalogSelection); setCatalogSelection(new Set()) }}>标为已读</button>
@@ -3256,9 +3284,45 @@ function HostSessions({
         </>}
         {!(listView === 'projects' ? projectChats.length : recentThreads.length || openMatches.length) && !catalogBusy && !catalogError &&
           <p className="session-list-note">{query ? '未找到匹配会话' : listView === 'projects' ? '暂无项目会话' : '暂无会话'}</p>}
+    </>
+    return { catalogRows, firstMatch }
+  }, [receivesCatalog, draftIds, query, openChats, host, openCollapsed, threads, alias, catalogSelection, catalogAgents,
+    selectedId, chatActivity, unreadChats, otherDrafts, onMarkChatsRead, onOpenChatTab, onCloseChatTab, onPinChatTab,
+    onCloseProjectChatTabs, contextMenu, externalCatalog, onCatalogOpen, overlayList, select, listView, projectChats,
+    expandedProjects, listId, updateCatalogNavigation, catalogTerm, catalogVersion, loadProjectChats, pages, closedOpenGroups,
+    catalogBusy, catalogError])
+
+  const catalog = receivesCatalog && <aside className="session-list" id={listId} aria-label="会话列表" onKeyDown={event => {
+      if (overlayList && event.key === 'Escape') { event.stopPropagation(); closeList() }
+    }}>
+      <div className="session-list-heading"><h2>会话</h2>
+        <div className="session-list-actions">
+          <button type="button" className="session-icon-button session-new-icon" title="新建会话" aria-label="新建会话" onClick={launchNew}><Plus size={17} /></button>
+          {overlayList && <button type="button" className="session-icon-button" title="收起列表" aria-label="收起列表" onClick={closeList}><X size={16} /></button>}
+        </div>
+      </div>
+      <div className="session-search"><Search size={15} /><input ref={listSearch} aria-label="搜索会话" placeholder="搜索会话…" value={query}
+        onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+          if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+              !query.trim() || catalogBusy || catalogTerm !== query.trim() || listView !== 'threads') return
+          event.preventDefault()
+          firstMatch?.()
+        }} />
+        {query && <button type="button" className="session-icon-button" title="清除会话搜索" aria-label="清除会话搜索"
+          onClick={() => { setQuery(''); listSearch.current?.focus() }}><X size={13} /></button>}
+      </div>
+      <div className="session-list-tabs">
+        <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => setListView('threads')}>最近</button>
+        <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => setListView('projects')}>项目</button>
+      </div>
+      <div className="session-list-scroll">
+        {catalogRows}
         {catalogBusy && <div className="session-list-note"><LoaderCircle size={14} className="session-spin" /> 读取会话…</div>}
-        {catalogError && <div className="session-list-note session-error-text" role="alert"><span>{catalogError}</span><button type="button" className="session-inline-link" onClick={() => setCatalogVersion(value => value + 1)}>重试</button></div>}
-        {threadCursor && !catalogBusy && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>
+        {catalogError && <div className="session-list-note session-error-text" role="alert">
+          <span title={catalogError.message}>{catalogError.retryAt ? '连接中断，将自动重试' : catalogError.message}</span>
+          <button type="button" className="session-inline-link" onClick={() => void loadThreads(catalogError.after)}>重试</button>
+        </div>}
+        {threadCursor && !catalogBusy && !catalogError && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>
           {listView === 'projects' ? '加载更多项目' : '加载更多'}
         </button>}
       </div>
@@ -3359,7 +3423,7 @@ function HostSessions({
           </div>
         </div>}
       </header>
-      {selectedId && linkedWork?.(selectedId, historyError?.missing === true, cwd, workTargetId)}
+      {workLinks}
       {selectedId && branches.some(row => row.from.id === selectedId || row.to.id === selectedId) && <details className="session-wakes session-branches">
         <summary><GitBranch size={13} />关联分支</summary>
         {branches.flatMap(({ from, to }) => from.id === selectedId ? [to] : to.id === selectedId ? [from] : []).map(row =>
@@ -3566,7 +3630,7 @@ function HostSessions({
         </form>
       </Dialog>}
       <div className="session-composer-area">
-        {selectedId && wakes?.(selectedId, cwd)}
+        {sessionWakes}
         {!selectedId && workContext?.continueWorkId && <div className="session-connection-state" role="status">
           <ClipboardPlus size={14} /><span title={followUp?.text}>将带入任务记录和执行结论 · {followUp?.label || '关联任务'}</span>
         </div>}

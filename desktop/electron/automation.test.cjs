@@ -407,3 +407,37 @@ test('cron and webhook triggers operate independently across saves and restarts'
   await tick()
   assert.deepEqual(scheduler.load().runs.map(run => run.trigger).sort(), ['schedule','webhook'])
 })
+
+test('monitor reads batch per host, isolate bad rules and publish one state per changed batch', async context => {
+  const filename = path.join(await directoryFor(context), 'automation.json');
+  const rules = Array.from({ length: 35 }, (_, i) => ({
+    id: 'monitor-' + i, runner: 'ssh', action: { type: 'script' }, updatedAt: 10,
+    remoteHostAlias: i < 33 ? 'first' : 'second', schedule: { type: 'manual' },
+    remoteHostId: i < 33 ? 'one' : 'two', remoteError: 'offline',
+  }));
+  await fs.writeFile(filename, JSON.stringify({ automations: rules, runs: [] }));
+  const busy = new Set();
+  const reads = [];
+  let published = 0;
+  const remoteScheduler = { async scriptStatuses(group) {
+    const host = group[0].remoteHostAlias;
+    assert.ok(group.every(rule => rule.remoteHostAlias === host));
+    assert.equal(busy.has(host), false);
+    busy.add(host);
+    reads.push([host, group.length]);
+    await tick();
+    busy.delete(host);
+    return group.map(rule => rule.id === 'monitor-1' ? { error: 'bad report' } : { snapshot: { revision: 10 } });
+  } };
+  const scheduler = createAutomationScheduler({ filename, remoteScheduler, emit: () => published++ });
+  context.after(() => scheduler.shutdown());
+  const pending = scheduler.refreshRemote();
+  assert.deepEqual(await scheduler.refreshRemote(), []);
+  assert.deepEqual(await pending, [{ hostId: 'one', error: 'bad report' }]);
+  assert.deepEqual(reads, [['first', 16], ['second', 2], ['first', 16], ['first', 1]]);
+  assert.equal(published, 4);
+  assert.equal(scheduler.load().automations.filter(rule => rule.remoteError).length, 1);
+  await scheduler.refreshRemote(new Set(['two']), true);
+  assert.equal(published, 4);
+  assert.equal(reads.length, 5);
+});

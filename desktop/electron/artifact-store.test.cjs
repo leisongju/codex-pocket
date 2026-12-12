@@ -331,3 +331,40 @@ test('Markdown probes SSH metadata once for overlapping views and shares refresh
   const edited = await store.refreshMarkdown(args, one.revision);
   assert.equal(edited.text, '# Edited while offline\n');
 });
+
+test('background SSH prefetch skips large files without blocking small reports or explicit opens', async (context) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'pocket-prefetch-'));
+  const source = { cacheHost: 'remote', host: 'fixture', cwd: '/remote/project', path: 'pairs.jsonl' };
+  const small = { ...source, path: 'report.md' };
+  const large = Buffer.alloc(8 * 1024 * 1024 + 1, 65);
+  const data = name => name.endsWith('.md') ? Buffer.from('report') : large;
+  const transfers = [];
+  let onCheck;
+  const codex = {
+    async fileInfo({ path }) {
+      if (onCheck) onCheck();
+      return { path, size: data(path).length, modifiedAt: 10, fileIdentity: 'test' };
+    },
+    async streamFile({ path, offset }) {
+      transfers.push(path);
+      const stream = Readable.from([data(path).subarray(offset)]);
+      return { stream, completion: Promise.resolve(), cancel: () => stream.destroy() };
+    },
+  };
+  const store = createArtifactStore({ root: path.join(directory, 'cache'), staging: path.join(directory, 'staging'), codex });
+  context.after(() => { store.shutdown(); return fs.rm(directory, { recursive: true, force: true }); });
+  assert.deepEqual(await store.prefetch([source, small]), { ready: 1, skipped: 1, failed: 0 });
+  assert.deepEqual(transfers, ['/remote/project/report.md']);
+  assert.equal((await store.prepare(small)).text, 'report');
+  assert.equal((await store.acquire(source)).size, large.length);
+  assert.deepEqual(await store.prefetch([source]), { ready: 1, failed: 0 });
+  const promoted = { ...source, path: 'more.jsonl' };
+  let opens;
+  onCheck = () => {
+    onCheck = null;
+    opens = Promise.all([store.acquire(promoted), store.acquire(promoted)]);
+  };
+  assert.deepEqual(await store.prefetch([promoted]), { ready: 1, failed: 0 });
+  assert.deepEqual((await opens).map(item => item.size), [large.length, large.length]);
+  assert.equal(transfers.length, 3);
+});

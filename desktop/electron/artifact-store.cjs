@@ -189,16 +189,22 @@ function createArtifactStore({ root, staging, codex }) {
     finally { await fs.rm(temporary, { force: true }).catch(() => {}); }
   }
 
-  function acquire(args) {
+  function acquire(args, prefetchOnly = false) {
     if (closed) throw new Error('附件缓存已关闭。');
     const record = entry(args);
     if ([...clearing].some((scope) => scopeIncludes(scope, record))) throw new Error('正在清理此会话的附件缓存，请稍后再试。');
     const existing = pending.get(record.filename);
     if (existing) {
-      if (args.refresh && !existing.refresh) return existing.task.catch(() => {}).then(() => acquire(args));
+      if (args.refresh && !existing.refresh) return existing.task.catch(() => {}).then(() => acquire(args, prefetchOnly));
+      if (!prefetchOnly && existing.prefetchOnly) {
+        // Promote a pending metadata check. A skipped transfer can also be
+        // finishing cleanup, in which case retry it as an explicit open.
+        existing.promoted = true;
+        return existing.task.then(record => record ?? acquire(args));
+      }
       return existing.task;
     }
-    const transfer = { ...record, transferId: randomUUID(), cancelled: false, refresh: args.refresh === true };
+    const transfer = { ...record, transferId: randomUUID(), cancelled: false, refresh: args.refresh === true, prefetchOnly };
     const stored = (stats) => ({ ...record, size: stats.size, ...(record.kind === 'image' && { revision: cacheRevision(stats) }) });
     const task = (async () => {
       const cached = await regularFile(record.filename);
@@ -213,8 +219,10 @@ function createArtifactStore({ root, staging, codex }) {
       const saved = await transfer.downloader.start({
         host: record.sourceHost, path: source, cwd: record.cwd, destination: record.filename,
         transferId: transfer.transferId,
+        shouldTransfer: ({ size }) => !prefetchOnly || transfer.promoted || !record.sourceHost || size <= maxTextPreview,
         onSaved: (metadata) => { downloadedFrom = metadata; },
       });
+      if (saved === null && !transfer.cancelled) return null;
       if (!saved || transfer.cancelled) throw new Error('本次附件缓存已取消。');
       const info = await regularFile(record.filename);
       if (!info) throw new Error('附件未完整保存。');
@@ -407,6 +415,7 @@ function createArtifactStore({ root, staging, codex }) {
     const task = prefetchChain.then(async () => {
       let ready = 0;
       let failed = 0;
+      let skipped = 0;
       let offset = 0;
       const workers = Array.from({ length: Math.min(requests.length, 3) }, async () => {
         while (offset < requests.length) {
@@ -418,15 +427,15 @@ function createArtifactStore({ root, staging, codex }) {
             continue;
           }
           try {
-            await acquire(job.args);
-            ready++;
+            if (await acquire(job.args, true)) ready++;
+            else skipped++;
           } catch {
             failed++;
           }
         }
       });
       await Promise.all(workers);
-      return { ready, failed };
+      return { ready, failed, ...(skipped && { skipped }) };
     });
     prefetchChain = task.catch(() => {});
     return task;

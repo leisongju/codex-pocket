@@ -592,7 +592,7 @@ export function Automations({ tab = 'all', initialWorkId, initialRunId, initialR
               <span title={rule.observer ? '由原脚本触发' : scheduleText(rule.schedule, inputs)}>{rule.observer === 'nnpd' ? '实验队列' : rule.observer ? '外部调度' : rule.triggers ? rule.triggers.filter(t => t.enabled).length + ' 个触发器' : triggerNames[rule.schedule.type]}</span>
               <span>{date(rule.nextRunAt ?? rule.nextAt)}</span>
               <span className={rule.remoteError || !rule.enabled || Number(rule.pauseUntil) > now ? 'automation-paused' : 'automation-enabled'}><i />
-                {rule.remoteError ? '待同步' : activeRules.has(rule.id) ? isMonitor(rule) ? '运行中' : '运行中 · ' + activeRules.get(rule.id) :
+                {rule.serviceMissing ? '未找到服务' : rule.remoteError ? '待同步' : activeRules.has(rule.id) ? isMonitor(rule) ? '运行中' : '运行中 · ' + activeRules.get(rule.id) :
                   Number(rule.pauseUntil) > now ? '限时暂停' : rule.action.type === 'script' ? monitorStatus(rule, now) : rule.enabled ? '已启用' : '已暂停'}</span>
             </button>)}
           </div>

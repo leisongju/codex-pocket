@@ -954,6 +954,14 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     });
   }
 
+  async function readThreadHeader({ id, host: rawHost }) {
+    const host = normalizeHost(rawHost);
+    const threadId = requireThreadId(id);
+    const connection = await acquire(host);
+    const { thread } = await connection.request('thread/read', { threadId, includeTurns: false });
+    return describeConnectionThread(thread, host, connection);
+  }
+
   async function readThread({ id, host: rawHost, cursor, limit = 120, deferProfile = false } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
@@ -1063,13 +1071,25 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     }
   }
 
-  async function listModels({ host: rawHost } = {}) {
-    const host = normalizeHost(rawHost);
-    const connection = await acquire(host);
-    if (!modelReads.has(connection)) {
-      modelReads.set(connection, readModelCatalog(connection).finally(() => modelReads.delete(connection)));
-    }
-    return modelReads.get(connection);
+  // Share in-flight work across windows. A new connection never inherits an old catalog.
+  function connectionRead(cache, connection, allowCached, ttl, read) {
+    const previous = cache.get(connection);
+    if (previous?.pending) return previous.pending;
+    if (allowCached && previous?.result && Date.now() < previous.expiresAt) return previous.result;
+    const pending = read().then(result => {
+      cache.set(connection, { result, expiresAt: Date.now() + ttl });
+      return result;
+    }).catch(error => {
+      cache.delete(connection);
+      throw error;
+    });
+    cache.set(connection, { pending });
+    return pending;
+  }
+
+  async function listModels({ host: rawHost, allowCached = false } = {}) {
+    const connection = await acquire(normalizeHost(rawHost));
+    return connectionRead(modelReads, connection, allowCached, 10_000, () => readModelCatalog(connection));
   }
 
   async function getCodexDefaults({ host: rawHost, cwd } = {}) {
@@ -1096,19 +1116,8 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
 
   async function readRateLimits({ host: rawHost, allowCached = false } = {}) {
     const connection = await acquire(normalizeHost(rawHost));
-    const previous = rateLimitReads.get(connection);
-    if (previous?.pending) return previous.pending;
-    if (allowCached && previous?.result && Date.now() < previous.expiresAt) return previous.result;
-    const pending = connection.request('account/rateLimits/read', {}).then(raw => {
-      const result = nativeRateLimits(raw);
-      rateLimitReads.set(connection, { result, expiresAt: Date.now() + 30_000 });
-      return result;
-    }).catch(error => {
-      rateLimitReads.delete(connection);
-      throw error;
-    });
-    rateLimitReads.set(connection, { pending });
-    return pending;
+    return connectionRead(rateLimitReads, connection, allowCached, 30_000,
+      () => connection.request('account/rateLimits/read', {}).then(nativeRateLimits));
   }
 
   function offlineBeforeSubmission(error) {
@@ -2251,6 +2260,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     diagnose,
     listThreads,
     listSkills,
+    readThreadHeader,
     readThread,
     prepareAgentChat,
     retainUnconfirmedTurn,

@@ -632,6 +632,7 @@ export interface AutomationDefinition {
   execution?: 'run' | 'task'
   runner?: 'desktop' | 'ssh'
   remoteError?: string
+  serviceMissing?: boolean
   observer?: 'json' | 'nnpd' | 'systemd' | 'process'
   description?: string
   scriptPath?: string
@@ -857,7 +858,7 @@ export interface PocketAPI {
   chooseArtifactComparison(source: ArtifactSource): Promise<ArtifactSource | null>
   citeArtifact(args: { source: ArtifactSource; citation: ArtifactCitation }): Promise<void>
   onArtifactCitation(listener: (payload: { text: string; target: { id?: string; hostId?: string; directory?: string }; image?: string }) => void): () => void
-  prefetchArtifacts(args: ArtifactSource[]): Promise<{ ready: number; failed: number }>
+  prefetchArtifacts(args: ArtifactSource[]): Promise<{ ready: number; failed: number; skipped?: number }>
   openArtifactExternally(args: ArtifactSource): Promise<boolean>
   openArtifactWith(args: ArtifactSource): Promise<boolean>
   revealArtifact(args: ArtifactSource): Promise<boolean>
@@ -883,7 +884,7 @@ export interface PocketAPI {
   watchOpenChats(chats: { id: string; hostId: string; foreground: boolean }[]): Promise<void>
   prepareCodexChat(args: ThreadArgs & { agentId?: string; workContext: ChatWorkContext }): Promise<boolean>
   readThread(args: ThreadArgs & { cursor?: string; limit?: number; deferProfile?: boolean }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
-  listModels(args?: HostArgs): Promise<CodexModel[]>
+  listModels(args?: HostArgs & { allowCached?: boolean }): Promise<CodexModel[]>
   getCodexDefaults(args?: HostArgs & { cwd?: string }): Promise<WorkExecutionSettings>
   startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string; status?: 'uncertain' }>
   cancelRun(id: string): Promise<boolean>

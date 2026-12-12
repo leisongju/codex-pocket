@@ -408,13 +408,19 @@ def observed_row(registration, **details):
     return [details]
 
 
+class MissingService(RuntimeError):
+    pass
+
+
 def observe_systemd(registration):
     unit = registration["entry"]
     fields = "LoadState,ActiveState,SubState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp,ExecMainStatus"
     output = systemctl("--timestamp=unix", "show", "--property=" + fields, "--", unit)
     state = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    if state.get("LoadState") == "not-found":
+        raise MissingService("找不到 systemd 用户服务 " + unit + "。")
     if state.get("LoadState") != "loaded":
-        raise RuntimeError("找不到 systemd 用户服务 " + unit + "。")
+        raise RuntimeError("无法读取 systemd 用户服务 " + unit + "。")
     start = state.get("ExecMainStartTimestamp", "")
     if not re.fullmatch(r"@\d+", start):
         return []
@@ -859,6 +865,15 @@ def main():
         result = {"filename": str(ROOT / "automation.py")}
     elif operation == "list-scripts":
         result = list_scripts()
+    elif operation == "script-statuses":
+        result = []
+        for script_id in data["ids"]:
+            try:
+                result.append({"snapshot": Schedule(script_key(script_id)).status()})
+            except MissingService as error:
+                result.append({"serviceMissing": True, "error": str(error)})
+            except Exception as error:
+                result.append({"error": str(error)[:800] or "无法读取监控状态。"})
     elif operation == "remove":
         result = schedule.remove()
     elif operation == "manual":

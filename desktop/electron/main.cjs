@@ -37,6 +37,7 @@ const { createViewerActions } = require('./viewer-actions.cjs')
 const { readArtifactPdfLocation } = require('./artifact-pdf.cjs')
 const { createDemoRuntime, demoHost } = require('../runtime/demo.cjs')
 const { createCodexRuntime } = require('../runtime/codex.cjs')
+const { createChatShutdown } = require('./chat-shutdown.cjs')
 const { routedDelegation, boardWriteKey } = require('../runtime/codex-delegation.cjs')
 const { listSshHosts } = require('../runtime/ssh-config.cjs')
 const execFileAsync = promisify(execFile)
@@ -112,7 +113,9 @@ let assistantSessions
 let tray
 const inboxNotifications = new Set()
 let quitting = false
-let drainedMcp = false
+const chatShutdown = createChatShutdown({
+  activeRuns: () => codex.activeRuns(), drainMcp: () => workMcp?.drain(), quit: () => app.quit(),
+})
 const publishCodex = (event) => {
   openChatHistory?.observe(event)
   const completion = (event.type === 'status' && event.status !== 'running') ||
@@ -154,6 +157,9 @@ function secureHandle(channel, handler) {
     const record = windows.get(owner?.id)
     if (!record || event.sender !== record.window.webContents || event.senderFrame !== event.sender.mainFrame) {
       throw new Error('Unknown renderer.')
+    }
+    if (channel === 'codex:start-run' || channel === 'codex:enqueue-turn') {
+      return chatShutdown.submit(() => handler(value, record))
     }
     return handler(value, record)
   })
@@ -1549,7 +1555,8 @@ if (!app.requestSingleInstanceLock()) {
     automations.observeWork(work.load())
     automations.observeWorkspace(workspace.load())
     automations.refresh()
-    void automations.refreshRemote()
+    // Let the workbench establish its SSH tunnel before polling monitors.
+    setTimeout(() => void automations.refreshRemote(), 3_000).unref()
     webhook.snapshot(automations.load())
     powerMonitor.on('resume', () => {
       automations.refresh()
@@ -1560,7 +1567,7 @@ if (!app.requestSingleInstanceLock()) {
       broadcast('window:resume', null)
     })
     cache = createCache(path.join(app.getPath('userData'), 'cache'))
-    openChatHistory = createOpenChatHistory({ read: codex.readThread, write: cache.write,
+    openChatHistory = createOpenChatHistory({ read: codex.readThread, readHeader: codex.readThreadHeader, write: cache.write,
       updated: (id, update) => send(windows.get(id), 'chat-history:updated', update) })
     downloads = createDownloads({
       codex: {
@@ -1638,15 +1645,7 @@ if (!app.requestSingleInstanceLock()) {
   })
   app.on('before-quit', event => {
     if (quitting) return
-    if (!drainedMcp) {
-      const pending = workMcp?.drain()
-      if (pending) {
-        event.preventDefault()
-        drainedMcp = true
-        void pending.finally(() => app.quit())
-        return
-      }
-    }
+    if (!chatShutdown.beforeQuit(event)) return
     quitting = true
     if (hasWorkbenchWindows()) saveOpenWindows()
     tray?.destroy()

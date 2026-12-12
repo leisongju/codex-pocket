@@ -10,6 +10,7 @@ const { assistantTool, assistantSchema, assistantDescription } = require('./work
 const { createBoardQueues } = require('../runtime/codex-board-queue.cjs');
 const { boardWriteKey } = require('../runtime/codex-delegation.cjs');
 const { runSshScript } = require('../runtime/codex-transport.cjs');
+const { tunnelControl } = require('../runtime/ssh-control.cjs');
 const { createWorkMcpLinks } = require('./work-mcp-links.cjs');
 
 const loopback = '127.0.0.1';
@@ -274,16 +275,18 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
     const existing = tunnels.get(host);
     if (existing) return existing.port;
     if (typeof host !== 'string' || !/^[A-Za-z0-9_.][A-Za-z0-9_.@:-]*$/.test(host)) throw new Error('SSH 主机名无效。');
+    const control = tunnelControl(host);
     const child = spawn(process.platform === 'darwin' ? '/usr/bin/ssh' : 'ssh', [
-      '-v', '-N', '-o', 'BatchMode=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+      '-v', '-N', '-o', 'BatchMode=yes', ...control.args,
       '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=5',
       '-o', 'ServerAliveInterval=20', '-o', 'ServerAliveCountMax=2',
       '-R', loopback + ':0:' + loopback + ':' + localPort, '--', host,
     ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-    const tunnel = { child };
+    const tunnel = { child, control };
     tunnel.port = new Promise((resolve, reject) => {
       let last = '';
       const fail = () => {
+        control.close();
         if (tunnels.get(host) === tunnel) tunnels.delete(host);
         reject(new Error('无法为 Agent 接入 Pocket 的 SSH 转发。'));
       };
@@ -293,7 +296,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
       child.stderr.on('data', chunk => {
         last = (last + chunk).slice(-2048);
         const match = /Allocated port (\d+) for remote forward/.exec(last);
-        if (match) { clearTimeout(timeout); resolve(Number(match[1])); }
+        if (match) { clearTimeout(timeout); control.ready(); resolve(Number(match[1])); }
       });
     });
     tunnels.set(host, tunnel);
@@ -478,7 +481,7 @@ function createWorkMcp({ filename, work, getTeam, getHosts, workspaceAccess, rec
       receipts.clear();
       agentLeases.clear();
       backgroundAgents.clear();
-      for (const { child } of tunnels.values()) child.kill();
+      for (const { child, control } of tunnels.values()) { control.close(); child.kill(); }
       tunnels.clear();
       agentServer?.close();
       agentServer?.closeAllConnections();

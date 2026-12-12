@@ -538,6 +538,7 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
 
   function remoteSnapshot(rule, snapshot) {
     let changed = false;
+    if (rule.serviceMissing) { delete rule.serviceMissing; changed = true; }
     if (rule.action.type === 'script' && snapshot.registration && snapshot.revision > rule.updatedAt) {
       const incoming = registeredScript(snapshot.registration, rule.action.hostId);
       if (rule.id === incoming.id && rule.observer === incoming.observer) {
@@ -626,27 +627,66 @@ function createAutomationScheduler({ filename, launch, currentWorkspace = () => 
   }
 
   async function withRemote(rule, action) {
-    if (remoteBusy.has(rule.id)) throw new Error('正在联系远端，请稍后再试。');
-    remoteBusy.add(rule.id);
+    const batch = Array.isArray(rule) ? rule : [rule];
+    if (batch.some(item => remoteBusy.has(item.id))) throw new Error('正在联系远端，请稍后再试。');
+    for (const item of batch) remoteBusy.add(item.id);
     try { return await action(); }
-    finally { remoteBusy.delete(rule.id); armRemote(); }
+    finally {
+      for (const item of batch) remoteBusy.delete(item.id);
+      armRemote();
+    }
   }
 
   async function refreshRemote(hostIds, scriptsOnly = false) {
     if (closed || !remoteScheduler) return;
     const rules = state.automations.filter((rule) => rule.runner === 'ssh' && !remoteBusy.has(rule.id) &&
       (!hostIds || hostIds.has(rule.remoteHostId)) && (!scriptsOnly || rule.action.type === 'script'));
-    const failures = await Promise.all(rules.map((rule) => withRemote(rule, async () => {
-      try {
-        const snapshot = await remoteScheduler.status(rule);
-        if (!closed && remoteSnapshot(rule, snapshot)) publish();
-      } catch (error) {
-        if (!closed && error.message !== rule.remoteError) { rule.remoteError = error.message; publish(); }
-        return { hostId: rule.remoteHostId, error: error.message };
+    const groups = new Map();
+    const failures = [];
+    for (const rule of rules) {
+      const group = rule.action.type === 'script' && remoteScheduler.scriptStatuses
+        ? rule.remoteHostAlias || rule.remoteHostId : rule;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(rule);
+    }
+    await Promise.all([...groups.values()].map(group => withRemote(group, async () => {
+      // Bound the reply size and serialize batches of monitors on each host.
+      for (let i = 0; i < group.length && !closed; i += 16) {
+        const batch = group.slice(i, i + 16);
+        let rows;
+        try {
+          rows = batch[0].action.type === 'script' && remoteScheduler.scriptStatuses
+            ? await remoteScheduler.scriptStatuses(batch)
+            : [{ snapshot: await remoteScheduler.status(batch[0]) }];
+        } catch (error) {
+          rows = batch.map(() => ({ error: error.message }));
+        }
+        if (closed) return;
+        let changed = false;
+        for (const [index, rule] of batch.entries()) {
+          const row = rows[index];
+          try {
+            if (!row?.snapshot) throw new Error(row?.error || '未收到监控状态。');
+            if (remoteSnapshot(rule, row.snapshot)) changed = true;
+          } catch (error) {
+            if (row?.serviceMissing && rule.observer === 'systemd') {
+              if (!rule.serviceMissing) { rule.serviceMissing = true; changed = true; }
+              for (const run of state.runs) {
+                if (run.automationId !== rule.id || !activeStatuses.has(run.status)) continue;
+                run.status = 'interrupted';
+                run.resultSummary = '未找到已登记的服务，监控中断，最终执行结果未知。';
+                changed = true;
+              }
+            } else if (rule.serviceMissing) { delete rule.serviceMissing; changed = true; }
+            if (error.message !== rule.remoteError) { rule.remoteError = error.message; changed = true; }
+            failures.push({ hostId: rule.remoteHostId, error: error.message });
+          }
+        }
+        if (changed) publish();
       }
     })));
     armRemote();
-    return failures.filter(Boolean);
+    return failures;
   }
 
   function attachScript(script, host, workspaceId) {

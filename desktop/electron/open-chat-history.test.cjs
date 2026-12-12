@@ -11,7 +11,7 @@ const page = (id, text, status = 'idle') => ({
   thread: { id, status }, messages: [{ id: 'reply', role: 'assistant', text }], nextCursor: 'older',
 })
 
-function fixture() {
+function fixture(overrides = {}) {
   let time = 1_000_000
   let timer
   const reads = []
@@ -24,6 +24,7 @@ function fixture() {
     read: (args) => new Promise((resolve, reject) => { reads.push({ ...args, resolve, reject }) }),
     write: (entry) => writes.push(entry),
     updated: (windowId, update) => updates.push({ windowId, ...update, recordedAt: writes.at(-1)?.value.readStartedAt }),
+    ...overrides,
   })
   function advance(ms) {
     const end = time + ms
@@ -149,4 +150,106 @@ test('an earlier foreground request cannot overwrite a fresher background snapsh
   assert.equal(cache.read(identity).messages[0].text, 'newest')
   cache.clear(identity)
   assert.equal(store('after clearing', 100), true)
+})
+
+test('idle tabs check metadata every 15 seconds, catch unseen changes and verify even an unchanged timestamp', async () => {
+  let revision = 1
+  let status = 'idle'
+  const headers = []
+  const header = () => ({ id: 'thread', status, updatedAt: revision })
+  const { sync, advance, reads, writes, updates } = fixture({
+    readHeader: async args => { headers.push(args); return header() },
+  })
+  const finish = async text => {
+    reads.at(-1).resolve({ ...page('thread', text), thread: header() })
+    await Promise.resolve()
+  }
+  const tick = async (ms = 15_000) => { advance(ms); await Promise.resolve() }
+  sync.watch(1, [chat('thread')])
+  await tick(400)
+  await finish('initial')
+  for (let i = 0; i < 3; i++) await tick()
+  assert.deepEqual(headers, Array(3).fill({ id: 'thread', host: 'ssh' }))
+  assert.equal(reads.length, 1)
+  assert.equal(updates.length, 1)
+  await tick()
+  assert.equal(reads.length, 2)
+  await finish('changed without timestamp or event')
+
+  revision++
+  await tick()
+  assert.equal(reads.length, 3)
+  await finish('other client')
+  status = 'active'
+  await tick()
+  assert.equal(reads.length, 4)
+  await finish('working')
+  await tick(3_000)
+  assert.equal(reads.length, 5)
+  assert.equal(headers.length, 5)
+  status = 'idle'
+  await finish('done')
+  assert.deepEqual(writes.map(({ value }) => value.messages[0].text),
+    ['initial', 'changed without timestamp or event', 'other client', 'working', 'done'])
+  sync.shutdown()
+})
+
+test('events, resume and cache clear bypass idle checks, and tab switches reject stale metadata', async () => {
+  const header = { id: 'thread', status: 'idle', updatedAt: 1 }
+  let resolveCheck
+  const { sync, advance, reads, writes } = fixture({
+    readHeader: () => new Promise(resolve => { resolveCheck = resolve }),
+  })
+  const nextPage = async (count) => {
+    advance(400)
+    assert.equal(reads.length, count)
+    reads.at(-1).resolve({ ...page('thread', 'same'), thread: header })
+    await Promise.resolve()
+  }
+  sync.watch(1, [chat('thread')])
+  await nextPage(1)
+  sync.observe({ type: 'sessionChanged', host: 'ssh', sessionId: 'thread', method: 'thread/history/changed' })
+  await nextPage(2)
+  sync.resume()
+  await nextPage(3)
+  sync.invalidate({ host: 'remote:ssh', id: 'thread' })
+  advance(14_600)
+  await nextPage(4)
+  advance(15_000)
+  sync.watch(1, [chat('thread', true)])
+  sync.watch(1, [chat('thread')])
+  resolveCheck({ ...header, updatedAt: 2 })
+  await Promise.resolve()
+  assert.equal(reads.length, 4)
+  await nextPage(5)
+  assert.equal(writes.length, 3)
+  sync.shutdown()
+})
+
+test('failed metadata checks recover via a full page, stale cache writes never announce an update', async () => {
+  let accept = false
+  const { sync, advance, reads, updates } = fixture({
+    readHeader: async () => { throw new Error('disconnected') },
+    write: () => accept,
+  })
+  const reply = async () => {
+    reads.at(-1).resolve({ ...page('thread', 'reply'), thread: { id: 'thread', status: 'idle', updatedAt: 1 } })
+    await Promise.resolve()
+  }
+  sync.watch(1, [chat('thread')])
+  advance(400)
+  await reply()
+  assert.equal(updates.length, 0)
+  accept = true
+  advance(15_000)
+  await reply()
+  assert.equal(updates.length, 1)
+  advance(15_000)
+  await Promise.resolve()
+  assert.equal(reads.length, 2)
+  advance(16_000)
+  assert.equal(reads.length, 3)
+  await reply()
+  assert.equal(updates.length, 1)
+  sync.shutdown()
 })

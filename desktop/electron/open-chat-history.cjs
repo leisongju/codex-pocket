@@ -1,7 +1,9 @@
 const { createHash } = require('node:crypto')
+const { isDeepStrictEqual } = require('node:util')
 
 const activeInterval = 3_000
 const idleInterval = 15_000
+const verifyInterval = 60_000
 const retryInterval = 8_000
 const eventDelay = 400
 const requestSpacing = 200
@@ -10,7 +12,7 @@ const readLimit = 2
 const chatKey = (host, id) => JSON.stringify([host || '', id])
 const isActive = (status) => status === 'active' || status?.type === 'active'
 
-function createOpenChatHistory({ read, write, updated = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
+function createOpenChatHistory({ read, readHeader, write, updated = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
   const windows = new Map()
   const loading = new Set()
   let entries = new Map()
@@ -33,7 +35,12 @@ function createOpenChatHistory({ read, write, updated = () => {}, now = Date.now
     const next = new Map()
     for (const [key, chat] of wanted) {
       const entry = entries.get(key) || { ...chat, nextAt: now() + eventDelay, failures: 0, cacheVersion: 0 }
-      if (entry.foreground && !chat.foreground) entry.nextAt = now() + eventDelay
+      if (entry.foreground !== chat.foreground) {
+        // A foreground read may have replaced this cache entry while the tab was visible.
+        entry.cacheVersion += 1
+        entry.digest = entry.header = undefined
+        if (!chat.foreground) entry.nextAt = now() + eventDelay
+      }
       entry.foreground = chat.foreground
       next.set(key, entry)
     }
@@ -61,6 +68,13 @@ function createOpenChatHistory({ read, write, updated = () => {}, now = Date.now
     nextRequestAt = readStartedAt + requestSpacing
     schedule()
     try {
+      // Even idle conversations can be updated by another client. Check the native
+      // header at the usual cadence and periodically verify the page independently.
+      if (readHeader && entry.header && readStartedAt - entry.verifiedAt < verifyInterval) {
+        const header = await readHeader({ id: entry.id, host: entry.host })
+        if (!canStore() || isDeepStrictEqual(header, entry.header)) return
+      }
+      entry.header = undefined
       const page = await read({ id: entry.id, host: entry.host, limit: 70, deferProfile: true })
       if (!canStore()) return
       entry.active = isActive(page.thread?.status)
@@ -68,12 +82,20 @@ function createOpenChatHistory({ read, write, updated = () => {}, now = Date.now
       if (page.thread?.id !== entry.id || !page.messages?.length) return
       const digest = createHash('sha256').update(JSON.stringify(page)).digest('hex')
       if (digest !== entry.digest) {
-        write({ host: entry.cacheHost, id: entry.id, kind: 'history', value: { ...page, readStartedAt, cachedAt: now() } })
+        if (write({ host: entry.cacheHost, id: entry.id, kind: 'history', value: { ...page, readStartedAt, cachedAt: now() } }) === false) {
+          entry.digest = undefined
+          return
+        }
         entry.digest = digest
         const subscribers = [...windows].filter(([, chats]) => chats.some(chat => chatKey(chat.cacheHost, chat.id) === key))
         for (const [windowId] of subscribers) updated(windowId, { id: entry.id, hostId: entry.hostId, host: entry.host, readStartedAt })
       }
+      if (entry.nextAt === Infinity && ['idle', 'notLoaded'].includes(page.thread.status) && page.thread.updatedAt > 0) {
+        entry.header = page.thread
+        entry.verifiedAt = readStartedAt
+      }
     } catch {
+      entry.header = undefined
       entry.failures += 1
     } finally {
       loading.delete(key)
@@ -97,6 +119,7 @@ function createOpenChatHistory({ read, write, updated = () => {}, now = Date.now
     } else return
     for (const entry of entries.values()) {
       if (entry.id !== event.sessionId || (entry.host || '') !== (event.host || '')) continue
+      entry.header = undefined
       if (active !== undefined) entry.active = active
       entry.nextAt = Math.min(entry.nextAt, now() + eventDelay)
     }
@@ -107,12 +130,15 @@ function createOpenChatHistory({ read, write, updated = () => {}, now = Date.now
     for (const entry of entries.values()) {
       if (host && entry.cacheHost !== host || id && entry.id !== id) continue
       entry.cacheVersion += 1
-      entry.digest = undefined
+      entry.digest = entry.header = undefined
     }
   }
 
   function resume() {
-    for (const entry of entries.values()) entry.nextAt = Math.min(entry.nextAt, now() + eventDelay)
+    for (const entry of entries.values()) {
+      entry.header = undefined
+      entry.nextAt = Math.min(entry.nextAt, now() + eventDelay)
+    }
     schedule()
   }
 

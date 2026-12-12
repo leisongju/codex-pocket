@@ -93,3 +93,28 @@ test('Windows OpenSSH resolves PATH before the System32 client', async () => {
   await assert.rejects(resolveSshExecutable({ platform: 'win32', env, exists: knownFiles() }), /OpenSSH Client/);
   assert.equal(await resolveSshExecutable({ platform: 'darwin', env, exists: knownFiles() }), '/usr/bin/ssh');
 });
+
+test('macOS only shares a ready Pocket tunnel for the pinned SSH alias and default config', { skip: process.platform !== 'darwin' }, async scope => {
+  const fs = require('node:fs');
+  const { commandFor } = require('./codex-transport.cjs');
+  const { tunnelControl } = require('./ssh-control.cjs');
+  const args = async (host, config) => (await commandFor(host, config)).args(['--version']);
+  const first = tunnelControl('one');
+  const second = tunnelControl('one');
+  scope.after(() => { first.close(); second.close(); });
+  const socket = first.args.at(-1);
+  assert.equal(fs.statSync(path.dirname(socket)).mode & 0o777, 0o700);
+  assert.ok(!(await args('one')).includes('-S'));
+  fs.writeFileSync(socket, '');
+  first.ready();
+  assert.ok((await args('one')).includes(socket));
+  assert.ok(!(await args('other')).includes('-S'));
+  assert.ok(!(await args('one', { sshConfigPath: '/custom/config' })).includes('-S'));
+  fs.writeFileSync(second.args.at(-1), '');
+  second.ready();
+  first.close();
+  assert.ok(!fs.existsSync(path.dirname(socket)));
+  assert.ok((await args('one')).includes(second.args.at(-1)));
+  second.close();
+  assert.ok(!(await args('one')).includes('-S'));
+});

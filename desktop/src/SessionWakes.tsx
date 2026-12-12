@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Bell } from 'lucide-react'
-import { pocket, type AutomationDefinition, type AutomationState } from './desktop'
+import { pocket, type AutomationDefinition, type AutomationRun, type AutomationState } from './desktop'
 import { Dialog, errorText } from './components'
 
 export function SessionWakes({ state, hostId, sessionId, workspaceId, onEdit, onRuns, onOpenMonitor }: {
@@ -15,7 +15,27 @@ export function SessionWakes({ state, hostId, sessionId, workspaceId, onEdit, on
   const monitors = onOpenMonitor ? state?.automations.filter(rule => rule.workspaceId === workspaceId && rule.action.type === 'script' &&
     ((rule.source?.sessionId === sessionId && rule.source.hostId === hostId) ||
       (rule.action.wakeSessionId === sessionId && rule.action.hostId === hostId))) || [] : []
+  const latestRuns = useMemo(() => {
+    const latest = new Map<string, AutomationRun>()
+    if (rules.length || monitors.length) for (const run of state?.runs || []) {
+      if (run.workspaceId && run.workspaceId !== workspaceId) continue
+      const previous = latest.get(run.automationId)
+      if (!previous || run.startedAt > previous.startedAt) latest.set(run.automationId, run)
+    }
+    return latest
+  }, [state?.runs, workspaceId, rules.length, monitors.length])
   if (!rules.length && !monitors.length) return null
+  const monitorStatus = (rule: AutomationDefinition) => {
+    if (rule.serviceMissing) return '未找到服务'
+    if (rule.remoteError) return '待同步'
+    if (!rule.enabled) return '已暂停'
+    const status = latestRuns.get(rule.id)?.status
+    if (status === 'running') return '运行中'
+    if (status === 'failed') return '最近一次运行失败'
+    if (status === 'interrupted') return '最近一次运行中断'
+    return '已登记'
+  }
+  const summary = monitors.length === 1 ? monitorStatus(monitors[0]) : undefined
 
   async function update(rule: AutomationDefinition, retry: boolean) {
     setPending(rule.id)
@@ -28,17 +48,19 @@ export function SessionWakes({ state, hostId, sessionId, workspaceId, onEdit, on
   }
 
   return <details className="session-wakes">
-    <summary><Bell size={13} /> {[rules.length && `会话唤醒 ${rules.length} 条`, monitors.length && `登记的监控 ${monitors.length} 条`].filter(Boolean).join(' · ')}</summary>
+    <summary><Bell size={13} /> {[rules.length && `会话唤醒 ${rules.length} 条`, monitors.length && `登记的监控 ${monitors.length} 条`,
+      summary !== '已登记' && summary].filter(Boolean).join(' · ')}</summary>
     {monitors.map(rule => {
-      const run = state?.runs.filter(item => item.automationId === rule.id).sort((a, b) => b.startedAt - a.startedAt)[0]
+      const run = latestRuns.get(rule.id)
       return <div className="session-wake-row" key={rule.id}>
-        <div><strong>{rule.name}</strong><small>{run?.status === 'running' ? '运行中' : rule.enabled ? '已登记' : '已暂停'}</small></div>
+        <div><strong>{rule.name}</strong><small>{monitorStatus(rule)}</small></div>
+        {run && <button type="button" className="session-inline-link" onClick={() => onRuns(run.id)}>执行记录</button>}
         <button className="session-inline-link" type="button" onClick={() => onOpenMonitor?.(rule.id)}>打开监控规则</button>
       </div>
     })}
     {rules.map((rule) => {
       const next = rule.nextAt ?? rule.nextRunAt
-      const latest = state?.runs.filter((run) => run.automationId === rule.id).sort((a, b) => b.startedAt - a.startedAt)[0]
+      const latest = latestRuns.get(rule.id)
       return <div key={rule.id} className="session-wake-row">
         <div><strong>{rule.name}</strong><small>{!rule.enabled ? '已暂停' : next ? '下次 ' + new Date(next).toLocaleString() : rule.schedule.type === 'webhook' ? '正在等待外部事件' : rule.schedule.type === 'manual' ? '等待手动启动' : '正在等待规则条件'}</small></div>
         <button type="button" className="session-inline-link" onClick={() => onEdit(rule)}>编辑条件</button>

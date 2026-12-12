@@ -134,7 +134,7 @@ function createDownloads({ codex, emit, directory }) {
     return { path: options.path, size: stats.size, modifiedAt: stats.mtimeMs, changedAt: stats.ctimeMs, fileIdentity: identity(stats) }
   }
 
-  async function start({ transferId: id, host, path: source, cwd, destination, onSaved } = {}) {
+  async function start({ transferId: id, host, path: source, cwd, destination, onSaved, shouldTransfer } = {}) {
     if (typeof id !== 'string' || !id || id.length > 128) throw new Error('下载 ID 无效。')
     if (typeof source !== 'string' || !source || (!host && !path.isAbsolute(source)) ||
         typeof destination !== 'string' || !path.isAbsolute(destination)) {
@@ -179,6 +179,10 @@ function createDownloads({ codex, emit, directory }) {
       }
       if (!Number.isSafeInteger(info.size) || info.size < 0 || !Number.isFinite(info.modifiedAt)) {
         throw new Error('无法读取源文件的大小或修改时间。')
+      }
+      if (typeof shouldTransfer === 'function' && !shouldTransfer(info)) {
+        report('skipped')
+        return null
       }
       const key = digest([host || '', info.path, destination])
       const signatureFor = (metadata) => digest([

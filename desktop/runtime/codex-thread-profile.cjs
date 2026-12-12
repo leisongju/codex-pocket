@@ -3,11 +3,14 @@
 const { constants } = require('node:fs');
 const { open, realpath } = require('node:fs/promises');
 const path = require('node:path');
-const { readRemoteRolloutTail } = require('./codex-transport.cjs');
+const transport = require('./codex-transport.cjs');
 const { normalizeUsage, usageDifference } = require('./codex-extras.cjs');
 const { recordedPlanCall } = require('./codex-delegation.cjs');
 
 const tailLimit = 2 * 1024 * 1024;
+// Keep the remote filter in sync with the events the local parser consumes.
+const profileEvent = /"(token_count|turn_context|task_started|task_complete|turn_started|turn_completed|turn_aborted)"/;
+const planCall = 'pocket_delegate_work';
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const text = (value) => typeof value === 'string' && value.trim() ? value : null;
 
@@ -66,8 +69,7 @@ function readRolloutProfile(data, planningTurnId) {
   let plan;
   for (let index = lines.length - 1; index >= 0; index--) {
     const line = lines[index];
-    if (!/"(?:token_count|turn_context|task_started|task_complete|turn_started|turn_completed|turn_aborted)"/.test(line) &&
-        !(readingPlan && line.includes('pocket_delegate_work'))) continue;
+    if (!profileEvent.test(line) && !(readingPlan && line.includes(planCall))) continue;
     let event;
     try { event = JSON.parse(line); } catch { continue; }
     const payload = event?.payload;
@@ -152,7 +154,8 @@ async function lookupRolloutProfile({ thread, host, codexHome, config, planningT
       typeof filename !== 'string' || !paths.isAbsolute(filename) || paths.extname(filename) !== '.jsonl') return null;
   try {
     const bytes = host
-      ? await readRemoteRolloutTail({ host, codexHome, filename, config, limit: tailLimit })
+      ? await transport.readRemoteRolloutTail({ host, codexHome, filename, config, limit: tailLimit,
+          pattern: profileEvent.source + (planningTurnId ? '|' + planCall : '') })
       : await readLocalRolloutTail(codexHome, filename);
     return readRolloutProfile(bytes, planningTurnId);
   } catch {

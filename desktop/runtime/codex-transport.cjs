@@ -8,8 +8,11 @@ const path = require('node:path');
 const { Duplex, Readable } = require('node:stream');
 const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
+const { gunzip } = require('node:zlib');
+const { clientControl } = require('./ssh-control.cjs');
 
 const execFileAsync = promisify(execFile);
+const gunzipAsync = promisify(gunzip);
 const maxFrame = 32 * 1024 * 1024;
 const sshOptions = [
   '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
@@ -76,7 +79,7 @@ async function sshTarget(host, config = {}) {
   const sshConfig = config.sshConfigPath;
   return {
     command: await resolveSshExecutable(),
-    args: [...(sshConfig ? ['-F', sshConfig] : []), ...sshOptions, '--', host],
+    args: [...(sshConfig ? ['-F', sshConfig] : clientControl(host)), ...sshOptions, '--', host],
   };
 }
 
@@ -235,18 +238,30 @@ async function streamRemoteFile(location, offset, size) {
   return { stream: child.stdout, completion, cancel: () => child.kill() };
 }
 
-async function readRemoteRolloutTail({ host, codexHome, filename, config, limit }) {
-  const { command, args } = await sshTarget(host, config);
-  const script = [
-    'root=$(realpath "$1") && file=$(realpath "$2") || exit 1',
-    'case "$file" in "$root"/sessions/*|"$root"/archived_sessions/*) ;; *) exit 1 ;; esac',
-    '[ -f "$file" ] || exit 1',
-    'exec tail -c "$3" "$file"',
-  ].join('\n');
-  const remote = ['sh', '-c', script, 'codex-pocket-rollout', codexHome, filename, String(limit)].map(shellWord).join(' ');
-  const { stdout } = await execFileAsync(command, [...args, remote], {
-    encoding: 'buffer', timeout: 6000, maxBuffer: limit, windowsHide: true,
+// Bound the input before filtering. In particular, a truncated first line must
+// never be joined to the next event or pull in a turn outside the lookback.
+const rolloutScript = `root=$(realpath "$1") && file=$(realpath "$2") || exit 1
+case "$file" in "$root"/sessions/*|"$root"/archived_sessions/*) ;; *) exit 1 ;; esac
+[ -f "$file" ] || exit 1
+if [ -n "$4" ] && command -v python3 >/dev/null 2>&1; then
+  exec python3 -I -S - "$file" "$3" "$4" <<'PY'
+import gzip, os, re, sys
+limit = int(sys.argv[2])
+matches = re.compile(sys.argv[3].encode()).search
+with open(sys.argv[1], 'rb') as f:
+    f.seek(max(0, os.fstat(f.fileno()).st_size - limit))
+    lines = f.read(limit).split(b'\\n')
+sys.stdout.buffer.write(gzip.compress(b'\\n'.join(line for line in lines if matches(line)), compresslevel=1))
+PY
+fi
+exec tail -c "$3" "$file"`;
+
+async function readRemoteRolloutTail({ host, codexHome, filename, config, limit, pattern = '', run = runSshScript }) {
+  const stdout = await run(host, rolloutScript, [codexHome, filename, String(limit), pattern], {
+    sshConfigPath: config?.sshConfigPath, encoding: 'buffer', timeout: 6000, maxBuffer: limit + 8192,
   });
+  if (stdout[0] === 0x1f && stdout[1] === 0x8b) return gunzipAsync(stdout, { maxOutputLength: limit });
+  if (stdout.length > limit) throw new Error('Remote rollout exceeded its read limit.');
   return stdout;
 }
 

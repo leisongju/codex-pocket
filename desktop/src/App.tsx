@@ -334,6 +334,7 @@ export default function App() {
   const [proposal, setProposal] = useState<{ workspaceId: string; proposal: ResourceProposal }>()
   const [fatal, setFatal] = useState('')
   const [health, setHealth] = useState<CodexStatus>()
+  const healthCheck = useRef<{ hostId: string; alias?: string; update: (value: CodexStatus) => void; refresh: () => void }>(undefined)
   const [sshHosts, setSshHosts] = useState<SshHost[]>([])
   const [sshLoading, setSshLoading] = useState(false)
   const [sshError, setSshError] = useState('')
@@ -356,20 +357,21 @@ export default function App() {
     }
     return { chatActivity: activity, runningTaskTitles: titles }
   }, [nativeChatActivity, work?.items, workspace?.hosts])
-  const previouslyRunning = useRef(new Set(loadLocalWork<string[]>(runningWorkKey, [])))
+  const previousRuns = useRef<Set<string>>(undefined)
   useEffect(() => {
     if (!work || !workspace || !windowContext?.primary) return
+    const previouslyRunning = previousRuns.current ??= new Set(loadLocalWork<string[]>(runningWorkKey, []))
     const next = new Set<string>()
     for (const item of work.items) {
       if (item.status === 'running' && item.runId) next.add(item.runId)
-      for (const attempt of previouslyRunning.current.size ? item.attempts || [] : []) {
-        if (!previouslyRunning.current.has(attempt.id) || !['succeeded', 'failed'].includes(attempt.status) || !attempt.sessionId) continue
+      for (const attempt of previouslyRunning.size ? item.attempts || [] : []) {
+        if (!previouslyRunning.has(attempt.id) || !['succeeded', 'failed'].includes(attempt.status) || !attempt.sessionId) continue
         const host = workspace.hosts.find(entry => entry.id === (attempt.hostId || item.sessionHostId || item.hostId))
         if (host) announceUnread({ id: attempt.sessionId, host: host.alias || '', directory: attempt.directory, title: item.title })
       }
     }
-    if (next.size !== previouslyRunning.current.size || [...next].some(id => !previouslyRunning.current.has(id))) {
-      previouslyRunning.current = next
+    if (next.size !== previouslyRunning.size || [...next].some(id => !previouslyRunning.has(id))) {
+      previousRuns.current = next
       saveLocalWork(runningWorkKey, [...next])
     }
   }, [work, workspace, windowContext?.primary, announceUnread])
@@ -463,6 +465,7 @@ export default function App() {
     }).catch((error) => setFatal(errorText(error)))
     const stopListening = pocket.onCodexEvent((event) => {
       trackChatEvent(event)
+      if (event.connectionLost && healthCheck.current?.alias === (event.host || undefined)) healthCheck.current?.refresh()
       if (event.type === 'request') {
         setNativeRequests((previous) => [...previous.filter((item) => item.id !== event.id || item.host !== event.host), { ...event, receivedAt: Date.now() }])
       }
@@ -517,12 +520,52 @@ export default function App() {
   const activeHost = hostId === demoHost.id ? demoHost : workspace?.hosts.find((item) => item.id === hostId) ?? workspace?.hosts[0]
   useEffect(() => {
     if (!activeHost || !windowContext) return
-    let current = true
     setHealth(undefined)
     if (windowContext.primary) window.localStorage.setItem('pocket.host', activeHost.id)
-    void pocket.status({ host: activeHost.alias || undefined }).then((result) => { if (current) setHealth(result) })
-      .catch(() => { if (current) setHealth({ available: false }) })
-    return () => { current = false }
+    const alias = activeHost.alias || undefined
+    let timer: number | undefined
+    let pending = false
+    let revision = 0
+    let delay = 3_000
+    let checkedAt = 0
+    function update(result: CodexStatus) {
+      revision++
+      window.clearTimeout(timer)
+      checkedAt = Date.now()
+      setHealth(previous => previous?.available === result.available && previous.version === result.version &&
+        previous.daemonVersion === result.daemonVersion && previous.mode === result.mode &&
+        previous.path === result.path && previous.error === result.error ? previous : result)
+      if (result.available) delay = 3_000
+      else {
+        timer = window.setTimeout(refresh, delay)
+        delay = Math.min(60_000, delay * 2)
+      }
+    }
+    async function refresh() {
+      if (pending || document.hidden) return
+      pending = true
+      window.clearTimeout(timer)
+      const request = revision
+      const result = await pocket.status({ host: alias }).catch(error => ({ available: false, error: errorText(error) }))
+      pending = false
+      if (revision === request) update(result)
+    }
+    const onFocus = () => { if (Date.now() - checkedAt >= (delay > 3_000 ? 2_000 : 30_000)) void refresh() }
+    healthCheck.current = { hostId: activeHost.id, alias, update, refresh }
+    void refresh()
+    const offResume = pocket.onSystemResume(refresh)
+    window.addEventListener('online', refresh)
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    return () => {
+      revision++
+      healthCheck.current = undefined
+      window.clearTimeout(timer)
+      offResume()
+      window.removeEventListener('online', refresh)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+    }
   }, [activeHost?.id, activeHost?.alias, activeHost?.name, windowContext?.primary])
 
   const windowName = windowContext?.name || windowContext?.projectName || ''
@@ -604,6 +647,8 @@ export default function App() {
 
   const scope = team?.workspaces.find(({ id }) => id === scopeId) ?? team?.workspaces[0]
   const workspaceId = scope?.id ?? 'personal'
+  const taskChatsFor = useCallback((profileId: string, threadId: string) =>
+    work && team ? taskChatChoices(work, team, workspaceId, profileId, threadId) : [], [team, work, workspaceId])
   const destination = (() => {
     if (!workspace || !windowContext) return
     const value: AppLocation = { view, workspaceId: scope?.id ?? scopeId }
@@ -1084,10 +1129,6 @@ export default function App() {
       continueWork={historyUnavailable && directory ? item => continueTaskChat(item, profileId, directory, id) : undefined} />
   }
 
-  function taskChatsFor(profileId: string, threadId: string) {
-    return work && team ? taskChatChoices(work, team, workspaceId, profileId, threadId) : []
-  }
-
   function continueTaskChat(item: WorkItem, profileId: string, directory: string, previousThreadId: string) {
     if (!workspace?.hosts.some(profile => profile.id === profileId)) {
       notify('此任务的执行环境已移除。')
@@ -1469,8 +1510,9 @@ export default function App() {
           <button className="icon-button" onClick={() => openWindow()} aria-label="新建窗口" title={isWindows ? '新建窗口 Ctrl+N' : '新建窗口 ⌘N'}><SquarePlus size={16} /></button>
         </div>
         <span className="titlebar-separator" aria-hidden="true" />
-        <button className="titlebar-runtime" onClick={() => setModal('connection')} aria-label="切换 Codex 连接" title={health?.error || health?.version || '切换连接'}>
-          <span className={health?.available ? 'live-dot' : 'live-dot offline'} />
+        <button className="titlebar-runtime" onClick={() => setModal('connection')} aria-label="切换 Codex 连接"
+          title={!health ? '正在检查连接…' : health.available ? health.version || '已连接' : '连接暂不可用，正在自动重试' + (health.error ? '\n' + health.error : '')}>
+          <span className={!health ? 'live-dot pending' : health.available ? 'live-dot' : 'live-dot offline'} />
           <span>{host.id === demoHost.id ? host.name : host.alias ? host.name : '本机'}</span><ChevronDown size={13} />
         </button>
       </div>
@@ -1561,7 +1603,7 @@ export default function App() {
               const executionWorkId = taskExecution && target?.id === taskExecution.id && profileId === taskExecution.hostId ? task?.id : undefined
               return <Sessions key={quickScope} host={targetHost} paneId={'quick:' + (windowContext.key || 'primary') + ':' + (task?.id || 'general')}
                 linkedWork={(id, unavailable, directory, taskId) => linkedChatWork(id, targetHost.id, unavailable, directory, taskId)} onOpenRelatedThread={(id,cwd) => openThread(id,targetHost.id,cwd)}
-                taskChatChoices={id => taskChatsFor(targetHost.id, id)}
+                taskChatChoices={taskChatsFor}
                 compact sidebarHidden catalogTarget={null} catalogAgents={catalogAgents}
                 openThreadId={target?.id} initialDirectory={target?.directory || task?.directory || targetHost.cwd}
                 workContext={{ workspaceId, executionWorkId }} nativeRequests={nativeRequests} chatActivity={chatActivity} unreadChats={unreadChats} onActivityObserved={observeChatActivity}
@@ -1672,7 +1714,7 @@ export default function App() {
                   requestedEvidence={active && view === 'sessions' ? tab.evidence : undefined}
                   onEvidenceHandled={key => { if (tab.evidence?.key === key) editor.updateTab(tab.id, { evidence: undefined }, groupId) }}
                   linkedWork={(id, unavailable, directory, taskId) => linkedChatWork(id, paneHost.id, unavailable, directory, taskId)} onOpenRelatedThread={(id, cwd) => openThread(id,paneHost.id,cwd)}
-                  taskChatChoices={id => taskChatsFor(paneHost.id, id)}
+                  taskChatChoices={taskChatsFor}
                   references={referenceItems}
                   wakes={(id) => <SessionWakes state={automationState} hostId={paneHost.id} sessionId={id} workspaceId={workspaceId}
                     onEdit={setWakeEdit} onRuns={(run) => { setWakeWorkId(undefined); setAutomationRuleTarget(undefined); setAutomationRun(run); setView('automations') }}
@@ -1718,7 +1760,7 @@ export default function App() {
         </div>}
         {view === 'settings' && <Appearance context={windowContext} workspaceId={workspaceId} update={updateAppearance} />}
         {view === 'hosts' && <Hosts hosts={workspace.hosts} activeHost={host.id} notify={notify} onSelect={selectHost} hostCountLabel={hostCountLabel}
-          onRefresh={setHealth} onDemo={() => selectHost(demoHost.id)}
+          onRefresh={result => { if (healthCheck.current?.hostId === host.id) healthCheck.current.update(result) }} onDemo={() => selectHost(demoHost.id)}
           sshHosts={sshHosts} unsavedSsh={unsavedSsh} loading={sshLoading} sshError={sshError}
           connecting={connecting} onConnect={(alias) => void connectSsh(alias)} onReload={() => void refreshSsh()} />}
         </main>

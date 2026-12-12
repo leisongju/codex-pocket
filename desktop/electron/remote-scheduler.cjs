@@ -118,6 +118,15 @@ function createRemoteScheduler({ resolveHost, resolveWorkflow, prepareAgent, run
       if (rule.action.type !== 'script') void prepareAgent?.(rule.workspaceId, rule.remoteHostId || rule.action.hostId);
       return request(rule, 'status');
     },
+    async scriptStatuses(rules) {
+      const host = target(rules[0], true).host;
+      if (rules.some(rule => rule.action.type !== 'script' || target(rule, true).host !== host)) {
+        throw new Error('只能批量读取同一主机的脚本状态。');
+      }
+      const rows = await requestHost(host, 'script-statuses', 'catalog', { ids: rules.map(rule => rule.id) });
+      if (!Array.isArray(rows) || rows.length !== rules.length) throw new Error('监控状态响应不完整。');
+      return rows;
+    },
     async run(rule, runId) { return request(rule, 'manual', { runId }); },
     async remove(rule) { return request(rule, 'remove'); },
     async listScripts(hostId) { return requestHost(sshHost(hostId).alias, 'list-scripts', 'catalog'); },

@@ -176,8 +176,11 @@ test('concurrent callers share the native model catalog without reusing a comple
   const first = await Promise.all(Array.from({ length: 4 }, () => runtime.listModels()));
   assert.deepEqual(first.map(models => models.map(model => model.model)), Array(4).fill(['revision-1', 'next-model']));
   assert.equal(requests, 2);
+  for (let i = 0; i < 12; i++) assert.deepEqual(await runtime.listModels({ allowCached: true }), first[0]);
+  assert.equal(requests, 2, 'rapid tab switches can reuse the same connection catalog');
   assert.deepEqual((await runtime.listModels()).map(model => model.model), ['revision-2', 'next-model']);
   assert.equal(requests, 4);
+  assert.equal((await runtime.listModels({ host: 'other', allowCached: true }))[0].model, 'revision-3');
 });
 
 test('native completion preserves the observed start and exposes duration even without a final item', async (context) => {
@@ -597,4 +600,73 @@ test('active queue promotion holds the exact original input if steering acknowle
   assert.equal(attempts, 1);
   accepted = true;
   assert.deepEqual((await reopened.listQueue(args)).items, []);
+});
+
+test('idle refresh checks the native thread header without downloading history or turn timings', async context => {
+  const calls = [];
+  const runtime = createCodexRuntime({ connect: async host => ({
+    mode: 'shared',
+    async request(method, params) {
+      calls.push({ method, params });
+      if (method === 'thread/read') return { thread: { id: params.threadId, status: { type: 'idle' }, updatedAt: 1234, cwd: '/repo' } };
+      if (method === 'thread/items/list') return { data: [], nextCursor: null };
+      throw new Error(method);
+    },
+    close() {},
+  }) });
+  context.after(() => runtime.shutdown());
+  const args = { id: 'session', host: 'ssh' };
+  const { thread } = await runtime.readThread(args);
+  calls.length = 0;
+  assert.deepEqual(await runtime.readThreadHeader(args), thread);
+  assert.deepEqual(calls, [{ method: 'thread/read', params: { threadId: 'session', includeTurns: false } }]);
+});
+
+test('SSH profiles preserve usage, timings and requested plans without transferring chat contents', {
+  skip: process.platform !== 'darwin',
+}, async (context) => {
+  const { execFile } = require('node:child_process');
+  const exec = require('node:util').promisify(execFile);
+  const transport = require('./codex-transport.cjs');
+  const { lookupRolloutProfile } = require('./codex-thread-profile.cjs');
+  const root = await fs.mkdtemp(path.join(tmpdir(), 'pocket-profile-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const filename = path.join(root, "sessions", "example's turn.jsonl");
+  await fs.mkdir(path.dirname(filename));
+  const turn_id = 'requested';
+  const plan = { tasks: [{ title: '测试', description: '文件' }] };
+  const raw = Buffer.from([
+    { type: 'turn_context', payload: { model: 'outside-tail' } },
+    { type: 'response_item', payload: { text: 'ignored'.repeat(310000) } },
+    { type: 'event_msg', payload: { type: 'task_started', turn_id, started_at: 1775000001 } },
+    { type: 'turn_context', payload: { model: 'fixture', effort: 'high' } },
+    { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec',
+      input: 'text(await tools.pocket_delegate_work({action:"create", plan:' + JSON.stringify(plan) + '}))' } },
+    { type: 'event_msg', payload: { type: 'token_count', info: {
+      total_token_usage: { total_tokens: 148 }, last_token_usage: { total_tokens: 45 } } } },
+    { type: 'event_msg', payload: { type: 'task_complete', turn_id, duration_ms: 8000 } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  await fs.writeFile(filename, raw);
+  const read = transport.readRemoteRolloutTail;
+  let wire;
+  const run = async (host, script, argv, options) => {
+    assert.equal(options.sshConfigPath, '/fixture');
+    wire = (await exec('/bin/sh', ['-c', script, host, ...argv], options)).stdout;
+    return wire;
+  };
+  context.mock.method(transport, 'readRemoteRolloutTail', args => read({ ...args, run }));
+  const options = { host: 'example', thread: { path: filename }, codexHome: root, config: { sshConfigPath: '/fixture' } };
+  for (const planningTurnId of [undefined, turn_id]) {
+    const result = await lookupRolloutProfile({ ...options, planningTurnId });
+    assert.deepEqual(result, readRolloutProfile(raw.subarray(-2097152), planningTurnId));
+    assert.deepEqual(result.planningPlan, planningTurnId ? plan : undefined);
+    assert.ok(wire.length < 2048);
+  }
+  const fallback = { ...options, filename, run, limit: 100 };
+  assert.deepEqual(await read(fallback), raw.subarray(-100));
+  const outside = path.join(root, 'outside.jsonl');
+  await fs.rename(filename, outside);
+  await fs.symlink(outside, filename);
+  await assert.rejects(read(fallback));
+  await assert.rejects(read({ ...fallback, run: () => require('node:zlib').gzipSync(Buffer.alloc(101)) }));
 });

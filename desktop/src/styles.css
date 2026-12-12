@@ -169,6 +169,7 @@ time { font-variant-numeric: tabular-nums; }
 .titlebar-runtime > span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .live-dot { display: inline-block; flex: 0 0 6px; width: 6px; height: 6px; background: var(--success); border-radius: 50%; }
 .live-dot.offline { background: var(--subtle); }
+.live-dot.pending { background: transparent; box-shadow: inset 0 0 0 1px var(--muted); }
 
 .app-body { display: flex; flex: 1; min-height: 0; padding: 2px 9px 9px 0; overflow: hidden; }
 .workbench-frame {

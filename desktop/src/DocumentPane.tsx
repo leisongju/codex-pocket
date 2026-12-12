@@ -1,7 +1,7 @@
 import { prepareReport, reportResourcePath } from './reportResources'
 import { PreviewTable } from './SelectablePreviewTable'
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Bookmark, Check, Columns2, Copy, Download, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, X } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Bookmark, Check, Columns2, Copy, Download, Ellipsis, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, WrapText, X } from 'lucide-react'
 import { pocket } from './desktop'
 import type { ArtifactCitation, ArtifactInfo, ArtifactOpenOptions, ArtifactPreview, ArtifactReadingBookmark, ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
@@ -34,6 +34,8 @@ interface DocProps {
   onCite?: (source: ArtifactSource, citation: ArtifactCitation) => void | Promise<void>
   onOpenArtifact: (source: ArtifactSource, gallery: ArtifactSource[], options?: ArtifactOpenOptions) => void
 }
+
+const toolbarWidths: Partial<Record<ArtifactSource['kind'], number>> = { markdown: 720, text: 570, pdf: 420, html: 460 }
 
 type DocumentPosition = ReadingPosition & { folds?: MarkdownFoldState }
 
@@ -97,6 +99,19 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const canFind = source.kind === 'markdown' || source.kind === 'text' || source.kind === 'html'
   const canCite = onCite && ['markdown', 'text', 'pdf'].includes(source.kind)
+  const toolsId = useId()
+  const hasNavigation = !!(onBack || onForward)
+  const [toolsInMenu, setToolsInMenu] = useState(false)
+  useLayoutEffect(() => {
+    const element = pane.current
+    if (standalone || !element) return
+    // Split panes can be much narrower than the window. Keep the same controls
+    // and handlers when moving them between the header and its overflow menu.
+    const threshold = (toolbarWidths[source.kind] ?? 360) + (hasNavigation ? 64 : 0)
+    const observer = new ResizeObserver(([entry]) => setToolsInMenu(entry.contentRect.width < threshold))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [standalone, source.kind, hasNavigation])
   useEffect(() => () => clearTimeout(copyTimer.current), [])
   async function saveReadingBookmark() {
     const view = body.current
@@ -632,58 +647,69 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
     (citePage.total == null || citeNumber <= citePage.total)
   return <section className="artifact-document" aria-label="文档预览" data-markdown-appearance={source.kind === 'markdown' ? appearance : undefined}
     tabIndex={-1} ref={pane} onKeyDown={event => {
-    if (event.key === 'Escape' && searchOpen && !citePage && !infoOpen) {
+    if (event.key === 'Escape' && searchOpen && !citePage && !infoOpen && !event.currentTarget.querySelector(':popover-open')) {
       event.preventDefault()
       event.stopPropagation()
       closeFind()
     }
   }}>
     <style>{'::highlight(' + matchName + '){background:#ffe488;color:#17120b}::highlight(' + selectedMatchName + '){background:#eea84a;color:#17120b}'}</style>
-    {!standalone && <header className="artifact-header" onContextMenu={event => context.showSourceMenu(source, event)}>
-      {(onBack || onForward) && <div className="artifact-navigation">
-        <button className="icon-button" type="button" aria-label="上一份文档" disabled={!onBack} onClick={onBack}><ArrowLeft size={14} /></button>
-        <button className="icon-button" type="button" aria-label="下一份文档" disabled={!onForward} onClick={onForward}><ArrowRight size={14} /></button>
-      </div>}
-      <Icon size={17} />
-      <h2 title={source.path}>{title}</h2>
-      <button className="icon-button" type="button" aria-label="独立窗口打开" title="独立窗口打开"
-        onClick={() => openDocument(source, { independent: true })}><PanelTop size={15} /></button>
-      <button type="button" className="icon-button" title={copied ? '已复制路径' : '复制文件路径'} aria-label={copied ? '已复制路径' : '复制文件路径'} onClick={() => void copyPath()}>{copied ? <Check size={14} /> : <Copy size={14} />}</button>
-      <button className="button secondary compact artifact-external" disabled={opening} onClick={() => void openExternally()}>
-        <ArrowUpRight size={14} />{externalLabel}
-      </button>
-      <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>
-    </header>}
-    {(canFind || canCite || !standalone) && <div className="artifact-tools" aria-label="文档工具">
-      {(source.kind === 'markdown' || source.kind === 'pdf') && <button type="button" className="button secondary compact"
-        disabled={!preview || raw || comparing} onClick={() => void saveReadingBookmark()}><Bookmark size={14} />阅读书签</button>}
-      {canFind && <button className="button secondary compact" type="button" aria-pressed={searchOpen} title="在文档中查找（⌘F）"
-        onClick={searchOpen ? closeFind : openFind}><Search size={14} />查找</button>}
-      {outline.length > 0 && !comparing && <button className="button secondary compact" type="button" aria-pressed={outlineOpen}
-        onClick={() => setOutlineOpen(!outlineOpen)}><ListTree size={14} />目录</button>}
+    {(canFind || canCite || !standalone) && <header className="artifact-header" data-kind={source.kind}
+      data-standalone={standalone || undefined} onContextMenu={standalone ? undefined : event => context.showSourceMenu(source, event)}>
       {!standalone && <>
-        <button className="icon-button" type="button" aria-label="文件信息" title="文件信息" onClick={() => setInfoOpen(true)}><Info size={15} /></button>
-        <button className="icon-button" type="button" aria-label="刷新源文件" title="刷新源文件" disabled={refreshing}
-          onClick={() => void refresh()}><RotateCw size={15} className={refreshing ? 'artifact-spinner' : undefined} /></button>
+        {hasNavigation && <div className="artifact-navigation">
+          <button className="icon-button" type="button" aria-label="上一份文档" disabled={!onBack} onClick={onBack}><ArrowLeft size={14} /></button>
+          <button className="icon-button" type="button" aria-label="下一份文档" disabled={!onForward} onClick={onForward}><ArrowRight size={14} /></button>
+        </div>}
+        <Icon size={17} />
+        <h2 title={source.path}>{title}</h2>
       </>}
-      {canCite && !comparing && <>
-        <button className="button secondary compact" type="button" disabled={!preview || sendingQuote}
-          onMouseDown={event => event.preventDefault()} onClick={() => void quoteLocation()}><MessageSquare size={14} />带到会话</button>
-        <button className="icon-button" type="button" disabled={!preview || sendingQuote} aria-label="复制位置引用"
-          title="复制位置引用" onMouseDown={event => event.preventDefault()} onClick={() => void quoteLocation(true)}><Copy size={15} /></button>
-      </>}
-      {comparableDocument(source) && preview?.text != null && <button type="button" className="button secondary compact"
-        aria-pressed={comparing} onClick={() => { saveMarkdownViewport(); positionWriter.flush(); setComparing(!comparing) }}><Columns2 size={14} />版本对比</button>}
-      {source.kind === 'markdown' && <MarkdownThemeSelect toolbar beforeChange={() => {
+      {canFind && <button className="button secondary compact artifact-find" type="button" aria-pressed={searchOpen}
+        aria-label="查找" title="在文档中查找（⌘F）" onClick={searchOpen ? closeFind : openFind}><Search size={14} /><span>查找</span></button>}
+      {toolsInMenu && <button className="icon-button artifact-more" type="button" aria-label="更多文档操作" title="更多文档操作"
+        onMouseDown={event => event.preventDefault()} popoverTarget={toolsId}><Ellipsis size={17} /></button>}
+      <div id={toolsId} className="artifact-tools" aria-label="文档工具" popover={toolsInMenu ? 'auto' : undefined}
+        onClick={event => {
+          if (toolsInMenu && (event.target as Element).closest('button')) event.currentTarget.hidePopover()
+        }}>
+        {(source.kind === 'markdown' || source.kind === 'pdf') && <button aria-label="阅读书签" title="阅读书签" type="button" className="button secondary compact"
+          disabled={!preview || raw || comparing} onClick={() => void saveReadingBookmark()}><Bookmark size={14} /><span>阅读书签</span></button>}
+        {outline.length > 0 && !comparing && <button aria-label="目录" title="目录" className="button secondary compact" type="button" aria-pressed={outlineOpen}
+          onClick={() => setOutlineOpen(!outlineOpen)}><ListTree size={14} /><span>目录</span></button>}
+        {!standalone && <>
+          <button className="icon-button" type="button" aria-label="文件信息" title="文件信息" onClick={() => setInfoOpen(true)}><Info size={15} /></button>
+          <button className="icon-button" type="button" aria-label="刷新源文件" title="刷新源文件" disabled={refreshing}
+            onClick={() => void refresh()}><RotateCw size={15} className={refreshing ? 'artifact-spinner' : undefined} /></button>
+        </>}
+        {canCite && !comparing && <>
+          <button aria-label="带到会话" title="带到会话" className="button secondary compact" type="button" disabled={!preview || sendingQuote}
+            onMouseDown={event => event.preventDefault()} onClick={() => void quoteLocation()}><MessageSquare size={14} /><span>带到会话</span></button>
+          <button className="icon-button" type="button" disabled={!preview || sendingQuote} aria-label="复制位置引用"
+            title="复制位置引用" onMouseDown={event => event.preventDefault()} onClick={() => void quoteLocation(true)}><Copy size={15} /></button>
+        </>}
+        {comparableDocument(source) && preview?.text != null && <button aria-label="版本对比" title="版本对比" type="button" className="button secondary compact"
+          aria-pressed={comparing} onClick={() => { saveMarkdownViewport(); positionWriter.flush(); setComparing(!comparing) }}><Columns2 size={14} /><span>版本对比</span></button>}
+        {source.kind === 'markdown' && <MarkdownThemeSelect toolbar beforeChange={() => {
           if (!comparing && !raw && body.current?.clientHeight) pendingPosition.current = markdownSnapshot(body.current)
-      }} />}
-      {!comparing && <>
-      {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button"
-        onClick={() => { saveMarkdownViewport(); setRaw(!raw) }}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
-      {(raw || (source.kind === 'text' && !isTable)) && <button className="button secondary compact" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>自动换行</button>}
-      {source.kind === 'html' && <button className="button secondary compact" type="button" aria-pressed={interactive} onClick={() => setInteractive(!interactive)}>{interactive ? '返回静态预览' : '启用交互预览'}</button>}
-      </>}
-    </div>}
+        }} />}
+        {!comparing && <>
+          {(isTable || source.kind === 'markdown') && <button className="button secondary compact" type="button"
+            onClick={() => { saveMarkdownViewport(); setRaw(!raw) }}>{raw ? isTable ? '查看表格' : '查看排版' : '查看原文'}</button>}
+          {(raw || (source.kind === 'text' && !isTable)) && <button className="button secondary compact" type="button" aria-label="自动换行" title="自动换行"
+            aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /><span>自动换行</span></button>}
+          {source.kind === 'html' && <button className="button secondary compact" type="button" aria-pressed={interactive} onClick={() => setInteractive(!interactive)}>{interactive ? '返回静态预览' : '启用交互预览'}</button>}
+        </>}
+        {!standalone && <div className="artifact-file-actions">
+          <button className="icon-button" type="button" aria-label="独立窗口打开" title="独立窗口打开"
+            onClick={() => openDocument(source, { independent: true })}><PanelTop size={15} /></button>
+          <button type="button" className="icon-button" title={copied ? '已复制路径' : '复制文件路径'} aria-label={copied ? '已复制路径' : '复制文件路径'} onClick={() => void copyPath()}>{copied ? <Check size={14} /> : <Copy size={14} />}</button>
+          <button className="button secondary compact artifact-external" aria-label={externalLabel} title={externalLabel} disabled={opening} onClick={() => void openExternally()}>
+            <ArrowUpRight size={14} /><span>{externalLabel}</span>
+          </button>
+        </div>}
+      </div>
+      {!standalone && <button className="icon-button" aria-label="关闭文档预览" title="关闭文档预览" onClick={onClose}><X size={17} /></button>}
+    </header>}
     {searchOpen && <div className="artifact-search" role="search" aria-label="文档查找">
       <Search size={14} />
       <input ref={searchInput} type="search" aria-label="查找文档内容" value={query} placeholder="查找文档内容" maxLength={500}

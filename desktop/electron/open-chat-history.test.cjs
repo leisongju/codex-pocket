@@ -45,6 +45,7 @@ test('already open background chats download in a bounded queue across windows',
   sync.watch(2, [chat('visible', true), chat('first')])
   advance(1_000)
   assert.deepEqual(reads.map(({ id }) => id), ['first', 'second'])
+  assert.equal(reads[0].conversation, true)
   assert.deepEqual({ host: reads[0].host, limit: reads[0].limit, deferProfile: reads[0].deferProfile },
     { host: 'ssh', limit: 70, deferProfile: true })
 

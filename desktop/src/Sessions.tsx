@@ -53,7 +53,7 @@ type MessageTime = { turnId?: string | null; startedAt?: number | null; complete
 type Message = MessageTime & {
   id: string; role: string; text: string; kind?: string; images?: Image[]; detail?: string; clientId?: string
   status?: string; exitCode?: number; failed?: boolean; streaming?: boolean
-} & Pick<CodexMessage, 'phase' | 'cwd' | 'nativeAgents' | 'commandActions' | 'agentAction'>
+} & Pick<CodexMessage, 'phase' | 'cwd' | 'nativeAgents' | 'commandActions' | 'agentAction' | 'turnCursor'>
 export type Request = { id: string; method: string; params: Record<string, unknown> }
 type RunStatus = 'running' | 'succeeded' | 'failed' | 'canceled'
 type RunTiming = { startedAt?: number; completedAt?: number; durationMs?: number }
@@ -813,25 +813,39 @@ function RunningTime({ startedAt }: { startedAt: number }) {
   return <span>已用时 {formatElapsed(seconds)}</span>
 }
 
-function TurnProcess({ rowId, active, startedAt, durationSeconds, count, reveal, children }: {
+type TurnDetails = { messages: Message[]; cursor?: string | null; loading?: boolean; error?: string; visited: Set<string> }
+const detailsKey = (marker: Message) => (marker.turnCursor ? 'live:' : 'done:') + marker.turnId
+
+function TurnProcess({ rowId, active, startedAt, durationSeconds, count, reveal, marker, detail, load, children }: {
   rowId: string; active: boolean; startedAt?: number; durationSeconds?: number; count: number; reveal: boolean; children: () => ReactNode
+  marker?: Message; detail?: TurnDetails; load: (marker: Message) => void
 }) {
   const [opened, setOpened] = useState(false)
   return <details className="session-turn-process" data-session-row={rowId} open={active}
-    onToggle={event => { if (event.currentTarget.open) setOpened(true) }}>
+    onToggle={event => {
+      const open = event.currentTarget.open
+      setOpened(open)
+      if (open && !active && marker && !detail && !marker.turnCursor) load(marker)
+    }}>
     <summary>
       {active ? <><LoaderCircle size={13} aria-hidden="true" className="session-spin" /><span>正在处理</span>
         {startedAt !== undefined && <RunningTime key={startedAt} startedAt={startedAt} />}</>
-        : <span>{durationSeconds === undefined ? `${count} 项活动` : `用时 ${formatElapsed(durationSeconds)}`}</span>}
+        : <span>{durationSeconds === undefined ? marker ? '执行详情' : `${count} 项活动` : `用时 ${formatElapsed(durationSeconds)}`}</span>}
       <ChevronRight className="session-turn-chevron" size={14} aria-hidden="true" />
     </summary>
-    {(active || opened || reveal) && <div className="session-turn-steps">{children()}</div>}
+    {(active || opened || reveal) && <div className="session-turn-steps">
+      {marker && (detail?.loading ? <span role="status">正在读取本轮步骤…</span>
+        : detail?.error ? <span role="alert">{detail.error} <button className="session-inline-link" type="button" onClick={() => load(marker)}>重试</button></span>
+        : (detail ? detail.cursor : marker.turnCursor) ? <button className="session-inline-link" type="button" onClick={() => load(marker)}>加载本轮更早的步骤</button>
+        : detail && !count ? <span>本轮没有其他执行步骤</span> : null)}
+      {children()}
+    </div>}
   </details>
 }
 
 type ChatActor = ReturnType<typeof chatActor>
 type TranscriptRow = Extract<TurnTimelineRow<Message>, { kind: 'message' }> |
-  (Extract<TurnTimelineRow<Message>, { kind: 'process' }> & { steps: ReturnType<typeof buildProcessTimeline<Message>> })
+  (Extract<TurnTimelineRow<Message>, { kind: 'process' }> & { marker?: Message; steps: ReturnType<typeof buildProcessTimeline<Message>> })
 type TranscriptFiles = {
   openFile: (path: string, cwd?: string) => void
   contextMenu: (path: string, event: ArtifactContextEvent, cwd?: string) => void
@@ -869,7 +883,8 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, rowId, inPr
   before.turn?.active === next.turn?.active && before.turn?.completedAt === next.turn?.completedAt &&
   before.turn?.durationSeconds === next.turn?.durationSeconds && before.turn?.hasProcess === next.turn?.hasProcess)
 
-const ChatTranscriptRows = memo(function ChatTranscriptRows({ rows, actor, names, streamingIds, focusMessage, revealMessage, files, openRelated }: {
+const ChatTranscriptRows = memo(function ChatTranscriptRows({ rows, actor, names, streamingIds, focusMessage, revealMessage, files, openRelated, details, loadDetails }: {
+  details: ReadonlyMap<string, TurnDetails>; loadDetails: (marker: Message) => void
   rows: TranscriptRow[]; actor: ChatActor; names: ReadonlyMap<string, string>; streamingIds: ReadonlySet<string>
   focusMessage?: string; revealMessage?: string; files: TranscriptFiles; openRelated: (id: string) => void
 }) {
@@ -885,6 +900,7 @@ const ChatTranscriptRows = memo(function ChatTranscriptRows({ rows, actor, names
   }
   return <>{rows.map(row => row.kind === 'process'
     ? <TurnProcess key={row.id} rowId={row.id} active={row.active} startedAt={row.startedAt}
+      marker={row.marker} detail={row.marker && details.get(detailsKey(row.marker))} load={loadDetails}
       durationSeconds={row.durationSeconds} count={row.steps.length} reveal={!!revealMessage && row.messages.some(message => message.id === revealMessage)}>
       {() => row.steps.map(step => step.kind === 'actions'
         ? <ProcessActions key={step.id} actions={step.actions} running={row.active && step.running}
@@ -1359,8 +1375,47 @@ function HostSessions({
   const latestRunError = sending ? undefined : openRuns.at(-1)?.error
   const reportTextCache = useRef(new WeakMap<Message, Message>())
   const reportTurns = selectedId ? reportTurnsBySession?.get(workReportSessionKey(host.id, selectedId)) : undefined
+  const detailsRef = useRef(new Map<string, TurnDetails>())
+  const [details, setDetails] = useState(detailsRef.current)
+  const loadDetails = useCallback(async (marker: Message) => {
+    const id = selection.current
+    const turnId = marker.turnId
+    const key = detailsKey(marker)
+    const previous = detailsRef.current.get(key)
+    if (!id || !turnId || previous?.loading || previous && !previous.error && !previous.cursor) return
+    const generation = historyGeneration.current
+    const cursor = previous?.cursor ?? marker.turnCursor
+    const update = (state: TurnDetails) => {
+      if (generation !== historyGeneration.current || selection.current !== id) return
+      detailsRef.current = new Map(detailsRef.current).set(key, state)
+      setDetails(detailsRef.current)
+    }
+    const base = previous ?? { messages: [], visited: new Set<string>(), cursor }
+    update({ ...base, loading: true, error: undefined })
+    try {
+      const page = await pocket.readRunDetails({ id, host: alias, turnId, cursor, limit: 80 })
+      if (page.thread.id !== id) throw new Error('本轮记录与当前会话不匹配。')
+      const visited = new Set(base.visited)
+      if (cursor) visited.add(cursor)
+      const next = page.nextCursor
+      update({
+        messages: uniqueMessages([...page.messages.filter(item => item.turnId === turnId), ...base.messages]),
+        cursor: next && !visited.has(next) ? next : null, visited,
+      })
+    } catch (error) {
+      update({ ...base, loading: false, error: errorText(error) })
+    }
+  }, [alias])
   const allMessages = useMemo(() => {
-    const merged = openRuns.reduce(mergeRunMessages, history)
+    const summary = openRuns.reduce(mergeRunMessages, history)
+    // Keep the summary's prompt, final answer and any already streamed items.
+    // The per-turn endpoint returns these again alongside the hidden steps.
+    const ids = details.size ? new Set(summary.map(message => message.id)) : undefined
+    const merged = ids ? summary.flatMap(message => {
+      if (message.kind !== 'turnHistory') return [message]
+      const page = details.get(detailsKey(message))
+      return page ? [message, ...page.messages.filter(item => !ids.has(item.id))] : [message]
+    }) : summary
     if (!reportTurns?.size) return merged
     return merged.map(message => {
       if (message.role !== 'assistant' || !message.turnId || !reportTurns.has(message.turnId)) return message
@@ -1371,7 +1426,7 @@ function HostSessions({
       reportTextCache.current.set(message, display)
       return display
     })
-  }, [history, openRuns, reportTurns])
+  }, [history, openRuns, reportTurns, details])
   const transcriptRows = useMemo(() => {
     const terminalTurnIds = new Set<string>()
     const turnTimes = new Map<string, RunTiming>()
@@ -1385,7 +1440,11 @@ function HostSessions({
       running: processing,
       terminalTurnIds,
       turnTimes,
-    }).map(row => row.kind === 'process' ? { ...row, steps: buildProcessTimeline(row.messages) } : row)
+    }).map(row => {
+      if (row.kind !== 'process') return row
+      const marker = row.messages.find(item => item.kind === 'turnHistory')
+      return { ...row, marker, steps: buildProcessTimeline(marker ? row.messages.filter(item => item !== marker) : row.messages) }
+    })
   }, [allMessages, openRuns, running, externalActive, processing, thread?.activeTurnId])
   const nativeAgentNames = useMemo(() => {
     const names = new Map<string, string>()
@@ -1528,12 +1587,20 @@ function HostSessions({
       let messages = uniqueMessages(result.messages)
       if (!fromCache) {
         const native = new Map(messages.map(message => [message.id, message]))
+        // Completed turn summaries intentionally omit the streamed process.
+        // Retaining those events forever would reinsert them on every refresh.
+        const summarized = new Set(messages.filter(item => item.kind === 'turnHistory' && !item.turnCursor).map(item => item.turnId))
         let reconciled = false
         for (const run of Object.values(runBook.current)) {
           if (run.status === 'running' || run.threadId !== id) continue
           const confirmedIds = new Set(run.confirmedIds)
           for (const live of run.messages) {
             const stored = native.get(live.id)
+            if (!stored && live.turnId && summarized.has(live.turnId) &&
+              (live.role === 'activity' || live.role === 'assistant' && live.phase === 'commentary')) {
+              confirmedIds.add(live.id)
+              continue
+            }
             if (!stored || confirmedIds.has(live.id) || stored.role === 'assistant' && stored.text.length < live.text.length) continue
             native.set(live.id, { ...definedMessageFields(live), ...definedMessageFields(stored), id: stored.id, role: stored.role, text: stored.text })
             confirmedIds.add(live.id)
@@ -1554,8 +1621,8 @@ function HostSessions({
         messages = [...native.values()]
         if (reconciled) setRuns({ ...runBook.current })
       }
-      setSelectedThread(previous => sameSnapshotValue(previous, result.thread) ? previous : result.thread)
       if (!older) {
+        setSelectedThread(previous => sameSnapshotValue(previous, result.thread) ? previous : result.thread)
         latestHistoryLoaded.current = true
         latestHistoryAt.current = observedAt
         setHasCachedHistory(fromCache)
@@ -1587,7 +1654,8 @@ function HostSessions({
           return [...preceding, ...remaining]
         })
       } else {
-        if (!olderLoaded.current) setCursor(result.nextCursor || null)
+        // A cached item offset from a previous release cannot page a turn summary.
+        if (!olderLoaded.current) setCursor(fromCache && !result.nextCursor?.startsWith('turns:') ? null : result.nextCursor || null)
         setHistory(current => {
           if (!olderLoaded.current) return retainHistoryRows(current, messages)
           const latestIds = new Set(messages.map(item => item.id))
@@ -1615,7 +1683,7 @@ function HostSessions({
       return
     }
     try {
-      const result = await pocket.readThread({ id, host: alias, cursor: older, limit: 70, deferProfile: true })
+      const result = await pocket.readThread({ id, host: alias, cursor: older, limit: 70, deferProfile: true, conversation: true })
       authoritative = true
       if (currentRead()) historyReadFailed.current = false
       const messages = apply(result)
@@ -1695,6 +1763,8 @@ function HostSessions({
     setChatError('')
     setNotice('')
     setHistory([])
+    detailsRef.current = new Map()
+    setDetails(detailsRef.current)
     setHistorySettled(false)
     setEvidenceFeedback(undefined)
     setEvidenceMarker(undefined)
@@ -2212,10 +2282,22 @@ function HostSessions({
     if (!messageId && (!historySettled || historyBusy || olderLoading.current)) return
     const exhausted = search.cursors.size >= MAX_EVIDENCE_PAGES
     const unableToRead = historyReadFailed.current || !!cursor && search.cursors.has(cursor)
-    const useTurn = !evidence.messageId || !cursor || exhausted || unableToRead
+    // A link to a command is an explicit request for that turn's details.
+    // Don't walk unrelated conversation pages once the turn is in view.
+    const marker = !messageId && evidence.turnId && allMessages.find(item => item.turnId === evidence.turnId && item.kind === 'turnHistory')
+    if (marker && evidence.messageId) {
+      const detail = details.get(detailsKey(marker))
+      if (detail?.loading) return
+      if (!detail?.error && (!detail || detail.cursor && detail.visited.size < MAX_EVIDENCE_PAGES)) {
+        void loadDetails(marker)
+        return
+      }
+    }
+    const useTurn = marker || !evidence.messageId || !cursor || exhausted || unableToRead
     if (!messageId && useTurn && evidence.turnId) {
       const turn = allMessages.filter(message => message.turnId === evidence.turnId)
-      messageId = turn.find(message => message.role === 'assistant' && message.phase === 'final_answer')?.id || turn[0]?.id
+      messageId = turn.find(message => message.role === 'assistant' && message.phase === 'final_answer')?.id ||
+        turn.find(message => message.kind !== 'turnHistory')?.id
     }
     if (!messageId && cursor && !exhausted && !unableToRead) {
       search.cursors.add(cursor)
@@ -2246,7 +2328,7 @@ function HostSessions({
       setEvidenceFeedback({ threadId: selectedId, text })
     }
     onEvidenceHandled?.(evidence.key)
-  }, [allMessages, cursor, evidence, historyBusy, historySettled, onEvidenceHandled, refreshHistory, selectedId])
+  }, [allMessages, cursor, details, evidence, historyBusy, historySettled, loadDetails, onEvidenceHandled, refreshHistory, selectedId])
 
   useLayoutEffect(() => {
     const saved = pendingPosition.current
@@ -3481,6 +3563,12 @@ function HostSessions({
           setMessageMenu({ anchor: anchorMenu(row, event), message, threadId: selectedId })
         }}
         onPointerDownCapture={markTranscriptInput}
+        onClickCapture={event => {
+          if ((event.target as Element).closest('.session-turn-process:not([open]) > summary')) {
+            followsLiveEnd.current = false
+            setAtBottom(false)
+          }
+        }}
         onTouchMoveCapture={markTranscriptInput}
         onScroll={event => {
           const view = event.currentTarget
@@ -3498,12 +3586,13 @@ function HostSessions({
           followsLiveEnd.current = bottom
           setAtBottom(bottom)
           rememberTranscriptPosition(view, bottom)
+          if (movedUp && view.scrollTop < 180 && performance.now() < transcriptInputUntil.current) loadEarlier(true)
         }}
         onWheel={event => {
           if (event.ctrlKey || event.metaKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
           markTranscriptInput()
           if (event.deltaY > 0) automaticCursor.current = null
-          if (event.deltaY < 0 && event.currentTarget.scrollTop <= 1) loadEarlier(true)
+          if (event.deltaY < 0 && event.currentTarget.scrollTop < 180) loadEarlier(true)
         }}
         onKeyDown={event => {
           if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.target === event.currentTarget &&
@@ -3517,7 +3606,7 @@ function HostSessions({
           if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || event.key === ' ' && event.shiftKey) loadEarlier(true)
         }}>
         <div className="session-transcript-inner" ref={transcriptInner}>
-          {cursor && <button type="button" className="session-earlier" disabled={historyBusy} onClick={() => loadEarlier()}> {historyBusy ? '正在读取…' : '加载更早记录'}</button>}
+          {cursor && <button type="button" className="session-earlier" disabled={historyBusy} onClick={() => loadEarlier()}> {historyBusy ? '正在读取…' : '加载更早对话'}</button>}
           {!allMessages.length && (historyBusy || !busy || historyError || connectionError) && (historyBusy
             ? <div className="session-empty" role="status"><LoaderCircle size={24} className="session-spin" /><p>正在读取会话记录</p></div>
             : <div className="session-empty"><div className="session-empty-icon"><Bot size={28} strokeWidth={1.65} /></div>
@@ -3526,6 +3615,7 @@ function HostSessions({
               {!selectedId && !cwd && <button type="button" className="session-quiet" onClick={() => openDialog('directory', directory)}><FolderOpen size={15} /> 选择工作目录</button>}
             </div>)}
           <ChatTranscriptRows rows={transcriptRows} actor={replyActor} names={nativeAgentNames} streamingIds={streamingIds}
+            details={details} loadDetails={loadDetails}
             focusMessage={matchingMessageId || focusMessage} revealMessage={revealMessage} files={transcriptFiles} openRelated={openTranscriptAgent} />
           {sending && <TranscriptMessage message={sending.message} actor={replyActor} files={transcriptFiles}
             inProcess={false} streaming={false} focused={false}

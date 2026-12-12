@@ -121,6 +121,7 @@ interface CodexTurnTiming {
 
 export interface CodexMessage extends CodexTurnTiming {
   id: string
+  turnCursor?: string
   role: 'user' | 'assistant' | 'activity'
   text: string
   cwd?: string
@@ -883,7 +884,7 @@ export interface PocketAPI {
   listThreads(args?: HostArgs & { limit?: number; query?: string; cwd?: string; cursor?: string; archived?: boolean }): Promise<{ threads: CodexThread[]; nextCursor?: string | null }>
   watchOpenChats(chats: { id: string; hostId: string; foreground: boolean }[]): Promise<void>
   prepareCodexChat(args: ThreadArgs & { agentId?: string; workContext: ChatWorkContext }): Promise<boolean>
-  readThread(args: ThreadArgs & { cursor?: string; limit?: number; deferProfile?: boolean }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
+  readThread(args: ThreadArgs & { cursor?: string; limit?: number; deferProfile?: boolean; conversation?: boolean }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null }>
   listModels(args?: HostArgs & { allowCached?: boolean }): Promise<CodexModel[]>
   getCodexDefaults(args?: HostArgs & { cwd?: string }): Promise<WorkExecutionSettings>
   startRun(args: HostArgs & { prompt: string; cwd: string; sessionId?: string; model?: string; effort?: string; tier?: string; images?: string[]; agentId?: string; skills?: SkillReference[]; workContext?: ChatWorkContext }): Promise<{ id: string; status?: 'uncertain' }>

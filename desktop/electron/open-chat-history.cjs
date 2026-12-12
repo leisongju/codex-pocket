@@ -75,7 +75,7 @@ function createOpenChatHistory({ read, readHeader, write, updated = () => {}, no
         if (!canStore() || isDeepStrictEqual(header, entry.header)) return
       }
       entry.header = undefined
-      const page = await read({ id: entry.id, host: entry.host, limit: 70, deferProfile: true })
+      const page = await read({ id: entry.id, host: entry.host, limit: 70, deferProfile: true, conversation: true })
       if (!canStore()) return
       entry.active = isActive(page.thread?.status)
       entry.failures = 0

@@ -962,16 +962,16 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     return describeConnectionThread(thread, host, connection);
   }
 
-  async function readThread({ id, host: rawHost, cursor, limit = 120, deferProfile = false } = {}) {
+  async function readThread({ id, host: rawHost, cursor, limit = 120, deferProfile = false, conversation = false } = {}) {
     const host = normalizeHost(rawHost);
     const threadId = requireThreadId(id);
     const connection = await acquire(host);
     const size = pageSize(limit, 120, 300);
     const profile = threadProfile(connection, threadId);
     const pages = profile.historyPages ??= new Map();
-    const key = JSON.stringify([cursor || '', size, deferProfile, profile.historyRevision || 0]);
+    const key = JSON.stringify([cursor || '', size, deferProfile, conversation, profile.historyRevision || 0]);
     if (!pages.has(key)) {
-      pages.set(key, readHistoryPage(connection, host, threadId, cursor, size, deferProfile).finally(() => {
+      pages.set(key, readHistoryPage(connection, host, threadId, cursor, size, deferProfile, conversation).finally(() => {
         pages.delete(key);
         if (!pages.size) delete profile.historyPages;
       }));
@@ -979,11 +979,75 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     return pages.get(key);
   }
 
-  async function readHistoryPage(connection, host, threadId, cursor, size, deferProfile) {
+  // A completed turn may contain thousands of commands. Page the conversation
+  // by visible turns and leave their item cursors to the individual disclosures.
+  async function conversationPage(connection, host, threadId, cursor, size, deferProfile, readMetadata) {
+    const after = cursor?.slice('turns:'.length);
+    const [thread, result] = await Promise.all([
+      readMetadata(),
+      connection.request('thread/turns/list', {
+        threadId, itemsView: 'summary', sortDirection: 'desc', limit: 10, ...(after && { cursor: after }),
+      }),
+    ]);
+    const { data, nextCursor } = verifyPage(result, 'thread/turns/list');
+    if (data.some(turn => !turn.id || !Array.isArray(turn.items) || turn.itemsView === 'notLoaded')) {
+      throw new Error('Unsupported turn summaries');
+    }
+    const active = !cursor && (thread.status?.type || thread.status) === 'active'
+      ? data.find(turn => turn.status === 'inProgress') : undefined;
+    let live;
+    if (active && active.itemsView !== 'full') {
+      live = verifyPage(await connection.request('thread/items/list', {
+        threadId, turnId: active.id, limit: size, sortDirection: 'desc',
+      }), 'thread/items/list');
+    }
+    if (active) threadProfile(connection, threadId).activeTurnId = active.id;
+    await loadHistoryProfile(thread, host, connection, cursor, deferProfile);
+    const messages = [];
+    for (const turn of [...data].reverse()) {
+      const timing = { turnId: turn.id, ...describeTurnTimes(turn) };
+      const items = turn.items.map(item => describeItem(item, timing)).filter(Boolean);
+      const marker = { ...timing, id: 'turn-history:' + turn.id, role: 'activity', kind: 'turnHistory', text: '' };
+      if (turn.itemsView === 'full') {
+        messages.push(...items);
+      } else if (turn === active && live) {
+        const recent = [...live.data].reverse().filter(entry => entry.turnId === turn.id)
+          .map(entry => describeItem(entry.item, { ...entry, ...timing })).filter(Boolean);
+        const ids = new Set(recent.map(item => item.id));
+        messages.push(...items.filter(item => item.role === 'user' && !ids.has(item.id)));
+        if (live.nextCursor) messages.push({ ...marker, turnCursor: live.nextCursor });
+        messages.push(...recent);
+      } else {
+        const reply = items.findIndex(item => item.role === 'assistant' && item.phase !== 'commentary');
+        items.splice(reply < 0 ? items.length : reply, 0, marker);
+        messages.push(...items);
+      }
+      if (turn.status === 'failed' && turn.error?.message) {
+        messages.push({ ...timing, id: 'error-' + turn.id, role: 'activity', kind: 'error', text: turn.error.message });
+      }
+    }
+    return {
+      thread: describeConnectionThread(thread, host, connection),
+      messages: fillRolloutTimes(connection, threadId, messages),
+      nextCursor: nextCursor && nextCursor !== after ? 'turns:' + nextCursor : null,
+    };
+  }
+
+  async function readHistoryPage(connection, host, threadId, cursor, size, deferProfile, conversation) {
     let metadata;
     const readMetadata = () => metadata ??= connection.request('thread/read', {
       threadId, includeTurns: false,
     }).then((result) => result.thread);
+    if (conversation && (!cursor || cursor.startsWith('turns:'))) {
+      try {
+        return await conversationPage(connection, host, threadId, cursor, size, deferProfile, readMetadata);
+      } catch (error) {
+        // An item cursor from an older client must never be sent to turns/list,
+        // nor a summary cursor to items/list, even on retry after a disconnect.
+        if (cursor || !(missingMethod(error) || missingThread(error) || error.code === -32602 ||
+          /unsupported turn summaries|paginated history|legacy history/i.test(error.message))) throw error;
+      }
+    }
     if (!String(cursor ?? '').startsWith('legacy:')) {
       try {
         const [thread, result] = await Promise.all([

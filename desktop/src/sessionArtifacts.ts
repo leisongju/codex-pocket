@@ -132,7 +132,7 @@ export async function prefetchArtifacts(sources: ArtifactSource[], shouldContinu
 }
 
 const historyScanner = createArtifactHistoryScanner(async (scope, cursor, shouldContinue, cachedFiles) => {
-  const page = await pocket.readThread({ id: scope.id, host: scope.host ?? undefined, cursor, limit: 70 })
+  const page = await pocket.readThread({ id: scope.id, host: scope.host ?? undefined, cursor, limit: 70, conversation: true, deferProfile: true })
   if (!shouldContinue() || page.thread.id !== scope.id) return
   const cwd = page.thread.cwd || scope.cwd
   const pending = new Map<string, ArtifactSource>()

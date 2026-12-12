@@ -1012,7 +1012,7 @@ function ProjectSessionChats({ path, regionId, term, version, recent, load, rend
   version: number
   recent: Thread[]
   load: (path: string, term: string, after?: string) => Promise<CatalogSnapshot>
-  renderChat: (item: Thread) => ReactNode
+  renderChat: (item: Thread, tab?: OpenChatEntry) => ReactNode
   pages: SessionCatalogPages
   pageKey: string
 }) {
@@ -1052,7 +1052,8 @@ function ProjectSessionChats({ path, regionId, term, version, recent, load, rend
 
   const chats = page?.threads ?? recent
   return <div className="session-project-chats" id={regionId}>
-    {chats.map(renderChat)}
+    {/* Only the open-tabs section supplies a tab. Don't forward the array index. */}
+    {chats.map(item => renderChat(item))}
     {pending && <div className="session-list-note" role="status"><LoaderCircle size={14} className="session-spin" />读取会话…</div>}
     {error && <div className="session-list-note session-error-text" role="alert"><span>{error.message}</span>
       <button type="button" className="session-inline-link" onClick={() => void read(error.after)}>重试</button></div>}

@@ -127,7 +127,9 @@
 }
 .session-list-tabs button:hover { color: var(--session-text); }
 .session-list-tabs button.selected { border-bottom-color: var(--session-accent); color: var(--session-text); font-weight: 550; }
-.session-list-scroll { min-height: 0; flex: 1; overflow: auto; padding: 0 9px 12px; }
+.session-list-scroll { min-height: 0; flex: 1; overflow: auto; padding: 0 2px 12px 9px; }
+.session-list-scroll::-webkit-scrollbar { width: 5px; }
+.session-list-scroll::-webkit-scrollbar-thumb { border-width: 1px; }
 .session-open-chats { margin-bottom: 5px; padding-bottom: 5px; border-bottom: 1px solid var(--session-divider); }
 .session-open-project-header, .session-catalog-batch { display: flex; align-items: center; gap: 4px; }
 .session-open-project-header > .session-catalog-section { min-width: 0; flex: 1; }

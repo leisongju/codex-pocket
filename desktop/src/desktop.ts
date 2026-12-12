@@ -911,7 +911,7 @@ export interface PocketAPI {
   editQueued(args: ThreadArgs & { queuedSubmissionId: string }): Promise<{ status: 'edited' | 'uncertain'; editId?: string; text?: string; images?: string[]; skills?: SkillReference[]; note?: string }>
   ackQueuedEdit(args: ThreadArgs & { editId: string }): Promise<boolean>
   readRunDetails(args: ThreadArgs & { turnId: string; cursor?: string; limit?: number }): Promise<{ thread: CodexThread; messages: CodexMessage[]; nextCursor?: string | null; status?: string }>
-  readRateLimits(args?: HostArgs): Promise<{ limits: { id: string; name?: string; primary?: CodexRateWindow; secondary?: CodexRateWindow }[] }>
+  readRateLimits(args?: HostArgs & { allowCached?: boolean }): Promise<{ limits: { id: string; name?: string; primary?: CodexRateWindow; secondary?: CodexRateWindow }[] }>
   onCodexEvent(listener: (event: CodexEvent) => void): () => void
   onChatHistoryUpdated(listener: (update: { id: string; hostId: string; host?: string; readStartedAt: number }) => void): () => void
 }

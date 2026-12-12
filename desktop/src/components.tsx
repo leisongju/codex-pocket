@@ -2,7 +2,9 @@ import { useLayoutEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { X } from 'lucide-react'
 
-export function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Dialog({ title, onClose, children, className }: {
+  title: string; onClose: () => void; children: ReactNode; className?: string
+}) {
   const dialogRef = useRef<HTMLElement>(null)
   const previousFocus = useRef(document.activeElement)
   const closeRef = useRef(onClose)
@@ -58,7 +60,7 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
   }, [])
 
   return <div className="dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
-    <section ref={dialogRef} className="app-dialog" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
+    <section ref={dialogRef} className={className ? 'app-dialog ' + className : 'app-dialog'} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
       <div className="dialog-title"><h2>{title}</h2><button type="button" className="icon-button" aria-label="关闭" onClick={onClose}><X size={17} /></button></div>
       {children}
     </section>

@@ -36,6 +36,7 @@ import { SessionWakes } from './SessionWakes'
 import { WorkExecutionSettingsFields } from './WorkExecutionSettingsFields'
 import { useWindowAppearance } from './useWindowAppearance'
 import { usePersonalPreferences } from './personalPreferences'
+import { WeeklyQuota } from './WeeklyQuota'
 import type { WorkspaceAssistantWindowRequest } from './desktop'
 
 const assistantName = '工作台 Agent'
@@ -1486,6 +1487,7 @@ export default function App() {
           {railEntries.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'rail-button active' : 'rail-button'} onClick={() => navigate(id)} title={label} aria-label={label} aria-current={view === id ? 'page' : undefined}><Icon size={18} strokeWidth={1.8} /><span>{label}</span></button>)}
         </div>
         <div className="rail-bottom">
+          <WeeklyQuota key={JSON.stringify([host.id, host.alias])} host={host} />
           <button className="rail-button rail-inbox" onClick={() => { setWorkLocation((current) => ({ view: 'inbox', format: current.format })); setView('tasks') }}
             title={inbox.unreadCount ? `待处理 · ${inbox.unreadCount} 条未读` : '待处理'} aria-label="待处理">
             <Bell size={18} strokeWidth={1.8} />{inbox.unreadCount > 0 && <i aria-hidden="true">{Math.min(inbox.unreadCount, 99)}</i>}

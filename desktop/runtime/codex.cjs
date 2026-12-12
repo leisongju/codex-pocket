@@ -169,6 +169,7 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
   const chatPreparationKey = (host, threadId) => JSON.stringify([host, threadId]);
   const versions = new Map();
   const modelReads = new WeakMap();
+  const rateLimitReads = new WeakMap();
   const turnHistories = new WeakMap();
   const runs = new Map();
   const settled = new Map();
@@ -1093,9 +1094,21 @@ function createCodexRuntime({ getConfig = () => ({}), agentAccess, agentEndpoint
     return models;
   }
 
-  async function readRateLimits({ host: rawHost } = {}) {
+  async function readRateLimits({ host: rawHost, allowCached = false } = {}) {
     const connection = await acquire(normalizeHost(rawHost));
-    return nativeRateLimits(await connection.request('account/rateLimits/read', {}));
+    const previous = rateLimitReads.get(connection);
+    if (previous?.pending) return previous.pending;
+    if (allowCached && previous?.result && Date.now() < previous.expiresAt) return previous.result;
+    const pending = connection.request('account/rateLimits/read', {}).then(raw => {
+      const result = nativeRateLimits(raw);
+      rateLimitReads.set(connection, { result, expiresAt: Date.now() + 30_000 });
+      return result;
+    }).catch(error => {
+      rateLimitReads.delete(connection);
+      throw error;
+    });
+    rateLimitReads.set(connection, { pending });
+    return pending;
   }
 
   function offlineBeforeSubmission(error) {

@@ -336,6 +336,9 @@ function createImageWindows({ BrowserWindow, ipcMain, screen, preview, documents
   viewerHandler('image-viewer:action', (viewer, { name, source } = {}) => {
     if (!['open', 'openWith', 'reveal', 'copyPath', 'saveAs'].includes(name) || typeof actions?.[name] !== 'function') return
     const target = scopedSource(viewer, source)
+    if (name === 'open' && target.kind === 'html' && source?.browserReport) {
+      return actions.open({ ...target, browserReport: source.browserReport }, viewer.window)
+    }
     if (!inlineImage.test(target.path)) return actions[name](target, viewer.window)
   })
   viewerHandler('image-viewer:bookmark', (viewer, { source, bookmark } = {}) =>

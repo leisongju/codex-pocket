@@ -2,6 +2,7 @@ import { Copy, Download, ExternalLink, FolderOpen, PanelRightOpen, SquareArrowOu
 import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { artifactName } from './sessionArtifacts'
+import { openExternalArtifact } from './reportResources'
 import { errorText } from './components'
 import { pocket, type ArtifactOpenOptions, type ArtifactSource } from './desktop'
 import './ArtifactContextMenu.css'
@@ -88,7 +89,7 @@ function ArtifactContextMenu({ target, close, open, allowSplit, onError }: {
     <div className="artifact-context-name" title={hasFilePath ? source.path : undefined}>{artifactName(source)}</div>
     {open && input('独立窗口打开', SquareArrowOutUpRight, () => open(source, { independent: true, anchor }))}
     {open && allowSplit && source.kind !== 'image' && input('在应用内预览', PanelRightOpen, () => open(source, {}))}
-    {hasFilePath && input('外部应用打开', ExternalLink, () => pocket.openArtifactExternally(source))}
+    {hasFilePath && input('外部应用打开', ExternalLink, () => openExternalArtifact(source))}
     {hasFilePath && navigator.platform.startsWith('Mac') && input('选择打开方式…', ExternalLink, () => pocket.openArtifactWith(source))}
     {hasFilePath && <>
       <hr />

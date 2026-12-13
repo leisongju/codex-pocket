@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { artifactName } from './sessionArtifacts'
+import { openExternalArtifact } from './reportResources'
 import type { ArtifactSource } from './desktop'
 import { pocket } from './desktop'
 import { Dialog, errorText } from './components'
@@ -28,7 +29,7 @@ export function QuickFilePreview({ source, onClose }: { source: ArtifactSource; 
       {source.kind === 'image' ? url ? <img src={url} alt={artifactName(source)} /> :
         <p role={error ? 'alert' : 'status'}>{error || '正在读取图片…'}</p> :
         <DocumentPane source={source} standalone active onClose={onClose}
-          onOpenArtifact={target => void pocket.openArtifactExternally(target)} />}
+          onOpenArtifact={target => void openExternalArtifact(target)} />}
     </div>
   </Dialog>
 }

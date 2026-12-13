@@ -9,6 +9,7 @@ const { createCache } = require('./cache.cjs')
 const { createOpenChatHistory } = require('./open-chat-history.cjs')
 const { artifactScheme, artifactType, createArtifactStore, resolveArtifactSource, resolveReference } = require('./artifact-store.cjs')
 const { createReportFrames } = require('./report-frames.cjs')
+const { createBrowserReports } = require('./browser-reports.cjs')
 const { createVoiceController } = require('./voice.cjs')
 const { createWindowSettings, normalizeWindowName, normalizeWindowPatch } = require('./window-settings.cjs')
 const { assistantWindowBounds, minWidth: assistantMinWidth, minHeight: assistantMinHeight } = require('./assistant-window-bounds.cjs')
@@ -58,6 +59,7 @@ if (process.env.CODEX_POCKET_DESKTOP_DATA) {
 const windows = new Map()
 const assistantWindows = new Map()
 let reportFrames
+let browserReports
 
 function stageReportFrame(options) {
   return reportFrames.stage({ ...options, source: artifactArgs(options.source) })
@@ -605,6 +607,9 @@ async function localArtifact(options) {
 }
 
 async function openArtifactExternally(options) {
+  if (process.platform === 'darwin' && options?.host && options.kind === 'html' && options.browserReport) {
+    return browserReports.open({ ...options.browserReport, source: artifactArgs(options) })
+  }
   const record = await localArtifact(options)
   if (await viewerActions.openRemembered(record)) return true
   if (record.mime === 'text/plain') {
@@ -1098,6 +1103,7 @@ function registerHandlers() {
     'cache:clear': async (args) => {
       const scope = scopedCacheArgs(args)
       if (scope.id && !scope.host) throw new Error('请选择缓存所属环境。')
+      browserReports.clear(scope)
       await artifacts.clear(scope)
       openChatHistory.invalidate(scope)
       return cache.clear(scope)
@@ -1321,6 +1327,7 @@ function registerHandlers() {
             if (method !== 'deleteThread') cache.setHistoryArchived({ ...scope, id: options.id, archived: method === 'archiveThread' })
             if (method === 'deleteThread') {
               await cache.clear({ ...scope, id: options.id })
+              browserReports.clear({ ...scope, id: options.id })
               await artifacts.clear({ ...scope, id: options.id })
             }
           } catch (error) { console.error('Failed to clear Codex session cache:', error.message) }
@@ -1570,6 +1577,7 @@ if (!app.requestSingleInstanceLock()) {
     })
     imagePreview = createImagePreview({ artifacts, nativeImage })
     reportFrames = createReportFrames({ artifacts })
+    browserReports = createBrowserReports({ artifacts, openExternal: url => shell.openExternal(url) })
     viewerLibrary = createViewerLibrary({ recentPath: path.join(app.getPath('userData'), 'recent-artifacts.json') })
     viewerActions = createViewerActions({
       dialog, nativeImage, clipboard, openFile: openArtifactExternally, localArtifact,
@@ -1639,6 +1647,7 @@ if (!app.requestSingleInstanceLock()) {
     voice.cancel()
     downloads?.shutdown()
     openChatHistory?.shutdown()
+    browserReports?.clear()
     artifacts?.shutdown()
     webhook?.shutdown()
     automations?.shutdown()

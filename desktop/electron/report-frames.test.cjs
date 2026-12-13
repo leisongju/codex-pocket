@@ -168,3 +168,87 @@ test('closing a report while loading drops queued transfers and invalidates late
   for (const result of await Promise.all(jobs)) assert.equal(result.status, 404);
   assert.equal(starts, 3);
 });
+
+test('browser tab has an independent interactive report and reuses Pocket images across exports', async t => {
+  const { createBrowserReports } = require('./browser-reports.cjs');
+  const sibling = '/project/earlier/rgb/侧 视.png';
+  const files = new Map([['/project/reports/a.png', Buffer.from('hero')], [sibling, Buffer.from('peer')]]);
+  const { artifacts, frames, reads, get } = await fixture(t, files);
+  const urls = [];
+  const browser = createBrowserReports({ artifacts, openExternal: url => urls.push(new URL(url)) });
+  t.after(() => browser.clear());
+  const report = { source, markup: '<form id="filters"></form><img src="a.png"><script>init()</script>', images: ['a.png', sibling] };
+  const pane = frames.stage(report);
+  assert.equal(await (await get(pane + 'a.png')).text(), 'hero');
+  await Promise.all([browser.open(report), browser.open({ ...report, source: { ...source, id: 'different' }, images: [] })]);
+  const [url, other] = urls;
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.origin, other.origin);
+  assert.notEqual(url.pathname, other.pathname);
+  frames.release(pane);
+  const page = await fetch(url);
+  assert.equal(await page.text(), report.markup);
+  assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+  const policy = page.headers.get('content-security-policy');
+  assert(policy.includes('sandbox allow-scripts;'));
+  assert(policy.includes("frame-ancestors 'none'"));
+  assert(policy.includes('img-src data: ' + new URL('../', url).href));
+  assert(!policy.includes('pocket-artifact'));
+  assert.deepEqual(reads, ['/project/reports/a.png']);
+  const photo = await fetch(new URL('a.png?v=4', url));
+  assert.equal(photo.headers.get('content-type'), 'image/png');
+  assert.equal(photo.headers.get('access-control-allow-origin'), null);
+  assert.equal(await photo.text(), 'hero');
+  assert.equal(await (await fetch(new URL('../earlier/rgb/侧 视.png', url))).text(), 'peer');
+  assert.deepEqual(reads, ['/project/reports/a.png', sibling]);
+  assert.equal(await (await fetch(url)).text(), report.markup);
+  browser.clear({ host: source.cacheHost, id: source.id });
+  assert.equal((await fetch(url)).status, 404);
+  assert.equal((await fetch(other)).status, 200);
+});
+
+test('browser listener rejects unknown routes, other hosts, methods and Pocket-only frames', async t => {
+  const { createBrowserReports } = require('./browser-reports.cjs');
+  const { artifacts, frames, reads } = await fixture(t);
+  let address;
+  const browser = createBrowserReports({ artifacts, openExternal: url => { address = new URL(url); } });
+  t.after(() => browser.clear());
+  const report = { source, markup: 'report', images: ['only.png'] };
+  await assert.rejects(browser.open({ ...report, source: { ...source, host: undefined } }));
+  await browser.open(report);
+  const pane = new URL(frames.stage(report));
+  for (const path of ['/', pane.pathname, 'extra.jpg', '../another.png', 'missing.html', 'x%2Fonly.png', '.env']) {
+    assert.equal((await fetch(new URL(path, address))).status, 404);
+  }
+  assert.equal((await fetch(address, { method: 'POST' })).status, 404);
+  await new Promise((resolve, reject) => {
+    require('node:http').get(address, { headers: { Host: 'other.invalid' } }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on('error', reject);
+  }).then(status => assert.equal(status, 404));
+  assert.deepEqual(reads, []);
+});
+
+test('browser reports shut down on open failure, idle expiry, or clearing the last scope and can reopen', async t => {
+  const { createBrowserReports } = require('./browser-reports.cjs');
+  const { artifacts } = await fixture(t);
+  let url;
+  const browser = createBrowserReports({ artifacts, idleMs: 150, openExternal: target => {
+    const fail = !url;
+    url = target;
+    if (fail) throw new Error('Cannot launch');
+  } });
+  t.after(() => browser.clear());
+  const report = { source, markup: 'report', images: ['photo.png'] };
+  await assert.rejects(browser.open(report), /无法在浏览器/);
+  await assert.rejects(fetch(url));
+  await browser.open(report);
+  assert.equal(await (await fetch(url)).text(), 'report');
+  await new Promise(resolve => setTimeout(resolve, 240));
+  await assert.rejects(fetch(url));
+  await browser.open(report);
+  assert.equal(await (await fetch(url)).text(), 'report');
+  browser.clear({ host: source.cacheHost });
+  await assert.rejects(fetch(url));
+});

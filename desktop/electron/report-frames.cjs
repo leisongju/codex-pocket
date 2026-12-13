@@ -16,10 +16,21 @@ function imageRoute(name) {
   return name.split('/').map(encodeURIComponent).join('/');
 }
 
-function createReportFrames({ artifacts }) {
+function createReportFrames({ artifacts, idleMs, onEmpty }) {
   const frames = new Map();
   const waiting = [];
   let busy = 0;
+
+  function remove(key) {
+    clearTimeout(frames.get(key)?.timer);
+    if (frames.delete(key) && !frames.size) onEmpty?.();
+  }
+
+  function clear({ host, id } = {}) {
+    for (const [key, { scope }] of frames) {
+      if ((!host || scope.cacheHost === host) && (!id || scope.id === id)) remove(key);
+    }
+  }
 
   function stage({ markup, source, images, revision, retry = [] }) {
     if (typeof markup !== 'string' || !Array.isArray(images) || !Array.isArray(retry)) throw new Error('报告预览参数无效。');
@@ -48,13 +59,14 @@ function createReportFrames({ artifacts }) {
     const key = randomUUID();
     frames.set(key, {
       body: artifacts.reportBody(markup, revision), size, routes, page,
+      timer: idleMs ? setTimeout(() => remove(key), idleMs).unref() : undefined,
       scope: { cwd, host, cacheHost, id }, retry: new Set(retry), pending: new Map(),
     });
     let total = [...frames.values()].reduce((sum, frame) => sum + frame.size, 0);
     for (const [id, frame] of frames) {
       if (total <= 96 * 1024 * 1024 && frames.size <= 128) break;
       total -= frame.size;
-      frames.delete(id);
+      remove(id);
     }
     return prefix + key + '/' + page;
   }
@@ -63,7 +75,7 @@ function createReportFrames({ artifacts }) {
     if (typeof address === 'string' && address.startsWith(prefix) && address.endsWith('/')) {
       const key = address.slice(prefix.length).split('/')[0];
       const frame = frames.get(key);
-      if (frame && address === prefix + key + '/' + frame.page) frames.delete(key);
+      if (frame && address === prefix + key + '/' + frame.page) remove(key);
     }
   }
 
@@ -88,20 +100,26 @@ function createReportFrames({ artifacts }) {
   async function serve(request) {
     const url = new URL(request.url);
     if (request.method !== 'GET' || url.protocol !== artifactScheme + ':' || url.host !== 'reports') return missing();
-    const [, key, ...rest] = url.pathname.split('/');
+    return servePath(url.pathname, prefix);
+  }
+
+  async function servePath(pathname, base) {
+    const [, key, ...rest] = pathname.split('/');
     const frame = frames.get(key);
     if (!frame || !rest.length) return missing();
     const route = rest.join('/');
     if (route === frame.page) {
+      frame.timer?.refresh();
       return new Response(frame.body(), { headers: {
         'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: " + prefix + key + "/; font-src data:; form-action 'none'; base-uri 'none'",
+        'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: " + base + key + "/; font-src data:; form-action 'none'; base-uri 'none'",
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       } });
     }
     const name = frame.routes.get(route);
     if (!name) return missing();
+    frame.timer?.refresh();
     if (!frame.pending.has(name)) {
       const lookup = prepareImage(key, frame, name).finally(() => frame.pending.delete(name));
       frame.pending.set(name, lookup);
@@ -114,7 +132,7 @@ function createReportFrames({ artifacts }) {
     } catch { return missing(); }
   }
 
-  return { stage, release, serve };
+  return { stage, release, serve, servePath, clear };
 }
 
 module.exports = { createReportFrames };

@@ -1,4 +1,4 @@
-import { prepareReport } from './reportResources'
+import { openExternalArtifact, prepareReport } from './reportResources'
 import { reportImageRequest } from './reportImages'
 import { PreviewTable } from './SelectablePreviewTable'
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -541,7 +541,7 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
   async function openExternally() {
     setOpening(true)
     setExternalError('')
-    try { await pocket.openArtifactExternally(source) }
+    try { await openExternalArtifact(source, previewRef.current) }
     catch (error) { setExternalError(errorText(error)) }
     finally { setOpening(false) }
   }

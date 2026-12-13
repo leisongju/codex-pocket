@@ -860,7 +860,7 @@ export interface PocketAPI {
   citeArtifact(args: { source: ArtifactSource; citation: ArtifactCitation }): Promise<void>
   onArtifactCitation(listener: (payload: { text: string; target: { id?: string; hostId?: string; directory?: string }; image?: string }) => void): () => void
   prefetchArtifacts(args: ArtifactSource[]): Promise<{ ready: number; failed: number; skipped?: number }>
-  openArtifactExternally(args: ArtifactSource): Promise<boolean>
+  openArtifactExternally(args: ArtifactSource & { browserReport?: { markup: string; images: string[]; revision?: string } }): Promise<boolean>
   openArtifactWith(args: ArtifactSource): Promise<boolean>
   revealArtifact(args: ArtifactSource): Promise<boolean>
   copyArtifactPath(args: ArtifactSource): Promise<void>

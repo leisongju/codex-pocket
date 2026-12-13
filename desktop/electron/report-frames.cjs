@@ -29,14 +29,25 @@ function createReportFrames({ artifacts }) {
     const absolute = resolveReference(source.path, source.cwd, host);
     if (artifactType(absolute) !== 'text/html') throw new Error('报告格式无效。');
     const cwd = (host ? path.posix : path).dirname(absolute);
+    // Keep one extra URL segment for joint remote galleries. Their scripts
+    // resolve "../other-export/x.png" without escaping this frame's UUID.
+    const parent = host && path.posix.dirname(cwd);
     const routes = new Map();
+    if (parent && parent !== '/' && !path.posix.basename(cwd).startsWith('.')) {
+      for (const name of images) {
+        if (typeof name !== 'string' || !name.startsWith(parent + '/') || name.startsWith(cwd + '/')) continue;
+        const route = imageRoute(name.slice(parent.length + 1));
+        if (route?.includes('/')) routes.set(route, name);
+      }
+    }
+    const page = routes.size ? encodeURIComponent(path.posix.basename(cwd)) + '/' : '';
     for (const name of images) {
       const route = imageRoute(name);
-      if (route) routes.set(route, name);
+      if (route) routes.set(page + route, name);
     }
     const key = randomUUID();
     frames.set(key, {
-      body: artifacts.reportBody(markup, revision), size, routes,
+      body: artifacts.reportBody(markup, revision), size, routes, page,
       scope: { cwd, host, cacheHost, id }, retry: new Set(retry), pending: new Map(),
     });
     let total = [...frames.values()].reduce((sum, frame) => sum + frame.size, 0);
@@ -45,12 +56,14 @@ function createReportFrames({ artifacts }) {
       total -= frame.size;
       frames.delete(id);
     }
-    return prefix + key + '/';
+    return prefix + key + '/' + page;
   }
 
   function release(address) {
     if (typeof address === 'string' && address.startsWith(prefix) && address.endsWith('/')) {
-      frames.delete(address.slice(prefix.length, -1));
+      const key = address.slice(prefix.length).split('/')[0];
+      const frame = frames.get(key);
+      if (frame && address === prefix + key + '/' + frame.page) frames.delete(key);
     }
   }
 
@@ -63,7 +76,7 @@ function createReportFrames({ artifacts }) {
       if (frames.get(key) !== frame) return;
       const args = { ...frame.scope, path: name, refresh: frame.retry.delete(name) };
       // Older previews included a literal "./" in the cache key.
-      if (!args.refresh && !await artifacts.cachedRecord(args) &&
+      if (!args.refresh && !name.startsWith('/') && !await artifacts.cachedRecord(args) &&
           await artifacts.cachedRecord({ ...args, path: './' + name })) args.path = './' + name;
       return (await artifacts.prepare(args)).url;
     } finally {
@@ -79,7 +92,7 @@ function createReportFrames({ artifacts }) {
     const frame = frames.get(key);
     if (!frame || !rest.length) return missing();
     const route = rest.join('/');
-    if (!route) {
+    if (route === frame.page) {
       return new Response(frame.body(), { headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: " + prefix + key + "/; font-src data:; form-action 'none'; base-uri 'none'",

@@ -1,18 +1,9 @@
 import { pocket, type ArtifactSource } from './desktop'
 import { artifactDirectory } from './artifactPaths'
 import { htmlSearchBridge } from './documentFind'
+import { raster, reportResourcePath, scriptImages } from './reportImages'
 
-const raster = /\.(?:png|jpe?g|webp|gif|bmp|avif|ico)$/i
 const dataImage = /^data:image\/(?:png|jpeg|webp|gif|bmp|avif|x-icon);base64,/i
-
-export function reportResourcePath(value: string) {
-  try {
-    const relative = decodeURIComponent(value.trim().split(/[?#]/, 1)[0]).replace(/^(?:\.\/)+/, '')
-    if (!relative || relative.length > 800 || /^[~/]/.test(relative) || /[:\\\x00-\x1f]/.test(relative) ||
-        relative.split('/').some(part => !part || part.startsWith('.'))) return
-    return relative
-  } catch { return undefined }
-}
 
 function relativeUrl(path: string) {
   return path.split('/').map(encodeURIComponent).join('/')
@@ -25,14 +16,20 @@ export async function prepareReport(input: string, source: ArtifactSource, absol
   const nonce = crypto.randomUUID()
   const markup = document.createElement('template')
   markup.innerHTML = input
-  if (widget) {
-    if (markup.content.querySelector('script[src]')) throw new Error('图表依赖外部脚本，聊天预览仅支持内嵌脚本。')
-    // Keep the controls, without enabling form submissions.
-    for (const form of markup.content.querySelectorAll('form')) form.replaceWith(...form.childNodes)
-  }
+  if (widget && markup.content.querySelector('script[src]')) throw new Error('图表依赖外部脚本，聊天预览仅支持内嵌脚本。')
   const images = new Set<string>()
   const missing = new Set<string>()
   const directory = artifactDirectory(absolute, source.host) || source.cwd
+  let requiresInteraction = false
+  if (interactive || !markup.content.querySelector('img[src]')) {
+    for (const script of markup.content.querySelectorAll('script:not([src])')) {
+      for (const name of scriptImages(script.textContent ?? '', directory, !!source.host && !widget)) {
+        if (!interactive) { requiresInteraction = true; break }
+        images.add(name)
+      }
+      if (requiresInteraction) break
+    }
+  }
   const styles = new Map<string, string>()
   let styleBudget = 2 * 1024 * 1024
   for (const link of markup.content.querySelectorAll('link[rel="stylesheet"][href]')) {
@@ -55,7 +52,9 @@ export async function prepareReport(input: string, source: ArtifactSource, absol
     style.textContent = styles.get(path)!
     link.replaceWith(style)
   }
-  for (const node of markup.content.querySelectorAll(`iframe, object, embed, base, meta[http-equiv], form, link, audio, video, source${interactive ? '' : ', script'}`)) {
+  // Keep filter forms and their IDs/reset() in interactive mode. The iframe
+  // sandbox and CSP block submissions, even for forms created by scripts.
+  for (const node of markup.content.querySelectorAll(`iframe, object, embed, base, meta[http-equiv], link, audio, video, source, script[src]${interactive ? '' : ', script, form'}`)) {
     node.remove()
   }
   for (const image of markup.content.querySelectorAll('img[src]')) {
@@ -89,5 +88,5 @@ export async function prepareReport(input: string, source: ArtifactSource, absol
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptPolicy}; style-src 'unsafe-inline'; img-src data: pocket-artifact://reports; font-src data:; form-action 'none'; base-uri 'none'">
     <style>${widget?.style ?? '::highlight(artifact-match){background:#ffe488;color:#17120b}::highlight(artifact-match-active){background:#eea84a;color:#17120b}'}</style>
     <script nonce="${nonce}">${widget?.script ?? htmlSearchBridge(positionKey)}</script>${markup.innerHTML}`
-  return { markup: html, images: [...images], missing: [...missing] }
+  return { markup: html, images: [...images], missing: [...missing], requiresInteraction }
 }

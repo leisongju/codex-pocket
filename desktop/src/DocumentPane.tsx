@@ -1,4 +1,5 @@
-import { prepareReport, reportResourcePath } from './reportResources'
+import { prepareReport } from './reportResources'
+import { reportImageRequest } from './reportImages'
 import { PreviewTable } from './SelectablePreviewTable'
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Bookmark, Check, Columns2, Copy, Download, Ellipsis, FileCode2, FileText, Info, ListTree, LoaderCircle, MessageSquare, PanelTop, RotateCw, Search, WrapText, X } from 'lucide-react'
@@ -90,6 +91,8 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
   const retryResources = useRef<string[]>([])
   const [loadingResources, setLoadingResources] = useState(false)
   const [interactive, setInteractive] = useState(false)
+  const [requiresInteraction, setRequiresInteraction] = useState(false)
+  const [scriptFailed, setScriptFailed] = useState(false)
   const [frameUrl, setFrameUrl] = useState<string>()
   const [raw, setRaw] = useState(false)
   const [wrap, setWrap] = useState(false)
@@ -249,6 +252,7 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
     setMissingResources([])
     retryResources.current = []
     setInteractive(false)
+    setRequiresInteraction(false)
     setLoadError('')
     setExternalError('')
     void pocket.prepareArtifact(source).then((file) => {
@@ -356,6 +360,7 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
     const controller = new AbortController()
     const { signal } = controller
     setLoadingResources(true)
+    setScriptFailed(false)
     frameReady.current = false
     setFrameUrl(undefined)
     reportImages.current.clear()
@@ -364,12 +369,13 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
     let currentUrl: string | undefined
     const release = (url: string) => { void pocket.releaseReportFrame(url).catch(() => {}) }
     void prepareReport(preview.text, source, preview.path, interactive, positionKey, retry, signal)
-      .then(async ({ markup, images, missing }) => {
+      .then(async ({ markup, images, missing, requiresInteraction }) => {
         if (signal.aborted) return
         const url = await pocket.stageReportFrame({ markup, source, images, revision: preview.revision, retry })
         if (signal.aborted) return release(url)
         currentUrl = url
         reportImages.current = new Set(images)
+        setRequiresInteraction(requiresInteraction)
         setMissingResources(missing)
         setFrameUrl(url)
       })
@@ -424,11 +430,12 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
       const current = frame.current?.contentWindow
       if (!current || event.source !== current || event.data?.report !== positionKey) return
       if (typeof event.data.missingImage === 'string' && event.data.missingImage.length <= 8192) {
-        const path = reportResourcePath(event.data.missingImage)
+        const path = reportImageRequest(event.data.missingImage, previewRef.current?.path)
         if (path && reportImages.current.has(path)) {
           setMissingResources(previous => previous.includes(path) ? previous : [...previous, path])
         }
       }
+      if (event.data.scriptFailed === true) setScriptFailed(true)
       if (event.data.ready === true) {
         frameReady.current = true
         positionWriter.flush()
@@ -732,6 +739,12 @@ export function DocumentPane({ source, initialBookmark, onClose, onOpenArtifact,
         disabled={!match.count} onClick={() => changeMatch(1)}><ArrowDown size={15} /></button>
       <button className="icon-button" type="button" aria-label="关闭查找" title="关闭查找（Esc）"
         onClick={closeFind}><X size={15} /></button>
+    </div>}
+    {source.kind === 'html' && requiresInteraction && !interactive && <div className="artifact-warning" role="status">
+      此报告的图片由脚本生成。确认来源可信后，请<button className="session-inline-link" type="button" onClick={() => setInteractive(true)}>启用交互预览</button>。
+    </div>}
+    {source.kind === 'html' && interactive && scriptFailed && <div className="artifact-warning" role="alert">
+      报告脚本运行出错，部分图片或控件可能无法显示。
     </div>}
     {source.kind === 'html' && !!missingResources.length && <details className="artifact-warning">
       <summary>{missingResources.length} 个报告资源缺失 · {source.host || '本机'}</summary>

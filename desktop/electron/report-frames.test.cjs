@@ -8,6 +8,7 @@ const { Readable } = require('node:stream');
 const test = require('node:test');
 const { createArtifactStore } = require('./artifact-store.cjs');
 const { createReportFrames } = require('./report-frames.cjs');
+const { scriptImages, reportImageRequest } = require('../src/reportImages.ts');
 
 const source = { host: 'example', cacheHost: 'host', id: 'session', cwd: '/project', path: 'reports/index.html' };
 
@@ -67,6 +68,55 @@ test('sandbox resolves only declared raster images and cannot cross report direc
   assert.equal(await (await get(url + 'a.png')).text(), 'a');
   assert.equal((await get(other + 'a.png')).status, 404);
   assert.equal((await frames.serve(new Request(url + 'a.png', { method: 'POST' }))).status, 404);
+});
+
+test('an interactive gallery resolves its literal image index across adjacent remote exports on demand', async t => {
+  const local = '/project/reports/shots/01.png';
+  const initial = '/project/first/rgb/02.png';
+  const peer = '/project/other/rgb/左 眼.png';
+  const markup = '<script>const index=' + JSON.stringify([local, initial, peer]) + '</script>';
+  const images = [...scriptImages(markup, '/project/reports/', true)];
+  assert.deepEqual(images, ['shots/01.png', initial, peer]);
+  const files = new Map([local, initial, peer].map(name => [name, Buffer.from(name)]));
+  const { frames, reads, get } = await fixture(t, files);
+  const url = frames.stage({ markup, source, images });
+  const page = await get(url);
+  assert.equal(await page.text(), markup);
+  assert.deepEqual(reads, []);
+  const resolve = name => new URL(name, url).href;
+  const siblingUrl = '../other/rgb/%E5%B7%A6%20%E7%9C%BC.png';
+  assert.equal(await (await get(resolve(siblingUrl))).text(), peer);
+  assert.equal(reportImageRequest(siblingUrl, '/project/reports/index.html'), peer);
+  assert.deepEqual(reads, [peer]);
+  assert.equal(await (await get(resolve('shots/01.png'))).text(), local);
+  assert.equal(await (await get(resolve('../first/rgb/02.png'))).text(), initial);
+  for (const name of ['../other/private.png', '../other/', '../', '../../first/rgb/02.png', 'rgb/02.png']) {
+    assert.equal((await get(resolve(name))).status, 404);
+  }
+  assert.deepEqual(reads, [peer, local, initial]);
+  frames.release(url);
+  assert.equal((await get(url)).status, 404);
+  assert.equal((await get(resolve(siblingUrl))).status, 404);
+});
+
+test('script literals do not authorize arbitrary relative traversal, external URLs or local sibling files', async t => {
+  const script = [
+    'const urls = ["./gallery/a%20b.jpg?v=2", \'shots/c.webp\', "/project/reports/d.avif"];',
+    'const ignored = ["../private/a.png", "/project/other/../a.png", "/project/.hidden/b.png",',
+    '"/project/reports/%2e%2e/read.png", "/project/private.png", "/other/x.png",',
+    '"https://example.org/remote.png", "//example.org/icon.png", "file:///other.png", "data:image/png;base64,AA==", "x.svg"];',
+  ].join('\n');
+  const dir = '/project/reports/';
+  assert.deepEqual([...scriptImages(script, dir, true)], ['gallery/a b.jpg', 'shots/c.webp', 'd.avif']);
+  assert.deepEqual([...scriptImages('"/project/other/a.png"', dir, false)], []);
+  assert.equal(reportImageRequest('../../private/a.png', dir + 'index.html'), undefined);
+  const { frames, reads, get } = await fixture(t);
+  const images = ['/project/other/a.png', '../private/b.png', '/project/../c.png', '/project/.hidden/a.png', '/outside/a.png'];
+  const url = frames.stage({ markup: '', source: { ...source, host: undefined }, images });
+  for (const name of ['../other/a.png', '../private/b.png', '../.hidden/a.png', '/outside/a.png']) {
+    assert.equal((await get(new URL(name, url).href)).status, 404);
+  }
+  assert.deepEqual(reads, []);
 });
 
 test('missing images can be retried without refreshing working images or missing old dot-prefixed caches', async t => {

@@ -5,11 +5,12 @@ import { chatHref, openChatLinkEvent, openKnowledgeEvent, rememberKnowledgeBackl
 import { KnowledgeMention } from './KnowledgeMention'
 import { AgentAvatar, NativeAgentBadges } from './AgentAvatar'
 import { ChatActivitySpinner, chatActivityKey, type ActivitySnapshot, type ChatActivity } from './ChatActivity'
+import { appendCatalogThreads, catalogFreshMs, mergeCatalogPage, type CatalogPage } from './sessionCatalog'
 import { defaultTaskChatTarget, type ChatEvidence, type TaskChatChoice } from './collaborationLinks'
 import {
   ArrowDown, ArrowLeft, ArrowUp, CornerDownRight, Bot, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardPlus, Command, Copy,
   Cpu, Database, Download, Ellipsis, FileText, Folder, FolderOpen, GitBranch, ImagePlus, Info, Layers3, ListPlus, ListOrdered, LoaderCircle, Maximize2,
-  BookOpen, ExternalLink, GripVertical, Link2, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Pin, PinOff, Plus, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
+  BookOpen, ExternalLink, GripVertical, Link2, Mic, Minimize2, PanelLeft, PanelRightOpen, Pencil, Pin, PinOff, Plus, RefreshCw, Search, ShieldCheck, Square, Target, Terminal, Trash2, WrapText, X, Zap,
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -188,9 +189,8 @@ function captureHistoryAnchor(view: HTMLDivElement): HistoryAnchor {
   return { ...anchor, offset: 0 }
 }
 
-type CatalogSnapshot = { threads: Thread[]; nextCursor?: string | null; verifiedAt?: number }
+type CatalogSnapshot = CatalogPage<Thread>
 type CatalogError = { message: string; after?: string; retryAt?: number }
-const catalogFreshMs = 45_000
 const transientConnection = /connection (?:reset|refused|closed|lost|timed out)|broken pipe|timed? out|network is unreachable|ssh .*disconnected|无法连接共享 Codex|POCKET_CONNECTION_UNAVAILABLE/i
 export type SessionCatalogPages = Map<string, CatalogSnapshot>
 type CatalogView = 'threads' | 'projects'
@@ -989,15 +989,6 @@ export default function Sessions(props: SessionsProps) {
   return <HostSessions key={sessionScope(props.host, props.paneId)} {...props} />
 }
 
-function appendCatalogThreads(current: Thread[], next: Thread[]) {
-  const seen = new Set(current.map(({ id }) => id))
-  return [...current, ...next.filter(({ id }) => {
-    if (seen.has(id)) return false
-    seen.add(id)
-    return true
-  })]
-}
-
 function rememberCatalogPage(pages: SessionCatalogPages, key: string, snapshot: CatalogSnapshot) {
   pages.delete(key)
   pages.set(key, snapshot)
@@ -1112,7 +1103,7 @@ function HostSessions({
   const [history, setHistory] = useState<Message[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [artifactCursor, setArtifactCursor] = useState<string>()
-  const [catalogBusy, setCatalogBusy] = useState(false)
+  const [catalogBusy, setCatalogBusy] = useState<false | 'head' | 'more'>(false)
   const [showReferences, setShowReferences] = useState(false)
   const [referenceQuery, setReferenceQuery] = useState('')
   const [referenceIds, setReferenceIds] = useState(() => readStored<Record<string, string[]>>(scope, 'references', {}))
@@ -1139,6 +1130,7 @@ function HostSessions({
   const [closedOpenGroups, setClosedOpenGroups] = useState<ReadonlySet<string>>(new Set())
   const [catalogError, setCatalogError] = useState<CatalogError>()
   const catalogFailures = useRef(0)
+  const recentActivity = useRef<(() => void) | undefined>(undefined)
   const [chatError, setChatError] = useState('')
   const [notice, setNotice] = useState('')
   const [workComposerBusy, setWorkComposerBusy] = useState(false)
@@ -1830,27 +1822,24 @@ function HostSessions({
     }, () => {})
     return () => { disposed = true }
   }, [alias, selectedId, refreshHistory, visible])
-  const loadThreads = useCallback(async (after?: string) => {
+  const loadThreads = useCallback(async (after?: string, keepPages = false) => {
     const readingStarted = performance.now()
     const generation = ++threadGeneration.current
     const cacheVersion = cacheGeneration.current
     const term = query.trim()
     const previous = pages.get(catalogKey)
-    const earlier = after ? previous?.threads || [] : []
     const entry: CacheEntry = { host: host.id, id: 'catalog', kind: 'catalog', ...(after ? { key: after } : {}) }
     let authoritative = false
     const apply = (snapshot: CatalogSnapshot) => {
       if (generation !== threadGeneration.current) return
-      const threads = appendCatalogThreads(earlier, snapshot.threads)
+      const page = mergeCatalogPage(after || keepPages ? previous : undefined, snapshot, after, authoritative ? Date.now() : undefined)
       // Preview cached pages without folding unverified rows into the base of a retry.
-      if (authoritative || !after) rememberCatalogPage(pages, catalogKey, {
-        ...snapshot, threads, verifiedAt: authoritative ? Date.now() : undefined,
-      })
-      setThreads(threads)
-      setThreadCursor(snapshot.nextCursor || null)
+      if (authoritative || !after) rememberCatalogPage(pages, catalogKey, page)
+      setThreads(page.threads)
+      setThreadCursor(page.nextCursor || null)
       setCatalogTerm(term)
     }
-    setCatalogBusy(true)
+    setCatalogBusy(after ? 'more' : 'head')
     setCatalogError(undefined)
     const cached = (after ? !term : !previous) ? disk.cacheRead?.(entry).then(value => {
       if (!value || authoritative || cacheVersion !== cacheGeneration.current) return
@@ -1904,16 +1893,47 @@ function HostSessions({
       setCatalogBusy(false)
     }
     // Restore immediately. Don't collapse a paginated list on a tab switch.
-    const reuse = returning && restored?.verifiedAt && (restored.threads.length > 40 || Date.now() - restored.verifiedAt < catalogFreshMs)
-    const timer = reuse ? undefined : window.setTimeout(() => { void loadThreads() }, query ? 220 : 0)
+    const reuse = returning && restored?.verifiedAt && Date.now() - restored.verifiedAt < catalogFreshMs
+    const timer = reuse ? undefined : window.setTimeout(() => { void loadThreads(undefined, returning) }, query ? 220 : 0)
     return () => { clearTimeout(timer); threadGeneration.current += 1 }
   }, [catalogKey, catalogVersion, loadThreads, pages, query, receivesCatalog])
+
+  // Only the visible, unfiltered Recent list polls. A page read or a connection
+  // retry owns the request until it settles, including when the app regains focus.
+  useEffect(() => {
+    if (!receivesCatalog || listView !== 'threads' || query.trim() || catalogBusy || catalogError?.retryAt || catalogError?.after) return
+    const generation = threadGeneration.current
+    const verifiedAt = pages.get(catalogKey)?.verifiedAt
+    const refresh = () => {
+      if (!document.hidden && generation === threadGeneration.current) void loadThreads(undefined, true)
+    }
+    const resume = () => {
+      if (!verifiedAt || catalogError || Date.now() - verifiedAt >= 3_000) refresh()
+    }
+    const delay = verifiedAt && !catalogError ? Math.max(0, verifiedAt + catalogFreshMs - Date.now()) : catalogFreshMs
+    const timer = window.setTimeout(refresh, delay)
+    let activityTimer: number | undefined
+    recentActivity.current = () => { activityTimer ??= window.setTimeout(refresh, 400) }
+    const unsubscribe = pocket.onSystemResume?.(resume)
+    window.addEventListener('focus', resume)
+    window.addEventListener('online', resume)
+    document.addEventListener('visibilitychange', resume)
+    return () => {
+      recentActivity.current = undefined
+      unsubscribe?.()
+      window.clearTimeout(activityTimer)
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', resume)
+      window.removeEventListener('online', resume)
+      document.removeEventListener('visibilitychange', resume)
+    }
+  }, [receivesCatalog, listView, query, catalogBusy, catalogError, pages, catalogKey, loadThreads, threads])
 
   useEffect(() => {
     if (!receivesCatalog || catalogBusy || !catalogError?.retryAt) return
     const generation = threadGeneration.current
     const retry = () => {
-      if (!document.hidden && threadGeneration.current === generation) void loadThreads(catalogError.after)
+      if (!document.hidden && threadGeneration.current === generation) void loadThreads(catalogError.after, true)
     }
     const timer = window.setTimeout(retry, Math.max(0, catalogError.retryAt - Date.now()))
     window.addEventListener('online', retry)
@@ -2168,6 +2188,9 @@ function HostSessions({
     const { receivesCatalog, visible } = presentation.current
     const refreshCatalog = () => { if (receivesCatalog) setCatalogVersion(value => value + 1) }
     if (incoming.type === 'sessionChanged') {
+      if (incoming.method === 'thread/started' || incoming.method === 'turn/started' || incoming.method === 'turn/completed') {
+        recentActivity.current?.()
+      }
       if (incoming.sessionId && incoming.method === 'thread/name/updated') {
         const id = incoming.sessionId
         const name = incoming.params?.threadName ?? incoming.params?.name
@@ -3390,11 +3413,19 @@ function HostSessions({
     expandedProjects, listId, updateCatalogNavigation, catalogTerm, catalogVersion, loadProjectChats, pages, closedOpenGroups,
     catalogBusy, catalogError])
 
+  const catalogAlert = catalogError && <div className="session-list-note session-error-text" role="alert">
+    <span title={catalogError.message}>{catalogError.retryAt ? '连接中断，将自动重试' : catalogError.message}</span>
+    <button type="button" className="session-inline-link" onClick={() => void loadThreads(catalogError.after, true)}>重试</button>
+  </div>
   const catalog = receivesCatalog && <aside className="session-list" id={listId} aria-label="会话列表" onKeyDown={event => {
       if (overlayList && event.key === 'Escape') { event.stopPropagation(); closeList() }
     }}>
       <div className="session-list-heading"><h2>会话</h2>
         <div className="session-list-actions">
+          <button type="button" className="session-icon-button" title="刷新会话列表" aria-label="刷新会话列表" disabled={!!catalogBusy}
+            onClick={() => listView === 'threads' ? void loadThreads(undefined, true) : setCatalogVersion(value => value + 1)}>
+            <RefreshCw size={15} className={catalogBusy ? 'session-spin' : undefined} />
+          </button>
           <button type="button" className="session-icon-button session-new-icon" title="新建会话" aria-label="新建会话" onClick={launchNew}><Plus size={17} /></button>
           {overlayList && <button type="button" className="session-icon-button" title="收起列表" aria-label="收起列表" onClick={closeList}><X size={16} /></button>}
         </div>
@@ -3413,13 +3444,11 @@ function HostSessions({
         <button type="button" className={listView === 'threads' ? 'selected' : ''} aria-pressed={listView === 'threads'} onClick={() => setListView('threads')}>最近</button>
         <button type="button" className={listView === 'projects' ? 'selected' : ''} aria-pressed={listView === 'projects'} onClick={() => setListView('projects')}>项目</button>
       </div>
+      {!catalogError?.after && catalogAlert}
       <div className="session-list-scroll">
         {catalogRows}
-        {catalogBusy && <div className="session-list-note"><LoaderCircle size={14} className="session-spin" /> 读取会话…</div>}
-        {catalogError && <div className="session-list-note session-error-text" role="alert">
-          <span title={catalogError.message}>{catalogError.retryAt ? '连接中断，将自动重试' : catalogError.message}</span>
-          <button type="button" className="session-inline-link" onClick={() => void loadThreads(catalogError.after)}>重试</button>
-        </div>}
+        {catalogBusy && (catalogBusy === 'more' || !threads.length) && <div className="session-list-note"><LoaderCircle size={14} className="session-spin" /> 读取会话…</div>}
+        {catalogError?.after && catalogAlert}
         {threadCursor && !catalogBusy && !catalogError && <button className="session-list-more" type="button" onClick={() => void loadThreads(threadCursor)}>
           {listView === 'projects' ? '加载更多项目' : '加载更多'}
         </button>}

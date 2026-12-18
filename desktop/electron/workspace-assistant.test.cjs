@@ -105,6 +105,44 @@ test('workspace operations persist into the actual board, scheduler, workflow an
   assert.ok(work.get(upstream.id).dispatchRequestedAt)
 })
 
+test('project groups can be read, changed and cleared without replacing a project or changing its execution directory', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-project-group-'))
+  const home = { id: 'remote', alias: 'server', cwd: '/home/demo' }
+  const options = { filename: path.join(root, 'team.json'), hosts: () => [home], emit() {} }
+  let team = createLocalTeam(options)
+  context.after(async () => { team.shutdown(); await fs.rm(root, { recursive: true, force: true }) })
+  const projects = () => createWorkspaceAssistant({
+    team, workspace: { load: () => ({ hosts: [home], workflows: [] }) },
+    automations: { load: () => ({ automations: [] }) }, work: { allItems: () => [] },
+  }).forChat({ workspaceId: 'personal', home, dedicated: true })
+  const call = (action, data = {}, id, query) => projects().handle({ area: 'projects', action, data, id, query })
+  assert.match(call('describe').update, /folder/)
+  const directory = '/mnt/data/demo'
+  const project = await call('create', { name: 'Demo', directory, folder: '  光学  ', color: '#887bc4' })
+  assert.equal(project.folder, '光学')
+  assert.equal((await call('list', {}, undefined, '光学')).matches[0].folder, '光学')
+  assert.equal((await call('update', { goal: '验证' }, project.id)).folder, '光学')
+  await assert.rejects(call('update', { folder: directory }, project.id), /项目目录/)
+  await assert.rejects(call('update', { folder: {} }, project.id), /项目分组/)
+  assert.equal((await call('read', {}, project.id)).folder, '光学')
+  const file = team.projectPath(project.id)
+  const saved = team.load().projects[0]
+  team.shutdown()
+  // Reproduce a project created with a path in both fields by an older client.
+  await fs.writeFile(file, team.projectMarkdown({ ...saved, folder: directory }))
+  team = createLocalTeam(options)
+  assert.equal((await call('read', {}, project.id)).folder, directory)
+  assert.equal((await call('read', {}, project.id)).goal, '验证')
+  assert.equal((await call('update', { folder: '镜头' }, project.id)).folder, '镜头')
+  const cleared = await call('update', { folder: '' }, project.id)
+  assert.equal(cleared.folder, undefined)
+  assert.equal(cleared.id, project.id)
+  assert.equal(cleared.directory, directory)
+  assert.equal(cleared.hostId, home.id)
+  assert.equal(await fs.readFile(file, 'utf8'), team.projectMarkdown({ ...saved, folder: undefined }))
+  assert.equal(team.load().projects.length, 1)
+})
+
 test('workspace assistant bindings reopen by workspace and environment', async (context) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-assistant-chats-'))
   context.after(() => fs.rm(root, { recursive: true, force: true }))

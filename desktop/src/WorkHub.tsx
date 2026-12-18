@@ -2369,7 +2369,8 @@ export const WorkHub = memo(function WorkHub({
         }).catch((error) => notify(errorText(error)))
       }}>
         <label>项目名称<input autoFocus required value={projectEditor.name} onChange={(event) => setProjectEditor({ ...projectEditor, name: event.target.value })} /></label>
-        <label>项目文件夹<input value={projectEditor.folder || ''} onChange={(event) => setProjectEditor({ ...projectEditor, folder: event.target.value })} /></label>
+        <label>项目分组<input value={projectEditor.folder || ''} maxLength={100} placeholder="例如「研发」，留空则不分组"
+          onChange={(event) => setProjectEditor({ ...projectEditor, folder: event.target.value })} /></label>
         <label className="work-toggle"><input type="checkbox" checked={!!projectEditor.pinned} onChange={(event) => setProjectEditor({ ...projectEditor, pinned: event.target.checked })} />置顶项目</label>
         <label className="work-toggle"><input type="checkbox" checked={!!projectEditor.archivedAt} onChange={(event) => setProjectEditor({ ...projectEditor, archivedAt: event.target.checked ? Date.now() : undefined })} />归档项目</label>
         <label>服务地址<input type="url" placeholder="https://…" value={projectEditor.serviceUrl || ''} onChange={(event) => setProjectEditor({ ...projectEditor, serviceUrl: event.target.value })} /></label>

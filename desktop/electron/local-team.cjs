@@ -16,6 +16,18 @@ function label(value, length = 120) {
   return typeof value === 'string' ? value.trim().slice(0, length) : ''
 }
 
+function projectGroup(value, previous) {
+  if (value == null) return undefined
+  if (typeof value !== 'string') throw new Error('项目分组请填写名称，留空可取消分组。')
+  const name = value.trim()
+  // Keep existing labels editable even if an older client stored a path here.
+  if (name !== previous && (path.posix.isAbsolute(name) || name.startsWith('~/'))) {
+    throw new Error('项目分组只填写分组名称。请将路径填入项目目录（directory）。')
+  }
+  if (name.length > 100) throw new Error('项目分组名称不能超过 100 个字符。')
+  return name || undefined
+}
+
 function identifier(value) {
   if (typeof value !== 'string' || !safeId.test(value)) throw new Error('标识格式无效。')
   return value
@@ -94,7 +106,8 @@ function parseProject(source, id) {
   const end = normalized.indexOf('\n---\n', 4)
   if (!normalized.startsWith('---\n') || end < 0) throw new Error('项目文件缺少文件头。')
   const { format, ...metadata } = JSON.parse(normalized.slice(4, end))
-  const match = /^# ([^\n]+)\n*([\s\S]*)$/.exec(normalized.slice(end + 5).trimStart())
+  // With an empty description the newline before the goal marker belongs to goalBoundary.
+  const match = /^# ([^\n]+)([\s\S]*)$/.exec(normalized.slice(end + 5).trimStart())
   if (id !== metadata.id || format !== 'codex-pocket-project/v1' || !match) throw new Error('项目 Markdown 格式无效。')
   const [description, goal] = match[2].split(goalBoundary)
   return { ...metadata, name: match[1].trim(), description: description.trim(),
@@ -228,7 +241,7 @@ function createLocalTeam({ filename, hosts, emit, references = () => false }) {
             if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请输入不含凭据的 HTTP 或 HTTPS 服务地址。')
             serviceUrl = url.href
           }
-          result = { ...base, description, hostId, directory, color, serviceUrl, folder: label(record.folder, 100) || undefined,
+          result = { ...base, description, hostId, directory, color, serviceUrl, folder: projectGroup(record.folder, prior?.folder),
             pinned: record.pinned === true || undefined, archivedAt: Number.isSafeInteger(record.archivedAt) && record.archivedAt > 0 ? record.archivedAt : undefined,
             customStages: customStages.length ? customStages : undefined, defaultAgentId, goal: label(record.goal, 24000) || undefined,
             dueAt: Number.isSafeInteger(record.dueAt) && record.dueAt > 0 ? record.dueAt : undefined,

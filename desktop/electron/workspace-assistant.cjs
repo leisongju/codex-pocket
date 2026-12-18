@@ -64,9 +64,10 @@ const commands = {
     update_note: 'data.relative, id, reply?, resolved?, agentId? 回复、处理或分派批注',
   },
   projects: {
-    list: '查询工作区项目', read: '看项目说明、目标和目录',
-    create: 'data: name, description, goal, hostId, directory, defaultAgentId, environments [{hostId,directory}]',
-    update: '只传要修改的字段', remove: '移除项目',
+    list: '按名称、分组或目录查询工作区项目', read: '查看项目说明、目标、侧栏分组 folder 和执行目录 directory',
+    create: 'data: name, description, goal, folder（可选的侧栏分组名）, hostId, directory（执行环境上的绝对路径）, defaultAgentId, environments [{hostId,directory}]',
+    update: '只传要修改的字段。data.folder 为侧栏分组名，传空字符串可取消分组，省略则保留。修改项目路径用 data.directory。',
+    remove: '移除项目',
   },
   agents: {
     list: '查询已保存的 Agent', read: '查看角色和配置',
@@ -180,8 +181,8 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
       queueReason: item.queueReason, planId: item.planRequest?.id })
     const flowLabel = ({ id, name, projectId, hostId, tasks, template }) => ({ id, name, projectId, hostId, steps: tasks.length, template })
     const ruleLabel = ({ id, name, kind, enabled, nextRunAt, runner, observer, schedule }) => ({ id, name, kind, enabled, nextRunAt, runner, observer, schedule })
-    const recordLabel = ({ id, name, description, role, hostId, directory, projectId, archivedAt }) =>
-      ({ id, name, description: description?.slice(0, 300), role, hostId, directory, projectId, archived: !!archivedAt })
+    const recordLabel = ({ id, name, description, role, hostId, directory, folder, projectId, archivedAt }) =>
+      ({ id, name, description: description?.slice(0, 300), role, hostId, directory, folder, projectId, archived: !!archivedAt })
 
     function taskPatch(data, current) {
       const patch = pick(data, taskFields)
@@ -434,10 +435,11 @@ function createWorkspaceAssistant({ team, workspace, work, execution, automation
     async function teamOperation(area, action, id, query, data) {
       const kind = { projects: 'project', agents: 'agent', squads: 'squad' }[area]
       if (action === 'list') {
-        const results = search(rows(area), query, row => [row.id, row.name, row.description, row.role])
+        const results = search(rows(area), query, row => [row.id, row.name, row.description, row.role,
+          ...(kind === 'project' ? [row.folder, row.directory] : [])])
         return { ...results, matches: results.matches.map(recordLabel) }
       }
-      const fields = kind === 'project' ? [...shared, 'goal', 'defaultAgentId', 'environments', 'maxConcurrent', 'serializeDirectory', 'color']
+      const fields = kind === 'project' ? [...shared, 'folder', 'goal', 'defaultAgentId', 'environments', 'maxConcurrent', 'serializeDirectory', 'color']
         : kind === 'agent' ? [...shared, 'role', 'instructions', 'projectId', 'model', 'effort', 'tier', 'starters', 'icon']
           : ['name', 'description', 'leadId', 'agentIds', 'memberRoles', 'directHandoff', 'instructions']
       const current = action === 'create' ? undefined : get(rows(area), id || (kind === 'project' && contextProject?.id), kind === 'project' ? '项目' : '团队记录')
